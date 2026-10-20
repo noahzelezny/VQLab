@@ -23,8 +23,9 @@ reference.
 
 Timing is Knurlogic's own: usage.knurlogic.timing {prefill_tok_s,
 decode_tok_s} of one greedy /v1/chat/completions request (MTP off by default), after a SAME-LENGTH
-warm-up request on the same load (discarded). Which VQ runtime loaded is read from every rank LOG ("ships its own runtime ... WILL be executed"); nothing over HTTP carries it. Requires the Knurlogic source tree
-(--knurlogic-src) and its page running on this Mac.
+warm-up request on the same load (discarded). Which VQ runtime loaded is read from every rank LOG ("ships its own runtime ... WILL be executed"); nothing over HTTP carries it. Requires Knurlogic's page running on this
+Mac; the installed knurlogic is used unless --knurlogic-src names a source
+tree (as check-release and vision-smoke do).
 """
 from __future__ import annotations
 
@@ -153,7 +154,8 @@ def main(argv=None) -> int:
     ap.add_argument("--gen-tokens", type=int, default=128)
     ap.add_argument("--n", type=int, default=3)
     ap.add_argument("--load-timeout", type=int, default=1800)
-    ap.add_argument("--knurlogic-src", default=KSRC)
+    ap.add_argument("--knurlogic-src", default=KSRC,
+                    help="a Knurlogic source tree to import instead of the installed package")
     ap.add_argument("--set", action="append", default=[], metavar="K=V",
                     help="Knurlogic launch setting (repeatable); KNURLOGIC_MTP=off is the default "
                          "so decode speed reflects the kernels, not draft acceptance")
@@ -165,8 +167,6 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     a = ap.parse_args(argv)
     a.machine = a.machine or ["fit"]
-    if not a.knurlogic_src:
-        ap.error("--knurlogic-src (or KNURLOGIC_SRC) is required: the Knurlogic source tree")
     a.sets = {"KNURLOGIC_MTP": "on" if a.draft else "off"}
     for kv in a.set:
         k, _, v = kv.partition("=")
@@ -175,7 +175,7 @@ def main(argv=None) -> int:
     a.hosts = {m: remote.get(m) for m in a.machine}
     K = _mcp(a.knurlogic_src)
     if K is None:
-        ap.error(f"knurlogic not importable from {a.knurlogic_src}")
+        ap.error(f"knurlogic not importable from {a.knurlogic_src or 'this interpreter'}")
 
     prompt = _prompt(a.prompt_tokens)
     warm = _prompt(a.prompt_tokens, offset=a.prompt_tokens * 4)
