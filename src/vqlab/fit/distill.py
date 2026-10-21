@@ -346,7 +346,8 @@ def cmd_train(a) -> int:
         groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr,
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
-        canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint)
+        canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
+        snapshot_every=a.snapshot_every)
     run = Path(a.out)
     config.require_storage(run.parent)
     from vqlab.family.model_loader import load_artifact
@@ -409,7 +410,10 @@ def cmd_export(a) -> int:
     run, out = Path(a.run), Path(a.out)
     rec = read_json(run / RUN_JSON)
     state = read_json(run / distill_train.STATE)
-    if not state.get("done"):
+    tuned = distill_train.snapshot(run, a.step) if a.step else run / distill_train.FINAL
+    if a.step and not tuned.exists():
+        sys.exit(f"REFUSED: {run} kept no snapshot at step {a.step} (--snapshot-every)")
+    if not a.step and not state.get("done"):
         sys.exit(f"REFUSED: {run} has not finished training (step {state.get('step')})")
     base = Path(rec["artifact"])
     if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
@@ -419,7 +423,7 @@ def cmd_export(a) -> int:
         sys.exit(f"REFUSED: {out} exists; export always writes a NEW dir")
     config.require_storage(out.parent)
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
-    final = dict(mx.load(str(run / distill_train.FINAL)))
+    final = dict(mx.load(str(tuned)))
     init = dict(mx.load(str(run / distill_train.INIT)))
     new = distill_train.storage_cast(final, dtypes)
     drift = distill_train.rel_delta(final, init)
@@ -443,6 +447,7 @@ def cmd_export(a) -> int:
                 "calibration_teacher": tmeta.get("teacher"),
                 "calibration_seeds": tmeta.get("seeds"),
                 "calibration_gen_seed": tmeta.get("gen_seed"),
+                "exported_step": a.step or state.get("step"),
                 "calibration_temp": tmeta.get("temp"),
                 "targets_meta_sha256": rec["targets_meta_sha256"],
                 "trainable_groups": rec["config"]["groups"],
@@ -523,6 +528,8 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--anchor", type=float, default=0.0,
                    help="relative-L2 pull toward the base values (0: off)")
     r.add_argument("--ckpt-every", type=int, default=50)
+    r.add_argument("--snapshot-every", type=int, default=0,
+                   help="keep the tuned params every N steps (small; export --step N later)")
     r.add_argument("--eval-every", type=int, default=25, help="canary interval (steps)")
     r.add_argument("--canary-cache", action="append", default=[],
                    help="extra canary cache (e.g. a house-corpus slice); repeatable")
@@ -536,8 +543,10 @@ def parser() -> argparse.ArgumentParser:
                    help="max |logit diff| / max |logit| allowed")
     r.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     e = sub.add_parser("export", help="write the tuned artifact into a NEW dir")
-    e.add_argument("--run", required=True, help="finished run dir from `train`")
+    e.add_argument("--run", required=True, help="run dir from `train` (finished, or with --step)")
     e.add_argument("--out", required=True, help="new artifact dir (must not exist)")
+    e.add_argument("--step", type=int, default=0,
+                   help="export the snapshot kept at this step instead of the final params")
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 

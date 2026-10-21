@@ -44,6 +44,7 @@ CKPT_DIR = "ckpt"
 INIT = "init.safetensors"
 BEST = "best.safetensors"
 FINAL = "final.safetensors"
+SNAPSHOT_DIR = "snapshots"     # the tuned params at --snapshot-every steps, kept
 FP16_MAX = 65504.0
 
 
@@ -63,6 +64,7 @@ class TrainConfig:
     canary_stop: bool = True
     grad_checkpoint: bool = True
     keep_ckpts: int = 2
+    snapshot_every: int = 0      # keep the params every N steps (0: off), for a curve
 
     def as_json(self) -> dict:
         d = dataclasses.asdict(self)
@@ -157,6 +159,12 @@ def _save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
     tmp = path.with_name(f"{path.stem}.partial.safetensors")   # mlx keeps this suffix
     mx.save_safetensors(str(tmp), tensors)
     tmp.replace(path)
+
+
+def snapshot(run: Path, step: int) -> Path:
+    """Where the tuned params of `step` are kept (`snapshot_every`): small
+    (only the trainable tensors), never pruned, exportable at any time."""
+    return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
 
 
 def save_checkpoint(run: Path, state: State, params: dict, opt: optim.Optimizer,
@@ -266,6 +274,9 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, evaluate(), params, init, run, cfg, log)
+            if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
+                (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
+                _save_tensors(snapshot(run, state.step), params)
             if state.step % cfg.ckpt_every == 0 or last or state.stopped is not None:
                 save_checkpoint(run, state, params, opt, cfg.keep_ckpts)
     _save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped else params)

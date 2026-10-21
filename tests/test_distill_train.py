@@ -35,3 +35,24 @@ def test_train_resume_export_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     out = distill_checks.check_train_export(tmp_path)
     assert (out / "vqlab_provenance.json").exists()
+
+
+def test_snapshots_keep_the_params_at_their_steps(tmp_path):
+    from vqlab.fit import vq_train
+    from vqlab.selftest import synthetic_model as sm
+    rng = np.random.default_rng(5)
+    teacher = sm.tiny_lm()
+    student, _ = sm.tiny_vq_student(teacher)
+    rows = rng.integers(0, sm.DISTILL_VOCAB, (4, 64)).astype(np.int32)
+    tg = T.Targets.load(distill_checks.teacher_cache(teacher, rows, tmp_path / "targets"))
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=4, lr=1e-3, batch_size=2,
+                        ckpt_every=4, eval_every=4, canary_stop=False, snapshot_every=2)
+    run = tmp_path / "run"
+    run.mkdir()
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    assert sorted(p.name for p in (run / T.SNAPSHOT_DIR).iterdir()) == \
+        ["step_000002.safetensors", "step_000004.safetensors"]
+    last, final = mx.load(str(T.snapshot(run, 4))), mx.load(str(run / T.FINAL))
+    assert all(mx.array_equal(last[k], final[k]).item() for k in final)
+    early = mx.load(str(T.snapshot(run, 2)))
+    assert any(not mx.array_equal(early[k], final[k]).item() for k in final)

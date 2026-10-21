@@ -117,7 +117,8 @@ def check_fused_guard() -> None:
         vq_train.dense_graph_call, "train_graph did not restore the runtime"
 
 
-def _cache(model, rows, d: Path) -> Path:
+def teacher_cache(model, rows, d: Path) -> Path:
+    """A full-vocab top-k cache of `model` over `rows` at `d` (the tiny round trips)."""
     # the full vocab: at T=1 the objective is then exactly the canary's KL
     top = topk_cache.teacher_topk(model, rows, top_k=sm.DISTILL_VOCAB, batch_size=4)
     topk_cache.write(d, rows, top, {"teacher": "tiny-teacher", "source": "teacher_selfgen",
@@ -132,8 +133,8 @@ def check_train_export(root: Path) -> Path:
     student, _ = sm.tiny_vq_student(teacher)
     base = sm.save_tiny_artifact(student, root / "base")
     rows = rng.integers(0, sm.DISTILL_VOCAB, (8, 128)).astype(np.int32)
-    targets = _cache(teacher, rows, root / "targets")
-    _cache(teacher, rng.integers(0, sm.DISTILL_VOCAB, (2, 128)).astype(np.int32),
+    targets = teacher_cache(teacher, rows, root / "targets")
+    teacher_cache(teacher, rng.integers(0, sm.DISTILL_VOCAB, (2, 128)).astype(np.int32),
            targets / distill.VALID)
     par = vq_train.parity(student, rows[:1])
     assert par["max_abs_diff"] == 0.0, f"graph/runtime parity {par}"
