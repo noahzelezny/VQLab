@@ -150,8 +150,7 @@ def cmd_targets(a) -> int:
             _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
             rows = selfgen_rows(model, tok, prompts, n_rows * a.seq_len, a.seq_len,
                                 gen_seed, a.temp, a.max_per_seed)
-        top = topk_cache.teacher_topk(model, rows, a.top_k, a.batch_size,
-                                      lambda i, n: _log(f"  teacher forward {i}/{n}"))
+        top = topk_cache.teacher_topk(model, rows, a.top_k, a.batch_size, _forward_progress)
         flat = rows.reshape(-1).tolist()
         meta = topk_cache.write(d, rows, top, {
             "teacher": a.teacher, "source": source,
@@ -278,6 +277,14 @@ def text_rows(path: Path, seq_len: int, holdout: bool, n_rows: int) -> np.ndarra
         sys.exit(f"REFUSED: {path} has under one {seq_len}-token row of "
                  f"{'held-out' if holdout else 'training'} text")
     return np.array(pool[:n * seq_len], dtype=np.int32).reshape(n, seq_len)
+
+
+def _forward_progress(i: int, n: int) -> None:
+    """The teacher pass's progress line, with GPU memory (a leak shows here
+    before the OS kills the process)."""
+    import mlx.core as mx
+    _log(f"  teacher forward {i}/{n} (active {mx.get_active_memory() / 2**30:.1f}G, "
+         f"peak {mx.get_peak_memory() / 2**30:.1f}G)")
 
 
 def _split_done(d: Path, n_rows: int, seq_len: int, top_k: int, gen_seed: int,

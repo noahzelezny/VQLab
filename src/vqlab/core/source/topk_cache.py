@@ -29,6 +29,7 @@ TOKENS = "tokens.safetensors"
 TOPK = "teacher_topk.safetensors"
 META = "meta.json"
 FORMAT = "dwq_cache_teacher-compatible"
+POSITION_SLICE = 512     # positions per full-vocab logprob slice (~0.5 GB at 248k vocab)
 
 
 @dataclass(frozen=True)
@@ -51,21 +52,31 @@ def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
     logprobs per position. `progress(done, total)` is called per batch."""
     all_idx, all_lp, mass = [], [], []
     for s in range(0, len(rows), batch_size):
-        lp = forward_logprobs(model, rows[s:s + batch_size])
-        idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
-        top = mx.take_along_axis(lp, idx, axis=-1)
-        m = mx.sum(mx.exp(top), axis=-1)
-        mx.eval(idx, top, m)
-        all_idx.append(idx.astype(mx.int32))
-        all_lp.append(top.astype(mx.float16))
-        mass.append(float(mx.mean(m).item()))
-        del lp, idx, top
+        logits = model(mx.array(rows[s:s + batch_size]))
+        mx.eval(logits)
+        parts_idx, parts_lp = [], []
+        # full-vocab fp32 logprobs and their partition are ~4 GB each for a
+        # 4096-token row of a 248k vocab; slicing the positions bounds them
+        for p in range(0, logits.shape[1], POSITION_SLICE):
+            z = logits[:, p:p + POSITION_SLICE].astype(mx.float32)
+            lp = z - mx.logsumexp(z, axis=-1, keepdims=True)
+            idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
+            top = mx.take_along_axis(lp, idx, axis=-1)
+            parts_idx.append(idx.astype(mx.int32))
+            parts_lp.append(top.astype(mx.float16))
+            mass.append(mx.mean(mx.sum(mx.exp(top), axis=-1)))
+            mx.eval(parts_idx[-1], parts_lp[-1], mass[-1])
+            del z, lp, idx, top
+        all_idx.append(mx.concatenate(parts_idx, axis=1))
+        all_lp.append(mx.concatenate(parts_lp, axis=1))
+        mx.eval(all_idx[-1], all_lp[-1])
+        del logits, parts_idx, parts_lp
         gc.collect()
         mx.clear_cache()
         if progress is not None:
             progress(min(s + batch_size, len(rows)), len(rows))
     return TopK(mx.concatenate(all_idx, axis=0), mx.concatenate(all_lp, axis=0),
-                float(np.mean(mass)))
+                float(np.mean([float(m.item()) for m in mass])))
 
 
 def write(out: Path, rows: np.ndarray, top: TopK, meta: dict) -> dict:
