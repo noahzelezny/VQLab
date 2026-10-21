@@ -34,6 +34,10 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     and the paired 3-corpus `vqlab kl-ladder` is the only verdict.
   * training runs the differentiable decode graph, never a fused kernel;
     a parity check against the runtime's logits runs before the first step.
+  * `--stream` (fit/stream_train.py) runs the same loop over the
+    layer-streamed step: `resident` keeps the weights loaded and holds one
+    layer's activations (full-length rows of the 35B fit), `disk` also pages
+    each layer from the artifact's shards (models larger than RAM).
 
 This module is the command surface only: argparse and one thin cmd_* per
 subcommand. The run is fit/distill_train.py, the text fit/selfgen.py, the
@@ -56,7 +60,7 @@ from pathlib import Path
 from vqlab import config
 from vqlab.core.artifacts.artifact import Artifact, write_with_tensors
 from vqlab.core.source import topk_cache
-from vqlab.fit import distill_train, selfgen, targets, vq_train
+from vqlab.fit import distill_train, selfgen, stream_train, targets, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
@@ -225,11 +229,12 @@ def cmd_train(a) -> int:
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
-        snapshot_every=a.snapshot_every, prefix=a.prefix)
+        snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "")
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
     from vqlab.family.model_loader import load_artifact
-    model, _ = load_artifact(artifact)
+    # disk mode reads a layer when it runs; nothing is read up front
+    model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     dtypes = {k: v.dtype for k, v in flat.items()}
@@ -258,7 +263,9 @@ def cmd_train(a) -> int:
                 for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]]
     _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
          f"teacher {tg.meta.get('teacher')}")
-    distill_train.train(model, tg, run, cfg, canaries, _log)
+    build = (stream_train.streamed(model, cfg, run, artifact, a.cpu_stream_load)
+             if cfg.stream else None)
+    distill_train.train(model, tg, run, cfg, canaries, _log, build)
     return 0
 
 
@@ -271,8 +278,10 @@ def cmd_export(a) -> int:
     run, out = Path(a.run), Path(a.out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
-    final = distill_train.tuned_params(run, a.step,
-                                       distill_train.WholeCheckpointer(run))
+    disk = rec.get("config", {}).get("stream") == "disk"
+    ckpt = (stream_train.PageCheckpointer(run) if disk
+            else distill_train.WholeCheckpointer(run))
+    final = distill_train.tuned_params(run, a.step, ckpt)
     base = Path(rec["artifact"])
     if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
@@ -422,6 +431,19 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--no-grad-checkpoint", action="store_true",
                    help="no per-layer gradient boundary: the whole step's graph stays "
                         "alive (several times the memory; for diagnosis)")
+    r.add_argument("--stream", nargs="?", const="resident",
+                   choices=stream_train.STREAM_MODES,
+                   help="layer-streamed step (fit/stream_train.py): one layer's "
+                        "activations alive, each layer recomputed in a reverse sweep, "
+                        "so full-length rows fit. resident (bare --stream): the weights "
+                        "stay loaded; disk: every layer paged from the artifact's own "
+                        "shards, its pages the checkpoint, for a model larger than RAM "
+                        "(give --parity-tokens 0 there: the parity check runs the whole "
+                        "model). Equal to the in-memory step up to the GPU's codebook "
+                        "scatter-add order; --anchor is refused")
+    r.add_argument("--cpu-stream-load", action="store_true",
+                   help="--stream disk: bind the layer reads to the CPU stream "
+                        "(FINDINGS IV.1; opt-in per family)")
     r.add_argument("--parity-tokens", type=int, default=16,
                    help="tokens for the graph-vs-runtime logit check (0: skip, e.g. on "
                         "CPU)")

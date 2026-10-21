@@ -23,6 +23,10 @@ def test_parser_defaults():
     a = p.parse_args(["train", "--artifact", "a", "--targets", "t", "--out", "o"])
     assert (a.train, a.seed, a.temp, a.parity_tokens) == ("codebooks,scales", 1234, 2.0,
                                                           16)
+    assert a.stream is None
+    train = ["train", "--artifact", "a", "--targets", "t", "--out", "o"]
+    assert p.parse_args([*train, "--stream"]).stream == "resident"
+    assert p.parse_args([*train, "--stream", "disk"]).stream == "disk"
     a = p.parse_args(["targets", "--teacher", "t", "--out", "o"])
     assert (a.seeds, a.top_k, a.seed, a.tokens) == ("builtin", 1024, 1234, None)
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])

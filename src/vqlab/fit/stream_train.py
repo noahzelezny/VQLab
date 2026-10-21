@@ -1,5 +1,5 @@
-"""Layer-streamed distillation: one training step of a model larger than
-RAM, holding one decoder layer at a time.
+"""Layer-streamed distillation: one training step holding one decoder
+layer's activations (and, in disk mode, one layer's weights) at a time.
 
 WHY. A distill step holds every layer's decoded weights and gradients at
 once (~151 GB on the 35B, measured 2026-10-21); the 397B, DeepSeek and GLM
@@ -10,91 +10,134 @@ notebook's stream-train design note (2026-10-21).
 
 THE STEP. Every decoder layer is a one-layer pipeline stage
 (pipeline_train.Stage / stage_forward, the sliced-`layers` forward, so the
-arch's own masks and norms run), and its weights live in a per-layer file:
-  forward   for i < n-1: page layer i in, h[i+1] = layer_i(h[i]) for every
-            microbatch, page it out. Only the boundary hiddens are kept.
-  last      page layer n-1 in; loss = the distillation objective on its
-            logits (distill_train.distill_loss), grads of its params and
-            dL/dh.
+arch's own masks and norms run):
+  forward   for i < n-1: layer i in, h[i+1] = layer_i(h[i]) for every
+            microbatch, layer i out. Only the boundary hiddens are kept.
+  last      layer n-1 in; loss = the distillation objective on its logits
+            (distill_train.distill_loss), grads of its params and dL/dh.
   reverse   for i = n-1 .. 0: (layer n-1 is still in) recompute layer i
             from h[i] and take the vjp at dL/dh[i+1] -> its grads and
-            dL/dh[i]; Adam on its own params with its own paged state;
-            write the page for step+1; page it out.
+            dL/dh[i]; Adam on its own params with its own state; keep the
+            result for step+1; layer i out.
 Adam is elementwise, so per-layer optimizers equal one whole-model Adam;
 the vjp chain is the whole graph's backward cut at layer boundaries.
 selftest/stream_check.py proves the step equals the in-memory step bit for
-bit (selftest distill check 5 on a tiny llama; `vqlab fit stream-check` on
-an artifact). Two kernel-path traps make that need care; see
-`_Pager.stage_fn` and `_Pager.traced`.
+bit on the CPU (selftest distill check 5 on a tiny llama; `vqlab fit
+stream-check` on an artifact). On the GPU the codebook gradient's float32
+scatter-add has no fixed order, so two runs of ANY mode differ there by
+rounding; scales-only training stays bit-exact. Two kernel-path traps make
+the recompute need care; see `Pager.stage_fn` and vq_train.traced_forward.
 
-WHAT IS RESIDENT. Everything outside `layers` (embedding, final norm,
-head): small next to the stack, and a tied head needs the embedding on the
-last stage too. Their trainables belong to the first or last stage
-(Stage.owns) and are paged with it.
+TWO PAGE STORES (`Pages`). What sits between steps is each layer's frozen
+weights, its trainables' fp32 masters and its Adam moments:
+  resident  `HeldPages`: the weights stay loaded, masters and Adam are held
+            in memory. One layer's activations are alive instead of the
+            whole step's graph, so full-length rows fit where the in-memory
+            step does not (the 35B at 4096 tokens: 45 GiB peak against ~151
+            GB). Checkpointed like the in-memory run (WholeCheckpointer).
+  disk      `DiskPages`: the weights are read from the ARTIFACT'S OWN SHARDS
+            (Artifact.index, lazy mx.load) and released after use, for a
+            model larger than RAM; before the first step every layer is
+            checked bit-equal against the lazily loaded model and the run
+            refused otherwise (a loader that transforms a tensor would
+            train the wrong numbers). Masters and Adam are per-layer files
+            `page_NNNN_sSSSSSS` (distill_train.pack_page format): read at
+            step s, written at s+1, the step-s pages deleted only after
+            state.json commits s+1 (`PageCheckpointer`), so a crash at any
+            point resumes from a whole step. The pages ARE the checkpoint.
 
-WHAT IS PAGED. A layer's frozen weights are read from `layer_NNNN` (written
-once by `unbundle`, keys relative to the layer; never rewritten). Its
-trainables' fp32 masters and Adam moments are `page_NNNN_sSSSSSS`
-(distill_train.pack_page format): read at step s, written at s+1, and the
-step-s pages deleted only after state.json commits s+1, so a crash at any
-point resumes from a whole step. The pages ARE the checkpoint.
-
-The per-module math is vq_train's: the step runs inside `train_graph`, so a
+THE LOOP is distill_train's: `Streamed` is its Strategy, `streamed` the
+Build `fit distill train --stream {resident,disk}` hands it. Canaries,
+snapshots, best/final and the run record are the loop's, whatever the mode.
+`--anchor` sums over every layer's params at once and is refused here. The
+per-module math is vq_train's: the step runs inside `train_graph`, so a
 fused backward that replaces its decode graph drops in unchanged.
 """
 from __future__ import annotations
 
 import contextlib
+import functools
 import gc
-import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import mlx.core as mx
 import mlx.optimizers as optim
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.core.artifacts.artifact import Artifact
+from vqlab.core.source import topk_cache
 from vqlab.fit.distill_train import (
     Batch,
+    Build,
+    Checkpointer,
+    State,
+    Strategy,
+    TrainConfig,
+    WholeCheckpointer,
     accumulate,
     adam_step,
     apply_params,
+    canary_kl,
     distill_loss,
-    flat_trainable,
+    make_adam,
+    mean_kl,
+    microbatches,
     pack_page,
     save_tensors,
     unpack_page,
 )
 from vqlab.fit.pipeline_train import Stage, stage_forward
-from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack, traced_forward
-from vqlab.util.fs import GIB, read_json, write_json_atomic
+from vqlab.fit.targets import Targets
+from vqlab.fit.vq_train import (
+    DistillError,
+    decoder_path,
+    decoder_stack,
+    traced_forward,
+    train_graph,
+)
 
-STATE = "state.json"
+STREAM_MODES = ("resident", "disk")
+PAGE_DIR = "pages"
+LayerState = tuple[dict[str, mx.array], dict]     # fp32 masters, Adam state tree
 
 
-@dataclass(frozen=True)
-class LayerStore:
-    """A streamed run's directory: per-layer weights, per-layer pages, state."""
-    root: Path
+class Pages(Protocol):
+    """Where one layer's frozen weights and trainable state live between
+    steps."""
 
-    def weights(self, i: int) -> Path:
-        return self.root / f"layer_{i:04d}.safetensors"
+    resident: bool    # the whole model stays loaded (a canary runs it whole)
 
-    def page(self, i: int, step: int) -> Path:
-        return self.root / f"page_{i:04d}_s{step:06d}.safetensors"
+    def weights_in(self, i: int) -> None: ...
 
-    def step(self) -> int:
-        """The last committed step (0 for a fresh run)."""
-        f = self.root / STATE
-        return int(read_json(f)["step"]) if f.exists() else 0
+    def weights_out(self, i: int) -> None: ...
 
-    def commit(self, step: int) -> None:
-        """Record `step` as whole, then drop the pages it superseded."""
-        write_json_atomic(self.root / STATE, {"step": step})
-        for p in self.root.glob(f"page_*_s{step - 1:06d}.safetensors"):
-            p.unlink()
+    def read(self, i: int, step: int) -> LayerState | None: ...
+
+    def write(self, i: int, step: int, state: LayerState) -> None: ...
+
+
+class HeldPages:
+    """Resident mode: weights stay loaded; each layer's masters and Adam are
+    held in memory (one entry per layer, the step is implied)."""
+    resident = True
+
+    def __init__(self) -> None:
+        self.held: dict[int, LayerState] = {}
+
+    def weights_in(self, _i: int) -> None:
+        return None
+
+    def weights_out(self, _i: int) -> None:
+        return None
+
+    def read(self, i: int, _step: int) -> LayerState | None:
+        return self.held.get(i)
+
+    def write(self, i: int, _step: int, state: LayerState) -> None:
+        self.held[i] = state
 
 
 @contextlib.contextmanager
@@ -105,83 +148,146 @@ def _load_stream(cpu_stream: bool) -> Iterator[None]:
         yield
 
 
-def release(layer: nn.Module, path: Path) -> None:
-    """Point `layer` at fresh, unevaluated reads of its file: its resident
-    arrays lose their last reference and return their memory."""
-    layer.update(tree_unflatten(list(mx.load(str(path)).items())))
-    gc.collect()
-    mx.clear_cache()
+def page_file(root: Path, i: int, step: int) -> Path:
+    """Layer i's masters and Adam state at `step` (distill_train.pack_page)."""
+    return Path(root) / f"page_{i:04d}_s{step:06d}.safetensors"
 
 
-def materialize(layer: nn.Module, path: Path, cpu_stream: bool) -> None:
-    """Read `layer`'s weights from its file into memory."""
-    with _load_stream(cpu_stream):
-        w = mx.load(str(path))
-        mx.eval(w)
-    layer.update(tree_unflatten(list(w.items())))
+def pages_at(root: Path, step: int) -> list[Path]:
+    """Every layer's page file at `step` that exists."""
+    return sorted(Path(root).glob(f"page_*_s{step:06d}.safetensors"))
 
 
-def unbundle(model: nn.Module, store: LayerStore, cpu_stream: bool = False) -> None:
-    """Write each decoder layer's parameters to its own file (keys relative
-    to the layer, so a reload needs no sanitize or shard index) and leave
-    the layer pointing at it, unevaluated. One layer resident at a time."""
-    store.root.mkdir(parents=True, exist_ok=True)
-    for i, layer in enumerate(decoder_stack(model).layers):
-        with _load_stream(cpu_stream):
-            w = dict(tree_flatten(layer.parameters()))
-            mx.eval(w)
-        save_tensors(store.weights(i), w)
-        del w
-        release(layer, store.weights(i))
+class DiskPages:
+    """Disk mode: a layer's frozen weights come from the artifact's own
+    shards, its masters and Adam from per-layer page files under `root`."""
+    resident = False
+
+    def __init__(self, model: nn.Module, artifact: Path, root: Path,
+                 cpu_stream: bool = False) -> None:
+        self.root, self.cpu_stream = Path(root), cpu_stream
+        self.layers = decoder_stack(model).layers
+        art = Artifact.open(artifact)
+        prefix = f"{decoder_path(model)}.layers."
+        # per layer: relative key -> (shard path, artifact key)
+        self.tensors: list[dict[str, tuple[Path, str]]] = [{} for _ in self.layers]
+        for key, shard in art.index.items():
+            if key.startswith(prefix):
+                i, rel = key[len(prefix):].split(".", 1)
+                if i.isdigit() and int(i) < len(self.layers):
+                    self.tensors[int(i)][rel] = (art.dir / shard, key)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _reads(self, i: int) -> dict[str, mx.array]:
+        """Lazy reads of layer i's tensors (by the LINK path: a hub
+        snapshot's realpath is an extension-less blob mx.load cannot infer)."""
+        by_shard: dict[Path, list[tuple[str, str]]] = {}
+        for rel, (shard, key) in self.tensors[i].items():
+            by_shard.setdefault(shard, []).append((rel, key))
+        out = {}
+        with _load_stream(self.cpu_stream):
+            for shard, keys in by_shard.items():
+                loaded = mx.load(str(shard))
+                out.update({rel: loaded[key] for rel, key in keys})
+        return out
+
+    def verify(self) -> None:
+        """Every layer's shard tensors equal what the loader gave the model,
+        key for key and bit for bit; then the model's copies are released.
+        Raises DistillError on any difference: a sanitize() rename or a
+        transformed value would train numbers the shards do not hold."""
+        for i, layer in enumerate(self.layers):
+            loaded = dict(tree_flatten(layer.parameters()))
+            reads = self._reads(i)
+            if set(loaded) != set(reads):
+                odd = sorted(set(loaded) ^ set(reads))[:3]
+                raise DistillError(f"layer {i}: the loader's tensors differ from the "
+                                   f"shards' ({odd} ...); disk mode cannot page this "
+                                   f"model, use --stream resident")
+            mx.eval(loaded, reads)
+            for k, v in loaded.items():
+                r = reads[k]
+                if (v.shape, v.dtype) != (r.shape, r.dtype) or not mx.array_equal(v, r):
+                    raise DistillError(f"layer {i}: {k} as loaded differs from the "
+                                       f"shard's bytes (the loader transforms it); "
+                                       f"disk mode cannot page this model, use "
+                                       f"--stream resident")
+            del loaded, reads
+            self.weights_out(i)
+
+    def weights_in(self, i: int) -> None:
+        reads = self._reads(i)
+        mx.eval(reads)
+        self.layers[i].update(tree_unflatten(list(reads.items())))
+
+    def weights_out(self, i: int) -> None:
+        """Point the layer at fresh, unevaluated reads: its resident arrays
+        lose their last reference and return their memory."""
+        self.layers[i].update(tree_unflatten(list(self._reads(i).items())))
+        gc.collect()
+        mx.clear_cache()
+
+    def read(self, i: int, step: int) -> LayerState | None:
+        f = page_file(self.root, i, step)
+        return unpack_page(dict(mx.load(str(f)))) if f.exists() else None
+
+    def write(self, i: int, step: int, state: LayerState) -> None:
+        save_tensors(page_file(self.root, i, step), pack_page(*state))
 
 
-class _Pager:
-    """Pages one layer stage in and out: weights, fp32 masters, Adam state."""
+class Pager:
+    """Pages one layer stage in and out of `Pages`: weights, fp32 masters,
+    Adam state; fresh masters from the model's values when a layer has no
+    state yet at step 0."""
 
-    def __init__(self, model: nn.Module, store: LayerStore, step: int, lr: float,
-                 cpu_stream: bool) -> None:
-        self.model, self.store, self.step = model, store, step
-        self.lr, self.cpu_stream = lr, cpu_stream
+    def __init__(self, model: nn.Module, pages: Pages, lr: float,
+                 init: dict[str, mx.array], dtypes: dict) -> None:
+        self.model, self.pages, self.lr, self.step = model, pages, lr, 0
+        self.init, self.dtypes = init, dtypes
         self.layers = decoder_stack(model).layers
         self.n = len(self.layers)
         if self.n < 2:
             raise DistillError("streaming needs at least two decoder layers")
-        flat = flat_trainable(model)
-        self.dtypes = {k: v.dtype for k, v in flat.items()}
-        path = decoder_path(model)
-        self.keys = [[k for k in flat if Stage(i, i + 1, self.n, path).owns(k)]
+        self.path = decoder_path(model)
+        self.keys = [[k for k in dtypes if self.stage(i).owns(k)]
                      for i in range(self.n)]
-        self.path = path
 
     def stage(self, i: int) -> Stage:
         return Stage(i, i + 1, self.n, self.path)
 
+    def state(self, i: int) -> tuple[dict[str, mx.array], optim.Optimizer]:
+        """Layer i's (masters, Adam) at this step: its page, or fresh from
+        the run's initial values at step 0; missing later is refused."""
+        got = self.pages.read(i, self.step)
+        if got is not None:
+            params, opt = got[0], optim.Adam(learning_rate=self.lr)
+            opt.state = got[1]
+            return params, opt
+        if self.step:
+            raise DistillError(f"layer {i} has no page at step {self.step}; the run "
+                               f"dir is not at the step its state.json records")
+        params = {k: self.init[k] for k in self.keys[i]}
+        return params, make_adam(self.lr, params)
+
     def page_in(self, i: int) -> tuple[dict[str, mx.array], optim.Optimizer]:
         """Layer i's weights in, its masters applied -> (masters, optimizer)."""
-        materialize(self.layers[i], self.store.weights(i), self.cpu_stream)
-        opt = optim.Adam(learning_rate=self.lr)
-        page = self.store.page(i, self.step)
-        if page.exists():
-            params, opt.state = unpack_page(dict(mx.load(str(page))))
-        elif self.step:
-            raise DistillError(f"{page} is missing; the store is not at step "
-                               f"{self.step}")
-        else:
-            flat = flat_trainable(self.model)
-            params = {k: flat[k].astype(mx.float32) for k in self.keys[i]}
-            opt.init(tree_unflatten(list(params.items())))
+        self.pages.weights_in(i)
+        params, opt = self.state(i)
         apply_params(self.model, params, self.dtypes)
         mx.eval(params)
         return params, opt
 
     def page_out(self, i: int, params: dict[str, mx.array], grads: dict[str, mx.array],
-                 opt: optim.Optimizer) -> dict[str, mx.array]:
-        """Adam on layer i's params, its page for step+1 written, the layer
-        released -> the updated masters."""
+                 opt: optim.Optimizer) -> None:
+        """Adam on layer i's params, the result kept for step+1, the layer's
+        weights out."""
         new = adam_step(params, grads, opt) if params else params
-        save_tensors(self.store.page(i, self.step + 1), pack_page(new, opt.state))
-        release(self.layers[i], self.store.weights(i))
-        return new
+        self.pages.write(i, self.step + 1, (new, opt.state))
+        self.pages.weights_out(i)
+
+    def params(self) -> dict[str, mx.array]:
+        """Every layer's fp32 masters at this step."""
+        return {k: v for i in range(self.n) for k, v in self.state(i)[0].items()}
 
     def forward(self, st: Stage, keys: list[str], *v: mx.array) -> mx.array:
         """Stage `st` on input v[-1] with its params v[:len(keys)] applied
@@ -224,7 +330,7 @@ class _Pager:
         return keys, g
 
 
-def _forward_sweep(pager: _Pager, micro: Sequence[Batch]) -> list[list[mx.array]]:
+def _forward_sweep(pager: Pager, micro: Sequence[Batch]) -> list[list[mx.array]]:
     """Layers 0..n-2 paged through once -> the boundary hiddens: hs[i] is
     layer i's input per microbatch (hs[0] the tokens)."""
     hs: list[list[mx.array]] = [[m[0] for m in micro]]
@@ -232,11 +338,11 @@ def _forward_sweep(pager: _Pager, micro: Sequence[Batch]) -> list[list[mx.array]
         params, _ = pager.page_in(i)
         hs.append([pager.traced(pager.stage(i), params, x) for x in hs[-1]])
         mx.eval(hs[-1])
-        release(pager.layers[i], pager.store.weights(i))
+        pager.pages.weights_out(i)
     return hs
 
 
-def _last_layer(pager: _Pager, hs: list[mx.array], micro: Sequence[Batch],
+def _last_layer(pager: Pager, hs: list[mx.array], micro: Sequence[Batch],
                 temperature: float, grads_out: dict[str, mx.array] | None
                 ) -> tuple[float, list[mx.array]]:
     """The last layer: loss, its own update, and dL/dh at its input ->
@@ -262,7 +368,7 @@ def _last_layer(pager: _Pager, hs: list[mx.array], micro: Sequence[Batch],
     return loss, cts
 
 
-def _reverse_sweep(pager: _Pager, hs: list[list[mx.array]], cts: list[mx.array],
+def _reverse_sweep(pager: Pager, hs: list[list[mx.array]], cts: list[mx.array],
                    micro: Sequence[Batch],
                    grads_out: dict[str, mx.array] | None) -> None:
     """Layers n-2..0: recompute each from its stored input, vjp at the
@@ -287,25 +393,7 @@ def _reverse_sweep(pager: _Pager, hs: list[list[mx.array]], cts: list[mx.array],
         _finish(pager, i, params, acc, opt, grads_out)
 
 
-def stream_step(model: nn.Module, store: LayerStore, micro: Sequence[Batch],
-                temperature: float, lr: float, cpu_stream: bool = False,
-                grads_out: dict[str, mx.array] | None = None,
-                log: Callable[..., None] = print) -> float:
-    """One streamed training step at the store's committed step -> the
-    batch loss. Commits step+1. `grads_out` collects every gradient (the
-    check's evidence; a real run leaves it None)."""
-    pager = _Pager(model, store, store.step(), lr, cpu_stream)
-    t0 = time.time()
-    hs = _forward_sweep(pager, micro)
-    loss, cts = _last_layer(pager, hs[-1], micro, temperature, grads_out)
-    _reverse_sweep(pager, hs, cts, micro, grads_out)
-    store.commit(pager.step + 1)
-    log(f"step {pager.step + 1}: loss {loss:.6f}, {pager.n} layers streamed in "
-        f"{time.time() - t0:.1f}s, peak {mx.get_peak_memory() / GIB:.2f} GiB")
-    return loss
-
-
-def _finish(pager: _Pager, i: int, params: dict[str, mx.array],
+def _finish(pager: Pager, i: int, params: dict[str, mx.array],
             acc: dict[str, mx.array], opt: optim.Optimizer,
             grads_out: dict[str, mx.array] | None) -> None:
     """Layer i's gradients (zeros for a param no microbatch reached) through
@@ -316,11 +404,136 @@ def _finish(pager: _Pager, i: int, params: dict[str, mx.array],
     pager.page_out(i, params, grads, opt)
 
 
-def read_params(store: LayerStore, n_layers: int) -> dict[str, mx.array]:
-    """Every layer's fp32 masters at the committed step: the tuned tensors
-    `fit distill export` merges into the artifact."""
-    step = store.step()
-    out: dict[str, mx.array] = {}
-    for i in range(n_layers):
-        out.update(unpack_page(dict(mx.load(str(store.page(i, step)))))[0])
-    return out
+def stream_step(pager: Pager, micro: Sequence[Batch], temperature: float,
+                grads_out: dict[str, mx.array] | None = None) -> float:
+    """One streamed step at pager.step: forward sweep, last layer, reverse
+    sweep; every layer's state advanced to step+1 (nothing committed) ->
+    the batch loss. `grads_out` collects every gradient (the check's
+    evidence; a run leaves it None)."""
+    hs = _forward_sweep(pager, micro)
+    loss, cts = _last_layer(pager, hs[-1], micro, temperature, grads_out)
+    _reverse_sweep(pager, hs, cts, micro, grads_out)
+    return loss
+
+
+# -------------------------------------------------------------- strategy
+class Streamed:
+    """distill_train's Strategy for the streamed step: each row of a batch is
+    its own microbatch (one row's logits alive at a time). Resident mode is
+    also Resumable (the per-layer Adam states merge into one whole-model
+    state: Adam is elementwise and every layer has taken the same steps)."""
+
+    def __init__(self, model: nn.Module, cfg: TrainConfig, pages: Pages,
+                 init: dict[str, mx.array], dtypes: dict) -> None:
+        if cfg.anchor:
+            raise DistillError("--anchor is not streamed (it sums over every layer's "
+                               "params at once); train it in memory")
+        self.model, self.cfg = model, cfg
+        self.pager = Pager(model, pages, cfg.lr, init, dtypes)
+
+    def graph(self) -> contextlib.AbstractContextManager[None]:
+        """Each layer stage is already a recompute unit: no layer checkpoints."""
+        return train_graph(self.model, checkpoint_layers=False)
+
+    def step(self, batch: Batch) -> float:
+        loss = stream_step(self.pager, microbatches(batch, batch[0].shape[0]),
+                           self.cfg.temperature)
+        self.pager.step += 1
+        return loss
+
+    def params(self) -> dict[str, mx.array]:
+        return self.pager.params()
+
+    def opt_state(self) -> dict:
+        flat: dict[str, mx.array] = {}
+        for i in range(self.pager.n):
+            flat.update(tree_flatten(self.pager.state(i)[1].state))
+        return tree_unflatten(list(flat.items()))
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None:
+        flat = dict(tree_flatten(opt_state))
+        for i, keys in enumerate(self.pager.keys):
+            mine = {k: params[k] for k in keys}
+            own = [(k, v) for k, v in flat.items()
+                   if k in ("step", "learning_rate") or k.rsplit(".", 1)[0] in mine]
+            self.pager.pages.write(i, self.pager.step, (mine, tree_unflatten(own)))
+
+    def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
+        if self.pager.pages.resident:
+            apply_params(self.model, self.params(), self.pager.dtypes)
+            return [canary_kl(self.model, c, batch_size) for c in canaries]
+        return [_streamed_canary(self.pager, c, batch_size) for c in canaries]
+
+
+def _streamed_canary(pager: Pager, t: Targets, batch_size: int) -> float:
+    """distill_train.canary_kl with the layers paged through one at a time
+    (every batch's boundary hidden kept, as the training forward does)."""
+    starts = range(0, len(t), batch_size)
+    batches = [t.batch(range(s, min(s + batch_size, len(t)))) for s in starts]
+    hs = [b[0] for b in batches]
+    for i in range(pager.n - 1):
+        pager.page_in(i)
+        hs = [stage_forward(pager.model, pager.stage(i), h) for h in hs]
+        mx.eval(hs)
+        pager.pages.weights_out(i)
+    pager.page_in(pager.n - 1)
+    head = functools.partial(stage_forward, pager.model, pager.stage(pager.n - 1))
+    kl = mean_kl(topk_cache.topk_kl(topk_cache.forward_logprobs(head, h), idx, lp)
+                 for h, (_, idx, lp) in zip(hs, batches, strict=True))
+    pager.pages.weights_out(pager.n - 1)
+    return kl
+
+
+class PageCheckpointer:
+    """Disk mode's checkpoint: the pages under run/pages written after every
+    step, committed by state.json (`save` after each step; the superseded
+    step's pages are dropped only then). Opened without a strategy it only
+    reads (`params_at`, for export)."""
+    every_step = True
+
+    def __init__(self, run: Path, strategy: Streamed | None = None) -> None:
+        self.run, self.strategy = Path(run), strategy
+        self.root = self.run / PAGE_DIR
+
+    def resume(self) -> State:
+        state = State.read(self.run) or State()
+        pager = self.strategy.pager
+        if state.step and len(pages_at(self.root, state.step)) != pager.n:
+            raise DistillError(f"{self.run}: state.json is at step {state.step} but a "
+                               f"layer's page for it is missing; refusing an ambiguous "
+                               f"resume")
+        pager.step = state.step
+        return state
+
+    def save(self, state: State) -> None:
+        state.write(self.run)
+        for p in pages_at(self.root, state.step - 1):
+            p.unlink()
+
+    def params_at(self, step: int) -> dict[str, mx.array] | None:
+        found = pages_at(self.root, step)
+        if not found:
+            return None
+        out: dict[str, mx.array] = {}
+        for f in found:
+            out.update(unpack_page(dict(mx.load(str(f))))[0])
+        return out
+
+
+def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path,
+             cpu_stream: bool = False) -> Build:
+    """The Build for `--stream`: cfg.stream picks resident (HeldPages, a
+    WholeCheckpointer) or disk (DiskPages over `artifact`'s shards, verified
+    before the first step, a PageCheckpointer under run/pages)."""
+    if cfg.stream not in STREAM_MODES:
+        raise DistillError(f"stream mode {cfg.stream!r} is not one of {STREAM_MODES}")
+
+    def build(init: dict[str, mx.array], dtypes: dict) -> tuple[Strategy, Checkpointer]:
+        if cfg.stream == "resident":
+            s = Streamed(model, cfg, HeldPages(), init, dtypes)
+            return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
+        pages = DiskPages(model, artifact, Path(run) / PAGE_DIR, cpu_stream)
+        pages.verify()
+        s = Streamed(model, cfg, pages, init, dtypes)
+        return s, PageCheckpointer(run, s)
+    return build

@@ -40,7 +40,7 @@ order; the line text is what users and CI compare.
 - `layout_checks.py`: the package layout: corpus locator, one module object per name, CONTEXT routing
 - `plan_checks.py`: planning tools (zero-groups, the pricer) and the paper tables
 - `pipeline_check.py`: `vqlab fit pipeline-check`: a two-stage pipeline step of the tiny llama equals the step whole
-- `stream_check.py`: `vqlab fit stream-check`: a layer-streamed step of an artifact (or the tiny llama, `--selftest`) equals the step in memory
+- `stream_check.py`: `vqlab fit stream-check`: a layer-streamed step of an artifact (or the tiny llama, `--selftest`) equals the step in memory, resident and disk
 - `queue_checks.py`: the job queue: pinned tree, loud failure, preflight
 - `records_checks.py`: the records: manifest, build records, lineage, fit store recipes
 - `reselect_fixture.py`: the reselect tool's CPU self-check

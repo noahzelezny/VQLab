@@ -4,7 +4,9 @@ equals the same step in memory: loss, every gradient, every post-Adam param.
     vqlab fit stream-check --artifact A --targets CACHE [--rows 2 --seq 256 --micro 1]
     vqlab fit stream-check --selftest           (the tiny VQ llama, CPU, no model)
 
-The check needs the tiny synthetic model and a whole-model reference step
+Both page stores are checked: resident (the weights stay loaded) and disk
+(every layer paged from the artifact's own shards, verified first). The
+check needs the tiny synthetic model and a whole-model reference step
 (pipeline_train.whole_step), neither of which the streaming library may
 import (selftest sits above every stage), so it lives here and the command's
 module in vqlab.commands points at this file; it is also the distill
@@ -46,26 +48,26 @@ class Parity:
 
 
 def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
-            root: Path, cpu_stream: bool = False,
-            log: Callable[..., None] = print) -> Parity:
+            pages: stream_train.Pages, log: Callable[..., None] = print) -> Parity:
     """The in-memory step first (whole_step + one whole-model Adam), then the
-    model unbundled into `root` and the same step streamed; the two compared."""
+    same step streamed through `pages`; the two compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
         ref_loss, ref_g = whole_step(model, micro, temperature)
         mx.eval(ref_g)
-        init = masters(model)[0]
+        init, dtypes = masters(model)
         ref_p = adam_step(init, ref_g, make_adam(lr, init))
         whole_peak = mx.get_peak_memory()
-        store = stream_train.LayerStore(root)
-        stream_train.unbundle(model, store, cpu_stream)
+        if not pages.resident:
+            pages.verify()
         gc.collect()
         mx.clear_cache()
         mx.reset_peak_memory()
         grads: dict[str, mx.array] = {}
-        loss = stream_train.stream_step(model, store, micro, temperature, lr,
-                                        cpu_stream, grads, log)
+        pager = stream_train.Pager(model, pages, lr, init, dtypes)
+        loss = stream_train.stream_step(pager, micro, temperature, grads)
+        pager.step += 1
     stream_peak = mx.get_peak_memory()
-    params = stream_train.read_params(store, len(vq_train.decoder_stack(model).layers))
+    params = pager.params()
     if set(grads) != set(ref_g):
         raise vq_train.DistillError(f"streamed {len(grads)} grads, whole {len(ref_g)}")
     gerr = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())
@@ -76,6 +78,20 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         f"peak {stream_peak / GIB:.2f} GiB streamed vs {whole_peak / GIB:.2f} GiB "
         f"whole")
     return Parity(loss, ref_loss, gerr, perr)
+
+
+def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
+                 artifact: Path, root: Path, temperature: float, lr: float,
+                 cpu_stream: bool = False, log: Callable[..., None] = print
+                 ) -> dict[str, Parity]:
+    """`compare` in resident mode and in disk mode (pages under `root`, the
+    weights from `artifact`), each on a fresh model from `model_of`."""
+    held = stream_train.HeldPages()
+    out = {"resident": compare(model_of(), micro, temperature, lr, held, log)}
+    model = model_of()
+    pages = stream_train.DiskPages(model, artifact, root, cpu_stream)
+    out["disk"] = compare(model, micro, temperature, lr, pages, log)
+    return out
 
 
 def artifact_batch(artifact: Path, targets: Path, rows: int, seq: int, n_micro: int,
@@ -89,15 +105,20 @@ def artifact_batch(artifact: Path, targets: Path, rows: int, seq: int, n_micro: 
     return model, microbatches(t.batch(range(len(t))), n_micro)
 
 
-def check_tiny(root: Path, log: Callable[..., None] = print) -> Parity:
+def check_tiny(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
     """The streamed step on the tiny 4-layer VQ llama (a stage that is
-    neither first nor last is exercised) equals the whole step bit for bit,
-    or DistillError."""
+    neither first nor last is exercised), resident and disk, equals the
+    whole step bit for bit, or DistillError."""
     model, micro = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)
-    res = compare(model, micro, 2.0, 1e-3, root / "stream", log=log)
-    if not res.exact:
-        raise vq_train.DistillError(f"the streamed step differs from the whole step: "
-                                    f"{res}")
+    base = sm.save_tiny_artifact(model, root / "stream-base")
+
+    def fresh() -> nn.Module:
+        return sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)[0]
+    res = compare_both(fresh, micro, base, root / "stream-pages", 2.0, 1e-3, log=log)
+    for mode, r in res.items():
+        if not r.exact:
+            raise vq_train.DistillError(f"the {mode} streamed step differs from the "
+                                        f"whole step: {r}")
     return res
 
 
@@ -124,18 +145,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.selftest:
         with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
             check_tiny(Path(d))
-        print("PASS: the layer-streamed step equals the step in memory bit for bit")
+        print("PASS: the layer-streamed step (resident and disk) equals the step in "
+              "memory bit for bit")
         return 0
     if not (a.artifact and a.targets):
         ap.error("--artifact and --targets are required without --selftest")
     from vqlab import config
-    model, micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro,
-                                  vq_train.parse_groups(a.train))
+    groups = vq_train.parse_groups(a.train)
+
+    def fresh() -> nn.Module:
+        return artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups)[0]
+    micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups)[1]
     with tempfile.TemporaryDirectory(prefix="stream-check-",
                                      dir=config.scratch()) as root:
-        res = compare(model, micro, a.temperature, a.lr, Path(root), a.cpu_stream_load)
-    print("PASS: bit-exact" if res.exact else "DIFFERS (see the errors above)")
-    return 0 if res.exact else 1
+        res = compare_both(fresh, micro, a.artifact, Path(root), a.temperature, a.lr,
+                           a.cpu_stream_load)
+    ok = all(r.exact for r in res.values())
+    print("PASS: bit-exact" if ok else "DIFFERS (see the errors above)")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

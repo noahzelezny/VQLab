@@ -85,10 +85,15 @@ class TrainConfig:
     keep_ckpts: int = 2
     snapshot_every: int = 0      # keep the params every N steps (0: off), for a curve
     prefix: int = 0              # train on each row's first N positions (0: whole rows)
+    stream: str = ""             # "": in memory; "resident" / "disk": layer-streamed
 
     def as_json(self) -> dict:
+        """The run record's config; `stream` only when set, so a run recorded
+        before it existed still resumes."""
         d = dataclasses.asdict(self)
         d["groups"] = sorted(g.value for g in self.groups)
+        if not self.stream:
+            del d["stream"]
         return d
 
 
