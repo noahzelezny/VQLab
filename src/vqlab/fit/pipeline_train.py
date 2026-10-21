@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -59,7 +58,7 @@ from vqlab.fit.distill_train import (
     flat_trainable,
     masters,
 )
-from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack
+from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack, layer_index
 
 
 @dataclass(frozen=True)
@@ -84,9 +83,9 @@ class Stage:
         """Whether parameter `key` (a full dotted path) lives on this stage.
         Only the decoder stack's own `layers` count as layers: another
         tower's `layers.N` is a top-level tensor (the last stage's)."""
-        m = re.match(rf"{re.escape(self.path)}\.layers\.(\d+)\.", key)
-        if m:
-            return self.lo <= int(m.group(1)) < self.hi
+        i = layer_index(self.path, key)
+        if i is not None:
+            return self.lo <= i < self.hi
         return self.first if "embed" in key else self.last
 
 

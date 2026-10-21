@@ -21,7 +21,7 @@ A family name or a checkpoint's `model_type`; the checked-in `families/<family>/
 
 ## Files
 - `registry.py`: the model-family registry: the single source of truth for every family
-- `model_loader.py`: which library (mlx_lm / mlx_vlm) loads a family's models
+- `model_loader.py`: which library (mlx_lm / mlx_vlm) loads a family's models; `vocab_size` of a loaded model (its text vocab, a VLM wrapper's text_config included)
 - `version_stamp.py`: the numerics build a number was computed under, and the check that two match
 - `deepseek_v4.py`: DeepSeek-V4-Flash as one plugin (fit layout, streamed scorer, tokenizer hook)
 - `gemma4.py`: gemma4: the reference behaviours VQLab checks

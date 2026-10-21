@@ -64,6 +64,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import importlib
+import re
 import sys
 from collections.abc import Callable, Iterator
 from typing import NamedTuple
@@ -178,6 +179,14 @@ def _is_decoder_stack(m: nn.Module) -> bool:
     return (isinstance(layers, list) and bool(layers)
             and all(isinstance(layer, nn.Module) for layer in layers)
             and any(type(c).__name__.endswith("Embedding") for c in m.children().values()))
+
+
+def layer_index(path: str, key: str) -> int | None:
+    """The decoder layer a parameter `key` (a full dotted path) belongs to,
+    for the decoder stack at parameter path `path`; None for anything else
+    (another tower's `layers.N` is not a decoder layer)."""
+    m = re.match(rf"{re.escape(path)}\.layers\.(\d+)\.", key)
+    return int(m.group(1)) if m else None
 
 
 def decoder_path(model: nn.Module) -> str:

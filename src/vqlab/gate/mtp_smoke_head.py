@@ -29,6 +29,7 @@ import time
 
 import mlx.core as mx
 
+from vqlab.family.model_loader import vocab_size
 from vqlab.mtp import registry
 from vqlab.util.fs import GIB
 
@@ -42,17 +43,6 @@ def _time(fn, *, warmup, iters):
         mx.eval(fn())
     mx.synchronize()
     return (time.perf_counter() - t0) / iters * 1e3      # ms/step
-
-
-def vocab_size(model) -> int:
-    """The text vocab of a loaded model: its own args, else (a VLM wrapper
-    such as qwen4_exp) its text_config, which is a dict or an args object."""
-    args = (model.language_model if hasattr(model, "language_model")
-            else model).args
-    if getattr(args, "vocab_size", None):
-        return args.vocab_size
-    tc = args.text_config
-    return tc["vocab_size"] if isinstance(tc, dict) else tc.vocab_size
 
 
 def main(argv=None) -> int:

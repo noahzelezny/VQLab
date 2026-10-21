@@ -1,6 +1,6 @@
 """fit/targets.py: a targets cache opened for training (memory-mapped top-k,
 per-batch reads, the prefix), the split identity a retry must match, and
-the meta score_split writes."""
+the partial-then-rename write_split does."""
 import json
 
 import mlx.core as mx
@@ -56,35 +56,99 @@ def test_distinct_ngrams():
     assert T.distinct_ngrams([1, 2, 3, 4], 3) == 1.0
 
 
-def test_split_done(tmp_path):
+def _identity(**over):
+    src = {"teacher": "t", "source": T.SELFGEN, "gen_seed": 1234, "seeds": ["The"],
+           "temp": 1.0, "max_tokens_per_seed": 64, "numerics": {"mlx": "x"}, **over}
+    return T.split_identity(src, "train", 16, 8, 1)
+
+
+def test_split_done_compares_every_identity_key(tmp_path):
     d = tmp_path / "c"
-    assert T.split_done(d, 4, 16, 8, 1234) is False
+    ident = _identity()
+    assert T.split_done(d, ident, 4) is False
     d.mkdir()
-    (d / "meta.json").write_text(json.dumps({
-        "source": T.SELFGEN, "num_samples": 4, "seq_len": 16, "top_k": 8, "gen_seed": 1234}))
-    assert T.split_done(d, 4, 16, 8, 1234) is True
-    with pytest.raises(DistillError, match="different"):
-        T.split_done(d, 4, 16, 8, 99)
+    (d / "meta.json").write_text(json.dumps({**ident, "num_samples": 4, "shape": [4, 16, 8]}))
+    assert T.split_done(d, ident, 4) is True
+    for k, v in (("temp", 0.5), ("max_tokens_per_seed", 9), ("numerics", {}), ("teacher", "u"),
+                 ("seeds", ["A"]), ("gen_seed", 1)):
+        with pytest.raises(DistillError, match=f"{k} differ"):
+            T.split_done(d, _identity(**{k: v}), 4)
+    with pytest.raises(DistillError, match="batch_size"):
+        T.split_done(d, T.split_identity(ident, "train", 16, 8, 2), 4)
+    with pytest.raises(DistillError, match="num_samples"):
+        T.split_done(d, ident, 5)
     (tmp_path / "x").mkdir()
     (tmp_path / "x" / "junk").write_text("")
     with pytest.raises(DistillError, match="no cache meta"):
-        T.split_done(tmp_path / "x", 4, 16, 8, 1234)
+        T.split_done(tmp_path / "x", ident, 4)
 
 
-def test_split_done_for_scored_text_checks_the_text_hash(tmp_path):
-    d = tmp_path / "c"
-    d.mkdir()
-    (d / "meta.json").write_text(json.dumps({
-        "source": T.SCORED_TEXT, "num_samples": 2, "seq_len": 16, "top_k": 8,
-        "text_sha256": "abc"}))
-    assert T.split_done(d, 2, 16, 8, 1234, T.SCORED_TEXT, "abc") is True
-    with pytest.raises(DistillError, match="different"):
-        T.split_done(d, 2, 16, 8, 1234, T.SCORED_TEXT, "other")
+def test_split_done_refuses_an_unseeded_split(tmp_path):
+    ident = _identity(gen_seed="unseeded")
+    (tmp_path / "meta.json").write_text(json.dumps({**ident, "num_samples": 4}))
+    with pytest.raises(DistillError, match="unseeded"):
+        T.split_done(tmp_path, ident, 4)
 
 
-def test_score_split_writes_identity_shape_and_diversity(tmp_path):
-    rows = np.random.default_rng(1).integers(0, sm.DISTILL_VOCAB, (2, 8))
-    meta = T.score_split(sm.tiny_lm(), rows.astype(np.int32), tmp_path / "c", 5, 1,
-                         {"source": T.SELFGEN, "split": "train"})
+class _Killed(Exception):
+    pass
+
+
+def test_write_split_writes_identity_shape_and_diversity(tmp_path):
+    rows = np.random.default_rng(1).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 5, 1)
+    meta = T.write_split(sm.tiny_lm(), tmp_path / "c", ident, 2, lambda: rows)
     assert meta["shape"] == [2, 8, 5] and (meta["num_samples"], meta["seq_len"]) == (2, 8)
     assert meta["source"] == T.SELFGEN and 0 < meta["diversity"]["distinct_3"] <= 1
+    assert sorted(f.name for f in (tmp_path / "c").iterdir()) == \
+        ["meta.json", "teacher_topk.safetensors", "tokens.safetensors"]
+    assert T.write_split(sm.tiny_lm(), tmp_path / "c", ident, 2, lambda: rows) is None
+
+
+def test_write_split_killed_midway_resumes_its_batches(tmp_path):
+    """A kill after two of four teacher batches leaves only <split>.partial;
+    the rerun keeps the rows and the finished batches and equals a whole run."""
+    model = sm.tiny_lm()
+    rows = np.random.default_rng(2).integers(0, sm.DISTILL_VOCAB, (4, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 5, 1)
+    T.write_split(model, tmp_path / "whole", ident, 4, lambda: rows)
+    calls = {"rows": 0, "batches": 0}
+
+    def make():
+        calls["rows"] += 1
+        return rows
+
+    def kill_at_third():
+        calls["batches"] += 1
+        if calls["batches"] == 3:
+            raise _Killed
+
+    d = tmp_path / "c"
+    with pytest.raises(_Killed):
+        T.write_split(model, d, ident, 4, make, check=kill_at_third)
+    assert not d.exists() and (tmp_path / "c.partial").exists()
+    calls["batches"] = 10
+    T.write_split(model, d, ident, 4, make, check=kill_at_third)
+    assert calls == {"rows": 1, "batches": 12}       # 2 batches redone, rows kept
+    assert not (tmp_path / "c.partial").exists()
+    for f in ("teacher_topk.safetensors", "tokens.safetensors"):
+        assert (d / f).read_bytes() == (tmp_path / "whole" / f).read_bytes()
+    assert json.loads((d / "meta.json").read_text()) == \
+        json.loads((tmp_path / "whole" / "meta.json").read_text())
+
+
+def test_write_split_discards_a_partial_of_another_identity(tmp_path):
+    model = sm.tiny_lm()
+    rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    old = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 5, 1)
+
+    def kill():
+        raise _Killed
+    with pytest.raises(_Killed):
+        T.write_split(model, tmp_path / "c", old, 2, lambda: rows, check=kill)
+    new = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 6, 1)
+    other = rows[::-1].copy()
+    meta = T.write_split(model, tmp_path / "c", new, 2, lambda: other)
+    assert meta["top_k"] == 6
+    toks = np.array(mx.load(str(tmp_path / "c" / "tokens.safetensors"))["tokens"])
+    assert (toks == other).all()

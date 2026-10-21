@@ -57,13 +57,19 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
+
 from vqlab import config
-from vqlab.core.artifacts.artifact import Artifact, write_with_tensors
-from vqlab.core.source import topk_cache
-from vqlab.fit import distill_train, selfgen, stream_train, targets, vq_train
+from vqlab.fit import (
+    distill_export,
+    distill_train,
+    selfgen,
+    stream_train,
+    targets,
+    vq_train,
+)
 from vqlab.fit.vq_train import DistillError
-from vqlab.records import provenance
-from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
+from vqlab.util.fs import read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 
@@ -95,14 +101,18 @@ def cmd_generate(a) -> int:
     --out and resumes by id; `--shard`/`--shards` take one box's share."""
     out = Path(a.out)
     config.require_storage(out.parent)
-    done = {r["id"] for r in read_jsonl(out)} if out.exists() else set()
+    how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
+    selfgen.check_answer_record(out, selfgen.answer_record(
+        how, Path(a.model), a.endpoint, a.served_name or Path(a.model).name,
+        Path(a.prompts), a.shard, a.shards))
+    selfgen.drop_torn_tail(out)
+    done = {r["id"] for r in read_jsonl(out)}
     todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
             if r["id"] not in done and selfgen.shard_of(r["id"], a.shards) == a.shard]
     _log(f"{len(done)} answered already, {len(todo)} to go "
          f"(shard {a.shard} of {a.shards}) -> {out}")
     if not todo:
         return 0
-    how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
     if a.endpoint:
         from mlx_lm.utils import load_tokenizer
         selfgen.generate_served(a.endpoint, a.served_name or Path(a.model).name,
@@ -120,7 +130,7 @@ def cmd_generate(a) -> int:
 # ================================================================ targets
 def cmd_targets(a) -> int:
     """The teacher's top-k over calibration text, written as a targets cache
-    (targets.score_split) with a `valid/` split: self-generated text under
+    (targets.write_split) with a `valid/` split: self-generated text under
     --seed (valid under seed+1), or a `generate` file's rows (--text: every
     full row by default, its held-out conversations as valid/)."""
     text = Path(a.text) if a.text else None
@@ -167,9 +177,9 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
                 common: dict) -> None:
     """targets --text: the file's training rows, then its held-out rows as
     valid/ (none: no split), each skipped when already scored."""
-    sha = sha256_file(text)
-    identity = {**common, "source": targets.SCORED_TEXT, "text_sha256": sha,
-                "text": str(text.resolve()), "gen_seed": a.seed}
+    selfgen.warn_unanswered(text, _log)
+    source = {**common, "source": targets.SCORED_TEXT, "text_sha256": sha256_file(text),
+              "text": str(text.resolve()), "gen_seed": a.seed}
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         rows, available = selfgen.text_rows(text, a.seq_len, holdout, n_train)
         if not len(rows):
@@ -178,15 +188,12 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
                                    f"text")
             _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
             continue
-        _log(f"{d}: used {len(rows)} of {available} available "
+        _log(f"{d}: using {len(rows)} of {available} available "
              f"{'held-out' if holdout else 'training'} rows")
-        if targets.split_done(d, len(rows), a.seq_len, a.top_k, a.seed,
-                              targets.SCORED_TEXT, sha):
-            _log(f"{d}: already written with these settings (resumed)")
-            continue
-        split = {**identity, "split": d.name if holdout else "train"}
-        _report(targets.score_split(model, rows, d, a.top_k, a.batch_size, split,
-                                    _forward_progress))
+        identity = targets.split_identity(source, targets.VALID if holdout else "train",
+                                          a.seq_len, a.top_k, a.batch_size)
+        _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
+                                       _forward_progress))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -194,25 +201,28 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
     """targets without --text: the teacher's own generations under --seed,
     and a valid/ split under seed+1 so the canary is not the training text."""
     prompts, names = selfgen.prompts_for(tok, a.seeds)
-    identity = {**common, "source": targets.SELFGEN, "seeds": names, "temp": a.temp,
-                "max_tokens_per_seed": a.max_per_seed}
     splits = [(out, n_train, a.seed)]
     if n_valid:
         splits.append((out / targets.VALID, n_valid, a.seed + 1 if a.seed >= 0 else -1))
     for d, n_rows, gen_seed in splits:
-        if targets.split_done(d, n_rows, a.seq_len, a.top_k, gen_seed):
-            _log(f"{d}: already written with these settings (resumed)")
-            continue
-        _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
-        rows = selfgen.selfgen_rows(model, tok, prompts, n_rows * a.seq_len, a.seq_len,
-                                    gen_seed, a.temp, a.max_per_seed)
-        split = {**identity, "split": "valid" if d != out else "train",
-                 "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
-        _report(targets.score_split(model, rows, d, a.top_k, a.batch_size, split,
-                                    _forward_progress))
+        source = {**common, "source": targets.SELFGEN, "seeds": names, "temp": a.temp,
+                  "max_tokens_per_seed": a.max_per_seed,
+                  "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
+        identity = targets.split_identity(source, targets.VALID if d != out else "train",
+                                          a.seq_len, a.top_k, a.batch_size)
+
+        def rows(n_rows=n_rows, gen_seed=gen_seed, d=d) -> np.ndarray:
+            _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
+            return selfgen.selfgen_rows(model, tok, prompts, n_rows * a.seq_len,
+                                        a.seq_len, gen_seed, a.temp, a.max_per_seed)
+        _report(d, targets.write_split(model, d, identity, n_rows, rows,
+                                       _forward_progress))
 
 
-def _report(meta: dict) -> None:
+def _report(d: Path, meta: dict | None) -> None:
+    if meta is None:
+        _log(f"{d}: already written with these settings (resumed)")
+        return
     _log(f"captured_mass {meta['captured_mass']:.4f} (>0.99: the truncated KL is "
          f"tight; else raise --top-k), distinct-3 {meta['diversity']['distinct_3']}")
 
@@ -229,29 +239,22 @@ def cmd_train(a) -> int:
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
-        snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "")
+        snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
+        cpu_stream_load=a.cpu_stream_load, device=a.device)
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
-    from vqlab.family.model_loader import load_artifact
+    from vqlab.family.model_loader import load_artifact, vocab_size
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     dtypes = {k: v.dtype for k, v in flat.items()}
     rec = distill_train.run_record(artifact, cache, [Path(c) for c in a.canary_cache],
-                                   cfg, dtypes)
-    if (run / distill_train.RUN_JSON).exists():
-        old = read_json(run / distill_train.RUN_JSON)
-        diff = sorted(k for k in rec if old.get(k) != rec[k])
-        if diff:
-            raise DistillError(f"{run} holds a different run ({', '.join(diff)} "
-                               f"differ); give a new --out")
-    else:
+                                   cfg, dtypes, len(vq_train.decoder_stack(model).layers))
+    if not distill_train.check_run_record(run, rec):
         distill_train.check_exportable(artifact, flat, rec["trainable"])
         head = targets.Targets.load(cache, rows=1, prefix=cfg.prefix)
-        acfg = Artifact.open(artifact).config
-        vocab = acfg.get("vocab_size") or acfg.get("text_config", {}).get("vocab_size")
-        if vocab and head.max_index() >= vocab:
+        if head.max_index() >= vocab_size(model):
             raise DistillError("the targets index tokens beyond the student's "
                                "vocabulary (a different tokenizer?)")
         rec["parity"] = distill_train.parity_gate(model, head.tokens, a.parity_tokens,
@@ -263,76 +266,15 @@ def cmd_train(a) -> int:
                 for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]]
     _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
          f"teacher {tg.meta.get('teacher')}")
-    build = (stream_train.streamed(model, cfg, run, artifact, a.cpu_stream_load)
-             if cfg.stream else None)
+    build = stream_train.streamed(model, cfg, run, artifact) if cfg.stream else None
     distill_train.train(model, tg, run, cfg, canaries, _log, build)
     return 0
 
 
 # ================================================================= export
 def cmd_export(a) -> int:
-    """The run's tuned params (distill_train.tuned_params: final, or the
-    snapshot or checkpoint at --step) cast to their storage dtypes into a
-    NEW artifact dir beside the base's other files, with a build record."""
-    import mlx.core as mx
-    run, out = Path(a.run), Path(a.out)
-    rec = read_json(run / distill_train.RUN_JSON)
-    state = distill_train.State.read(run) or distill_train.State()
-    disk = rec.get("config", {}).get("stream") == "disk"
-    ckpt = (stream_train.PageCheckpointer(run) if disk
-            else distill_train.WholeCheckpointer(run))
-    final = distill_train.tuned_params(run, a.step, ckpt)
-    base = Path(rec["artifact"])
-    if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
-        raise DistillError(f"{base} changed since training (shard fingerprint); the "
-                           f"tuned params describe the artifact as it was")
-    if out.exists() or out.resolve() == base.resolve():
-        raise DistillError(f"{out} exists; export always writes a NEW dir")
-    config.require_storage(out.parent)
-    dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
-    init = dict(mx.load(str(run / distill_train.INIT)))
-    new = distill_train.storage_cast(final, dtypes)
-    drift = distill_train.rel_delta(final, init)
-    modules = {k: {"rel_delta": drift[k], "dtype": rec["dtypes"][k],
-                   "max_abs_init": float(mx.max(mx.abs(init[k])).item()),
-                   "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32)))
-                                          .item())}
-               for k in sorted(new)}
-    unchanged = [k for k in new
-                 if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
-    if len(unchanged) == len(new):
-        raise DistillError("after rounding to the storage dtype no tuned tensor "
-                           "differs from the base; nothing to write")
-    write_with_tensors(Artifact.open(base), out, new)
-    tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
-    provenance.write_build_record(
-        out, tool="distill", script=__file__, ap=parser(), args=a,
-        method={"recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
-                          "against the teacher, codes and geometry frozen",
-                "calibration": "text scored by the teacher (fit distill targets): its "
-                               "own generations or a prompt file's answers; house "
-                               "corpora held out",
-                "calibration_source": tmeta.get("source"),
-                "calibration_teacher": tmeta.get("teacher"),
-                "calibration_seeds": tmeta.get("seeds"),
-                "calibration_gen_seed": tmeta.get("gen_seed"),
-                "exported_step": a.step or state.step,
-                "calibration_temp": tmeta.get("temp"),
-                "targets_meta_sha256": rec["targets_meta_sha256"],
-                "trainable_groups": rec["config"]["groups"],
-                "train_config": rec["config"],
-                "steps_run": state.step, "stopped": state.stopped,
-                "kept_step": state.best_step if state.stopped else state.step,
-                "parity": rec.get("parity"),
-                "unchanged_after_rounding": sorted(unchanged),
-                "runtime_profile": "unchanged: the base's config and runtime",
-                "naming": "v3 is a build/release name only, never a runtime profile "
-                          "value"},
-        inputs=[("base", base), ("targets", Path(rec["targets"])), ("run", run)],
-        modules=modules)
-    worst = max(drift, key=drift.get)
-    _log(f"EXPORT-DONE: {len(new)} tensors ({len(unchanged)} unchanged after "
-         f"rounding), max rel delta {drift[worst]:.2e} ({worst}) -> {out}")
+    """distill_export.export: the run's tuned params into a NEW artifact."""
+    distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log)
     return 0
 
 

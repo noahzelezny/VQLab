@@ -52,7 +52,7 @@ from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Targets
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
-from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.fs import read_json, write_json_atomic, write_text_atomic
 from vqlab.util.hashing import sha256_file
 
 STATE = "state.json"
@@ -64,7 +64,13 @@ FINAL = "final.safetensors"
 SNAPSHOT_DIR = "snapshots"     # the tuned params at --snapshot-every steps, kept
 RUN_JSON = "run.json"
 RUN_SCHEMA = "vqlab.distill.run/1"
+PARTIAL_SUFFIX = ".partial.safetensors"    # save_tensors' temp file
 FP16_MAX = 65504.0
+
+
+# TrainConfig fields recorded only away from these defaults, so a run
+# recorded before the field existed still resumes
+LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu"}
 
 
 @dataclass(frozen=True)
@@ -86,15 +92,14 @@ class TrainConfig:
     snapshot_every: int = 0      # keep the params every N steps (0: off), for a curve
     prefix: int = 0              # train on each row's first N positions (0: whole rows)
     stream: str = ""             # "": in memory; "resident" / "disk": layer-streamed
+    cpu_stream_load: bool = False    # disk mode: layer reads bound to the CPU stream (IV.1)
+    device: str = "gpu"          # "cpu": everything on the CPU (different kernels)
 
     def as_json(self) -> dict:
-        """The run record's config; `stream` only when set, so a run recorded
-        before it existed still resumes."""
+        """The run record's config (fields added later only when set)."""
         d = dataclasses.asdict(self)
         d["groups"] = sorted(g.value for g in self.groups)
-        if not self.stream:
-            del d["stream"]
-        return d
+        return {k: v for k, v in d.items() if k not in LATE_FIELDS or v != LATE_FIELDS[k]}
 
 
 @dataclass
@@ -138,7 +143,7 @@ def _trim_losses(run: Path, step: int) -> None:
     f = run / LOSS_LOG
     if f.exists():
         keep = [ln for ln in f.read_text().splitlines() if json.loads(ln)["step"] <= step]
-        f.write_text("".join(ln + "\n" for ln in keep))
+        write_text_atomic(f, "".join(ln + "\n" for ln in keep))
 
 
 def losses(run: Path) -> list[tuple[int, float]]:
@@ -267,9 +272,18 @@ def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
 # ------------------------------------------------------------- files
 def save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
     """Write a safetensors file whole: a reader sees the old one or the new."""
-    tmp = path.with_name(f"{path.stem}.partial.safetensors")   # mlx keeps this suffix
+    tmp = path.with_name(f"{path.stem}{PARTIAL_SUFFIX}")   # mlx keeps this suffix
     mx.save_safetensors(str(tmp), tensors)
     tmp.replace(path)
+
+
+def prune_partials(run: Path) -> list[Path]:
+    """Remove every half-written tensor file under `run` (a crash inside
+    save_tensors) -> the files removed."""
+    gone = sorted(Path(run).rglob(f"*{PARTIAL_SUFFIX}"))
+    for f in gone:
+        f.unlink()
+    return gone
 
 
 def snapshot(run: Path, step: int) -> Path:
@@ -316,7 +330,7 @@ class Resumable(Protocol):
 
     def opt_state(self) -> dict: ...
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None: ...
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None: ...
 
 
 class Checkpointer(Protocol):
@@ -362,7 +376,7 @@ class InMemory:
     def opt_state(self) -> dict:
         return self.opt.state
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None:
+    def restore(self, params: dict[str, mx.array], opt_state: dict, _step: int) -> None:
         self.p, self.opt.state = dict(params), opt_state
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
@@ -372,8 +386,8 @@ class InMemory:
 
 class WholeCheckpointer:
     """ckpt/step_NNNNNN.safetensors (fp32 params + optimizer state, the
-    newest `keep`) then state.json. Opened without a strategy it only reads
-    (`params_at`, for export)."""
+    newest `keep`) then state.json, which commits it. Opened without a
+    strategy it only reads (`params_at`, for export)."""
     every_step = False
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
@@ -382,16 +396,27 @@ class WholeCheckpointer:
     def _file(self, step: int) -> Path:
         return self.run / CKPT_DIR / f"step_{step:06d}.safetensors"
 
+    def _files(self) -> dict[int, Path]:
+        return {int(f.stem.split("_")[1]): f
+                for f in (self.run / CKPT_DIR).glob("step_*.safetensors")
+                if not f.name.endswith(PARTIAL_SUFFIX)}
+
     def resume(self) -> State:
-        cks = sorted((self.run / CKPT_DIR).glob("step_*.safetensors"))
-        state = State.read(self.run)
-        if not cks or state is None:
+        """state.json's step, from its checkpoint; a checkpoint newer than
+        the commit (a crash between the two writes) is an orphan and is
+        removed. A committed step whose checkpoint is gone is refused."""
+        state = State.read(self.run) or State()
+        for step, f in self._files().items():
+            if step > state.step:
+                f.unlink()
+        if not state.step:
             return State()
-        step = int(cks[-1].stem.split("_")[1])
-        if step != state.step:
-            raise DistillError(f"{self.run}: state.json is at step {state.step} but the "
-                               f"latest checkpoint is step {step}; refusing an ambiguous resume")
-        self.strategy.restore(*unpack_page(dict(mx.load(str(cks[-1])))))
+        f = self._file(state.step)
+        if not f.exists():
+            raise DistillError(f"{self.run}: state.json commits step {state.step} but its "
+                               f"checkpoint {f.name} is gone; the run cannot resume, "
+                               f"give a new --out")
+        self.strategy.restore(*unpack_page(dict(mx.load(str(f)))), state.step)
         return state
 
     def save(self, state: State) -> None:
@@ -399,12 +424,16 @@ class WholeCheckpointer:
         save_tensors(self._file(state.step),
                      pack_page(self.strategy.params(), self.strategy.opt_state()))
         state.write(self.run)
-        for old in sorted((self.run / CKPT_DIR).glob("step_*.safetensors"))[:-self.keep]:
+        for _, old in sorted(self._files().items())[:-self.keep]:
             old.unlink()
 
     def params_at(self, step: int) -> dict[str, mx.array] | None:
+        """A retained checkpoint's params, if state.json committed it."""
+        state = State.read(self.run)
         f = self._file(step)
-        return unpack_page(dict(mx.load(str(f))))[0] if f.exists() else None
+        if state is None or step > state.step or not f.exists():
+            return None
+        return unpack_page(dict(mx.load(str(f))))[0]
 
 
 def initial(model: nn.Module, run: Path) -> tuple[dict[str, mx.array], dict]:
@@ -438,6 +467,8 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     final.safetensors (fp32, the params export reads) and return the final
     state."""
     run = Path(run)
+    for f in prune_partials(run):
+        log(f"removed a half-written {f.relative_to(run)}")
     init, dtypes = initial(model, run)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
@@ -528,17 +559,34 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 
 # ------------------------------------------------------------ run record
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
-               dtypes: dict) -> dict:
+               dtypes: dict, n_layers: int | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
     inputs by identity, the settings, and each trainable tensor's storage
-    dtype (`dtypes`: the unfrozen model's, from `masters`)."""
-    return {"schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
+    dtype (`dtypes`: the unfrozen model's, from `masters`). Disk mode also
+    records the decoder's `n_layers`: a step's page set is whole only with
+    one page per layer."""
+    extra = {"n_layers": n_layers} if cfg.stream == "disk" else {}
+    return {**extra, "schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
             "artifact_fingerprint": provenance.shard_fingerprint(artifact),
             "targets": str(targets.resolve()),
             "targets_meta_sha256": sha256_file(targets / topk_cache.META),
             "canary_caches": [str(c.resolve()) for c in canary_caches],
             "config": cfg.as_json(), "trainable": sorted(dtypes),
             "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
+
+
+def check_run_record(run: Path, rec: dict) -> bool:
+    """True when `run` already holds this run (a resume); False when it holds
+    none. A run.json recording anything else is refused, naming the keys."""
+    f = Path(run) / RUN_JSON
+    if not f.exists():
+        return False
+    old = read_json(f)
+    diff = sorted(k for k in rec if old.get(k) != rec[k])
+    if diff:
+        raise DistillError(f"{run} holds a different run ({', '.join(diff)} differ); give "
+                           f"a new --out, or re-run with the settings it records")
+    return True
 
 
 def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None:

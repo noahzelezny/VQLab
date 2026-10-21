@@ -12,6 +12,11 @@ definition of the KL.
 TWO KLs, defined side by side so no consumer re-derives either: `topk_kl`
 is the gate's number; `topk_kl_tempered` is the distillation objective.
 
+A long teacher pass can be written as it goes (`write_sharded`): each
+batch's top-k lands in its own file under a work dir, a killed pass keeps
+the batches it finished, and the cache file is assembled from them by
+copying bytes, so the whole top-k never sits in memory.
+
 It sits in core (below fit and score) because both stages read and write
 it and neither may import the other (tests/test_layering.py).
 """
@@ -19,17 +24,25 @@ from __future__ import annotations
 
 import gc
 import json
+import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
+from vqlab.core.artifacts.artifact import read_header
+from vqlab.util.fs import atomic_path, write_json_atomic
+
 TOKENS = "tokens.safetensors"
 TOPK = "teacher_topk.safetensors"
 META = "meta.json"
 FORMAT = "dwq_cache_teacher-compatible"
 POSITION_SLICE = 512     # positions per full-vocab logprob slice (~0.5 GB at 248k vocab)
+BATCH_DIR = "batches"    # write_sharded's per-batch files, inside its work dir
+_NP = {"I32": np.int32, "F16": np.float16, "F32": np.float32}
+Progress = Callable[[int, int], None]
 
 
 @dataclass(frozen=True)
@@ -46,42 +59,139 @@ def forward_logprobs(model, batch) -> mx.array:
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
+def _batch_topk(model, batch: np.ndarray, top_k: int
+                ) -> tuple[mx.array, mx.array, float, int]:
+    """One forward over `batch` -> (indices, logprobs, sum over positions of
+    the top-k's probability, positions)."""
+    logits = model(mx.array(batch))
+    mx.eval(logits)
+    parts_idx, parts_lp = [], []
+    mass, n_pos = 0.0, 0
+    # full-vocab fp32 logprobs and their partition are ~4 GB each for a
+    # 4096-token row of a 248k vocab; slicing the positions bounds them
+    for p in range(0, logits.shape[1], POSITION_SLICE):
+        z = logits[:, p:p + POSITION_SLICE].astype(mx.float32)
+        lp = z - mx.logsumexp(z, axis=-1, keepdims=True)
+        idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
+        top = mx.take_along_axis(lp, idx, axis=-1)
+        parts_idx.append(idx.astype(mx.int32))
+        parts_lp.append(top.astype(mx.float16))
+        # every position weighs the same: a short last slice is not a
+        # whole slice's worth of the mean
+        m = mx.sum(mx.exp(top), axis=-1)
+        mx.eval(parts_idx[-1], parts_lp[-1], m)
+        mass += float(mx.sum(m).item())
+        n_pos += m.size
+        del z, lp, idx, top
+    idx, lp = mx.concatenate(parts_idx, axis=1), mx.concatenate(parts_lp, axis=1)
+    mx.eval(idx, lp)
+    del logits, parts_idx, parts_lp
+    gc.collect()
+    mx.clear_cache()
+    return idx, lp, mass, n_pos
+
+
 def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
-                 progress=None) -> TopK:
+                 progress: Progress | None = None) -> TopK:
     """One batched forward of `model` over `rows`, keeping the top-k
     logprobs per position. `progress(done, total)` is called per batch."""
     all_idx, all_lp = [], []
     mass, n_pos = 0.0, 0
     for s in range(0, len(rows), batch_size):
-        logits = model(mx.array(rows[s:s + batch_size]))
-        mx.eval(logits)
-        parts_idx, parts_lp = [], []
-        # full-vocab fp32 logprobs and their partition are ~4 GB each for a
-        # 4096-token row of a 248k vocab; slicing the positions bounds them
-        for p in range(0, logits.shape[1], POSITION_SLICE):
-            z = logits[:, p:p + POSITION_SLICE].astype(mx.float32)
-            lp = z - mx.logsumexp(z, axis=-1, keepdims=True)
-            idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
-            top = mx.take_along_axis(lp, idx, axis=-1)
-            parts_idx.append(idx.astype(mx.int32))
-            parts_lp.append(top.astype(mx.float16))
-            # every position weighs the same: a short last slice is not a
-            # whole slice's worth of the mean
-            m = mx.sum(mx.exp(top), axis=-1)
-            mx.eval(parts_idx[-1], parts_lp[-1], m)
-            mass += float(mx.sum(m).item())
-            n_pos += m.size
-            del z, lp, idx, top
-        all_idx.append(mx.concatenate(parts_idx, axis=1))
-        all_lp.append(mx.concatenate(parts_lp, axis=1))
-        mx.eval(all_idx[-1], all_lp[-1])
-        del logits, parts_idx, parts_lp
-        gc.collect()
-        mx.clear_cache()
+        idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k)
+        all_idx.append(idx)
+        all_lp.append(lp)
+        mass, n_pos = mass + m, n_pos + n
         if progress is not None:
             progress(min(s + batch_size, len(rows)), len(rows))
     return TopK(mx.concatenate(all_idx, axis=0), mx.concatenate(all_lp, axis=0),
                 mass / n_pos)
+
+
+def mapped(path: Path, key: str) -> np.ndarray:
+    """One tensor of a safetensors file as a read-only memory map."""
+    header, base = read_header(path, with_base=True)
+    t = header[key]
+    start, _ = t["data_offsets"]
+    return np.memmap(path, dtype=_NP[t["dtype"]], mode="r", offset=base + start,
+                     shape=tuple(t["shape"]))
+
+
+def _batch_file(work: Path, start: int) -> Path:
+    return work / BATCH_DIR / f"rows_{start:08d}.safetensors"
+
+
+def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Path,
+                  progress: Progress | None = None,
+                  check: Callable[[], None] | None = None) -> tuple[list[Path], float]:
+    """The teacher pass of `write_sharded`: each batch's top-k saved whole
+    under `work`/batches, a batch already there kept (a killed pass
+    resumes); `check()` runs before each batch computed (a memory
+    watchdog) -> (the batch files in row order, captured mass)."""
+    (Path(work) / BATCH_DIR).mkdir(parents=True, exist_ok=True)
+    files, mass, n_pos = [], 0.0, 0
+    for s in range(0, len(rows), batch_size):
+        f = _batch_file(Path(work), s)
+        if not f.exists():
+            if check is not None:
+                check()
+            idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k)
+            tmp = f.with_name(f"{f.stem}.partial.safetensors")   # mlx keeps this suffix
+            mx.save_safetensors(str(tmp), {"indices": idx, "logprobs": lp},
+                                metadata={"mass": repr(m), "positions": str(n)})
+            tmp.replace(f)
+            del idx, lp
+        md = read_header(f, metadata=True)["__metadata__"]
+        mass, n_pos = mass + float(md["mass"]), n_pos + int(md["positions"])
+        files.append(f)
+        if progress is not None:
+            progress(min(s + batch_size, len(rows)), len(rows))
+    return files, mass / n_pos
+
+
+def write_sharded(model, rows: np.ndarray, top_k: int, batch_size: int, out: Path,
+                  meta: dict, progress: Progress | None = None,
+                  check: Callable[[], None] | None = None) -> dict:
+    """`teacher_topk` + `write`, one batch at a time (`score_batches`), the
+    cache file then assembled from the batch files by copying bytes and
+    the batches removed. Returns the meta written."""
+    out = Path(out)
+    files, mass = score_batches(model, rows, top_k, batch_size, out, progress, check)
+    _concat_safetensors(out / TOPK, files, ("indices", "logprobs"))
+    for f in files:
+        f.unlink()
+    (out / BATCH_DIR).rmdir()
+    mx.save_safetensors(str(out / TOKENS), {"tokens": mx.array(rows.astype(np.int32))})
+    return _write_meta(out, meta, list(mapped(out / TOPK, "indices").shape), mass)
+
+
+def _concat_safetensors(path: Path, files: list[Path], keys: tuple[str, ...]) -> None:
+    """One safetensors file holding each of `keys` concatenated along axis 0
+    over `files`, copied byte for byte (rows are contiguous)."""
+    heads = [read_header(f) for f in files]
+    header, off = {}, 0
+    for k in keys:
+        first = heads[0][k]
+        shape = [sum(h[k]["shape"][0] for h in heads), *first["shape"][1:]]
+        size = sum(h[k]["data_offsets"][1] - h[k]["data_offsets"][0] for h in heads)
+        header[k] = {"dtype": first["dtype"], "shape": shape, "data_offsets": [off, off + size]}
+        off += size
+    blob = json.dumps(header).encode()
+    blob += b" " * (-len(blob) % 8)
+    with atomic_path(path) as tmp, tmp.open("xb") as dst:
+        dst.write(struct.pack("<Q", len(blob)) + blob)
+        for k in keys:
+            for f in files:
+                src = mapped(f, k)
+                dst.write(np.ascontiguousarray(src).tobytes())
+                del src
+
+
+def _write_meta(out: Path, meta: dict, shape: list[int], captured_mass: float) -> dict:
+    meta = {**meta, "top_k": int(shape[-1]), "shape": shape,
+            "captured_mass": round(captured_mass, 6), "format": FORMAT}
+    write_json_atomic(out / META, meta)
+    return meta
 
 
 def write(out: Path, rows: np.ndarray, top: TopK, meta: dict) -> dict:
@@ -91,10 +201,7 @@ def write(out: Path, rows: np.ndarray, top: TopK, meta: dict) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     mx.save_safetensors(str(out / TOKENS), {"tokens": mx.array(rows.astype(np.int32))})
     mx.save_safetensors(str(out / TOPK), {"indices": top.indices, "logprobs": top.logprobs})
-    meta = {**meta, "top_k": int(top.indices.shape[-1]), "shape": list(top.indices.shape),
-            "captured_mass": round(top.captured_mass, 6), "format": FORMAT}
-    (out / META).write_text(json.dumps(meta, indent=1))
-    return meta
+    return _write_meta(out, meta, list(top.indices.shape), top.captured_mass)
 
 
 def read(cache: Path) -> tuple[np.ndarray, mx.array, mx.array, dict]:

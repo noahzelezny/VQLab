@@ -70,6 +70,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.source import topk_cache
 from vqlab.fit.distill_train import (
+    RUN_JSON,
     Batch,
     Build,
     Checkpointer,
@@ -95,9 +96,11 @@ from vqlab.fit.vq_train import (
     DistillError,
     decoder_path,
     decoder_stack,
+    layer_index,
     traced_forward,
     train_graph,
 )
+from vqlab.util.fs import read_json
 
 STREAM_MODES = ("resident", "disk")
 PAGE_DIR = "pages"
@@ -168,14 +171,14 @@ class DiskPages:
         self.root, self.cpu_stream = Path(root), cpu_stream
         self.layers = decoder_stack(model).layers
         art = Artifact.open(artifact)
-        prefix = f"{decoder_path(model)}.layers."
+        path = decoder_path(model)
         # per layer: relative key -> (shard path, artifact key)
         self.tensors: list[dict[str, tuple[Path, str]]] = [{} for _ in self.layers]
         for key, shard in art.index.items():
-            if key.startswith(prefix):
-                i, rel = key[len(prefix):].split(".", 1)
-                if i.isdigit() and int(i) < len(self.layers):
-                    self.tensors[int(i)][rel] = (art.dir / shard, key)
+            i = layer_index(path, key)
+            if i is not None and i < len(self.layers):
+                rel = key.split(f".layers.{i}.", 1)[1]
+                self.tensors[i][rel] = (art.dir / shard, key)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _reads(self, i: int) -> dict[str, mx.array]:
@@ -260,7 +263,7 @@ class Pager:
         the run's initial values at step 0; missing later is refused."""
         got = self.pages.read(i, self.step)
         if got is not None:
-            params, opt = got[0], optim.Adam(learning_rate=self.lr)
+            params, opt = got[0], make_adam(self.lr, got[0])
             opt.state = got[1]
             return params, opt
         if self.step:
@@ -330,13 +333,18 @@ class Pager:
         return keys, g
 
 
-def _forward_sweep(pager: Pager, micro: Sequence[Batch]) -> list[list[mx.array]]:
+def _forward_sweep(pager: Pager, tokens: Sequence[mx.array], traced: bool = True
+                   ) -> list[list[mx.array]]:
     """Layers 0..n-2 paged through once -> the boundary hiddens: hs[i] is
-    layer i's input per microbatch (hs[0] the tokens)."""
-    hs: list[list[mx.array]] = [[m[0] for m in micro]]
+    layer i's input per batch (hs[0] the tokens). `traced`: each output as
+    the backward recomputes it (the training step); else the plain forward
+    (a canary)."""
+    hs: list[list[mx.array]] = [list(tokens)]
     for i in range(pager.n - 1):
         params, _ = pager.page_in(i)
-        hs.append([pager.traced(pager.stage(i), params, x) for x in hs[-1]])
+        st = pager.stage(i)
+        hs.append([pager.traced(st, params, x) if traced
+                   else stage_forward(pager.model, st, x) for x in hs[-1]])
         mx.eval(hs[-1])
         pager.pages.weights_out(i)
     return hs
@@ -410,7 +418,7 @@ def stream_step(pager: Pager, micro: Sequence[Batch], temperature: float,
     sweep; every layer's state advanced to step+1 (nothing committed) ->
     the batch loss. `grads_out` collects every gradient (the check's
     evidence; a run leaves it None)."""
-    hs = _forward_sweep(pager, micro)
+    hs = _forward_sweep(pager, [m[0] for m in micro])
     loss, cts = _last_layer(pager, hs[-1], micro, temperature, grads_out)
     _reverse_sweep(pager, hs, cts, micro, grads_out)
     return loss
@@ -450,7 +458,8 @@ class Streamed:
             flat.update(tree_flatten(self.pager.state(i)[1].state))
         return tree_unflatten(list(flat.items()))
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None:
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None:
+        self.pager.step = step
         flat = dict(tree_flatten(opt_state))
         for i, keys in enumerate(self.pager.keys):
             mine = {k: params[k] for k in keys}
@@ -470,12 +479,7 @@ def _streamed_canary(pager: Pager, t: Targets, batch_size: int) -> float:
     (every batch's boundary hidden kept, as the training forward does)."""
     starts = range(0, len(t), batch_size)
     batches = [t.batch(range(s, min(s + batch_size, len(t)))) for s in starts]
-    hs = [b[0] for b in batches]
-    for i in range(pager.n - 1):
-        pager.page_in(i)
-        hs = [stage_forward(pager.model, pager.stage(i), h) for h in hs]
-        mx.eval(hs)
-        pager.pages.weights_out(i)
+    hs = _forward_sweep(pager, [b[0] for b in batches], traced=False)[-1]
     pager.page_in(pager.n - 1)
     head = functools.partial(stage_forward, pager.model, pager.stage(pager.n - 1))
     kl = mean_kl(topk_cache.topk_kl(topk_cache.forward_logprobs(head, h), idx, lp)
@@ -496,12 +500,18 @@ class PageCheckpointer:
         self.root = self.run / PAGE_DIR
 
     def resume(self) -> State:
+        """state.json's step; every page of any other step (a torn step past
+        the commit, or the superseded step a crash kept) is removed."""
         state = State.read(self.run) or State()
         pager = self.strategy.pager
         if state.step and len(pages_at(self.root, state.step)) != pager.n:
             raise DistillError(f"{self.run}: state.json is at step {state.step} but a "
-                               f"layer's page for it is missing; refusing an ambiguous "
-                               f"resume")
+                               f"layer's page for it is missing; the run cannot resume, "
+                               f"give a new --out")
+        keep = set(pages_at(self.root, state.step))
+        for p in self.root.glob("page_*.safetensors"):
+            if p not in keep:
+                p.unlink()
         pager.step = state.step
         return state
 
@@ -511,17 +521,24 @@ class PageCheckpointer:
             p.unlink()
 
     def params_at(self, step: int) -> dict[str, mx.array] | None:
+        """Every layer's params at a committed `step`; None when no page of
+        it exists. A partial set (a layer missing) is refused: it would
+        export a model whose missing layers silently kept their base values."""
         found = pages_at(self.root, step)
-        if not found:
+        state = State.read(self.run)
+        if not found or state is None or step > state.step:
             return None
+        n = read_json(self.run / RUN_JSON).get("n_layers")
+        if len(found) != n:
+            raise DistillError(f"{self.run}: {len(found)} page(s) at step {step} where the "
+                               f"run records {n} layers; that step cannot be exported")
         out: dict[str, mx.array] = {}
         for f in found:
             out.update(unpack_page(dict(mx.load(str(f))))[0])
         return out
 
 
-def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path,
-             cpu_stream: bool = False) -> Build:
+def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path) -> Build:
     """The Build for `--stream`: cfg.stream picks resident (HeldPages, a
     WholeCheckpointer) or disk (DiskPages over `artifact`'s shards, verified
     before the first step, a PageCheckpointer under run/pages)."""
@@ -532,7 +549,7 @@ def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path,
         if cfg.stream == "resident":
             s = Streamed(model, cfg, HeldPages(), init, dtypes)
             return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
-        pages = DiskPages(model, artifact, Path(run) / PAGE_DIR, cpu_stream)
+        pages = DiskPages(model, artifact, Path(run) / PAGE_DIR, cfg.cpu_stream_load)
         pages.verify()
         s = Streamed(model, cfg, pages, init, dtypes)
         return s, PageCheckpointer(run, s)

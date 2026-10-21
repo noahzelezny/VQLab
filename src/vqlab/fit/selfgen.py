@@ -12,19 +12,28 @@ to a prompt file's conversations (`distill generate`): batched here or
 served by Knurlogic, split across boxes by `shard_of`, and packed into
 training rows by `text_rows`. Nothing here scores text: the teacher's
 top-k over it is fit/targets.py's.
+
+An answer file carries a sidecar record (`<out>.json`, `answer_record`):
+how it was sampled, by which model or endpoint, from which prompt file (by
+sha256). A resume must match it, so one file never mixes two writers; and
+`targets --text` reads it to warn about prompts left unanswered.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from vqlab.util.fs import read_jsonl
+from vqlab.fit.vq_train import DistillError
+from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 # overnight_reselect.py SEEDS, verbatim (F69/F70 plain-sampling recipe)
 SEEDS = ["The", "In", "A", "One", "When", "It", "We", "After", "Every",
@@ -170,20 +179,72 @@ def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> 
             "thinking": thinking}
 
 
+def answer_record_path(out: Path) -> Path:
+    """An answer file's sidecar record."""
+    return Path(out).with_suffix(".json")
+
+
+def answer_record(how: Sampling, model: Path, endpoint: str | None, served: str | None,
+                  prompts: Path, shard: int, shards: int) -> dict:
+    """What decides an answer file's text: the sampling, the writer (a model
+    dir, or an endpoint and the served name; the model's template frames the
+    prompt either way), the prompt file by content and this box's share."""
+    return {"sampling": dataclasses.asdict(how), "model": str(Path(model).resolve()),
+            "endpoint": endpoint, "served_name": served if endpoint else None,
+            "prompts": str(Path(prompts).resolve()), "prompts_sha256": sha256_file(prompts),
+            "shard": shard, "shards": shards}
+
+
+def check_answer_record(out: Path, record: dict) -> None:
+    """Write `out`'s record, or refuse a resume whose record differs (the
+    file would mix two writers), naming the keys."""
+    f = answer_record_path(out)
+    if f.exists() and Path(out).exists():
+        old = read_json(f)
+        diff = sorted(k for k in record if old.get(k) != record[k])
+        if diff:
+            raise DistillError(f"{out} was written with different {', '.join(diff)} "
+                               f"({f}); give a new --out, or delete both to start over")
+        return
+    write_json_atomic(f, record)
+
+
+def drop_torn_tail(out: Path) -> None:
+    """Cut a last line a killed writer left without its newline (every
+    answer is written as one whole line, so only the last can be torn)."""
+    out = Path(out)
+    if not out.exists():
+        return
+    data = out.read_bytes()
+    if data and not data.endswith(b"\n"):
+        out.write_bytes(data[:data.rfind(b"\n") + 1])
+
+
+@contextlib.contextmanager
+def _answer_sink(out: Path, total: int, log: Callable[[str], None]
+                 ) -> Iterator[Callable[[dict], None]]:
+    """put(answer): appended to `out` as one flushed line, progress logged
+    every 16 answers and at the last."""
+    done, n_tok = 0, 0
+    with Path(out).open("a") as f:
+        def put(rec: dict) -> None:
+            nonlocal done, n_tok
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            done, n_tok = done + 1, n_tok + len(rec["tokens"])
+            if done % 16 == 0 or done == total:
+                log(f"  answered {done}/{total} ({n_tok} tokens)")
+        yield put
+
+
 def generate_served(endpoint: str, served: str, tok, todo: list[dict], out: Path,
                     how: Sampling, concurrency: int, log: Callable[[str], None]) -> None:
     """`concurrency` requests in flight (the server batches them), each line
     appended to `out` as its answer lands."""
-    n_tok = 0
-    with out.open("a") as f, ThreadPoolExecutor(concurrency) as pool:
+    with _answer_sink(out, len(todo), log) as put, ThreadPoolExecutor(concurrency) as pool:
         futs = [pool.submit(served_answer, endpoint, served, tok, r, how) for r in todo]
-        for i, fut in enumerate(as_completed(futs), 1):
-            rec = fut.result()
-            f.write(json.dumps(rec) + "\n")
-            f.flush()
-            n_tok += len(rec["tokens"])
-            if i % 16 == 0 or i == len(todo):
-                log(f"  answered {i}/{len(todo)} ({n_tok} tokens)")
+        for fut in as_completed(futs):
+            put(fut.result())
 
 
 def batch_answers(model, tokenizer, conversations: Sequence[list[dict]], sampler,
@@ -210,18 +271,44 @@ def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch
     if how.seed >= 0:
         mx.random.seed(how.seed)
     sampler = make_sampler(temp=how.temp)
-    n_tok = 0
-    with out.open("a") as f:
+    with _answer_sink(out, len(todo), log) as put:
         for i in range(0, len(todo), batch_size):
             part = todo[i:i + batch_size]
             ids = batch_answers(model, tok, [r["messages"] for r in part], sampler,
                                 how.max_tokens, batch_size)
             for r, t in zip(part, ids, strict=True):
-                f.write(json.dumps({"id": r["id"], "category": r.get("category"),
-                                    "holdout": bool(r.get("holdout")), "tokens": t}) + "\n")
-            f.flush()
-            n_tok += sum(len(t) for t in ids)
-            log(f"  answered {min(i + batch_size, len(todo))}/{len(todo)} ({n_tok} tokens)")
+                put({"id": r["id"], "category": r.get("category"),
+                     "holdout": bool(r.get("holdout")), "tokens": t})
+
+
+def _answers(path: Path) -> list[dict]:
+    """A generate file's answers; a torn line is a refusal that says why."""
+    try:
+        return read_jsonl(path, strict=True)
+    except ValueError as e:
+        raise DistillError(f"{path} has a torn line (a generate run was killed while "
+                           f"writing it); re-run the same `fit distill generate` to "
+                           f"repair and finish it") from e
+
+
+def warn_unanswered(path: Path, log: Callable[[str], None]) -> None:
+    """Log how many of the prompt file's ids (this file's shard) the answer
+    file lacks, from its record; nothing when it has no record."""
+    rec_f = answer_record_path(path)
+    if not rec_f.exists():
+        return
+    rec = read_json(rec_f)
+    prompts = Path(rec["prompts"])
+    if not prompts.exists() or sha256_file(prompts) != rec["prompts_sha256"]:
+        log(f"WARNING: {prompts} moved or changed since {path} was written; unanswered "
+            f"prompts not checked")
+        return
+    want = {r["id"] for r in read_jsonl(prompts, strict=True)
+            if shard_of(r["id"], rec["shards"]) == rec["shard"]}
+    missing = sorted(want - {r["id"] for r in _answers(path)})
+    if missing:
+        log(f"WARNING: {len(missing)} of {len(want)} prompts are unanswered in {path} "
+            f"(e.g. {missing[:3]}); re-run `fit distill generate` to finish them")
 
 
 def text_rows(path: Path, seq_len: int, holdout: bool, n_rows: int | None = None
@@ -231,7 +318,7 @@ def text_rows(path: Path, seq_len: int, holdout: bool, n_rows: int | None = None
     the tail short of a full row dropped -> ([<= n_rows (all when None),
     seq_len] rows, possibly none, and the number of full rows the file
     holds)."""
-    pool = [t for r in read_jsonl(path, strict=True) if bool(r.get("holdout")) == holdout
+    pool = [t for r in _answers(path) if bool(r.get("holdout")) == holdout
             for t in r["tokens"]]
     available = len(pool) // seq_len
     n = available if n_rows is None else min(n_rows, available)

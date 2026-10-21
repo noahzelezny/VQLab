@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
-from vqlab.fit import distill, vq_train
+from vqlab.fit import distill, distill_export, vq_train
 from vqlab.fit import distill_train as T
 from vqlab.fit import stream_train as S
 from vqlab.fit.targets import Targets
@@ -187,3 +187,83 @@ def test_snapshots_export_in_every_mode(tmp_path, monkeypatch, stream):
         argv = ["export", "--run", str(run), "--out", str(out), *args]
         assert distill.main(argv) == 0
         assert provenance.load(out)["method"]["exported_step"] == (step or st.step)
+
+
+def _record(fresh, base, tmp_path, run, stream):
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream=stream)
+    model = fresh()
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(model)[1],
+                       len(decoder_stack(model).layers))
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+
+
+def test_export_step_refuses_an_incomplete_page_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    run = tmp_path / "run"
+    _train(fresh, base, tg, canary, run, "disk", steps=2)
+    _record(fresh, base, tmp_path, run, "disk")
+    assert len(S.PageCheckpointer(run).params_at(2)) > 0
+    S.page_file(run / S.PAGE_DIR, 3, 2).unlink()
+    with pytest.raises(DistillError, match="3 page"):
+        S.PageCheckpointer(run).params_at(2)
+    S.page_file(run / S.PAGE_DIR, 0, 3).write_bytes(b"")     # past the commit
+    assert S.PageCheckpointer(run).params_at(3) is None
+
+
+def test_disk_resume_prunes_pages_of_other_steps(tmp_path):
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    run = tmp_path / "run"
+    _train(fresh, base, tg, canary, run, "disk", steps=2)
+    pages = run / S.PAGE_DIR
+    S.page_file(pages, 0, 1).write_bytes(S.page_file(pages, 0, 2).read_bytes())
+    S.page_file(pages, 1, 7).write_bytes(b"")
+    (pages / "page_0002_s000003.partial.safetensors").write_bytes(b"")
+    _train(fresh, base, tg, canary, run, "disk", steps=3)
+    assert sorted(p.name for p in pages.iterdir()) == \
+        [S.page_file(pages, i, 3).name for i in range(4)]
+
+
+def test_resident_resume_syncs_the_pager_step(tmp_path):
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    run = tmp_path / "run"
+    _train(fresh, base, tg, canary, run, "resident", steps=2)
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=4, stream="resident")
+    model = fresh()
+    strategy, ckpt = S.streamed(model, cfg, run, base)(*T.initial(model, run))
+    assert ckpt.resume().step == 2 and strategy.pager.step == 2
+
+
+def test_layer_index_is_the_decoder_stacks_only():
+    assert vq_train.layer_index("model", "model.layers.12.mlp.w") == 12
+    assert vq_train.layer_index("model", "vision.layers.1.w") is None
+    assert vq_train.layer_index("language_model.model",
+                                "language_model.model.layers.0.x") == 0
+
+
+@pytest.mark.parametrize("stream", ["", "disk"])
+def test_export_writes_whole_or_nothing(tmp_path, monkeypatch, stream):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    run = tmp_path / "run"
+    _train(fresh, base, tg, canary, run, stream, steps=2)
+    _record(fresh, base, tmp_path, run, stream)
+    out = tmp_path / "new"
+
+    def boom(*_a, **_k):
+        raise _Killed
+    monkeypatch.setattr(distill_export.provenance, "write_build_record", boom)
+    with pytest.raises(_Killed):
+        distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2"])
+    assert not out.exists() and not (tmp_path / "new.partial").exists()
+    monkeypatch.undo()
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    (tmp_path / "new.partial").mkdir()
+    (tmp_path / "new.partial" / "stale").write_text("")
+    assert distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2"]) == 0
+    assert (out / "vqlab_provenance.json").exists() and not (out / "stale").exists()
+    assert not (tmp_path / "new.partial").exists()
+
+
+class _Killed(Exception):
+    pass

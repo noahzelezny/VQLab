@@ -115,7 +115,7 @@ def test_resume_refuses_a_state_checkpoint_mismatch(tmp_path):
     run.mkdir()
     T.train(student, tg, run, cfg, [], lambda *_a: None)
     (run / T.CKPT_DIR / "step_000002.safetensors").unlink()
-    with pytest.raises(DistillError, match="ambiguous resume"):
+    with pytest.raises(DistillError, match=r"its checkpoint .* is gone"):
         T.train(student, tg, run, cfg, [], lambda *_a: None)
 
 
@@ -151,3 +151,53 @@ def test_resume_relogs_losses_a_lost_checkpoint_left_behind(tmp_path):
     T.State(step=2).write(run)
     T.train(student, tg, run, cfg, [], lambda *_a: None)
     assert [s for s, _ in T.losses(run)] == [1, 2, 3] and len(whole) == 3
+
+
+def _cfg(steps, **over):
+    return T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=steps, lr=1e-3,
+                         ckpt_every=1, eval_every=50, canary_stop=False, **over)
+
+
+def test_crash_between_checkpoint_and_commit_resumes_and_prunes_the_orphan(tmp_path):
+    """The step-3 checkpoint landed but state.json still says 2 (killed
+    between the writes): resume from 2, drop the orphan, equal a whole run."""
+    student, tg = _student_and_targets(tmp_path)
+    whole, run = tmp_path / "whole", tmp_path / "run"
+    whole.mkdir()
+    run.mkdir()
+    init = T.masters(student)[0]
+    T.train(student, tg, whole, _cfg(4), [], lambda *_a: None)
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, run, _cfg(3), [], lambda *_a: None)
+    T.State(step=2).write(run)
+    orphan = run / T.CKPT_DIR / "step_000003.safetensors"
+    assert orphan.exists() and T.WholeCheckpointer(run).params_at(3) is None
+    (run / T.CKPT_DIR / "step_000002.partial.safetensors").write_bytes(b"torn")
+    T.apply_params(student, init, T.masters(student)[1])
+    st = T.train(student, tg, run, _cfg(4), [], lambda *_a: None)
+    assert st.step == 4 and not list(run.rglob("*.partial.safetensors"))
+    a, b = mx.load(str(whole / T.FINAL)), mx.load(str(run / T.FINAL))
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+
+
+def test_config_records_late_fields_only_when_set():
+    base = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
+    assert not {"stream", "cpu_stream_load", "device"} & set(base)
+    rec = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, cpu_stream_load=True,
+                        device="cpu").as_json()
+    assert rec["cpu_stream_load"] is True and rec["device"] == "cpu"
+
+
+def test_a_mismatched_run_record_is_refused(tmp_path):
+    student, _ = _student_and_targets(tmp_path)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    dtypes = T.masters(student)[1]
+    rec = T.run_record(base, tmp_path / "targets", [], _cfg(4), dtypes)
+    run = tmp_path / "run"
+    assert T.check_run_record(run, rec) is False
+    run.mkdir()
+    (run / T.RUN_JSON).write_text(json.dumps(rec))
+    assert T.check_run_record(run, rec) is True
+    other = T.run_record(base, tmp_path / "targets", [], _cfg(4, seed=9), dtypes)
+    with pytest.raises(DistillError, match="config differ"):
+        T.check_run_record(run, other)

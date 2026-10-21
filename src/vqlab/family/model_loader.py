@@ -205,9 +205,21 @@ def resolved_runtime_note(model) -> str:
     return f"resolved runtime: {cls.__name__} <- {path}"
 
 
+def vocab_size(model) -> int:
+    """The text vocab of a loaded model: its own args, else (a VLM wrapper
+    such as qwen4_exp) its text_config, which is a dict or an args object."""
+    args = (model.language_model if hasattr(model, "language_model")
+            else model).args
+    if getattr(args, "vocab_size", None):
+        return args.vocab_size
+    tc = args.text_config
+    return tc["vocab_size"] if isinstance(tc, dict) else tc.vocab_size
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         # moved to tests/test_model_loader.py (untangle step 14)
         raise SystemExit("model_loader's self-check is tests/test_model_loader.py: "
                          "run `pytest tests/test_model_loader.py`")
     raise SystemExit(__doc__)
+

@@ -4,6 +4,7 @@ import json
 import pytest
 
 from vqlab.fit import selfgen
+from vqlab.fit.vq_train import DistillError
 
 
 def test_pool_cycles_prompts_and_truncates():
@@ -118,3 +119,41 @@ def test_generate_local_appends_one_line_per_answer(tmp_path, monkeypatch):
     recs = [json.loads(ln) for ln in out.read_text().splitlines()]
     assert [r["id"] for r in recs] == ["a", "b"] and recs[1]["holdout"] is True
     assert recs[0]["tokens"] == [1, 2]
+
+
+def _record(tmp_path, **over):
+    prompts = tmp_path / "p.jsonl"
+    if not prompts.exists():
+        prompts.write_text("".join(json.dumps({"id": f"q{i}", "messages": []}) + "\n"
+                                   for i in range(4)))
+    how = selfgen.Sampling(**{"max_tokens": 8, "temp": 0.7, "seed": 1, **over})
+    return selfgen.answer_record(how, tmp_path, None, "m", prompts, 0, 1)
+
+
+def test_answer_record_is_written_then_must_match(tmp_path):
+    out = tmp_path / "a.jsonl"
+    selfgen.check_answer_record(out, _record(tmp_path))
+    assert selfgen.answer_record_path(out).exists()
+    out.write_text("")
+    selfgen.check_answer_record(out, _record(tmp_path))
+    with pytest.raises(DistillError, match="different sampling"):
+        selfgen.check_answer_record(out, _record(tmp_path, temp=1.0))
+
+
+def test_a_torn_tail_is_cut_and_targets_refuses_it_clearly(tmp_path):
+    out = tmp_path / "a.jsonl"
+    whole = json.dumps({"id": "q0", "tokens": [1, 2]}) + "\n"
+    out.write_text(whole + '{"id": "q1", "tok')
+    with pytest.raises(DistillError, match="torn line"):
+        selfgen.text_rows(out, 2, False)
+    selfgen.drop_torn_tail(out)
+    assert out.read_text() == whole
+
+
+def test_warn_unanswered_names_the_missing_prompts(tmp_path):
+    out = tmp_path / "a.jsonl"
+    selfgen.check_answer_record(out, _record(tmp_path))
+    out.write_text(json.dumps({"id": "q0", "tokens": [1]}) + "\n")
+    said = []
+    selfgen.warn_unanswered(out, said.append)
+    assert len(said) == 1 and "3 of 4 prompts are unanswered" in said[0]
