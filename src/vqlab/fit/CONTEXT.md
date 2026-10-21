@@ -35,6 +35,7 @@ A new directory (never in place) carrying `vqlab_provenance.json`: the fitter se
 - `geo_build.py`: `fit geo-build`: rebuild an artifact with a new per-layer geometry map
 - `harvest_parts.py`: `fit harvest-parts`: VQ fits out of a shipped artifact into a geo-build parts dir
 - `kmeans.py`: every fitter's k-means: seeding, assignment, Lloyd updates (golden-pinned)
+- `pipeline_train.py`: `fit pipeline-check`: pipeline-parallel distillation (decoder layers split across processes/boxes, hidden state forward, its cotangent back, GPipe microbatches, each stage's own Adam); the check proves a split step equals the whole step bit for bit
 - `reselect.py`: `fit reselect`: activation-aware code re-selection on a fixed codebook
 - `selfgen.py`: self-generated calibration text (seeds, sampling of record, pool assembly, batched answers to a prompt file), shared by reselect and distill
 - `vq_train.py`: trainable groups and the differentiable VQ decode graph (the only place that makes VQ modules trainable; never in runtime/)

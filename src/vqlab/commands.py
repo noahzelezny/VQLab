@@ -83,6 +83,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('distill', 'vqlab.fit.distill', 'distill.py', 'fit', True, True,
        'output-level distillation: targets (teacher self-gen top-k cache) / '
        'train (codebooks, scales, +affine, +norms) / export (new artifact)'),
+    _C('pipeline-check', 'vqlab.fit.pipeline_train', 'pipeline_train.py', 'fit', False, True,
+       'two-stage pipeline-parallel distill step vs the same step whole, under '
+       '`mlx.launch -n 2` (CPU, tiny model)'),
     _C('fit-additive', 'vqlab.fit.fit_additive', 'fit_additive.py', 'fit', False, True,
        'additive VQ: two small codebooks per module, expanded to one d4-K(K1*K2) fit for zero-kernel KL tests'),
     _C('harvest-parts', 'vqlab.fit.harvest_parts', 'harvest_parts.py', 'fit', False, True,
@@ -296,6 +299,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'geo-build': 'geo-build',
         'reselect': 'reselect',
         'distill': 'distill',
+        'pipeline-check': 'pipeline-check',
         'harvest-parts': 'harvest-parts',
     }),
     'build': ('codes -> an artifact that loads (the build/ stage)', {
