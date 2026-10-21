@@ -35,7 +35,7 @@ A new directory (never in place) carrying `vqlab_provenance.json`: the fitter se
 - `geo_build.py`: `fit geo-build`: rebuild an artifact with a new per-layer geometry map
 - `harvest_parts.py`: `fit harvest-parts`: VQ fits out of a shipped artifact into a geo-build parts dir
 - `kmeans.py`: every fitter's k-means: seeding, assignment, Lloyd updates (golden-pinned)
-- `pipeline_train.py`: `fit pipeline-check`: pipeline-parallel distillation (decoder layers split across processes/boxes, hidden state forward, its cotangent back, GPipe microbatches, each stage's own Adam); the check proves a split step equals the whole step bit for bit
+- `pipeline_train.py`: the pipeline-parallel distillation library (decoder layers split across processes/boxes, hidden state forward, its cotangent back, GPipe microbatches, each stage's own Adam). `fit pipeline-check` (the proof that a split step equals the whole step bit for bit) lives in `selftest/pipeline_check.py`, since it needs the tiny synthetic model
 - `stream_train.py`: `fit stream-check`: layer-streamed distillation (every decoder layer a one-layer pipeline stage; weights paged from per-layer files, boundary hiddens kept, reverse sweep recomputes each layer and takes its vjp, per-layer Adam state paged with the fp32 masters, the pages are the checkpoint); the check proves a streamed step equals the in-memory step bit for bit
 - `reselect.py`: `fit reselect`: activation-aware code re-selection on a fixed codebook
 - `selfgen.py`: self-generated calibration text (seeds, sampling of record, pool assembly, batched answers to a prompt file), shared by reselect and distill

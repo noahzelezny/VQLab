@@ -83,7 +83,8 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('distill', 'vqlab.fit.distill', 'distill.py', 'fit', True, True,
        'output-level distillation: targets (teacher self-gen top-k cache) / '
        'train (codebooks, scales, +affine, +norms) / export (new artifact)'),
-    _C('pipeline-check', 'vqlab.fit.pipeline_train', 'pipeline_train.py', 'fit', False, True,
+    _C('pipeline-check', 'vqlab.selftest.pipeline_check', 'selftest/pipeline_check.py',
+       'fit', False, True,
        'two-stage pipeline-parallel distill step vs the same step whole, under '
        '`mlx.launch -n 2` (CPU, tiny model)'),
     _C('stream-check', 'vqlab.fit.stream_train', 'stream_train.py', 'fit', False, True,

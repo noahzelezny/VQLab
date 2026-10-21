@@ -22,7 +22,8 @@ reselect and distill fixtures write under configured scratch (and remove it).
   (`vqlab reselect selftest`), `sz_check_fixture` (`vqlab sz-check
   --selftest`), `sz_bitexact_cpu` (`vqlab sz-bitexact --selftest`). The CLI
   routes those flags here (`vqlab.commands.SELFTEST_ROUTES`), since a tool
-  cannot import upward.
+  cannot import upward. `pipeline_check` is `vqlab fit pipeline-check` itself
+  (run under `mlx.launch -n 2`): its command module points here directly.
 
 ## Outputs
 PASS/FAIL/SKIP lines and `N passed, N failed, N skipped`; exit 1 on any
@@ -37,6 +38,7 @@ order; the line text is what users and CI compare.
 - `kernel_checks.py`: the runtime kernels, bundled and installed
 - `layout_checks.py`: the package layout: corpus locator, one module object per name, CONTEXT routing
 - `plan_checks.py`: planning tools (zero-groups, the pricer) and the paper tables
+- `pipeline_check.py`: `vqlab fit pipeline-check`: a two-stage pipeline step of the tiny llama equals the step whole
 - `queue_checks.py`: the job queue: pinned tree, loud failure, preflight
 - `records_checks.py`: the records: manifest, build records, lineage, fit store recipes
 - `reselect_fixture.py`: the reselect tool's CPU self-check

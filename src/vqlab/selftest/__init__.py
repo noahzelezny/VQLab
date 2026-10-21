@@ -20,7 +20,8 @@ gate_checks, build_checks, records_checks, kernel_checks, family_checks,
 skipzero_checks, plan_checks, queue_checks, layout_checks, distill_checks).
 The self-checks that used to sit inside production tools (reselect, sz-check,
 sz-bitexact) are reselect_fixture.py, sz_check_fixture.py and
-sz_bitexact_cpu.py; `vqlab fit distill selftest` is distill_checks.py; the
+sz_bitexact_cpu.py; `vqlab fit distill selftest` is distill_checks.py and
+`vqlab fit pipeline-check` is pipeline_check.py (its command module); the
 CLI routes those tools' self-check flags here (vqlab.commands.SELFTEST_ROUTES).
 """
 
