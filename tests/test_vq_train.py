@@ -12,6 +12,8 @@ from mlx_lm.models import gated_delta as mlx_gd
 from mlx_lm.models import qwen3_5
 
 from vqlab.fit import vq_train
+from vqlab.runtime import vq_pack, vq_switch
+from vqlab.runtime.vq_dense import VQLinear
 from vqlab.selftest import distill_checks
 from vqlab.selftest import synthetic_model as sm
 
@@ -67,6 +69,77 @@ def test_decode_gradient_closed_form():
 
 def test_switch_graph_routing_and_zero_grad():
     distill_checks.check_switch_routing()
+
+
+def _vq_module(switch: bool, packed: bool):
+    """A VQ module with skewed codes (most rows hit a few codewords), K=64,
+    d=4; MoE with 4 experts of which the test routes 0, 2 and 3."""
+    rng = np.random.default_rng(7)
+    n_exp, out_d, in_d, k, dim, g = 4, 8, 128, 64, 4, 32
+    codes = np.minimum(rng.geometric(0.2, (n_exp, out_d, in_d // dim)) - 1, k - 1)
+    cb = mx.array((rng.standard_normal((k, dim)) * 0.5).astype(np.float16))
+    sc = mx.array(rng.uniform(0.5, 1.5, (n_exp, out_d, in_d // g)).astype(np.float16))
+    if not switch:
+        codes, sc = codes[:1], sc[0]
+    stored = (mx.array(vq_pack.pack(codes, 6)) if packed
+              else mx.array(codes.astype(np.uint8)))
+    if switch:
+        return vq_switch.VQSwitchLinear(stored, cb, sc, group_size=g,
+                                        pack_bits=6 if packed else 0,
+                                        in_features=in_d if packed else None)
+    return VQLinear(stored[0], cb, sc, group_size=g, pack_bits=6 if packed else 0,
+                    in_features=in_d if packed else None)
+
+
+def test_codebook_vjp_is_the_float32_sum():
+    """gather_codebook's codebook gradient is the exact per-code sum of the
+    cotangent subvectors (float64 reference), to float32 rounding, on a
+    skewed code histogram; the forward is the runtime's fp16 gather."""
+    rng = np.random.default_rng(5)
+    k, dim, n = 256, 4, 20000
+    codes = np.minimum(rng.geometric(0.05, n) - 1, k - 1).astype(np.uint32)
+    cb = mx.array(rng.standard_normal((k, dim)).astype(np.float32))
+    cot = rng.standard_normal((n, dim)).astype(np.float16)
+    out, (grad,) = mx.vjp(lambda c: vq_train.gather_codebook(c, mx.array(codes)), [cb],
+                          [mx.array(cot)])
+    assert mx.array_equal(out[0], cb.astype(mx.float16)[mx.array(codes)])
+    want = np.zeros((k, dim))
+    np.add.at(want, codes, cot.astype(np.float64))
+    assert np.abs(np.array(grad) - want).max() / np.abs(want).max() < 1e-5
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("switch", [False, True])
+def test_codebook_vjp_matches_plain_gather_autodiff(monkeypatch, switch, packed):
+    """Through the graph calls the custom codebook vjp gives mlx's own
+    gather gradient (which sums the fp16 cotangent in fp16, hence the fp16
+    tolerance); the forward and scales gradients are bit-identical, and an
+    unrouted expert's scales stay at zero."""
+    m = _vq_module(switch, packed)
+    rng = np.random.default_rng(3)
+    call = vq_train.switch_graph_call if switch else vq_train.dense_graph_call
+    x = mx.array(rng.standard_normal((6, 1, 1, 128) if switch else (5, 128)).astype(np.float32))
+    idx = mx.array(np.array([[0, 2]] * 3 + [[2, 3]] * 3, dtype=np.uint32))
+    args = (x, idx) if switch else (x,)
+    r = mx.array(rng.standard_normal(call(m, *args).shape).astype(np.float32))
+
+    def grads():
+        def loss(cbk, scl):
+            m.codebook, m.vq_scales = cbk, scl
+            return mx.sum(call(m, *args) * r)
+        return mx.value_and_grad(loss, argnums=(0, 1))(
+            m.codebook.astype(mx.float32), m.vq_scales)
+
+    (y, (g_cb, g_sc)), fwd = grads(), call(m, *args)
+    monkeypatch.setattr(vq_train, "gather_codebook",
+                        lambda cb, c: cb.astype(mx.float16)[c])      # mlx's own vjp
+    (y_ref, (ref_cb, ref_sc)), fwd_ref = grads(), call(m, *args)
+    assert mx.array_equal(fwd, fwd_ref) and float(y) == float(y_ref)
+    assert mx.array_equal(g_sc, ref_sc)
+    want = np.array(ref_cb)
+    assert np.abs(np.array(g_cb) - want).max() / np.abs(want).max() < 4e-3
+    if switch:
+        assert not np.array(g_sc.astype(mx.float32))[1].any()
 
 
 def test_fused_entries_refused_and_restored():

@@ -9,10 +9,15 @@ swaps the runtime classes' __call__ for a graph-only decode while a
 THE TRAINING GRAPH. A VQ weight is `codebook[codes] * scales` (the
 runtime's own `vq_dense._decode`, pure mx ops), so it is differentiable in
 the codebook (a scatter-add over code indices) and the scales; codes are
-frozen. Dense VQLinear decodes its whole weight, exactly the runtime's
-large-N decode-then-GEMM arm. VQSwitchLinear decodes only the experts the
-batch routes to and multiplies with `gather_mm`: an unrouted expert is
-absent from the graph, so its scales get exactly zero gradient, while the
+frozen. The codebook gather carries its own vjp (`gather_codebook`): mlx's
+autodiff scatter-adds the fp16 cotangent with fp16 atomics, a
+compare-and-swap loop that serialises on the few hot rows a skewed code
+histogram has (~11 s of a 12 s step on Qwen3.5-2B at 256 tokens); the
+custom vjp adds in float32, whose atomics are native, and is the more
+exact sum besides. Dense VQLinear decodes its whole weight, exactly the
+runtime's large-N decode-then-GEMM arm. VQSwitchLinear decodes only the
+experts the batch routes to and multiplies with `gather_mm`: an unrouted
+expert is absent from the graph, so its scales get exactly zero gradient, while the
 codebook (shared by every expert of a tensor) learns from every routed
 token. The fused Metal kernels are never differentiable and never run in
 train mode: every fused entry point of the runtime module raises while the
@@ -50,7 +55,7 @@ import numpy as np
 from mlx import nn
 
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
-from vqlab.runtime.vq_dense import _decode, _unpack_rows
+from vqlab.runtime.vq_dense import _unpack_rows
 
 
 class Group(enum.Enum):
@@ -136,6 +141,30 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
 
 
 # ------------------------------------------------------------ graph calls
+@mx.custom_function
+def gather_codebook(codebook: mx.array, codes: mx.array) -> mx.array:
+    """codebook[codes] in fp16: the runtime's gather, bit for bit."""
+    return codebook.astype(mx.float16)[codes]
+
+
+@gather_codebook.vjp
+def _gather_codebook_vjp(primals: tuple[mx.array, mx.array], cotangent: mx.array,
+                         _output: mx.array) -> tuple[mx.array, mx.array]:
+    """dL/dcodebook as a float32 scatter-add (native atomics, not fp16's
+    compare-and-swap loop); codes are integer and get none."""
+    codebook, codes = primals
+    grad = mx.zeros(codebook.shape, mx.float32).at[codes].add(cotangent.astype(mx.float32))
+    return grad.astype(codebook.dtype), mx.zeros_like(codes)
+
+
+def _decode_graph(codes: mx.array, codebook: mx.array, scales: mx.array,
+                  group_size: int, out_d: int, in_d: int) -> mx.array:
+    """`vq_dense._decode` with the gather through `gather_codebook`: the same
+    ops in the same order, so the same fp16 weight."""
+    w = gather_codebook(codebook, codes.reshape(-1)).reshape(out_d, -1, group_size)
+    return (w * scales[..., None]).reshape(out_d, in_d)
+
+
 def dense_graph_call(self, x: mx.array) -> mx.array:
     """VQLinear in train mode: the runtime's decode-then-GEMM arm, whole
     weight, no kernel."""
@@ -143,8 +172,8 @@ def dense_graph_call(self, x: mx.array) -> mx.array:
     codes = self.codes
     if self.pack_bits:
         codes = _unpack_rows(codes, in_d // int(self.codebook.shape[1]), self.pack_bits)
-    w = _decode(codes, self.codebook.astype(mx.float16), self.vq_scales,
-                self.group_size, out_d, in_d)
+    w = _decode_graph(codes, self.codebook, self.vq_scales,
+                      self.group_size, out_d, in_d)
     xf = x.reshape(-1, in_d)
     return (xf @ w.T.astype(xf.dtype)).reshape(*x.shape[:-1], out_d)
 
@@ -166,8 +195,8 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     if self.pack_bits:
         codes = _unpack_rows(codes, in_d // int(self.codebook.shape[1]), self.pack_bits)
     scales = self.vq_scales[sel].reshape(rows, -1)
-    w = _decode(codes, self.codebook.astype(mx.float16), scales,
-                in_d // int(scales.shape[-1]), rows, in_d).reshape(len(used), out_d, in_d)
+    w = _decode_graph(codes, self.codebook, scales,
+                      in_d // int(scales.shape[-1]), rows, in_d).reshape(len(used), out_d, in_d)
     # fp16, as the runtime computes; the CPU's gather_mm is fp32-only
     ct = mx.float16 if mx.default_device() == mx.gpu else mx.float32
     xe = x.astype(ct)
