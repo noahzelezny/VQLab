@@ -1,13 +1,14 @@
 """fit/stream_train.py: a layer-streamed distill step equals the in-memory
-step bit for bit, its pages are the checkpoint, and paging really reads
-the layer files."""
+step bit for bit (the check is selftest/stream_check.py), its pages are the
+checkpoint, and paging really reads the layer files."""
 import mlx.core as mx
 import pytest
 from mlx.utils import tree_flatten
 
 from vqlab.fit import stream_train as S
-from vqlab.fit.pipeline_train import decoder_stack
-from vqlab.selftest.distill_checks import tiny_distill_batch
+from vqlab.fit.vq_train import DistillError, decoder_stack
+from vqlab.selftest import stream_check
+from vqlab.selftest.synthetic_model import tiny_distill_batch
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +21,8 @@ def _cpu():
 
 def test_streamed_step_equals_whole_step(tmp_path):
     model, micro = tiny_distill_batch(rows=4, seq=16, n_micro=2)
-    res = S.compare(model, micro, 2.0, 1e-3, tmp_path / "store", log=lambda *_: None)
+    res = stream_check.compare(model, micro, 2.0, 1e-3, tmp_path / "store",
+                               log=lambda *_: None)
     assert res.exact, res
 
 
@@ -59,5 +61,12 @@ def test_missing_page_refuses(tmp_path):
     S.unbundle(model, store)
     S.stream_step(model, store, micro, 2.0, 1e-3, log=lambda *_: None)
     store.page(1, 1).unlink()
-    with pytest.raises(SystemExit, match="missing"):
+    with pytest.raises(DistillError, match="missing"):
         S.stream_step(model, store, micro, 2.0, 1e-3, log=lambda *_: None)
+
+
+def test_one_layer_refused(tmp_path):
+    model, micro = tiny_distill_batch(rows=2, seq=8, n_micro=1, layers=1)
+    with pytest.raises(DistillError, match="two decoder layers"):
+        S.stream_step(model, S.LayerStore(tmp_path), micro, 2.0, 1e-3,
+                      log=lambda *_: None)

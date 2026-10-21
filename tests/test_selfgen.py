@@ -1,4 +1,6 @@
 """fit/selfgen.py: the shared self-generation pool (reselect + distill)."""
+import json
+
 import pytest
 
 from vqlab.fit import selfgen
@@ -43,3 +45,76 @@ class _Tok:
 def test_bare_prompts():
     assert selfgen.bare_prompts(_Tok(True)) == {"bos": [1], "chat": [1, 5, 6]}
     assert selfgen.bare_prompts(_Tok(False)) == {"bos": [1]}
+
+
+def _answers(tmp_path, rows):
+    f = tmp_path / "text.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return f
+
+
+def test_text_rows_pack_by_holdout_and_drop_the_tail(tmp_path):
+    f = _answers(tmp_path, [{"id": "a", "tokens": [1, 2, 3]},
+                            {"id": "h", "holdout": True, "tokens": [9, 9, 9, 9]},
+                            {"id": "b", "tokens": [4, 5, 6, 7, 8]}])
+    rows, available = selfgen.text_rows(f, 4, False)
+    assert rows.tolist() == [[1, 2, 3, 4], [5, 6, 7, 8]] and available == 2
+    assert selfgen.text_rows(f, 4, True)[0].tolist() == [[9, 9, 9, 9]]
+    assert selfgen.text_rows(f, 4, False, 1)[0].tolist() == [[1, 2, 3, 4]]
+
+
+def test_text_rows_without_a_full_row_are_empty(tmp_path):
+    f = _answers(tmp_path, [{"id": "a", "tokens": [1, 2]}])
+    rows, available = selfgen.text_rows(f, 4, True)
+    assert rows.shape == (0, 4) and available == 0
+
+
+def test_shards_partition_the_prompts_stably():
+    ids = [f"p{i}" for i in range(200)]
+    halves = [{p for p in ids if selfgen.shard_of(p, 2) == s} for s in (0, 1)]
+    assert halves[0] | halves[1] == set(ids) and not halves[0] & halves[1]
+    assert 60 < len(halves[0]) < 140
+
+
+def test_request_seed_is_a_31_bit_non_negative_int():
+    seeds = {selfgen.request_seed(2**31 - 1, f"p{i}") for i in range(50)}
+    assert all(0 <= s <= selfgen.SEED_MASK for s in seeds) and len(seeds) > 40
+    assert selfgen.request_seed(7, "x") == selfgen.request_seed(7, "x")
+
+
+class _ChatTok:
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize,
+                            enable_thinking):
+        return [100, 101] if enable_thinking else [100]
+
+
+def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
+    from vqlab.core.box import knurlogic_client as kc
+    sent = {}
+
+    def fake_post(url, doc, timeout, headers):
+        sent.update(doc=doc, headers=headers)
+        return {"choices": [{"finish_reason": "stop",
+                             "logprobs": {"content": [{"id": 7}, {"id": 8}]}}],
+                "usage": {"knurlogic": {"thinking": {"applied": "on",
+                                                     "auto": {"stopped": True}}}}}
+    monkeypatch.setattr(kc, "post", fake_post)
+    how = selfgen.Sampling(max_tokens=16, temp=0.7, seed=1234)
+    rec = selfgen.served_answer("http://x", "m", _ChatTok(), {"id": "q", "messages": []},
+                                how)
+    assert rec["tokens"] == [100, 101, 7, 8] and rec["finish"] == "stop"
+    assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
+    assert sent["doc"]["seed"] == selfgen.request_seed(1234, "q")
+    assert sent["headers"] == selfgen.NO_CACHE_KEEP
+
+
+def test_generate_local_appends_one_line_per_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(selfgen, "batch_answers",
+                        lambda model, tok, convs, *_a: [[1, 2]] * len(convs))
+    out = tmp_path / "out.jsonl"
+    todo = [{"id": "a", "messages": []}, {"id": "b", "messages": [], "holdout": True}]
+    selfgen.generate_local(None, None, todo, out, selfgen.Sampling(4, 0.7, -1), 1,
+                           lambda *_: None)
+    recs = [json.loads(ln) for ln in out.read_text().splitlines()]
+    assert [r["id"] for r in recs] == ["a", "b"] and recs[1]["holdout"] is True
+    assert recs[0]["tokens"] == [1, 2]

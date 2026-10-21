@@ -23,7 +23,8 @@ reselect and distill fixtures write under configured scratch (and remove it).
   --selftest`), `sz_bitexact_cpu` (`vqlab sz-bitexact --selftest`). The CLI
   routes those flags here (`vqlab.commands.SELFTEST_ROUTES`), since a tool
   cannot import upward. `pipeline_check` is `vqlab fit pipeline-check` itself
-  (run under `mlx.launch -n 2`): its command module points here directly.
+  (run under `mlx.launch -n 2`) and `stream_check` is `vqlab fit stream-check`
+  (`--selftest` for the tiny model): their command modules point here directly.
 
 ## Outputs
 PASS/FAIL/SKIP lines and `N passed, N failed, N skipped`; exit 1 on any
@@ -39,11 +40,12 @@ order; the line text is what users and CI compare.
 - `layout_checks.py`: the package layout: corpus locator, one module object per name, CONTEXT routing
 - `plan_checks.py`: planning tools (zero-groups, the pricer) and the paper tables
 - `pipeline_check.py`: `vqlab fit pipeline-check`: a two-stage pipeline step of the tiny llama equals the step whole
+- `stream_check.py`: `vqlab fit stream-check`: a layer-streamed step of an artifact (or the tiny llama, `--selftest`) equals the step in memory
 - `queue_checks.py`: the job queue: pinned tree, loud failure, preflight
 - `records_checks.py`: the records: manifest, build records, lineage, fit store recipes
 - `reselect_fixture.py`: the reselect tool's CPU self-check
-- `distill_checks.py`: `vqlab fit distill selftest`: closed-form decode gradients, MoE routing, fused-kernel guard, resume and export round trip on a tiny llama
+- `distill_checks.py`: `vqlab fit distill selftest`: closed-form decode gradients, MoE graph vs the runtime module, fused-kernel guard, resume and export round trip on a tiny llama, the streamed step
 - `skipzero_checks.py`: vq-skipzero: pack -> expand on CPU, and the sz-bitexact CPU half
-- `synthetic_model.py`: the tiny synthetic models every check runs on
+- `synthetic_model.py`: the tiny synthetic models every check runs on (the distill fixtures: tiny llama teacher and VQ student, their targets cache, a VQ MoE expert stack)
 - `sz_bitexact_cpu.py`: the sz-bitexact gate's CPU self-check
 - `sz_check_fixture.py`: the sz-check tool's self-check on a synthetic dead-row artifact

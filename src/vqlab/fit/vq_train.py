@@ -42,8 +42,22 @@ TRAINABLE GROUPS (`--train`, Group):
              (attention, linear-attention projections, a quantized shared
              expert): what mlx-lm's DWQ tunes. Expert stacks
              (QuantizedSwitchLinear) and embeddings stay frozen.
-  norms      RMSNorm/LayerNorm weights
+  norms      RMSNorm/LayerNorm weights, and linear attention's gated
+             output norm (RMSNormGated, qwen3_5)
 VQEmbedding, codes, routers and bf16 weights are always frozen.
+
+NUMERICS. The graph computes in fp16 where the runtime does (its decode is
+`vq_dense._decode`'s fp16 gather times fp16 scales; the routed arm's
+gather_mm runs in fp16 on the GPU, `_compute_dtype`), while the model's
+activations and the runtime's I/O stay in their own dtype (bf16 on the
+Qwen families): every VQ output is cast back to its input's dtype, as the
+runtime's kernels do. `parity` measures what is left, under the gradient
+transform the step runs in.
+
+SIDE EFFECT. `train_graph` finds linear attention's scan through the
+modules the model's code calls into and imports them if they are not
+loaded yet (`_recurrence_namespaces`: knurlogic's vendored arch reaches
+`knurlogic.engine.gated_delta` by an import inside its call).
 """
 from __future__ import annotations
 
@@ -93,6 +107,13 @@ RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
 _GATE_FLOOR = float(np.finfo(np.float32).tiny)
 
 
+class DistillError(RuntimeError):
+    """A distillation input or state is refused (wrong groups, a changed
+    artifact, a missing page, ...). Library code raises it; the CLI turns
+    it into an exit. It lives here, the lowest module of the distill stack,
+    so every module above can raise it."""
+
+
 class FusedKernelCalled(RuntimeError):
     """A fused (non-differentiable) runtime kernel was reached in train mode."""
 
@@ -127,14 +148,15 @@ def module_keys(module: nn.Module, groups: frozenset[Group]) -> list[str]:
             keys.append("vq_scales")
     elif cls == "QuantizedLinear" and Group.AFFINE in groups and "biases" in module:
         keys += ["scales", "biases"]
-    elif cls.endswith("Norm") and Group.NORMS in groups and "weight" in module:
+    elif (cls.endswith("Norm") or cls == "RMSNormGated") and Group.NORMS in groups \
+            and "weight" in module:
         keys.append("weight")
     return keys
 
 
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     """Freeze `model`, then unfreeze exactly the selected groups. Returns the
-    trainable parameter paths (sorted)."""
+    trainable parameter paths (sorted); raises DistillError if none match."""
     model.freeze()
     paths = []
     for name, m in model.named_modules():
@@ -142,7 +164,41 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
+    if not paths:
+        raise DistillError("the selected groups match no parameter in this model")
     return sorted(paths)
+
+
+def _is_decoder_stack(m: nn.Module) -> bool:
+    """A module holding a `layers` list of modules and the token embedding
+    (nn.Embedding or a quantized one): mlx-lm's `model.model`, a VLM's
+    `language_model.model`. A vision tower has blocks but no token
+    embedding, so it never qualifies."""
+    layers = getattr(m, "layers", None)
+    return (isinstance(layers, list) and bool(layers)
+            and all(isinstance(layer, nn.Module) for layer in layers)
+            and any(type(c).__name__.endswith("Embedding") for c in m.children().values()))
+
+
+def decoder_path(model: nn.Module) -> str:
+    """The parameter-path prefix of the decoder stack holding `layers`
+    ("model", "language_model.model"), found on the module tree, so it is
+    the prefix the stack's PARAMETER names carry (a property alias such as
+    qwen3_5's `Model.model` is not a parameter path). Raises DistillError
+    when there is not exactly one."""
+    found = [name for name, m in model.named_modules() if name and _is_decoder_stack(m)]
+    if len(found) != 1:
+        raise DistillError(f"expected one decoder stack (a `layers` list beside the token "
+                           f"embedding), found {found or 'none'}")
+    return found[0]
+
+
+def decoder_stack(model: nn.Module) -> nn.Module:
+    """The decoder stack holding `layers` (at `decoder_path`)."""
+    m = model
+    for part in decoder_path(model).split("."):
+        m = getattr(m, part)
+    return m
 
 
 # ------------------------------------------------------------ graph calls
@@ -359,25 +415,27 @@ def _refuse(name: str):
     return fused
 
 
-def _first_layer(model: nn.Module) -> nn.Module | None:
-    """The first decoder layer (a module named `...layers.0`), for
-    per-layer gradient checkpointing."""
-    for name, m in model.named_modules():
-        if name == "layers.0" or name.endswith(".layers.0"):
-            return m
-    return None
+def _layer_classes(model: nn.Module) -> list[type]:
+    """Every distinct decoder-layer class of the model's decoder stack (a
+    hybrid arch may mix them), for per-layer gradient checkpointing; none
+    for a model without a decoder stack."""
+    try:
+        layers = decoder_stack(model).layers
+    except DistillError:
+        return []
+    return list(dict.fromkeys(type(layer) for layer in layers))
 
 
-def eager_layer(layer: nn.Module) -> None:
-    """Make every instance of type(layer) a gradient boundary: its forward
-    output and, in backward, its input and parameter gradients are
+def eager_layer(cls: type) -> None:
+    """Make every instance of decoder-layer class `cls` a gradient boundary:
+    its forward output and, in backward, its input and parameter gradients are
     evaluated and cut (`_detached`), and backward recomputes the layer's
     forward (checkpointing). So a step holds one layer's graph at a time
     plus the residual stream at each boundary, instead of the whole step's
     graph, which mlx keeps alive under a transformation and which
     `mx.checkpoint` alone does not release. The layer's output must be one
     array (a decoder layer's hidden state; training passes no cache)."""
-    fn = type(layer).__call__
+    fn = cls.__call__
 
     def call(module, x, *args, **kwargs):
         flat = tree_flatten(module.trainable_parameters())
@@ -397,7 +455,7 @@ def eager_layer(layer: nn.Module) -> None:
 
         return bounded(x, *values)
 
-    type(layer).__call__ = call
+    cls.__call__ = call
 
 
 def _recurrence_namespaces(model: nn.Module) -> list[dict]:
@@ -438,6 +496,9 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
     return scan
 
 
+_OPEN: set[int] = set()     # models with a train_graph block open
+
+
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
@@ -449,7 +510,11 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
     found on the loaded model by name, and the fused entries in the globals
     of the code that defines them: a bundle's runtime is its own module
     (loaded from model.py, not always registered in sys.modules), not
-    vqlab.runtime."""
+    vqlab.runtime. Not re-entrant: a nested block on the same model would
+    wrap the graph calls twice and restore them out of order, so it is
+    refused."""
+    if id(model) in _OPEN:
+        raise DistillError("train_graph is already open on this model")
     classes = {type(m) for _, m in model.named_modules() if type(m).__name__ in GRAPH_CALLS}
     calls, entries = [], []
     for g in {id(c.__call__.__globals__): c.__call__.__globals__ for c in classes}.values():
@@ -467,13 +532,14 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
     for cls in classes:
         calls.append((cls, cls.__call__))
         cls.__call__ = GRAPH_CALLS[cls.__name__]
-    layer = _first_layer(model) if checkpoint_layers else None
-    if layer is not None:
-        calls.append((type(layer), type(layer).__call__))
-        eager_layer(layer)
+    for cls in _layer_classes(model) if checkpoint_layers else []:
+        calls.append((cls, cls.__call__))
+        eager_layer(cls)
+    _OPEN.add(id(model))
     try:
         yield
     finally:
+        _OPEN.discard(id(model))
         for cls, call in reversed(calls):
             cls.__call__ = call
         for g, name, val in entries:
@@ -481,17 +547,48 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
         model.train(was_training)
 
 
+def traced_forward(fn: Callable[[list[mx.array], mx.array], mx.array],
+                   primals: list[mx.array], x: mx.array) -> mx.array:
+    """fn(primals, x) computed under a gradient transform (the aux output of
+    a value_and_grad whose gradient is never evaluated), with x passed as an
+    ARGUMENT, never closed over. Kernel paths differ under tracing: mx.fast
+    sdpa runs its fused kernel only outside a transform, and mlx traces an
+    argument but not a closure, which moves layer 0's fast kernels. A plain
+    forward therefore does not reproduce what a backward recomputes
+    (Qwen3.5-2B: loss 0.034538 vs 0.034620 whole, 13% worst gradient
+    error; tokens closed over: 0.043964 vs 0.043832). With no primals there
+    is nothing to trace and fn runs plainly."""
+    if not primals:
+        return fn(primals, x)
+
+    def with_aux(v: list[mx.array], x: mx.array) -> tuple[mx.array, mx.array]:
+        out = fn(v, x)
+        return mx.sum(out), out
+    (_, out), _ = mx.value_and_grad(with_aux)(primals, x)
+    return out
+
+
 def parity(model: nn.Module, tokens: np.ndarray) -> dict:
     """Training-graph logits vs the runtime's on `tokens` [B, S]: the tuned
     parameters are only worth exporting if the graph they were tuned in
-    computes what the runtime computes. Returns max |diff|, that relative to
-    max |logit|, and argmax agreement."""
+    computes what the runtime computes. The graph's logits are taken under
+    the gradient transform the step runs in (`traced_forward` over the
+    trainable parameters), since kernel paths differ there. Returns max
+    |diff|, that relative to max |logit|, and argmax agreement."""
     x = mx.array(tokens)
     ref = model(x).astype(mx.float32)
     mx.eval(ref)
+    flat = tree_flatten(model.trainable_parameters())
+    names = [n for n, _ in flat]
+
+    def fwd(v: list[mx.array], x: mx.array) -> mx.array:
+        if v:
+            model.update(tree_unflatten(list(zip(names, v, strict=True))))
+        return model(x)
     with train_graph(model, checkpoint_layers=False):
-        got = model(x).astype(mx.float32)
+        got = traced_forward(fwd, [v for _, v in flat], x).astype(mx.float32)
         mx.eval(got)
+    model.update(tree_unflatten(flat))     # the values, not the transform's tracers
     diff = float(mx.max(mx.abs(got - ref)).item())
     scale = float(mx.max(mx.abs(ref)).item()) or 1.0
     agree = float(mx.mean(mx.argmax(got, -1) == mx.argmax(ref, -1)).item())

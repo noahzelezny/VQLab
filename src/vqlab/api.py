@@ -362,24 +362,28 @@ def geo_build(*, artifact: str, teacher: str, family: str, geomap: str, out: str
 
 
 # the inputs each `vqlab fit distill` step requires, by flag
-_DISTILL_INPUTS = {"targets": ("teacher",), "train": ("artifact", "targets"),
-                   "export": ("run_dir",)}
+_DISTILL_INPUTS = {"generate": ("model", "prompts"), "targets": ("teacher",),
+                   "train": ("artifact", "targets"), "export": ("run_dir",)}
 
 
-def distill(*, step: Literal["targets", "train", "export"], out: str,
+def distill(*, step: Literal["generate", "targets", "train", "export"], out: str,
+            model: str | None = None, prompts: str | None = None,
             teacher: str | None = None, artifact: str | None = None,
             targets: str | None = None, run_dir: str | None = None,
             opts: Mapping[str, OptValue] | None = None, tag: str = "",
             retries: int | None = None) -> RunHandle:
     """One step of output-level distillation (``vqlab fit distill``):
-    ``targets`` (teacher self-generation -> top-k cache at ``out``; needs
-    teacher), ``train`` (tune an artifact against a cache into the run dir
-    ``out``, resuming it; needs artifact, targets; ``opts.train`` picks the
-    groups, e.g. "+affine"), ``export`` (a finished run -> a NEW artifact at
-    ``out``; needs run_dir, the train step's ``out``). GPU, minutes to
-    hours; returns a RunHandle at once."""
+    ``generate`` (a model answers a prompt file into the JSONL ``out``;
+    needs model, prompts), ``targets`` (the teacher's top-k cache at
+    ``out`` over its self-generation, or over a generate file with
+    ``opts.text``; needs teacher), ``train`` (tune an artifact against a
+    cache into the run dir ``out``, resuming it; needs artifact, targets;
+    ``opts.train`` picks the groups, e.g. "+affine"), ``export`` (a finished
+    run -> a NEW artifact at ``out``; needs run_dir, the train step's
+    ``out``). GPU, minutes to hours; returns a RunHandle at once."""
     _choice("step", step, tuple(_DISTILL_INPUTS))
-    given = {"teacher": teacher, "artifact": artifact, "targets": targets, "run_dir": run_dir}
+    given = {"model": model, "prompts": prompts, "teacher": teacher, "artifact": artifact,
+             "targets": targets, "run_dir": run_dir}
     _need(out=out, **{k: given[k] for k in _DISTILL_INPUTS[step]})
     extra = [k for k, v in given.items() if v and k not in _DISTILL_INPUTS[step]]
     if extra:

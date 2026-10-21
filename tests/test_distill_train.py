@@ -1,11 +1,18 @@
-"""fit/distill_train.py: data order, the tempered loss, storage casts, and
-the end-to-end train / resume / export round trip on a tiny llama."""
+"""fit/distill_train.py: data order, the tempered loss, storage casts, the
+state file and loss log, the checkpointer's refusals, tuned_params, and the
+end-to-end train / resume / export round trip on a tiny llama."""
+import json
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
 from vqlab.fit import distill_train as T
+from vqlab.fit import vq_train
+from vqlab.fit.targets import Targets
+from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import distill_checks
+from vqlab.selftest import synthetic_model as sm
 
 
 @pytest.fixture(autouse=True)
@@ -24,11 +31,42 @@ def test_batch_rows_is_a_pure_function_of_seed_and_step():
     assert a != [T.batch_rows(10, 3, 99, s).tolist() for s in range(10)]
 
 
+def test_microbatches_split_rows_and_accumulate_weights_them():
+    batch = tuple(mx.arange(5).reshape(5, 1) for _ in range(3))
+    parts = T.microbatches(batch, 2)
+    assert [p[0].shape[0] for p in parts] == [3, 2]
+    assert len(T.microbatches(batch, 9)) == 5
+    acc = {}
+    T.accumulate(acc, {"a": mx.array(2.0)}, 0.25)
+    T.accumulate(acc, {"a": mx.array(4.0)}, 0.75)
+    assert acc["a"].item() == 3.5
+
+
 def test_storage_cast_clamps_fp16():
     p = {"a": mx.array([1e6, -1e6, 0.5]), "b": mx.array([1.0])}
     out = T.storage_cast(p, {"a": mx.float16, "b": mx.bfloat16})
     assert np.isfinite(np.array(out["a"].astype(mx.float32))).all()
     assert out["b"].dtype == mx.bfloat16
+
+
+def test_state_round_trip_and_old_loss_list_migrates(tmp_path):
+    assert T.State.read(tmp_path) is None
+    old = {"step": 2, "loss": [[1, 0.5], [2, 0.25]], "canary": [], "best_step": 0,
+           "done": False}
+    (tmp_path / T.STATE).write_text(json.dumps(old))
+    st = T.State.read(tmp_path)
+    assert st.step == 2 and st.last_loss == 0.25
+    assert T.losses(tmp_path) == [(1, 0.5), (2, 0.25)]
+    st.write(tmp_path)
+    assert "loss" not in json.loads((tmp_path / T.STATE).read_text())
+
+
+def test_adam_step_matches_the_optimizer_and_make_adam_initializes():
+    p = {"w": mx.array([1.0, 2.0])}
+    g = {"w": mx.array([0.5, -0.5])}
+    out = T.adam_step(p, g, T.make_adam(1e-2, p))
+    assert out["w"].shape == (2,) and not mx.array_equal(out["w"], p["w"]).item()
+    assert out["w"][0] < p["w"][0] and out["w"][1] > p["w"][1]
 
 
 def test_train_resume_export_round_trip(tmp_path, monkeypatch):
@@ -37,14 +75,17 @@ def test_train_resume_export_round_trip(tmp_path, monkeypatch):
     assert (out / "vqlab_provenance.json").exists()
 
 
-def test_snapshots_keep_the_params_at_their_steps(tmp_path):
-    from vqlab.fit import vq_train
-    from vqlab.selftest import synthetic_model as sm
+def _student_and_targets(tmp_path, rows=4, seq=64):
     rng = np.random.default_rng(5)
     teacher = sm.tiny_lm()
     student, _ = sm.tiny_vq_student(teacher)
-    rows = rng.integers(0, sm.DISTILL_VOCAB, (4, 64)).astype(np.int32)
-    tg = T.Targets.load(distill_checks.teacher_cache(teacher, rows, tmp_path / "targets"))
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    tokens = rng.integers(0, sm.DISTILL_VOCAB, (rows, seq)).astype(np.int32)
+    return student, Targets.load(sm.tiny_targets(teacher, tokens, tmp_path / "targets"))
+
+
+def test_snapshots_keep_the_params_and_tuned_params_finds_them(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=4, lr=1e-3, batch_size=2,
                         ckpt_every=4, eval_every=4, canary_stop=False, snapshot_every=2)
     run = tmp_path / "run"
@@ -52,17 +93,61 @@ def test_snapshots_keep_the_params_at_their_steps(tmp_path):
     T.train(student, tg, run, cfg, [], lambda *_a: None)
     assert sorted(p.name for p in (run / T.SNAPSHOT_DIR).iterdir()) == \
         ["step_000002.safetensors", "step_000004.safetensors"]
-    last, final = mx.load(str(T.snapshot(run, 4))), mx.load(str(run / T.FINAL))
+    last, final = mx.load(str(T.snapshot(run, 4))), T.tuned_params(run, 0)
     assert all(mx.array_equal(last[k], final[k]).item() for k in final)
-    early = mx.load(str(T.snapshot(run, 2)))
+    early = T.tuned_params(run, 2)
     assert any(not mx.array_equal(early[k], final[k]).item() for k in final)
+    assert T.tuned_params(run, 4, T.WholeCheckpointer(run)).keys() == final.keys()
+    with pytest.raises(DistillError, match="kept no params"):
+        T.tuned_params(run, 3, T.WholeCheckpointer(run))
 
 
-def test_targets_prefix_keeps_each_rows_first_positions(tmp_path):
-    from vqlab.selftest import synthetic_model as sm
-    rows = np.arange(2 * 16, dtype=np.int32).reshape(2, 16) % sm.DISTILL_VOCAB
-    cache = distill_checks.teacher_cache(sm.tiny_lm(), rows, tmp_path / "t")
-    whole, head = T.Targets.load(cache), T.Targets.load(cache, prefix=4)
-    assert head.tokens.tolist() == whole.tokens[:, :4].tolist()
-    assert mx.array_equal(head.logprobs, whole.logprobs[:, :4]).item()
-    assert T.Targets.load(cache, prefix=99).tokens.shape == (2, 16)
+def test_tuned_params_refuses_an_unfinished_run(tmp_path):
+    with pytest.raises(DistillError, match="not finished"):
+        T.tuned_params(tmp_path, 0)
+
+
+def test_resume_refuses_a_state_checkpoint_mismatch(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=2, lr=1e-3, ckpt_every=1,
+                        eval_every=5, canary_stop=False)
+    run = tmp_path / "run"
+    run.mkdir()
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    (run / T.CKPT_DIR / "step_000002.safetensors").unlink()
+    with pytest.raises(DistillError, match="ambiguous resume"):
+        T.train(student, tg, run, cfg, [], lambda *_a: None)
+
+
+def test_unfreeze_refuses_when_nothing_matches():
+    with pytest.raises(DistillError, match="no parameter"):
+        vq_train.unfreeze(sm.tiny_lm(), vq_train.DEFAULT_GROUPS)
+
+
+def test_run_record_names_inputs_and_dtypes(tmp_path):
+    student, _ = _student_and_targets(tmp_path)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(student)[1])
+    assert rec["schema"] == T.RUN_SCHEMA
+    assert rec["config"]["groups"] == ["codebooks", "scales"]
+    assert set(rec["trainable"]) == set(rec["dtypes"])
+    assert rec["dtypes"][rec["trainable"][0]] == "float16"
+    T.check_exportable(base, T.flat_trainable(student), rec["trainable"])
+    with pytest.raises(DistillError, match="not artifact tensors"):
+        T.check_exportable(base, {}, ["nowhere.codebook"])
+
+
+def test_resume_relogs_losses_a_lost_checkpoint_left_behind(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=3, lr=1e-3, ckpt_every=2,
+                        eval_every=5, canary_stop=False)
+    run = tmp_path / "run"
+    run.mkdir()
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    whole = T.losses(run)
+    # the step-3 checkpoint is lost; its logged loss must not be counted twice
+    (run / T.CKPT_DIR / "step_000003.safetensors").unlink()
+    T.State(step=2).write(run)
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    assert [s for s, _ in T.losses(run)] == [1, 2, 3] and len(whole) == 3

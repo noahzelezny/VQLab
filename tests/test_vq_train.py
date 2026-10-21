@@ -379,3 +379,27 @@ def test_train_graph_routes_the_ops_scan_to_chunked_and_restores(make, scan_name
     assert getattr(scan, entry) is ops and not model.training
     assert _rel_err(got, ref) < 1e-4
     assert any(float(mx.abs(gr).sum().item()) > 0 for _, gr in tree_flatten(grads))
+
+
+def test_decoder_path_is_the_parameter_prefix_of_the_stack():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    assert vq_train.decoder_path(student) == "model"
+    assert vq_train.decoder_stack(student) is student.model
+    with pytest.raises(vq_train.DistillError, match="decoder stack"):
+        vq_train.decoder_path(_ModeProbe())
+
+
+def test_train_graph_is_not_reentrant():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    with vq_train.train_graph(student, checkpoint_layers=False), \
+            pytest.raises(vq_train.DistillError, match="already open"), \
+            vq_train.train_graph(student):
+        pass
+    assert VQLinear.__call__ is not vq_train.dense_graph_call
+
+
+def test_traced_forward_runs_plainly_without_primals():
+    x = mx.array([1.0, 2.0])
+    assert mx.array_equal(vq_train.traced_forward(lambda v, y: y * 2, [], x), x * 2).item()
+    out = vq_train.traced_forward(lambda v, y: v[0] * y, [mx.array(3.0)], x)
+    assert mx.array_equal(out, x * 3).item()

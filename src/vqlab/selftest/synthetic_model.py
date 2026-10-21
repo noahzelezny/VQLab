@@ -8,6 +8,7 @@ from __future__ import annotations
 import pathlib
 
 import mlx.core as mx
+import numpy as np
 
 from vqlab.util.fs import read_json, write_json
 from vqlab.core.artifacts.artifact import Artifact
@@ -133,7 +134,6 @@ def decode_all(art: pathlib.Path):
 
 
 def np_of(a):
-    import numpy as np
     return np.array(a)
 
 
@@ -179,3 +179,51 @@ def save_tiny_artifact(model, d: pathlib.Path) -> pathlib.Path:
     write_json(d / "config.json", {"model_type": "llama", "vocab_size": DISTILL_VOCAB})
     (d / "tokenizer.json").write_text("{}")
     return d
+
+
+def tiny_targets(model, rows, d: pathlib.Path, top_k: int = DISTILL_VOCAB) -> pathlib.Path:
+    """A top-k cache of `model` over `rows` at `d` (core/source/topk_cache.py).
+    The default keeps the full vocabulary: at T=1 the objective is then
+    exactly the canary's KL."""
+    from vqlab.core.source import topk_cache
+    top = topk_cache.teacher_topk(model, rows, top_k=top_k, batch_size=4)
+    topk_cache.write(d, rows, top, {"teacher": "tiny-teacher", "source": "teacher_selfgen",
+                                    "seeds": ["synthetic"], "temp": 1.0, "gen_seed": 0})
+    return d
+
+
+def tiny_distill_batch(rows: int, seq: int, n_micro: int, layers: int = 4):
+    """A tiny VQ llama (codebooks and scales unfrozen; 4 layers so a stage
+    that is neither first nor last is exercised) and `n_micro` microbatches
+    of top-32 targets from its fp teacher (distill_train.microbatches) ->
+    (student, microbatches)."""
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import vq_train
+    from vqlab.fit.distill_train import microbatches
+    teacher = tiny_lm(layers=layers)
+    student, _ = tiny_vq_student(teacher)
+    tokens = np.random.default_rng(5).integers(0, DISTILL_VOCAB, (rows, seq)).astype(np.int32)
+    top = topk_cache.teacher_topk(teacher, tokens, top_k=32, batch_size=rows)
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    return student, microbatches((mx.array(tokens), top.indices, top.logprobs), n_micro)
+
+
+def random_vq(rng, rows: int, in_d: int, k: int, dim: int, group: int):
+    """Random VQ tensors for `rows` output rows of width `in_d`: (uint8
+    codes [rows, in_d/dim], fp16 codebook [k, dim], fp16 scales
+    [rows, in_d/group]) as numpy."""
+    codes = rng.integers(0, k, (rows, in_d // dim)).astype(np.uint8)
+    cb = (rng.standard_normal((k, dim)) * 0.5).astype(np.float16)
+    sc = rng.uniform(0.5, 1.5, (rows, in_d // group)).astype(np.float16)
+    return codes, cb, sc
+
+
+def tiny_vq_switch(seed: int = 1, n_exp: int = 4, out_d: int = 8, in_d: int = 64,
+                   k: int = 16, dim: int = 2, group: int = 32):
+    """A VQSwitchLinear (the runtime's MoE expert stack) with random codes,
+    codebook and scales -> (module, codes, codebook, scales as numpy)."""
+    from vqlab.runtime.vq_switch import VQSwitchLinear
+    codes, cb, sc = random_vq(np.random.default_rng(seed), n_exp * out_d, in_d, k, dim, group)
+    codes, sc = codes.reshape(n_exp, out_d, -1), sc.reshape(n_exp, out_d, -1)
+    m = VQSwitchLinear(mx.array(codes), mx.array(cb), mx.array(sc), group_size=group)
+    return m, codes, cb, sc

@@ -5,7 +5,8 @@ WHY. A 35B distill step holds every layer's decoded expert weights and
 their gradients at once (~151 GB measured 2026-10-21); a 397B never fits one
 box. Splitting the layers across two boxes halves what each holds, and the
 only traffic is the hidden state at the cut ([B, S, H] forward) and its
-cotangent (same shape, backward). Design: lab/docs/PIPELINE-TRAIN-DESIGN-2026-10-21.md.
+cotangent (same shape, backward). Design: the lab notebook's pipeline-train
+design note (2026-10-21).
 
 THE STEP (GPipe over microbatches; with two stages 1F1B buys nothing a
 recomputing first stage does not already have):
@@ -15,10 +16,10 @@ recomputing first stage does not already have):
   first stage  recv dL/dh; grads = vjp of its forward at dL/dh (recomputed:
                stage-granular activation checkpointing, so nothing is held
                across the wait)
-Each stage then applies its own Adam to its own params. Adam is
-elementwise, so the split run equals the one-process run up to the float
-summation order of a microbatched mean; at the same microbatching it is
-bit-exact (the check: selftest/pipeline_check.py).
+Each stage then applies its own Adam (distill_train.adam_step) to its own
+params. Adam is elementwise, so the split run equals the one-process run up
+to the float summation order of a microbatched mean; at the same
+microbatching it is bit-exact (the check: selftest/pipeline_check.py).
 
 WHAT IS GENERIC. A stage is the arch's own forward with its `layers` list
 sliced (the first stage's final norm and head skipped, the last stage fed
@@ -27,39 +28,49 @@ the hidden state alone works; `stage_parity` refuses any other (hybrid
 attention archs that index layers by absolute position must pass it first).
 The per-module math is the caller's: `vq_train.train_graph` (and any fused
 backward that replaces its decode graph) runs unchanged inside a stage.
+mlx-lm's own `pipeline(group)` (a per-arch method) is not used: it serves
+inference, dropping the layers a rank does not own and passing the hidden
+state forward only; training needs the cotangent back across the cut and
+every layer in place for the whole-model reference, so the split here is a
+temporary view of `layers` the arch cannot tell from the whole.
 
 TRANSPORT. `Link` is send/recv of one array; `MxLink` is mx.distributed
 (ring backend over TCP; `mlx.launch -n 2` for two local ranks). Nothing
 here names a host: a cross-box launcher builds its ring hostfile from
-vqlab.config's [boxes] (not yet written; see the design doc).
+vqlab.config's [boxes] (not yet written; see the design note).
 """
 from __future__ import annotations
 
 import contextlib
 import itertools
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 import mlx.core as mx
-import mlx.optimizers as optim
 from mlx import nn
-from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.core.source import topk_cache
-from vqlab.fit import distill_train
-
-_LAYER_KEY = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+from vqlab.fit.distill_train import (
+    Batch,
+    accumulate,
+    apply_params,
+    distill_loss,
+    flat_trainable,
+    masters,
+)
+from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack
 
 
 @dataclass(frozen=True)
 class Stage:
-    """Layers [lo, hi) of an n-layer model; the first stage also owns the
+    """Layers [lo, hi) of an n-layer decoder stack at parameter path `path`
+    ("model", "language_model.model"); the first stage also owns the
     embedding, the last the final norm and the head."""
     lo: int
     hi: int
     n_layers: int
+    path: str = "model"
 
     @property
     def first(self) -> bool:
@@ -70,21 +81,23 @@ class Stage:
         return self.hi == self.n_layers
 
     def owns(self, key: str) -> bool:
-        """Whether parameter `key` (a full dotted path) lives on this stage."""
-        m = _LAYER_KEY.search(key)
+        """Whether parameter `key` (a full dotted path) lives on this stage.
+        Only the decoder stack's own `layers` count as layers: another
+        tower's `layers.N` is a top-level tensor (the last stage's)."""
+        m = re.match(rf"{re.escape(self.path)}\.layers\.(\d+)\.", key)
         if m:
             return self.lo <= int(m.group(1)) < self.hi
         return self.first if "embed" in key else self.last
 
 
-def stages(cuts: Sequence[int], n_layers: int) -> list[Stage]:
+def stages(cuts: Sequence[int], n_layers: int, path: str = "model") -> list[Stage]:
     """Stages from the cut points (the first layer index of every stage after
     the first): stages([20], 40) -> [0, 20), [20, 40)."""
     bounds = [0, *cuts, n_layers]
     if bounds != sorted(set(bounds)):
         raise ValueError(f"cuts {list(cuts)} do not split {n_layers} layers into "
                          "non-empty stages")
-    return [Stage(lo, hi, n_layers) for lo, hi in itertools.pairwise(bounds)]
+    return [Stage(lo, hi, n_layers, path) for lo, hi in itertools.pairwise(bounds)]
 
 
 def choose_cut(layer_bytes: Sequence[float], head_bytes: float,
@@ -101,21 +114,20 @@ def choose_cut(layer_bytes: Sequence[float], head_bytes: float,
         if load < best_load:
             best, best_load = k, load
     if best_load > 1.0:
-        raise ValueError(f"no cut fits: the best ({best}) needs {best_load:.2f}x a budget")
+        raise ValueError(f"no cut fits: the best ({best}) needs {best_load:.2f}x a "
+                         f"budget")
     return best
 
 
 # ----------------------------------------------------------------- forward
-def decoder_stack(model: nn.Module) -> nn.Module:
-    """The decoder stack holding `layers` (mlx-lm's `model.model`, or a VLM's
-    `language_model.model`)."""
-    for path in ("model", "language_model.model"):
-        m = model
-        for part in path.split("."):
-            m = getattr(m, part, None)
-        if m is not None and hasattr(m, "layers"):
-            return m
-    raise SystemExit("REFUSED: no decoder `layers` list found on this model")
+def embedding(model: nn.Module) -> nn.Module:
+    """The decoder stack's token embedding: what a stage's hidden state is
+    shaped and typed like ([B, S, H] in the model's activation dtype)."""
+    for child in decoder_stack(model).children().values():
+        if type(child).__name__.endswith("Embedding"):
+            return child
+    raise DistillError(f"no token embedding on the decoder stack at "
+                       f"{decoder_path(model)}")
 
 
 @contextlib.contextmanager
@@ -155,7 +167,8 @@ def stage_parity(model: nn.Module, plan: Sequence[Stage], x: mx.array) -> float:
     h = x
     for st in plan:
         h = stage_forward(model, st, h)
-    return float(mx.max(mx.abs(h.astype(mx.float32) - model(x).astype(mx.float32))).item())
+    diff = mx.abs(h.astype(mx.float32) - model(x).astype(mx.float32))
+    return float(mx.max(diff).item())
 
 
 # ------------------------------------------------------------- transport
@@ -183,28 +196,20 @@ class MxLink:
 
 
 # ------------------------------------------------------------------ step
-Batch = tuple[mx.array, mx.array, mx.array]          # tokens, teacher idx, teacher logprobs
-
-
-def accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> None:
-    """acc += w * g, key by key (a microbatch's share of the batch gradient)."""
-    for k, v in g.items():
-        acc[k] = acc[k] + w * v if k in acc else w * v
-    mx.eval(list(acc.values()))
-
-
 def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
                 params: dict[str, mx.array], dtypes: dict, micro: Sequence[Batch],
-                hidden_like: Callable[[mx.array], mx.array], temperature: float
-                ) -> tuple[float | None, dict[str, mx.array]]:
+                temperature: float) -> tuple[float | None, dict[str, mx.array]]:
     """One GPipe step of a two-stage pipeline on this rank -> (mean loss on
     the last stage else None, gradients of this stage's `params`, summed
-    over microbatches weighted by their share of the batch)."""
+    over microbatches weighted by their share of the batch). The hidden
+    state received at the cut is shaped and typed by the embedding of the
+    microbatch's tokens (every stage holds the embedding's weights lazily)."""
     total = sum(m[0].shape[0] for m in micro)
     acc: dict[str, mx.array] = {}
+    embed = embedding(model)
 
     def fwd(p: dict[str, mx.array], x: mx.array) -> mx.array:
-        distill_train.apply_params(model, p, dtypes)
+        apply_params(model, p, dtypes)
         return stage_forward(model, stage, x)
 
     if stage.first:
@@ -214,19 +219,20 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
             mx.eval(h)
             link.send(h, rank + 1)
         for tokens, _, _ in micro:
-            ct = link.recv_like(hidden_like(tokens), rank + 1)
-            _, g = mx.vjp(lambda *v, t=tokens: [fwd(dict(zip(keys, v, strict=True)), t)],
-                          [params[k] for k in keys], [ct])
+            ct = link.recv_like(embed(tokens), rank + 1)
+            _, g = mx.vjp(
+                lambda *v, t=tokens: [fwd(dict(zip(keys, v, strict=True)), t)],
+                [params[k] for k in keys], [ct])
             accumulate(acc, dict(zip(keys, g, strict=True)), tokens.shape[0] / total)
         return None, acc
 
     def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array):
-        return mx.mean(topk_cache.topk_kl_tempered(fwd(p, h), t_idx, t_lp, temperature))
+        return distill_loss(fwd(p, h), t_idx, t_lp, temperature)
 
     vg = mx.value_and_grad(loss_fn, argnums=(0, 1))
     loss = 0.0
     for tokens, t_idx, t_lp in micro:
-        h = link.recv_like(hidden_like(tokens), rank - 1)
+        h = link.recv_like(embed(tokens), rank - 1)
         lv, (g, dh) = vg(params, h, t_idx, t_lp)
         mx.eval(lv, dh)
         link.send(dh, rank - 1)
@@ -238,17 +244,8 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
 
 def owned(model: nn.Module, stage: Stage) -> dict[str, mx.array]:
     """This stage's trainable parameters as fp32 masters (keys are full paths)."""
-    return {k: v.astype(mx.float32) for k, v in distill_train.flat_trainable(model).items()
+    return {k: v.astype(mx.float32) for k, v in flat_trainable(model).items()
             if stage.owns(k)}
-
-
-def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
-              opt: optim.Optimizer) -> dict[str, mx.array]:
-    """One optimizer update of a stage's own params (state lives in `opt`)."""
-    tree = tree_unflatten(list(params.items()))
-    out = dict(tree_flatten(opt.apply_gradients(tree_unflatten(list(grads.items())), tree)))
-    mx.eval(out, opt.state)
-    return out
 
 
 # ----------------------------------------------------------------- check
@@ -259,14 +256,12 @@ def whole_step(model: nn.Module, micro: Sequence[Batch], temperature: float
     (microbatching itself changes the fp16 gradient rounding, ~4e-3
     relative on the tiny llama, exactly as a different --batch-size does;
     the pipeline must not add anything on top)."""
-    flat = distill_train.flat_trainable(model)
-    params = {k: v.astype(mx.float32) for k, v in flat.items()}
-    dtypes = {k: v.dtype for k, v in flat.items()}
+    params, dtypes = masters(model)
     total = sum(m[0].shape[0] for m in micro)
 
     def loss_fn(p, x, t_idx, t_lp):
-        distill_train.apply_params(model, p, dtypes)
-        return mx.mean(topk_cache.topk_kl_tempered(model(x), t_idx, t_lp, temperature))
+        apply_params(model, p, dtypes)
+        return distill_loss(model(x), t_idx, t_lp, temperature)
     vg = mx.value_and_grad(loss_fn)
     loss, acc = 0.0, {}
     for x, t_idx, t_lp in micro:
@@ -274,5 +269,5 @@ def whole_step(model: nn.Module, micro: Sequence[Batch], temperature: float
         lv, g = vg(params, x, t_idx, t_lp)
         accumulate(acc, g, w)
         loss += w * float(lv.item())
-    distill_train.apply_params(model, params, dtypes)
+    apply_params(model, params, dtypes)
     return loss, acc

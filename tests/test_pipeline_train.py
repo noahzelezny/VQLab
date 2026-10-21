@@ -1,5 +1,11 @@
-"""fit/pipeline_train.py: stage ownership, the memory cut, and that chained
-stages (forward and vjp) equal the whole model on a tiny VQ llama."""
+"""fit/pipeline_train.py: stage ownership, the memory cut, that chained
+stages (forward and vjp) equal the whole model on a tiny VQ llama, and the
+two-rank step itself under mlx.launch (selftest/pipeline_check.py)."""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -20,9 +26,14 @@ def _cpu():
 def test_stages_and_ownership():
     a, b = P.stages([20], 40)
     assert (a.lo, a.hi, b.lo, b.hi) == (0, 20, 20, 40) and a.first and b.last
-    assert a.owns("model.embed_tokens.weight") and not b.owns("model.embed_tokens.weight")
+    assert a.owns("model.embed_tokens.weight")
+    assert not b.owns("model.embed_tokens.weight")
     assert b.owns("lm_head.weight") and b.owns("model.norm.weight")
-    assert a.owns("model.layers.19.mlp.codebook") and b.owns("model.layers.20.mlp.codebook")
+    assert a.owns("model.layers.19.mlp.codebook")
+    assert b.owns("model.layers.20.mlp.codebook")
+    assert b.owns("vision_tower.layers.3.weight")       # another tower's layers
+    c, _ = P.stages([1], 2, "language_model.model")
+    assert c.owns("language_model.model.layers.0.x") and not c.owns("model.layers.0.x")
     with pytest.raises(ValueError):
         P.stages([0], 40)
 
@@ -34,11 +45,19 @@ def test_choose_cut_balances_by_budget():
         P.choose_cut([1.0] * 40, 0.0, (5.0, 5.0))
 
 
+def test_embedding_shapes_the_hidden_state():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    x = mx.zeros((2, 5), mx.int32)
+    h = P.embedding(student)(x)
+    assert h.shape == (2, 5, student.args.hidden_size) and h.dtype == mx.float32
+
+
 def test_chained_stages_equal_whole_model_forward_and_grad():
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
     vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
-    plan = P.stages([1], 2)
-    x = mx.array(np.random.default_rng(0).integers(0, sm.DISTILL_VOCAB, (2, 16)), mx.int32)
+    plan = P.stages([1], 2, vq_train.decoder_path(student))
+    x = mx.array(np.random.default_rng(0).integers(0, sm.DISTILL_VOCAB, (2, 16)),
+                 mx.int32)
     assert P.stage_parity(student, plan, x) == 0.0
     flat = distill_train.flat_trainable(student)
     dtypes = {k: v.dtype for k, v in flat.items()}
@@ -66,3 +85,16 @@ def test_chained_stages_equal_whole_model_forward_and_grad():
     got = {**g1, **dict(zip(keys, g0, strict=True))}
     assert set(got) == set(g_ref)
     assert all(mx.array_equal(got[k], g_ref[k]).item() for k in got)
+
+
+def test_two_rank_pipeline_step_under_mlx_launch():
+    """The whole check, two processes on the CPU: bit-exact or it exits 1."""
+    launch = Path(sys.executable).with_name("mlx.launch")
+    if not launch.exists() and not shutil.which("mlx.launch"):
+        pytest.skip("mlx.launch is not installed beside this interpreter")
+    proc = subprocess.run(
+        [str(launch if launch.exists() else "mlx.launch"), "-n", "2", "--",
+         sys.executable, "-m", "vqlab.selftest.pipeline_check"],
+        capture_output=True, text=True, timeout=300, check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.count("max rel grad err 0.00e+00") == 2, proc.stdout

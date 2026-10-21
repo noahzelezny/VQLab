@@ -193,11 +193,15 @@ def test_distill_argv(launched, lab):
     h = api.distill(step="export", run_dir=r, out=r)
     assert json.loads((Path(h.run_dir) / "meta.json").read_text())["args"] == [
         "export", "--run", r, "--out", r]
+    h = api.distill(step="generate", model=r, prompts=r, out=r)
+    assert json.loads((Path(h.run_dir) / "meta.json").read_text())["args"] == [
+        "generate", "--model", r, "--prompts", r, "--out", r]
 
 
 @pytest.mark.parametrize("call", [
     lambda: api.distill(step="train", artifact="a", out="o"),         # no targets
     lambda: api.distill(step="export", run_dir="r", teacher="t", out="o"),
+    lambda: api.distill(step="generate", model="m", out="o"),          # no prompts
     lambda: api.distill(step="fit", out="o"),
     lambda: api.fit(kind="ple", src="x", out="y"),
     lambda: api.fit(kind="moe", src="x", out="y"),               # no base / vq_layers

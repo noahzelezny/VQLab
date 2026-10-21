@@ -81,13 +81,15 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('reselect', 'vqlab.fit.reselect', 'reselect.py', 'fit', False, True,
        'activation-aware code re-selection: calibrate (self-gen Gram bank) / apply (new artifact, codes only)'),
     _C('distill', 'vqlab.fit.distill', 'distill.py', 'fit', True, True,
-       'output-level distillation: targets (teacher self-gen top-k cache) / '
-       'train (codebooks, scales, +affine, +norms) / export (new artifact)'),
+       'output-level distillation: generate (answer a prompt file) / targets (the teacher\'s '
+       'top-k over that text or its self-gen) / train (codebooks, scales, +affine, +norms) / '
+       'export (new artifact)'),
     _C('pipeline-check', 'vqlab.selftest.pipeline_check', 'selftest/pipeline_check.py',
        'fit', False, True,
        'two-stage pipeline-parallel distill step vs the same step whole, under '
        '`mlx.launch -n 2` (CPU, tiny model)'),
-    _C('stream-check', 'vqlab.fit.stream_train', 'stream_train.py', 'fit', False, True,
+    _C('stream-check', 'vqlab.selftest.stream_check', 'selftest/stream_check.py', 'fit',
+       False, True,
        'layer-streamed distill step (one decoder layer paged from disk at a time) vs the '
        'same step in memory: loss, gradients, post-Adam params, peaks (--selftest: tiny model)'),
     _C('fit-additive', 'vqlab.fit.fit_additive', 'fit_additive.py', 'fit', False, True,
@@ -473,7 +475,6 @@ def routed(text):
 SELFTEST_ROUTES = {
     "reselect": ("selftest", "vqlab.selftest.reselect_fixture"),
     "distill": ("selftest", "vqlab.selftest.distill_checks"),
-    "stream-check": ("--selftest", "vqlab.selftest.distill_checks"),
     "sz-check": ("--selftest", "vqlab.selftest.sz_check_fixture"),
     "sz-bitexact": ("--selftest", "vqlab.selftest.sz_bitexact_cpu"),
 }

@@ -1,0 +1,142 @@
+"""`vqlab fit stream-check`: one layer-streamed distill step (fit/stream_train.py)
+equals the same step in memory: loss, every gradient, every post-Adam param.
+
+    vqlab fit stream-check --artifact A --targets CACHE [--rows 2 --seq 256 --micro 1]
+    vqlab fit stream-check --selftest           (the tiny VQ llama, CPU, no model)
+
+The check needs the tiny synthetic model and a whole-model reference step
+(pipeline_train.whole_step), neither of which the streaming library may
+import (selftest sits above every stage), so it lives here and the command's
+module in vqlab.commands points at this file; it is also the distill
+selftest's check 5 (distill_checks).
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import mlx.core as mx
+from mlx import nn
+
+from vqlab.fit import stream_train, vq_train
+from vqlab.fit.distill_train import Batch, adam_step, make_adam, masters, microbatches
+from vqlab.fit.pipeline_train import whole_step
+from vqlab.fit.targets import Targets
+from vqlab.selftest import synthetic_model as sm
+from vqlab.util.fs import GIB
+
+
+@dataclass(frozen=True)
+class Parity:
+    """Streamed step vs the same step whole."""
+    loss: float
+    ref_loss: float
+    grad_err: float      # max over tensors of max|g - g_ref| / max|g_ref|
+    param_diff: float    # max |post-Adam param difference|
+
+    @property
+    def exact(self) -> bool:
+        return (self.grad_err == 0.0 and self.param_diff == 0.0
+                and self.loss == self.ref_loss)
+
+
+def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
+            root: Path, cpu_stream: bool = False,
+            log: Callable[..., None] = print) -> Parity:
+    """The in-memory step first (whole_step + one whole-model Adam), then the
+    model unbundled into `root` and the same step streamed; the two compared."""
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        ref_loss, ref_g = whole_step(model, micro, temperature)
+        mx.eval(ref_g)
+        init = masters(model)[0]
+        ref_p = adam_step(init, ref_g, make_adam(lr, init))
+        whole_peak = mx.get_peak_memory()
+        store = stream_train.LayerStore(root)
+        stream_train.unbundle(model, store, cpu_stream)
+        gc.collect()
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        grads: dict[str, mx.array] = {}
+        loss = stream_train.stream_step(model, store, micro, temperature, lr,
+                                        cpu_stream, grads, log)
+    stream_peak = mx.get_peak_memory()
+    params = stream_train.read_params(store, len(vq_train.decoder_stack(model).layers))
+    if set(grads) != set(ref_g):
+        raise vq_train.DistillError(f"streamed {len(grads)} grads, whole {len(ref_g)}")
+    gerr = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())
+               / max(float(mx.max(mx.abs(ref_g[k])).item()), 1e-30) for k in ref_g)
+    perr = max(float(mx.max(mx.abs(params[k] - ref_p[k])).item()) for k in ref_p)
+    log(f"{len(ref_g)} trainable tensors; loss {loss:.8f} streamed vs {ref_loss:.8f} "
+        f"whole; max rel grad err {gerr:.2e}; max post-Adam param diff {perr:.2e}; "
+        f"peak {stream_peak / GIB:.2f} GiB streamed vs {whole_peak / GIB:.2f} GiB "
+        f"whole")
+    return Parity(loss, ref_loss, gerr, perr)
+
+
+def artifact_batch(artifact: Path, targets: Path, rows: int, seq: int, n_micro: int,
+                   groups: frozenset[vq_train.Group]) -> tuple[nn.Module, list[Batch]]:
+    """A real artifact loaded lazily (nothing read until a layer is paged
+    in) and microbatches from a `fit distill targets` cache."""
+    from vqlab.family.model_loader import load_artifact
+    model, _ = load_artifact(artifact, lazy=True)
+    vq_train.unfreeze(model, groups)
+    t = Targets.load(targets, rows, prefix=seq)
+    return model, microbatches(t.batch(range(len(t))), n_micro)
+
+
+def check_tiny(root: Path, log: Callable[..., None] = print) -> Parity:
+    """The streamed step on the tiny 4-layer VQ llama (a stage that is
+    neither first nor last is exercised) equals the whole step bit for bit,
+    or DistillError."""
+    model, micro = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)
+    res = compare(model, micro, 2.0, 1e-3, root / "stream", log=log)
+    if not res.exact:
+        raise vq_train.DistillError(f"the streamed step differs from the whole step: "
+                                    f"{res}")
+    return res
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="vqlab fit stream-check",
+                                 description=__doc__.split("\n\n")[0])
+    ap.add_argument("--artifact", type=Path, help="a VQ artifact (loaded lazily)")
+    ap.add_argument("--targets", type=Path, help="its `fit distill targets` cache")
+    ap.add_argument("--selftest", action="store_true",
+                    help="the tiny synthetic VQ llama on the CPU instead (no model)")
+    ap.add_argument("--rows", type=int, default=2)
+    ap.add_argument("--seq", type=int, default=256)
+    ap.add_argument("--micro", type=int, default=1, help="microbatches per step")
+    ap.add_argument("--train", default="codebooks,scales", help="trainable groups")
+    ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--temperature", type=float, default=2.0)
+    ap.add_argument("--cpu-stream-load", action="store_true",
+                    help="bind layer reads to the CPU stream (FINDINGS IV.1; per "
+                         "family)")
+    ap.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    a = ap.parse_args(argv)
+    if a.device == "cpu" or a.selftest:
+        mx.set_default_device(mx.cpu)
+    if a.selftest:
+        with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
+            check_tiny(Path(d))
+        print("PASS: the layer-streamed step equals the step in memory bit for bit")
+        return 0
+    if not (a.artifact and a.targets):
+        ap.error("--artifact and --targets are required without --selftest")
+    from vqlab import config
+    model, micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro,
+                                  vq_train.parse_groups(a.train))
+    with tempfile.TemporaryDirectory(prefix="stream-check-",
+                                     dir=config.scratch()) as root:
+        res = compare(model, micro, a.temperature, a.lr, Path(root), a.cpu_stream_load)
+    print("PASS: bit-exact" if res.exact else "DIFFERS (see the errors above)")
+    return 0 if res.exact else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,12 +1,19 @@
-"""The distillation loop: student logits against a teacher top-k cache.
+"""The distillation run: student logits against a teacher top-k cache.
 
 Adapted from mlx-lm's DWQ loop (mlx_lm/quant/dwq.py): fp32 master copies of
 the trainable parameters, cast to each tensor's storage dtype for the
-forward; loss = DWQ's tempered top-k KL (topk_cache.topk_kl_tempered); the
-canary reports the gate's KL (topk_cache.topk_kl, what `score kl` prints);
-Adam with no weight decay, so a parameter that receives no gradient (an
+forward; loss = DWQ's tempered top-k KL (`distill_loss`); the canary
+reports the gate's KL (topk_cache.topk_kl, what `score kl` prints); Adam
+with no weight decay, so a parameter that receives no gradient (an
 unrouted expert's scales) never moves. The teacher is not resident: its
-targets come from the cache.
+targets come from the cache (fit/targets.py).
+
+ONE LOOP. `train` is the only training loop. HOW a step is taken and where
+the masters and Adam live is a `Strategy` (`InMemory` here: one graph, one
+whole-model Adam; the layer-streamed step is stream_train's); how the run
+is persisted is a `Checkpointer` (`WholeCheckpointer` here; stream_train's
+pages are another). Data order, canaries, best/final, snapshots, the loss
+log and the checkpoint cadence are the loop's, whatever the strategy.
 
 WHAT IS AND IS NOT EVIDENCE. The training loss and the canary (held-out
 self-generated rows, plus any `--canary-cache`) are canaries only; the
@@ -15,19 +22,23 @@ verdict is `vqlab kl-ladder` on the exported artifact (E27/E28: a val loss
 With canary_stop on, a canary rising above its initial value stops the run
 and the best canary's parameters are the ones kept.
 
-RESUME. Every `ckpt_every` steps the run dir gets ckpt/step_NNNNNN.safetensors
-(fp32 params + optimizer state) and state.json, each written whole (temp +
-rename). Re-running the same command resumes from the latest checkpoint;
-the data order is a pure function of (seed, step), so a resumed run equals
-an uninterrupted one bit for bit.
+RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
+written, each whole (temp + rename). Re-running the same command resumes
+from the latest checkpoint; the data order is a pure function of (seed,
+step), so a resumed run equals an uninterrupted one bit for bit. The loss
+of every step is appended to loss.jsonl at each checkpoint (state.json
+stays small: rewriting a growing list at every checkpoint is quadratic).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 import mlx.core as mx
 import mlx.optimizers as optim
@@ -35,16 +46,24 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.source import topk_cache
 from vqlab.fit import vq_train
+from vqlab.fit.targets import Batch, Targets
+from vqlab.fit.vq_train import DistillError
+from vqlab.records import provenance
 from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 STATE = "state.json"
+LOSS_LOG = "loss.jsonl"
 CKPT_DIR = "ckpt"
 INIT = "init.safetensors"
 BEST = "best.safetensors"
 FINAL = "final.safetensors"
 SNAPSHOT_DIR = "snapshots"     # the tuned params at --snapshot-every steps, kept
+RUN_JSON = "run.json"
+RUN_SCHEMA = "vqlab.distill.run/1"
 FP16_MAX = 65504.0
 
 
@@ -75,19 +94,66 @@ class TrainConfig:
 
 @dataclass
 class State:
-    """A run's progress, written beside every checkpoint."""
+    """A run's progress: the one state.json schema of every strategy."""
     step: int = 0
-    loss: list = field(default_factory=list)       # [step, tempered top-k KL]
+    last_loss: float | None = None                 # the per-step losses are loss.jsonl
     canary: list = field(default_factory=list)     # [step, [gate KL per cache]]
     best_step: int = 0
     best_canary: float | None = None
     stopped: str | None = None
     done: bool = False
 
+    @classmethod
+    def read(cls, run: Path) -> State | None:
+        """The run's state.json, or None. A state written before the loss
+        moved out of it has its losses copied to loss.jsonl first."""
+        f = Path(run) / STATE
+        if not f.exists():
+            return None
+        d = read_json(f)
+        old = d.pop("loss", None)
+        if old and not (Path(run) / LOSS_LOG).exists():
+            _append_losses(Path(run), [tuple(x) for x in old])
+            d["last_loss"] = old[-1][1]
+        return cls(**{k: v for k, v in d.items() if k in {f.name for f in dataclasses.fields(cls)}})
+
+    def write(self, run: Path) -> None:
+        write_json_atomic(Path(run) / STATE, dataclasses.asdict(self))
+
+
+def _append_losses(run: Path, losses: Iterable[tuple[int, float]]) -> None:
+    with (run / LOSS_LOG).open("a") as f:
+        for step, loss in losses:
+            f.write(json.dumps({"step": step, "loss": loss}) + "\n")
+
+
+def _trim_losses(run: Path, step: int) -> None:
+    """Drop logged losses past `step` (written before a crash that lost
+    their checkpoint; the resumed run logs them again)."""
+    f = run / LOSS_LOG
+    if f.exists():
+        keep = [ln for ln in f.read_text().splitlines() if json.loads(ln)["step"] <= step]
+        f.write_text("".join(ln + "\n" for ln in keep))
+
+
+def losses(run: Path) -> list[tuple[int, float]]:
+    """Every logged (step, training loss) of a run."""
+    f = Path(run) / LOSS_LOG
+    if not f.exists():
+        return []
+    return [(r["step"], r["loss"]) for r in map(json.loads, f.read_text().splitlines())]
+
 
 # ---------------------------------------------------------------- params
 def flat_trainable(model: nn.Module) -> dict[str, mx.array]:
     return dict(tree_flatten(model.trainable_parameters()))
+
+
+def masters(model: nn.Module) -> tuple[dict[str, mx.array], dict]:
+    """The trainable parameters as fp32 masters, and each one's storage dtype."""
+    flat = flat_trainable(model)
+    return ({k: v.astype(mx.float32) for k, v in flat.items()},
+            {k: v.dtype for k, v in flat.items()})
 
 
 def apply_params(model: nn.Module, params: dict[str, mx.array], dtypes: dict) -> None:
@@ -112,6 +178,36 @@ def rel_delta(params: dict[str, mx.array], init: dict[str, mx.array]) -> dict[st
     return out
 
 
+def make_adam(lr: float, params: dict[str, mx.array]) -> optim.Adam:
+    """The run's optimizer (Adam, no weight decay), initialized on `params`."""
+    opt = optim.Adam(learning_rate=lr)
+    opt.init(tree_unflatten(list(params.items())))
+    return opt
+
+
+def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
+              opt: optim.Optimizer) -> dict[str, mx.array]:
+    """One optimizer update of `params` (its state lives in `opt`)."""
+    tree = tree_unflatten(list(params.items()))
+    out = dict(tree_flatten(opt.apply_gradients(tree_unflatten(list(grads.items())), tree)))
+    mx.eval(out, opt.state)
+    return out
+
+
+# ------------------------------------------------------------------ loss
+def distill_loss(logits: mx.array, t_idx: mx.array, t_lp: mx.array,
+                 temperature: float) -> mx.array:
+    """The objective of every strategy: mean tempered top-k KL
+    (topk_cache.topk_kl_tempered) over a batch's positions."""
+    return mx.mean(topk_cache.topk_kl_tempered(logits, t_idx, t_lp, temperature))
+
+
+def anchor_penalty(params: dict[str, mx.array], init: dict[str, mx.array]) -> mx.array:
+    """Sum over tensors of ||p - p0||^2 / ||p0||^2 (scaled by --anchor)."""
+    return sum(mx.sum((v - init[k]) ** 2) / mx.maximum(mx.sum(init[k] ** 2), 1e-12)
+               for k, v in params.items())
+
+
 # ------------------------------------------------------------------ data
 def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray:
     """Row ids of batch `step`: epochs of seeded permutations, so the order
@@ -127,40 +223,43 @@ def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray
     return np.array(out)
 
 
-@dataclass(frozen=True)
-class Targets:
-    """A top-k cache loaded for training or a canary."""
-    tokens: np.ndarray
-    indices: mx.array
-    logprobs: mx.array
-    meta: dict
-
-    @classmethod
-    def load(cls, cache: Path, rows: int | None = None, prefix: int = 0) -> Targets:
-        """`rows` caps the row count; `prefix` keeps each row's first `prefix`
-        positions only (0: all). A prefix is exact: the teacher's top-k at
-        position p saw positions 0..p, which the prefix keeps. A window
-        starting later would not (the student would see less context than
-        the teacher did)."""
-        toks, idx, lp, meta = topk_cache.read(cache)
-        n = len(toks) if rows is None else min(rows, len(toks))
-        s = toks.shape[1] if not prefix else min(prefix, toks.shape[1])
-        return cls(toks[:n, :s], idx[:n, :s], lp[:n, :s], meta)
+def microbatches(batch: Batch, n: int) -> list[Batch]:
+    """`batch` split into `n` microbatches of consecutive rows (the last may
+    be short); each is weighted by its share of the rows when accumulated."""
+    rows = batch[0].shape[0]
+    size = max(1, -(-rows // n))
+    return [tuple(t[s:s + size] for t in batch) for s in range(0, rows, size)]
 
 
-def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
-    """Mean top-k KL (the `score kl` number, topk_cache.topk_kl) over a
-    canary cache."""
+def accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> None:
+    """acc += w * g, key by key (a microbatch's share of the batch gradient)."""
+    for k, v in g.items():
+        acc[k] = acc[k] + w * v if k in acc else w * v
+    mx.eval(list(acc.values()))
+
+
+# ---------------------------------------------------------------- canary
+def mean_kl(kls: Iterable[mx.array]) -> float:
+    """The mean over every position of per-batch KL arrays, each evaluated
+    as it comes (one batch's logits alive at a time)."""
     tot = n = 0.0
-    for s in range(0, len(t.tokens), batch_size):
-        lp = topk_cache.forward_logprobs(model, t.tokens[s:s + batch_size])
-        kl = topk_cache.topk_kl(lp, t.indices[s:s + batch_size], t.logprobs[s:s + batch_size])
+    for kl in kls:
         tot += float(mx.sum(kl).item())
         n += kl.size
     return tot / n
 
 
-# ----------------------------------------------------------- checkpoints
+def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
+    """Mean top-k KL (the `score kl` number, topk_cache.topk_kl) over a
+    canary cache."""
+    def kls() -> Iterable[mx.array]:
+        for s in range(0, len(t), batch_size):
+            x, idx, lp = t.batch(range(s, min(s + batch_size, len(t))))
+            yield topk_cache.topk_kl(topk_cache.forward_logprobs(model, x), idx, lp)
+    return mean_kl(kls())
+
+
+# ------------------------------------------------------------- files
 def save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
     """Write a safetensors file whole: a reader sees the old one or the new."""
     tmp = path.with_name(f"{path.stem}.partial.safetensors")   # mlx keeps this suffix
@@ -174,11 +273,12 @@ def snapshot(run: Path, step: int) -> Path:
     return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
 
 
-def pack_page(params: dict[str, mx.array], opt: optim.Optimizer) -> dict[str, mx.array]:
-    """fp32 params and optimizer state as one flat tensor dict (p:/o: keys):
-    the checkpoint format, whole-run here and per layer in stream_train."""
+def pack_page(params: dict[str, mx.array], opt_state: dict) -> dict[str, mx.array]:
+    """fp32 params and an optimizer state tree as one flat tensor dict
+    (p:/o: keys): the checkpoint format, whole-run here and per layer in
+    stream_train."""
     tensors = {f"p:{k}": v for k, v in params.items()}
-    tensors.update({f"o:{k}": v for k, v in tree_flatten(opt.state)})
+    tensors.update({f"o:{k}": v for k, v in tree_flatten(opt_state)})
     return tensors
 
 
@@ -189,118 +289,193 @@ def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict
                                    if k.startswith("o:")])
 
 
-def save_checkpoint(run: Path, state: State, params: dict, opt: optim.Optimizer,
-                    keep: int) -> None:
-    ck = run / CKPT_DIR
-    ck.mkdir(exist_ok=True)
-    save_tensors(ck / f"step_{state.step:06d}.safetensors", pack_page(params, opt))
-    write_json_atomic(run / STATE, dataclasses.asdict(state))
-    for old in sorted(ck.glob("step_*.safetensors"))[:-keep]:
-        old.unlink()
+# ------------------------------------------------------------ strategies
+class Strategy(Protocol):
+    """How one optimizer step is taken, and where the fp32 masters and the
+    optimizer state live between steps."""
+
+    def graph(self) -> contextlib.AbstractContextManager[None]: ...
+
+    def step(self, batch: Batch) -> float: ...
+
+    def params(self) -> dict[str, mx.array]: ...
+
+    def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]: ...
 
 
-def load_checkpoint(run: Path) -> tuple[State, dict, dict] | None:
-    """(state, fp32 params, optimizer state) of the latest checkpoint, or None."""
-    cks = sorted((run / CKPT_DIR).glob("step_*.safetensors"))
-    if not cks or not (run / STATE).exists():
-        return None
-    st = State(**read_json(run / STATE))
-    t = mx.load(str(cks[-1]))
-    step = int(cks[-1].stem.split("_")[1])
-    if step != st.step:
-        raise SystemExit(f"{run}: state.json is at step {st.step} but the latest "
-                         f"checkpoint is step {step}; refusing an ambiguous resume")
-    params, opt_state = unpack_page(t)
-    return st, params, opt_state
+class Resumable(Protocol):
+    """A strategy whose whole state is one params dict and one optimizer
+    state tree (what `WholeCheckpointer` saves)."""
+
+    def params(self) -> dict[str, mx.array]: ...
+
+    def opt_state(self) -> dict: ...
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None: ...
+
+
+class Checkpointer(Protocol):
+    """How a run's strategy state is persisted and read back."""
+
+    every_step: bool    # it must save after every step (the strategy's state is paged)
+
+    def resume(self) -> State: ...
+
+    def save(self, state: State) -> None: ...
+
+    def params_at(self, step: int) -> dict[str, mx.array] | None: ...
+
+
+class InMemory:
+    """The whole model's step in one graph: value_and_grad of the loss (with
+    the optional anchor) and one whole-model Adam."""
+
+    def __init__(self, model: nn.Module, cfg: TrainConfig, init: dict[str, mx.array],
+                 dtypes: dict) -> None:
+        self.model, self.cfg, self.dtypes = model, cfg, dtypes
+        self.p = dict(init)
+        self.opt = make_adam(cfg.lr, self.p)
+
+        def loss_fn(tree, x, t_idx, t_lp):
+            p = dict(tree_flatten(tree))
+            apply_params(model, p, dtypes)
+            loss = distill_loss(model(x), t_idx, t_lp, cfg.temperature)
+            return loss + cfg.anchor * anchor_penalty(p, init) if cfg.anchor else loss
+        self.grad_fn = mx.value_and_grad(loss_fn)
+
+    def graph(self) -> contextlib.AbstractContextManager[None]:
+        return vq_train.train_graph(self.model, self.cfg.grad_checkpoint)
+
+    def step(self, batch: Batch) -> float:
+        loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
+        self.p = adam_step(self.p, dict(tree_flatten(grads)), self.opt)
+        return float(loss.item())
+
+    def params(self) -> dict[str, mx.array]:
+        return self.p
+
+    def opt_state(self) -> dict:
+        return self.opt.state
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict) -> None:
+        self.p, self.opt.state = dict(params), opt_state
+
+    def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
+        apply_params(self.model, self.p, self.dtypes)
+        return [canary_kl(self.model, c, batch_size) for c in canaries]
+
+
+class WholeCheckpointer:
+    """ckpt/step_NNNNNN.safetensors (fp32 params + optimizer state, the
+    newest `keep`) then state.json. Opened without a strategy it only reads
+    (`params_at`, for export)."""
+    every_step = False
+
+    def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
+        self.run, self.strategy, self.keep = Path(run), strategy, keep
+
+    def _file(self, step: int) -> Path:
+        return self.run / CKPT_DIR / f"step_{step:06d}.safetensors"
+
+    def resume(self) -> State:
+        cks = sorted((self.run / CKPT_DIR).glob("step_*.safetensors"))
+        state = State.read(self.run)
+        if not cks or state is None:
+            return State()
+        step = int(cks[-1].stem.split("_")[1])
+        if step != state.step:
+            raise DistillError(f"{self.run}: state.json is at step {state.step} but the "
+                               f"latest checkpoint is step {step}; refusing an ambiguous resume")
+        self.strategy.restore(*unpack_page(dict(mx.load(str(cks[-1])))))
+        return state
+
+    def save(self, state: State) -> None:
+        self._file(state.step).parent.mkdir(exist_ok=True)
+        save_tensors(self._file(state.step),
+                     pack_page(self.strategy.params(), self.strategy.opt_state()))
+        state.write(self.run)
+        for old in sorted((self.run / CKPT_DIR).glob("step_*.safetensors"))[:-self.keep]:
+            old.unlink()
+
+    def params_at(self, step: int) -> dict[str, mx.array] | None:
+        f = self._file(step)
+        return unpack_page(dict(mx.load(str(f))))[0] if f.exists() else None
+
+
+def initial(model: nn.Module, run: Path) -> tuple[dict[str, mx.array], dict]:
+    """The run's fp32 initial values (init.safetensors, written on the first
+    call) and the storage dtypes of the model's trainable parameters."""
+    params, dtypes = masters(model)
+    if (run / INIT).exists():
+        return dict(mx.load(str(run / INIT))), dtypes
+    save_tensors(run / INIT, params)
+    return params, dtypes
+
+
+Build = Callable[[dict[str, mx.array], dict], tuple[Strategy, Checkpointer]]
+
+
+def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
+    """The default Build: InMemory saved by a WholeCheckpointer."""
+    def build(init: dict[str, mx.array], dtypes: dict) -> tuple[Strategy, Checkpointer]:
+        s = InMemory(model, cfg, init, dtypes)
+        return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
+    return build
 
 
 # ------------------------------------------------------------------ loop
-def _start(model: nn.Module, run: Path, cfg: TrainConfig, log: Callable[..., None]):
-    """Unfreeze the groups and load or create the run's starting point ->
-    (state, fp32 params, fp32 initial values, storage dtypes, optimizer)."""
-    if not vq_train.unfreeze(model, cfg.groups):
-        raise SystemExit("REFUSED: the selected groups match no parameter in this model")
-    base = flat_trainable(model)
-    dtypes = {k: v.dtype for k, v in base.items()}
-    if (run / INIT).exists():
-        init = dict(mx.load(str(run / INIT)))
-    else:
-        init = {k: v.astype(mx.float32) for k, v in base.items()}
-        save_tensors(run / INIT, init)
-    opt = optim.Adam(learning_rate=cfg.lr)
-    resumed = load_checkpoint(run)
-    if resumed is None:
-        state, params = State(), dict(init)
-        opt.init(tree_unflatten(list(params.items())))
-    else:
-        state, params, opt.state = resumed
+def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
+          canaries: Sequence[Targets], log: Callable[..., None],
+          build: Build | None = None) -> State:
+    """Train `model`'s trainable (already unfrozen) parameters against
+    `targets` into `run`, resuming from its latest checkpoint, with the
+    strategy and checkpointer `build` makes (default `in_memory`); write
+    final.safetensors (fp32, the params export reads) and return the final
+    state."""
+    run = Path(run)
+    init, dtypes = initial(model, run)
+    strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
+    state = ckpt.resume()
+    _trim_losses(run, state.step)
+    if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
-    log(f"{len(params)} trainable tensors, "
-        f"{sum(v.size for v in params.values()) / 1e6:.2f}M parameters "
-        f"({', '.join(sorted(g.value for g in cfg.groups))})")
-    return state, params, init, dtypes, opt
-
-
-def _loss(model: nn.Module, cfg: TrainConfig, init: dict, dtypes: dict):
-    """loss(params tree, tokens, teacher indices, teacher logprobs): mean
-    top-k KL at T, plus the optional relative-L2 anchor to the initial values."""
-    def loss_fn(tree, x, t_idx, t_lp):
-        apply_params(model, dict(tree_flatten(tree)), dtypes)
-        loss = mx.mean(topk_cache.topk_kl_tempered(model(x), t_idx, t_lp, cfg.temperature))
-        if cfg.anchor:
-            loss = loss + cfg.anchor * sum(
-                mx.sum((v - init[k]) ** 2) / mx.maximum(mx.sum(init[k] ** 2), 1e-12)
-                for k, v in tree_flatten(tree))
-        return loss
-    return loss_fn
-
-
-def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
-          canaries: Sequence[Targets], log: Callable[..., None]) -> State:
-    """Train `model`'s selected groups against `targets` into `run` (resuming
-    from its latest checkpoint), write final.safetensors (fp32, the params
-    export reads) and return the final state."""
-    run = Path(run)
-    state, params, init, dtypes, opt = _start(model, run, cfg, log)
-    grad_fn = mx.value_and_grad(_loss(model, cfg, init, dtypes))
-
-    def evaluate() -> list[float]:
-        apply_params(model, params, dtypes)
-        return [canary_kl(model, c, cfg.batch_size) for c in canaries]
-
-    with vq_train.train_graph(model, cfg.grad_checkpoint):
+    log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
+        f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
+    pending: list[tuple[int, float]] = []
+    with strategy.graph():
         if not state.canary and canaries:
-            state.canary.append([0, evaluate()])
+            state.canary.append([0, strategy.evaluate(canaries, cfg.batch_size)])
             state.best_canary = sum(state.canary[0][1])
-            save_tensors(run / BEST, params)
+            save_tensors(run / BEST, strategy.params())
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
-        t0 = time.time()
+        t0, first = time.time(), state.step
         while state.step < cfg.steps and state.stopped is None:
-            rows = batch_rows(len(targets.tokens), cfg.batch_size, cfg.seed, state.step)
-            tree = tree_unflatten(list(params.items()))
-            loss, grads = grad_fn(tree, mx.array(targets.tokens[rows]),
-                                  targets.indices[mx.array(rows)],
-                                  targets.logprobs[mx.array(rows)])
-            params = dict(tree_flatten(opt.apply_gradients(grads, tree)))
-            mx.eval(loss, params, opt.state)
+            loss = strategy.step(targets.batch(
+                batch_rows(len(targets), cfg.batch_size, cfg.seed, state.step)))
             state.step += 1
-            state.loss.append([state.step, float(loss.item())])
+            state.last_loss = loss
+            pending.append((state.step, loss))
             last = state.step == cfg.steps
             if state.step % 10 == 0 or last:
-                log(f"step {state.step}/{cfg.steps} loss {loss.item():.5f} "
-                    f"({(time.time() - t0) / state.step:.2f}s/step, peak "
+                log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
+                    f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
-                _canary_step(state, evaluate(), params, init, run, cfg, log)
+                _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),
+                             strategy.params(), init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
-                save_tensors(snapshot(run, state.step), params)
-            if state.step % cfg.ckpt_every == 0 or last or state.stopped is not None:
-                save_checkpoint(run, state, params, opt, cfg.keep_ckpts)
-    save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped else params)
+                save_tensors(snapshot(run, state.step), strategy.params())
+            if (ckpt.every_step or state.step % cfg.ckpt_every == 0 or last
+                    or state.stopped is not None):
+                _append_losses(run, pending)
+                pending.clear()
+                ckpt.save(state)
+    save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped
+                 else strategy.params())
     state.done = True
-    write_json_atomic(run / STATE, dataclasses.asdict(state))
+    state.write(run)
     log(f"TRAIN-DONE at step {state.step}"
         + (f" (stopped: {state.stopped}; kept step {state.best_step})" if state.stopped else ""))
     return state
@@ -323,3 +498,84 @@ def _canary_step(state: State, kls: list[float], params: dict, init: dict, run: 
 
 def _fmt(kls: Sequence[float]) -> str:
     return ", ".join(f"{1000 * k:.3f}" for k in kls) + " mnats"
+
+
+def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
+                 ) -> dict[str, mx.array]:
+    """The params `fit distill export` writes: the final ones (step 0, a
+    finished run), else step `step`'s snapshot, else the checkpointer's
+    record of that step; raises DistillError when none holds it."""
+    run = Path(run)
+    if not step:
+        state = State.read(run)
+        if state is None or not state.done:
+            raise DistillError(f"{run} has not finished training "
+                               f"(step {state.step if state else 0})")
+        return dict(mx.load(str(run / FINAL)))
+    if snapshot(run, step).exists():
+        return dict(mx.load(str(snapshot(run, step))))
+    got = ckpt.params_at(step) if ckpt is not None else None
+    if got is None:
+        raise DistillError(f"{run} kept no params at step {step} (--snapshot-every, or a "
+                           f"retained checkpoint)")
+    return got
+
+
+# ------------------------------------------------------------ run record
+def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
+               dtypes: dict) -> dict:
+    """What a run IS (a resume must match it exactly, export reads it):
+    inputs by identity, the settings, and each trainable tensor's storage
+    dtype (`dtypes`: the unfrozen model's, from `masters`)."""
+    return {"schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
+            "artifact_fingerprint": provenance.shard_fingerprint(artifact),
+            "targets": str(targets.resolve()),
+            "targets_meta_sha256": sha256_file(targets / topk_cache.META),
+            "canary_caches": [str(c.resolve()) for c in canary_caches],
+            "config": cfg.as_json(), "trainable": sorted(dtypes),
+            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
+
+
+def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None:
+    """Every named parameter must be a tensor of the artifact, same shape
+    and dtype, and BIT-EQUAL to what the model loaded: a value the loader's
+    sanitize() transformed (a norm offset, a renamed key) would export
+    tuned numbers into the wrong place."""
+    paths = list(paths)
+    art = Artifact.open(artifact)
+    missing = [p for p in paths if p not in art.index]
+    if missing:
+        raise DistillError(f"{len(missing)} trainable parameters are not artifact tensors "
+                           f"(renamed by the loader?), e.g. {missing[:3]}; export could not "
+                           f"place them")
+    for shard in sorted({art.index[p] for p in paths}):
+        with mx.stream(mx.cpu):
+            # by the LINK path: a hub snapshot's realpath is an extension-less
+            # blob whose format mx.load cannot infer
+            stored = mx.load(str(art.dir / shard))
+            for p in (p for p in paths if art.index[p] == shard):
+                s, v = stored[p], params[p]
+                if s.shape != v.shape or s.dtype != v.dtype or not mx.array_equal(s, v).item():
+                    raise DistillError(f"{p} as loaded differs from the artifact's bytes (the "
+                                       f"loader transforms it); it cannot be trained and "
+                                       f"exported")
+        del stored
+
+
+def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
+                log: Callable[..., None]) -> dict:
+    """vq_train.parity on the first n_tokens of the first row; refuse above
+    tol (relative to max |logit|). n_tokens 0 records a skip, for a CPU run
+    where the runtime's Metal kernels cannot execute."""
+    if n_tokens <= 0:
+        log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
+        return {"skipped": True}
+    rep = vq_train.parity(model, tokens[:1, :n_tokens])
+    rep["tol"] = tol
+    log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
+        f"|logit|), argmax agreement {rep['argmax_agreement']:.4f}")
+    if rep["max_rel_diff"] > tol:
+        raise DistillError(f"the training graph's logits differ from the runtime's by "
+                           f"{rep['max_rel_diff']:.2e} (> --parity-tol {tol}); tuned params "
+                           f"would be tuned for a different interpreter")
+    return rep

@@ -37,7 +37,7 @@ class TopK:
     """A teacher's top-k over [N, S] token rows."""
     indices: mx.array        # int32 [N, S, k]
     logprobs: mx.array       # float16 [N, S, k]
-    captured_mass: float     # mean probability the top-k holds (>0.99: tight)
+    captured_mass: float     # mean over positions of the top-k's probability (>0.99: tight)
 
 
 def forward_logprobs(model, batch) -> mx.array:
@@ -50,7 +50,8 @@ def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
                  progress=None) -> TopK:
     """One batched forward of `model` over `rows`, keeping the top-k
     logprobs per position. `progress(done, total)` is called per batch."""
-    all_idx, all_lp, mass = [], [], []
+    all_idx, all_lp = [], []
+    mass, n_pos = 0.0, 0
     for s in range(0, len(rows), batch_size):
         logits = model(mx.array(rows[s:s + batch_size]))
         mx.eval(logits)
@@ -64,8 +65,12 @@ def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
             top = mx.take_along_axis(lp, idx, axis=-1)
             parts_idx.append(idx.astype(mx.int32))
             parts_lp.append(top.astype(mx.float16))
-            mass.append(mx.mean(mx.sum(mx.exp(top), axis=-1)))
-            mx.eval(parts_idx[-1], parts_lp[-1], mass[-1])
+            # every position weighs the same: a short last slice is not a
+            # whole slice's worth of the mean
+            m = mx.sum(mx.exp(top), axis=-1)
+            mx.eval(parts_idx[-1], parts_lp[-1], m)
+            mass += float(mx.sum(m).item())
+            n_pos += m.size
             del z, lp, idx, top
         all_idx.append(mx.concatenate(parts_idx, axis=1))
         all_lp.append(mx.concatenate(parts_lp, axis=1))
@@ -76,7 +81,7 @@ def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
         if progress is not None:
             progress(min(s + batch_size, len(rows)), len(rows))
     return TopK(mx.concatenate(all_idx, axis=0), mx.concatenate(all_lp, axis=0),
-                float(np.mean([float(m.item()) for m in mass])))
+                mass / n_pos)
 
 
 def write(out: Path, rows: np.ndarray, top: TopK, meta: dict) -> dict:
