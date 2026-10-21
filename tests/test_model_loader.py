@@ -4,7 +4,10 @@ Moved here from model_loader._selftest (untangle step 14; the plan's
 core/runtime_load row): it checks the module's own functions, so it is a
 unit test, not a pipeline stage.
 """
+from types import SimpleNamespace
+
 import pytest
+from mlx import nn
 
 from vqlab.family import model_loader as ML
 from vqlab.family.registry import FAMILY
@@ -135,3 +138,19 @@ def test_family_load_trusts_remote_code(monkeypatch):
     monkeypatch.setattr("mlx_lm.utils.load_model", load_model)
     ML._load_on_current_stream("qwen3_5", "x", "mlx_lm", True)
     assert seen == {"trust": True}
+
+
+def test_vocab_size_of_a_module_wrapping_a_vlm_is_not_read_as_a_config():
+    # nn.Module subclasses dict; a loaded VLM must not take the config branch
+    class Text(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(vocab_size=None, text_config={"vocab_size": 7})
+
+    class Vlm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = Text()
+
+    assert ML.vocab_size(Vlm()) == 7
+    assert ML.vocab_size({"text_config": {"vocab_size": 9}}) == 9

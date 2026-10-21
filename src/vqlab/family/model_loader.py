@@ -208,8 +208,9 @@ def resolved_runtime_note(model) -> str:
 def vocab_size(model) -> int:
     """The text vocab of a loaded model, or of a config.json dict (before
     anything loads): its own, else (a VLM wrapper such as qwen4_exp) its
-    text_config's, which is a dict or an args object."""
-    if isinstance(model, dict):
+    text_config's, which is a dict or an args object. An mlx Module is
+    itself a dict subclass, so a config is told apart by its type."""
+    if type(model) is dict:
         return model.get("vocab_size") or model["text_config"]["vocab_size"]
     args = (model.language_model if hasattr(model, "language_model")
             else model).args
