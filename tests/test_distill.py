@@ -77,3 +77,34 @@ def test_text_rows_refuse_a_split_without_a_row(tmp_path):
 def test_generate_parser_defaults():
     a = distill.parser().parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
     assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)
+
+
+def test_shards_partition_the_prompts_stably():
+    ids = [f"p{i}" for i in range(200)]
+    halves = [{p for p in ids if distill.shard_of(p, 2) == s} for s in (0, 1)]
+    assert halves[0] | halves[1] == set(ids) and not halves[0] & halves[1]
+    assert all(distill.shard_of(p, 2) == distill.shard_of(p, 2) for p in ids)
+    assert 60 < len(halves[0]) < 140
+
+
+class _Tok:
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize, enable_thinking):
+        return [100, 101] if enable_thinking else [100]
+
+
+def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
+    from vqlab.core.box import knurlogic_client as kc
+    sent = {}
+
+    def fake_post(url, doc, timeout, headers):
+        sent.update(doc=doc, headers=headers)
+        return {"choices": [{"finish_reason": "stop",
+                             "logprobs": {"content": [{"id": 7}, {"id": 8}]}}],
+                "usage": {"knurlogic": {"thinking": {"applied": "on", "auto": {"stopped": True}}}}}
+    monkeypatch.setattr(kc, "post", fake_post)
+    a = distill.parser().parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o",
+                                     "--endpoint", "http://x"])
+    rec = distill.served_answer("http://x", "m", _Tok(), {"id": "q", "messages": []}, a)
+    assert rec["tokens"] == [100, 101, 7, 8] and rec["finish"] == "stop"
+    assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
+    assert sent["headers"] == distill.NO_CACHE_KEEP

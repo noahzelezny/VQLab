@@ -58,6 +58,11 @@ from vqlab.util.log import make_log
 RUN_JSON = "run.json"
 RUN_SCHEMA = "vqlab.distill.run/1"
 VALID = "valid"
+# a 16k-token answer in a 32-wide batch decodes at ~10 tok/s per row
+ANSWER_TIMEOUT_S = 4 * 3600
+# one-off prompts: a finished request keeps nothing in Knurlogic's prompt
+# cache beyond its system prompt, so 1,700 of them do not churn it
+NO_CACHE_KEEP = {"X-Cache-Keep": "none"}
 _log = make_log(stamp=True)
 
 
@@ -167,22 +172,80 @@ def cmd_targets(a) -> int:
     return 0
 
 
+def shard_of(prompt_id: str, n: int) -> int:
+    """The `--shard i/n` a prompt belongs to: a stable hash of its id, so
+    two boxes split one file without overlap and a resume keeps its half."""
+    import zlib
+    return zlib.crc32(prompt_id.encode()) % n
+
+
+def served_answer(endpoint: str, served: str, tok, row: dict, a) -> dict:
+    """One conversation answered by a served model (Knurlogic's
+    /v1/chat/completions, thinking at `--effort`): the prompt rendered here
+    with the artifact's own template and the thinking switch the server
+    reports it applied, plus the completion's token ids from logprobs
+    (thinking, a forced think-end and the end token included)."""
+    from vqlab.core.box import knurlogic_client as kc
+    doc = {"model": served, "messages": row["messages"], "max_tokens": a.max_tokens,
+           "temperature": a.temp, "logprobs": True, "reasoning_effort": a.effort}
+    if a.seed >= 0:
+        doc["seed"] = a.seed + shard_of(row["id"], 2 ** 31)
+    resp = kc.post(endpoint, doc, timeout=ANSWER_TIMEOUT_S, headers=NO_CACHE_KEEP)
+    choice = resp["choices"][0]
+    thinking = (resp.get("usage") or {}).get("knurlogic", {}).get("thinking") or {}
+    prompt = tok.apply_chat_template(row["messages"], add_generation_prompt=True,
+                                     tokenize=True,
+                                     enable_thinking=thinking.get("applied", "on") != "off")
+    done = [int(x["id"]) for x in choice["logprobs"]["content"]]
+    return {"id": row["id"], "category": row.get("category"), "holdout": bool(row.get("holdout")),
+            "tokens": [int(t) for t in prompt] + done, "finish": choice.get("finish_reason"),
+            "thinking": thinking}
+
+
+def _generate_served(a, todo: list[dict], out: Path) -> None:
+    """`--endpoint`: `--concurrency` requests in flight (the server batches
+    them), each line written as its answer lands."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from mlx_lm.utils import load_tokenizer
+    tok = load_tokenizer(Path(a.model))
+    n_tok = 0
+    with out.open("a") as f, ThreadPoolExecutor(a.concurrency) as pool:
+        futs = [pool.submit(served_answer, a.endpoint, a.served_name or Path(a.model).name,
+                            tok, r, a) for r in todo]
+        for i, fut in enumerate(as_completed(futs), 1):
+            rec = fut.result()
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            n_tok += len(rec["tokens"])
+            if i % 16 == 0 or i == len(todo):
+                _log(f"  answered {i}/{len(todo)} ({n_tok} tokens)")
+
+
 def cmd_generate(a) -> int:
     """Answer every conversation of a prompt file with `--model` (any servable
     build: generation only writes the TEXT; the bf16 teacher scores it in
-    `targets --text`, so a fast 8-bit writer costs no target fidelity).
-    Appends {id, category, holdout, tokens} lines to --out and resumes by id."""
+    `targets --text`, so a fast 8-bit writer costs no target fidelity), loaded
+    here and batched, or served at `--endpoint` (Knurlogic, thinking at
+    `--effort`, e.g. auto). Appends {id, category, holdout, tokens, ...} lines
+    to --out and resumes by id; `--shard i/n` takes one box's share."""
+    out = Path(a.out)
+    config.require_storage(out.parent)
+    done = {r["id"] for r in read_jsonl(out)} if out.exists() else set()
+    i, n = (int(x) for x in a.shard.split("/"))
+    todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
+            if r["id"] not in done and shard_of(r["id"], n) == i]
+    _log(f"{len(done)} answered already, {len(todo)} to go (shard {a.shard}) -> {out}")
+    if not todo:
+        return 0
+    if a.endpoint:
+        _generate_served(a, todo, out)
+        _log(f"GENERATE-DONE -> {out}")
+        return 0
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
 
     from vqlab.family.model_loader import load_artifact
-    out = Path(a.out)
-    config.require_storage(out.parent)
-    done = {r["id"] for r in read_jsonl(out)} if out.exists() else set()
-    todo = [r for r in read_jsonl(Path(a.prompts), strict=True) if r["id"] not in done]
-    _log(f"{len(done)} answered already, {len(todo)} to go -> {out}")
-    if not todo:
-        return 0
     _use_device(a.device)
     if a.seed >= 0:
         mx.random.seed(a.seed)
@@ -399,6 +462,25 @@ def cmd_export(a) -> int:
 
 
 # =================================================================== main
+def _generate_args(g: argparse.ArgumentParser) -> None:
+    """`fit distill generate`'s flags."""
+    g.add_argument("--model", required=True, help="the writer: any servable build")
+    g.add_argument("--prompts", required=True,
+                   help="JSONL of {id, messages, category?, holdout?}")
+    g.add_argument("--out", required=True, help="JSONL of answered token lists (resumes)")
+    g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
+    g.add_argument("--batch-size", type=int, default=32, help="sequences decoded at once")
+    g.add_argument("--temp", type=float, default=0.7)
+    g.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    g.add_argument("--endpoint", help="a served model's URL (Knurlogic) instead of loading "
+                   "--model here; --model then only supplies the chat template")
+    g.add_argument("--served-name", help="the served model's name (default: --model's dir name)")
+    g.add_argument("--effort", default="auto", help="reasoning_effort sent with --endpoint")
+    g.add_argument("--concurrency", type=int, default=32, help="requests in flight (--endpoint)")
+    g.add_argument("--shard", default="0/1", help="i/n: this box's share of the prompts")
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="vqlab fit distill", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -421,16 +503,8 @@ def parser() -> argparse.ArgumentParser:
     t.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
     t.add_argument("--text", help="score this `generate` file instead of self-generating "
                    "(training rows from its conversations, valid/ from its held-out ones)")
-    g = sub.add_parser("generate", help="answer a prompt file (any model writes the text)")
-    g.add_argument("--model", required=True, help="the writer: any servable build")
-    g.add_argument("--prompts", required=True,
-                   help="JSONL of {id, messages, category?, holdout?}")
-    g.add_argument("--out", required=True, help="JSONL of answered token lists (resumes)")
-    g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
-    g.add_argument("--batch-size", type=int, default=32, help="sequences decoded at once")
-    g.add_argument("--temp", type=float, default=0.7)
-    g.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
-    g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    _generate_args(sub.add_parser("generate",
+                                  help="answer a prompt file (any model writes the text)"))
     r = sub.add_parser("train", help="tune the selected groups against a targets cache")
     r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
     r.add_argument("--targets", required=True, help="cache dir from `targets`")
