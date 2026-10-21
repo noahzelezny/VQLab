@@ -161,7 +161,7 @@ def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
 
 
 # ----------------------------------------------------------- checkpoints
-def _save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
+def save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
     """Write a safetensors file whole: a reader sees the old one or the new."""
     tmp = path.with_name(f"{path.stem}.partial.safetensors")   # mlx keeps this suffix
     mx.save_safetensors(str(tmp), tensors)
@@ -174,13 +174,26 @@ def snapshot(run: Path, step: int) -> Path:
     return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
 
 
+def pack_page(params: dict[str, mx.array], opt: optim.Optimizer) -> dict[str, mx.array]:
+    """fp32 params and optimizer state as one flat tensor dict (p:/o: keys):
+    the checkpoint format, whole-run here and per layer in stream_train."""
+    tensors = {f"p:{k}": v for k, v in params.items()}
+    tensors.update({f"o:{k}": v for k, v in tree_flatten(opt.state)})
+    return tensors
+
+
+def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict]:
+    """pack_page's inverse -> (fp32 params, optimizer state tree)."""
+    params = {k[2:]: v for k, v in tensors.items() if k.startswith("p:")}
+    return params, tree_unflatten([(k[2:], v) for k, v in tensors.items()
+                                   if k.startswith("o:")])
+
+
 def save_checkpoint(run: Path, state: State, params: dict, opt: optim.Optimizer,
                     keep: int) -> None:
     ck = run / CKPT_DIR
     ck.mkdir(exist_ok=True)
-    tensors = {f"p:{k}": v for k, v in params.items()}
-    tensors.update({f"o:{k}": v for k, v in tree_flatten(opt.state)})
-    _save_tensors(ck / f"step_{state.step:06d}.safetensors", tensors)
+    save_tensors(ck / f"step_{state.step:06d}.safetensors", pack_page(params, opt))
     write_json_atomic(run / STATE, dataclasses.asdict(state))
     for old in sorted(ck.glob("step_*.safetensors"))[:-keep]:
         old.unlink()
@@ -197,8 +210,7 @@ def load_checkpoint(run: Path) -> tuple[State, dict, dict] | None:
     if step != st.step:
         raise SystemExit(f"{run}: state.json is at step {st.step} but the latest "
                          f"checkpoint is step {step}; refusing an ambiguous resume")
-    params = {k[2:]: v for k, v in t.items() if k.startswith("p:")}
-    opt_state = tree_unflatten([(k[2:], v) for k, v in t.items() if k.startswith("o:")])
+    params, opt_state = unpack_page(t)
     return st, params, opt_state
 
 
@@ -214,7 +226,7 @@ def _start(model: nn.Module, run: Path, cfg: TrainConfig, log: Callable[..., Non
         init = dict(mx.load(str(run / INIT)))
     else:
         init = {k: v.astype(mx.float32) for k, v in base.items()}
-        _save_tensors(run / INIT, init)
+        save_tensors(run / INIT, init)
     opt = optim.Adam(learning_rate=cfg.lr)
     resumed = load_checkpoint(run)
     if resumed is None:
@@ -261,7 +273,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
         if not state.canary and canaries:
             state.canary.append([0, evaluate()])
             state.best_canary = sum(state.canary[0][1])
-            _save_tensors(run / BEST, params)
+            save_tensors(run / BEST, params)
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
         t0 = time.time()
         while state.step < cfg.steps and state.stopped is None:
@@ -283,10 +295,10 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                 _canary_step(state, evaluate(), params, init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
-                _save_tensors(snapshot(run, state.step), params)
+                save_tensors(snapshot(run, state.step), params)
             if state.step % cfg.ckpt_every == 0 or last or state.stopped is not None:
                 save_checkpoint(run, state, params, opt, cfg.keep_ckpts)
-    _save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped else params)
+    save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped else params)
     state.done = True
     write_json_atomic(run / STATE, dataclasses.asdict(state))
     log(f"TRAIN-DONE at step {state.step}"
@@ -301,7 +313,7 @@ def _canary_step(state: State, kls: list[float], params: dict, init: dict, run: 
     total = sum(kls)
     if state.best_canary is None or total < state.best_canary:
         state.best_canary, state.best_step = total, state.step
-        _save_tensors(run / BEST, params)
+        save_tensors(run / BEST, params)
     drift = rel_delta(params, init)
     log(f"canary step {state.step}: {_fmt(kls)}; max rel delta "
         f"{max(drift.values()):.2e} ({max(drift, key=drift.get)})")

@@ -107,7 +107,7 @@ def choose_cut(layer_bytes: Sequence[float], head_bytes: float,
 
 
 # ----------------------------------------------------------------- forward
-def _inner(model: nn.Module) -> nn.Module:
+def decoder_stack(model: nn.Module) -> nn.Module:
     """The decoder stack holding `layers` (mlx-lm's `model.model`, or a VLM's
     `language_model.model`)."""
     for path in ("model", "language_model.model"):
@@ -123,7 +123,7 @@ def _inner(model: nn.Module) -> nn.Module:
 def _sliced(model: nn.Module, stage: Stage) -> Iterator[nn.Module]:
     """The decoder with only this stage's layers and, on a non-last stage,
     an identity final norm; restored on exit."""
-    inner = _inner(model)
+    inner = decoder_stack(model)
     layers, norm = inner.layers, inner.norm
     inner.layers = layers[stage.lo:stage.hi]
     if not stage.last:
@@ -136,11 +136,18 @@ def _sliced(model: nn.Module, stage: Stage) -> Iterator[nn.Module]:
 
 def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
     """Tokens [B, S] (first stage) or hidden [B, S, H] (later) -> this
-    stage's output: the hidden at the next cut, or logits on the last."""
+    stage's output: the hidden at the next cut, or logits on the last.
+    The cache argument is a full-length list of None (no cache, as before):
+    a hybrid arch that picks its masks by absolute layer index (qwen3_5's
+    fa_idx / ssm_idx) indexes it, while the layer loop zips it against the
+    sliced list."""
+    cache = [None] * stage.n_layers
     with _sliced(model, stage) as inner:
         if stage.last:
-            return model(None, input_embeddings=x) if not stage.first else model(x)
-        return inner(x) if stage.first else inner(None, input_embeddings=x)
+            return (model(x, cache=cache) if stage.first
+                    else model(None, cache=cache, input_embeddings=x))
+        return (inner(x, cache=cache) if stage.first
+                else inner(None, cache=cache, input_embeddings=x))
 
 
 def stage_parity(model: nn.Module, plan: Sequence[Stage], x: mx.array) -> float:
@@ -180,7 +187,7 @@ class MxLink:
 Batch = tuple[mx.array, mx.array, mx.array]          # tokens, teacher idx, teacher logprobs
 
 
-def _accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> None:
+def accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> None:
     """acc += w * g, key by key (a microbatch's share of the batch gradient)."""
     for k, v in g.items():
         acc[k] = acc[k] + w * v if k in acc else w * v
@@ -211,7 +218,7 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
             ct = link.recv_like(hidden_like(tokens), rank + 1)
             _, g = mx.vjp(lambda *v, t=tokens: [fwd(dict(zip(keys, v, strict=True)), t)],
                           [params[k] for k in keys], [ct])
-            _accumulate(acc, dict(zip(keys, g, strict=True)), tokens.shape[0] / total)
+            accumulate(acc, dict(zip(keys, g, strict=True)), tokens.shape[0] / total)
         return None, acc
 
     def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array):
@@ -225,7 +232,7 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
         mx.eval(lv, dh)
         link.send(dh, rank - 1)
         w = tokens.shape[0] / total
-        _accumulate(acc, g, w)
+        accumulate(acc, g, w)
         loss += w * float(lv.item())
     return loss, acc
 
@@ -246,7 +253,7 @@ def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
 
 
 # ----------------------------------------------------------------- check
-def _reference(model: nn.Module, micro: Sequence[Batch], temperature: float
+def whole_step(model: nn.Module, micro: Sequence[Batch], temperature: float
                ) -> tuple[float, dict[str, mx.array]]:
     """The same step in one process: loss and grads of every trainable
     param, accumulated over the same microbatches with the same weights
@@ -266,7 +273,7 @@ def _reference(model: nn.Module, micro: Sequence[Batch], temperature: float
     for x, t_idx, t_lp in micro:
         w = x.shape[0] / total
         lv, g = vg(params, x, t_idx, t_lp)
-        _accumulate(acc, g, w)
+        accumulate(acc, g, w)
         loss += w * float(lv.item())
     distill_train.apply_params(model, params, dtypes)
     return loss, acc
@@ -293,7 +300,7 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
     t_lp = t_lp - mx.logsumexp(t_lp, axis=-1, keepdims=True)
     t_idx = mx.argsort(-t_lp, axis=-1)[..., :32]
     t_lp = mx.take_along_axis(t_lp, t_idx, axis=-1)
-    plan = stages([cut], len(_inner(student).layers))
+    plan = stages([cut], len(decoder_stack(student).layers))
     stage = plan[rank]
     vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
     par = stage_parity(student, plan, tokens)
@@ -306,7 +313,7 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
     micro = [(tokens[s:s + step], t_idx[s:s + step], t_lp[s:s + step])
              for s in range(0, rows, step)]
     with vq_train.train_graph(student, checkpoint_layers=False):
-        ref_loss, ref_g = _reference(student, micro, temperature)
+        ref_loss, ref_g = whole_step(student, micro, temperature)
         loss, grads = stage_grads(student, stage, rank, MxLink(group), params, dtypes, micro,
                                   lambda t: mx.zeros((*t.shape, hid), mx.float32), temperature)
     err = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())

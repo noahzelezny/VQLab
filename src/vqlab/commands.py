@@ -86,6 +86,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('pipeline-check', 'vqlab.fit.pipeline_train', 'pipeline_train.py', 'fit', False, True,
        'two-stage pipeline-parallel distill step vs the same step whole, under '
        '`mlx.launch -n 2` (CPU, tiny model)'),
+    _C('stream-check', 'vqlab.fit.stream_train', 'stream_train.py', 'fit', False, True,
+       'layer-streamed distill step (one decoder layer paged from disk at a time) vs the '
+       'same step in memory: loss, gradients, post-Adam params, peaks (--selftest: tiny model)'),
     _C('fit-additive', 'vqlab.fit.fit_additive', 'fit_additive.py', 'fit', False, True,
        'additive VQ: two small codebooks per module, expanded to one d4-K(K1*K2) fit for zero-kernel KL tests'),
     _C('harvest-parts', 'vqlab.fit.harvest_parts', 'harvest_parts.py', 'fit', False, True,
@@ -300,6 +303,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'reselect': 'reselect',
         'distill': 'distill',
         'pipeline-check': 'pipeline-check',
+        'stream-check': 'stream-check',
         'harvest-parts': 'harvest-parts',
     }),
     'build': ('codes -> an artifact that loads (the build/ stage)', {
@@ -468,6 +472,7 @@ def routed(text):
 SELFTEST_ROUTES = {
     "reselect": ("selftest", "vqlab.selftest.reselect_fixture"),
     "distill": ("selftest", "vqlab.selftest.distill_checks"),
+    "stream-check": ("--selftest", "vqlab.selftest.distill_checks"),
     "sz-check": ("--selftest", "vqlab.selftest.sz_check_fixture"),
     "sz-bitexact": ("--selftest", "vqlab.selftest.sz_bitexact_cpu"),
 }

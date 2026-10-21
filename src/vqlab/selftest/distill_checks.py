@@ -1,6 +1,7 @@
 """fit distill's self-check: CPU only, tiny synthetic models, no download.
 
     vqlab fit distill selftest [--dir D]
+    vqlab fit stream-check --selftest      (check 5 alone)
     python -m vqlab.selftest.distill_checks [--dir D]
 
 Checks, each a property training depends on:
@@ -15,7 +16,10 @@ Checks, each a property training depends on:
      lowers the canary KL, a resumed run equals an uninterrupted one bit for
      bit, and export writes a NEW dir whose tensors are the tuned params in
      their storage dtype and whose runtime forward equals the training
-     graph's, with a build record and the base untouched.
+     graph's, with a build record and the base untouched;
+  5. a layer-streamed step (fit/stream_train.py: every layer paged from its
+     own file, one at a time) of a 4-layer llama equals the same step in
+     memory bit for bit: loss, every gradient, every post-Adam param.
 """
 from __future__ import annotations
 
@@ -28,10 +32,11 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+from mlx import nn
 
 from vqlab import config
 from vqlab.core.source import topk_cache
-from vqlab.fit import distill, distill_train, vq_train
+from vqlab.fit import distill, distill_train, stream_train, vq_train
 from vqlab.records import provenance
 from vqlab.runtime import vq_switch
 from vqlab.runtime.vq_dense import VQLinear
@@ -192,6 +197,36 @@ def check_train_export(root: Path) -> Path:
     return out
 
 
+def tiny_distill_batch(rows: int, seq: int, n_micro: int, layers: int = 4
+                       ) -> tuple[nn.Module, list[tuple[mx.array, mx.array, mx.array]]]:
+    """A tiny VQ llama (unfrozen; 4 layers so a stage that is neither first
+    nor last is exercised) and microbatches of top-k targets from its fp
+    teacher: (tokens, teacher indices, teacher logprobs) per microbatch."""
+    teacher = sm.tiny_lm(layers=layers)
+    student, _ = sm.tiny_vq_student(teacher)
+    rng = np.random.default_rng(5)
+    tokens = mx.array(rng.integers(0, sm.DISTILL_VOCAB, (rows, seq)).astype(np.int32))
+    lp = teacher(tokens).astype(mx.float32)
+    lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
+    t_idx = mx.argsort(-lp, axis=-1)[..., :32]
+    t_lp = mx.take_along_axis(lp, t_idx, axis=-1)
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    step = rows // n_micro
+    return student, [(tokens[s:s + step], t_idx[s:s + step], t_lp[s:s + step])
+                     for s in range(0, rows, step)]
+
+
+def check_stream_step(root: Path) -> stream_train.Parity:
+    """Check 5: the streamed step equals the in-memory step bit for bit
+    (the same ops in the same order, cut at layer boundaries; Adam is
+    elementwise), or SystemExit."""
+    model, micro = tiny_distill_batch(rows=4, seq=32, n_micro=2)
+    res = stream_train.compare(model, micro, 2.0, 1e-3, root / "stream")
+    if not res.exact:
+        raise SystemExit(f"FAIL: the streamed step differs from the whole step: {res}")
+    return res
+
+
 def run(root: Path | None = None) -> Path:
     mx.set_default_device(mx.cpu)
     root = Path(root or tempfile.mkdtemp(dir=config.scratch(), prefix="distill_selftest_"))
@@ -200,9 +235,11 @@ def run(root: Path | None = None) -> Path:
     check_switch_routing()
     check_fused_guard()
     out = check_train_export(root)
+    check_stream_step(root)
     print(f"SELFTEST OK ({time.time() - t0:.1f}s): decode gradients match their closed form; "
           f"the MoE graph leaves unrouted experts untouched; fused kernels are refused in "
-          f"train mode; parity, canary, resume and export round-trip hold -> {out}")
+          f"train mode; parity, canary, resume and export round-trip hold; a layer-streamed "
+          f"step equals the step in memory -> {out}")
     return out
 
 
@@ -224,8 +261,8 @@ def check_distill(ctx) -> None:
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             out = run(root)
-        check("fit distill: closed-form gradients, MoE routing, fused guard, resume and "
-              "export round-trip", (out / provenance.RECORD).exists())
+        check("fit distill: closed-form gradients, MoE routing, fused guard, resume, "
+              "export round-trip, streamed step bit-exact", (out / provenance.RECORD).exists())
     finally:
         mx.set_default_device(dev)
         shutil.rmtree(root, ignore_errors=True)
@@ -235,6 +272,12 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["selftest"]:          # routed from `vqlab fit distill selftest`
         argv = argv[1:]
+    if "--selftest" in argv:              # routed from `vqlab fit stream-check --selftest`
+        mx.set_default_device(mx.cpu)
+        with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
+            check_stream_step(Path(d))
+        print("PASS: the layer-streamed step equals the step in memory bit for bit")
+        return 0
     ap = argparse.ArgumentParser(prog="vqlab fit distill selftest",
                                  description="CPU synthetic check (no model, no GPU)")
     ap.add_argument("--dir", default=None, help="workspace (default: a new dir in scratch)")

@@ -141,12 +141,12 @@ def np_of(a):
 DISTILL_VOCAB = 96
 
 
-def tiny_lm(seed: int = 0):
-    """A 2-layer mlx-lm llama small enough to train on the CPU in seconds."""
+def tiny_lm(seed: int = 0, layers: int = 2):
+    """A small mlx-lm llama (2 layers by default) that trains on the CPU in seconds."""
     from mlx_lm.models import llama
     mx.random.seed(seed)
     model = llama.Model(llama.ModelArgs(
-        model_type="llama", hidden_size=64, num_hidden_layers=2, intermediate_size=128,
+        model_type="llama", hidden_size=64, num_hidden_layers=layers, intermediate_size=128,
         num_attention_heads=4, num_key_value_heads=4, rms_norm_eps=1e-5,
         vocab_size=DISTILL_VOCAB, tie_word_embeddings=False))
     mx.eval(model.parameters())
@@ -158,7 +158,7 @@ def tiny_vq_student(teacher, k: int = 16, dim: int = 2, group: int = 32):
     (fit_dense_vq.fit_tensor, unpacked codes) -> (student, VQ module names)."""
     from vqlab.fit.fit_dense_vq import fit_tensor
     from vqlab.runtime.vq_dense import VQLinear
-    student = tiny_lm()
+    student = tiny_lm(layers=len(teacher.model.layers))
     student.update(teacher.parameters())
     names = []
     for li, layer in enumerate(student.model.layers):
