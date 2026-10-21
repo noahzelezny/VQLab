@@ -17,6 +17,9 @@ codebook (shared by every expert of a tensor) learns from every routed
 token. The fused Metal kernels are never differentiable and never run in
 train mode: every fused entry point of the runtime module raises while the
 block is open (`FusedKernelCalled`).
+The model is also put in training mode for the span: mlx-lm's own switch
+from kernels with no vjp to plain mx ops (linear attention's gated delta,
+`use_kernel=not self.training`).
 
 TRAINABLE GROUPS (`--train`, Group):
   codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
@@ -171,7 +174,8 @@ def _first_layer(model: nn.Module) -> nn.Module | None:
 
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[None]:
-    """While open: the model's VQ classes run their graph calls, every fused
+    """While open: the model is in training mode (mlx-lm's switch off its
+    non-differentiable kernels), the VQ classes run their graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
     decoder layer recomputes its activations in backward instead of storing
     them, so a decoded weight is never held across layers. Classes are
@@ -187,6 +191,8 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
             if name in g:
                 entries.append((g, name, g[name]))
                 g[name] = _refuse(name)
+    was_training = model.training
+    model.train(True)
     for cls in classes:
         calls.append((cls, cls.__call__))
         cls.__call__ = GRAPH_CALLS[cls.__name__]
@@ -201,6 +207,7 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
             cls.__call__ = call
         for g, name, val in entries:
             g[name] = val
+        model.train(was_training)
 
 
 def parity(model: nn.Module, tokens: np.ndarray) -> dict:

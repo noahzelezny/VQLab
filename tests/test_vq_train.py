@@ -72,3 +72,18 @@ def test_parity_is_exact_on_the_decode_arm():
     tokens = mx.zeros((1, 128), dtype=mx.int32)
     rep = vq_train.parity(student, tokens)
     assert rep["max_abs_diff"] == 0.0 and rep["argmax_agreement"] == 1.0
+
+
+class _ModeProbe(nn.Module):
+    """Returns the training flag its forward sees (mlx-lm models pick
+    use_kernel=not self.training from it)."""
+    def __call__(self, x):
+        return self.training
+
+
+def test_train_graph_runs_in_training_mode_and_restores():
+    m = _ModeProbe()
+    m.eval()
+    with vq_train.train_graph(m, checkpoint_layers=False):
+        assert m(mx.zeros((1,))) is True
+    assert m.training is False
