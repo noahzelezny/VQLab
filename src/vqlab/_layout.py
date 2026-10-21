@@ -129,10 +129,18 @@ def legacy_path(p):
 
     Teacher caches store their corpus path in meta.json (absolute or
     repo-relative) and shell chains pass corpora by path; both still name
-    src/vqlab/referee/. Existing paths are returned unchanged."""
+    src/vqlab/referee/. Existing paths are returned unchanged. An absolute
+    path to a house corpus in ANOTHER checkout (a cache written on another
+    box) resolves to this package's copy: the corpora are package data, and
+    the file name is what identifies one."""
     s = str(p)
     if pathlib.Path(s).exists():
         return p
+    name = pathlib.PurePath(s).name
+    if pathlib.PurePath(s).is_absolute() and "/referee/" in s and name in CORPORA.values():
+        here = PKG / "score" / "referee" / name
+        if here.is_file():
+            return type(p)(here) if not isinstance(p, str) else str(here)
     # "vqlab/referee/" (no src/) also covers an INSTALLED package's site-packages path
     for old, new in (("vqlab/referee/", "vqlab/score/referee/"),):
         if old in s:
