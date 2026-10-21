@@ -7,12 +7,14 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from vqlab.core.box import memory
 from vqlab.fit import distill_train as T
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Targets
 from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import distill_checks
 from vqlab.selftest import synthetic_model as sm
+from vqlab.util.fs import GIB
 
 
 @pytest.fixture(autouse=True)
@@ -154,8 +156,8 @@ def test_resume_relogs_losses_a_lost_checkpoint_left_behind(tmp_path):
 
 
 def _cfg(steps, **over):
-    return T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=steps, lr=1e-3,
-                         ckpt_every=1, eval_every=50, canary_stop=False, **over)
+    return T.TrainConfig(**{"groups": vq_train.DEFAULT_GROUPS, "steps": steps, "lr": 1e-3,
+                            "ckpt_every": 1, "eval_every": 50, "canary_stop": False, **over})
 
 
 def test_crash_between_checkpoint_and_commit_resumes_and_prunes_the_orphan(tmp_path):
@@ -201,3 +203,39 @@ def test_a_mismatched_run_record_is_refused(tmp_path):
     other = T.run_record(base, tmp_path / "targets", [], _cfg(4, seed=9), dtypes)
     with pytest.raises(DistillError, match="config differ"):
         T.check_run_record(run, other)
+
+
+def test_a_watchdog_trip_checkpoints_and_the_rerun_resumes_whole(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    init = T.masters(student)[0]
+    whole, run = tmp_path / "whole", tmp_path / "run"
+    whole.mkdir()
+    run.mkdir()
+    T.train(student, tg, whole, _cfg(4, ckpt_every=50), [], lambda *_a: None)
+    calls = []
+
+    def trip_at_third_step():
+        calls.append(1)
+        if len(calls) == 3:
+            raise memory.MemoryPressure("test", holders=[])
+    T.apply_params(student, init, T.masters(student)[1])
+    with pytest.raises(memory.MemoryPressure):
+        T.train(student, tg, run, _cfg(4, ckpt_every=50), [], lambda *_a: None,
+                watchdog=trip_at_third_step, memory_record={"estimate_gib": 1.0})
+    st = T.State.read(run)
+    assert st.step == 2 and st.memory["estimate_gib"] == 1.0
+    assert st.memory["step_peak_bytes"] >= 0
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, run, _cfg(4, ckpt_every=50), [], lambda *_a: None)
+    a, b = mx.load(str(whole / T.FINAL)), mx.load(str(run / T.FINAL))
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+    assert T.losses(run) == T.losses(whole)
+
+
+def test_memory_estimate_reproduces_its_seeds_and_prefers_a_measurement():
+    ref = T.ESTIMATE_REF_BYTES
+    assert T.memory_estimate(ref, 1024) / GIB == pytest.approx(29.0, abs=0.3)
+    assert T.memory_estimate(ref, 4096) / GIB == pytest.approx(92.2, abs=0.3)
+    assert T.memory_estimate(ref, 4096, "resident") / GIB == pytest.approx(45.0, abs=0.3)
+    assert T.memory_estimate(ref, 4096, "disk") < T.memory_estimate(ref, 4096, "resident")
+    assert T.memory_estimate(ref, 4096, measured_peak=10 * GIB) == int(11 * GIB)

@@ -53,13 +53,17 @@ configured storage (vqlab.config).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
 from vqlab import config
+from vqlab.core.box import memory
+from vqlab.core.source import topk_cache
 from vqlab.fit import (
     distill_export,
     distill_train,
@@ -69,7 +73,7 @@ from vqlab.fit import (
     vq_train,
 )
 from vqlab.fit.vq_train import DistillError
-from vqlab.util.fs import read_jsonl, write_json_atomic
+from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 
@@ -83,6 +87,33 @@ def _use_device(name: str) -> None:
     if name == "cpu":
         import mlx.core as mx
         mx.set_default_device(mx.cpu)
+
+
+def _memory_guard(need: int, what: str, force: bool) -> dict:
+    """Refuse `what` before it loads when `need` bytes do not fit (exit 75
+    when they would fit an idle machine: memory.require_bytes), then cap
+    MLX at what is available, so a missed estimate raises instead of
+    swapping. `--force-memory` skips both, logged. -> the record kept."""
+    rec = {"estimate_gib": round(need / memory.GIB, 2), "forced": force}
+    if force:
+        _log(f"--force-memory: {what} needs ~{need / memory.GIB:.1f} GiB; the memory "
+             f"preflight and limit are OFF for this run")
+        return rec
+    try:
+        memory.require_bytes(need, what)
+    except ValueError as e:
+        raise DistillError(str(e)) from e
+    limit = memory.available_bytes() - memory.HEADROOM_BYTES
+    memory.apply_limit(limit)
+    _log(f"memory: {what} needs ~{need / memory.GIB:.1f} GiB; MLX limit "
+         f"{limit / memory.GIB:.1f} GiB")
+    return {**rec, "limit_gib": round(limit / memory.GIB, 2)}
+
+
+def _watchdog(a, what: str) -> Callable[[], None] | None:
+    """memory.watchdog for `what`, checked between steps; none under
+    --force-memory."""
+    return None if a.force_memory else functools.partial(memory.watchdog, what)
 
 
 def _forward_progress(i: int, n: int) -> None:
@@ -150,8 +181,13 @@ def cmd_targets(a) -> int:
         raise DistillError(f"--tokens {tokens} < --seq-len {a.seq_len}: no full row")
     out = Path(a.out)
     config.require_storage(out.parent)
+    from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family import version_stamp
-    from vqlab.family.model_loader import load_artifact
+    from vqlab.family.model_loader import load_artifact, vocab_size
+    teacher = Artifact.open(a.teacher)
+    mem = _memory_guard(targets.memory_estimate(teacher.size(), a.batch_size, a.seq_len,
+                                                vocab_size(teacher.config)),
+                        "the targets pass", a.force_memory)
     _use_device(a.device)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
@@ -165,16 +201,16 @@ def cmd_targets(a) -> int:
               "numerics": version_stamp.build(model_dir=a.teacher, model=model,
                                               variant=None)}
     if text:
-        _score_text(a, model, text, out, n_train, common)
+        _score_text(a, model, text, out, n_train, common, mem)
     else:
-        _score_selfgen(a, model, tok, out, n_train, n_valid, common)
+        _score_selfgen(a, model, tok, out, n_train, n_valid, common, mem)
     del model
     _log(f"TARGETS-DONE -> {out}")
     return 0
 
 
 def _score_text(a, model, text: Path, out: Path, n_train: int | None,
-                common: dict) -> None:
+                common: dict, mem: dict) -> None:
     """targets --text: the file's training rows, then its held-out rows as
     valid/ (none: no split), each skipped when already scored."""
     selfgen.warn_unanswered(text, _log)
@@ -193,11 +229,12 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
                                           a.seq_len, a.top_k, a.batch_size)
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
-                                       _forward_progress))
+                                       _forward_progress, _watchdog(a, "the targets pass"),
+                                       {"memory": mem}))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
-                   common: dict) -> None:
+                   common: dict, mem: dict) -> None:
     """targets without --text: the teacher's own generations under --seed,
     and a valid/ split under seed+1 so the canary is not the training text."""
     prompts, names = selfgen.prompts_for(tok, a.seeds)
@@ -216,7 +253,8 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
             return selfgen.selfgen_rows(model, tok, prompts, n_rows * a.seq_len,
                                         a.seq_len, gen_seed, a.temp, a.max_per_seed)
         _report(d, targets.write_split(model, d, identity, n_rows, rows,
-                                       _forward_progress))
+                                       _forward_progress, _watchdog(a, "the targets pass"),
+                                       {"memory": mem}))
 
 
 def _report(d: Path, meta: dict | None) -> None:
@@ -243,7 +281,15 @@ def cmd_train(a) -> int:
         cpu_stream_load=a.cpu_stream_load, device=a.device)
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
+    from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact, vocab_size
+    seq = cfg.prefix or read_json(cache / topk_cache.META)["shape"][1]
+    tokens = seq * (1 if cfg.stream else cfg.batch_size)
+    prior = distill_train.State.read(run) if run.exists() else None
+    mem = _memory_guard(distill_train.memory_estimate(
+        Artifact.open(artifact).size(), tokens, cfg.stream,
+        prior.memory.get("step_peak_bytes") if prior else None),
+        "this training step", a.force_memory)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     vq_train.unfreeze(model, cfg.groups)
@@ -267,8 +313,16 @@ def cmd_train(a) -> int:
     _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
          f"teacher {tg.meta.get('teacher')}")
     build = stream_train.streamed(model, cfg, run, artifact) if cfg.stream else None
-    distill_train.train(model, tg, run, cfg, canaries, _log, build)
+    try:
+        distill_train.train(model, tg, run, cfg, canaries, _log, build,
+                            _watchdog(a, "training"), mem)
+    except RuntimeError as e:
+        # the MLX limit set above: the run resumes from its last checkpoint
+        if memory.is_allocation_failure(e):
+            raise memory.MemoryPressure(f"an allocation failed ({e})") from e
+        raise
     return 0
+
 
 
 # ================================================================= export
@@ -334,6 +388,9 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     t.add_argument("--dry-run", action="store_true",
                    help="print the plan, load nothing")
+    t.add_argument("--force-memory", action="store_true",
+                   help="skip the memory preflight, limit and watchdog (recorded in the "
+                        "meta)")
     t.add_argument("--text",
                    help="score this `generate` file instead of self-generating "
                         "(training rows from its conversations, valid/ from its "
@@ -392,6 +449,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--parity-tol", type=float, default=1e-2,
                    help="max |logit diff| / max |logit| allowed")
     r.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    r.add_argument("--force-memory", action="store_true",
+                   help="skip the memory preflight, limit and watchdog (recorded in "
+                        "state.json)")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -431,6 +491,10 @@ def main(argv=None) -> int:
         return COMMANDS[a.cmd](a)
     except DistillError as e:
         sys.exit(f"REFUSED: {e}")
+    except memory.MemoryPressure as e:
+        # a pause, not a failure: the queue backs off and reruns, which resumes
+        print(e.report(), file=sys.stderr)
+        sys.exit(memory.PAUSED_EXIT)
 
 
 if __name__ == "__main__":

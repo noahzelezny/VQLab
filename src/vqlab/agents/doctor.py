@@ -102,6 +102,18 @@ def metal_info() -> dict:
         return {"available": False, "error": str(e)}
 
 
+def memory_info() -> dict:
+    """RAM, what is available now, the pressure level and the top holders."""
+    from vqlab.core.box import memory
+    try:
+        return {"ram_gib": round(memory.ram_bytes() / GIB, 1),
+                "available_gib": round(memory.available_bytes() / GIB, 1),
+                "pressure": memory.pressure(),
+                "holders": [str(h) for h in memory.top_holders(3)]}
+    except (OSError, ValueError, AttributeError) as e:
+        return {"error": str(e)}
+
+
 def _hf_token():
     if os.environ.get("HF_TOKEN"):
         return "$HF_TOKEN"
@@ -156,6 +168,10 @@ def report():
     if not r["packages"]["mlx"]["version"]:
         r["problems"].append("mlx is not importable in this interpreter: nothing can fit or score")
     r["metal"] = metal_info()
+    r["memory"] = memory_info()
+    if r["memory"].get("pressure") == "critical":
+        r["problems"].append("memory pressure is critical: long jobs will pause (exit 75) "
+                             "until it eases; see the holders above")
     mlm = r["packages"]["mlx-lm"]["path"]
     if mlm:
         for arch in ARCHES:
@@ -216,6 +232,10 @@ def main(argv=None):
     m = r["metal"]
     print(f"metal       {m.get('device') or '-'}  {m.get('memory_gib', '-')} GiB" if m.get("available")
           else f"metal       unavailable {m.get('error', '')}")
+    mem = r["memory"]
+    print(f"memory      {mem['available_gib']} of {mem['ram_gib']} GiB available, pressure "
+          f"{mem['pressure']}; top: {', '.join(mem['holders']) or '-'}" if "error" not in mem
+          else f"memory      unknown {mem['error']}")
     for k, v in r["arch_files"].items():
         print(f"arch        {k}.py " + (f"sha {v}" if v else "MISSING"))
     for k, v in r["storage"].items():

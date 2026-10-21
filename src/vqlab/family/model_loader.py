@@ -206,8 +206,11 @@ def resolved_runtime_note(model) -> str:
 
 
 def vocab_size(model) -> int:
-    """The text vocab of a loaded model: its own args, else (a VLM wrapper
-    such as qwen4_exp) its text_config, which is a dict or an args object."""
+    """The text vocab of a loaded model, or of a config.json dict (before
+    anything loads): its own, else (a VLM wrapper such as qwen4_exp) its
+    text_config's, which is a dict or an args object."""
+    if isinstance(model, dict):
+        return model.get("vocab_size") or model["text_config"]["vocab_size"]
     args = (model.language_model if hasattr(model, "language_model")
             else model).args
     if getattr(args, "vocab_size", None):

@@ -17,8 +17,10 @@ point these at a big volume before the first fit. Validation and writing live
 in agents/settings.py, shared with the GUI's Settings view.
 
 An optional [card] table sets the support block `vqlab card` appends to model
-cards (keys: sponsor_url, contact, blurb, contract; unset = no block). See
-src/vqlab/config.py for an example.
+cards (keys: sponsor_url, contact, blurb, contract; unset = no block). An
+optional [alerts] table's `command` runs when a queue step or supervised
+run pauses for memory or fails (core/box/alerts.py). See
+src/vqlab/config.py for examples.
 """
 from __future__ import annotations
 
@@ -54,6 +56,9 @@ def show(sizes=False):
     print("  card      " + (", ".join(f"{k}={v!r}" for k, v in card.items()) if card else
                             "no [card] table: model cards get no support block "
                             "(keys: sponsor_url, contact, blurb, contract)"))
+    bell = C.alert_command()
+    print("  alerts    " + (" ".join(bell) if bell else
+                            "no [alerts] command: a paused or failed step rings nothing"))
     if sizes:
         rows = S.campaign_sizes()
         print(f"scratch folders ({C.scratch()}):" + ("" if rows else " none"))

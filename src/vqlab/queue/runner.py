@@ -33,6 +33,11 @@ retry. This runner fixes each:
 * RETRY. Resumable builds (fit-moe, fit-dense, geo-build, alloc-sweep,
   validate) retry after a failure (GPU timeouts under disk contention); each
   attempt's output is kept.
+* PAUSE. A step that exits 75 paused itself for memory after a checkpoint
+  (core/box/memory.py). It is not a failed attempt: status shows PAUSED,
+  the `[alerts] command` runs, and the step relaunches (resuming) once its
+  `memory_gib` (default 0) fits what is available and pressure is not
+  critical, up to memory.MAX_PAUSES times. A failed step also runs the alert.
 * PINS. A scoring step refuses any artifact dir whose vqlab_pin.json does
   not allow it (gate/pin.py check_pin).
 * PREFLIGHT. `--preflight` runs every step for real on its `preflight`
@@ -91,7 +96,7 @@ import sys
 import time
 
 from vqlab import config as _config
-from vqlab.core.box import exo
+from vqlab.core.box import alerts, exo, memory
 from vqlab.core.box import gpu_lease
 from vqlab.gate import knurlogic_link
 from vqlab.queue import report
@@ -160,16 +165,34 @@ def _spawn(argv, tree, env, sdir, timeout_s, rec) -> int:
     return rc
 
 
+def _pause(st, rec, state, verdict, pauses: int) -> bool:
+    """A step paused for memory: alert, show PAUSED, back off until it fits
+    again (memory.wait_for_room) -> whether to relaunch it."""
+    alerts.alert(st["name"], "; ".join(verdict["reasons"]))
+    rec["pauses"] = pauses
+    if pauses > memory.MAX_PAUSES:
+        return False
+    rec["status"] = "paused"
+    save_state(pathlib.Path(state["qdir"]), state)
+    print(f"  PAUSED   {st['name']}  (memory; pause {pauses} of {memory.MAX_PAUSES})", flush=True)
+    need = int(float(st.get("memory_gib", 0)) * memory.GIB)
+    sleep_s = float(os.environ.get("VQLAB_QUEUE_PAUSE_SLEEP", memory.PAUSE_SLEEP_S))
+    return memory.wait_for_room(need, sleep_s, lambda: _stop["flag"])
+
+
 def _attempts(st, rec, sdir, state, argv, expect, retries) -> dict:
-    """Run the step until it passes, is stopped, or its retries run out."""
+    """Run the step until it passes, is stopped, or its retries run out. A
+    memory pause (exit 75) is not a failed attempt: it backs off and
+    relaunches once memory fits, up to memory.MAX_PAUSES times."""
     tree = pathlib.Path(state["tree"])
     env = _steps.env(state)
-    verdict, attempt = None, 0
+    verdict, attempt, launch, pauses = None, 0, 0, 0
     while attempt <= retries and not _stop["flag"]:
         attempt += 1
+        launch += 1
         for f in ("stdout", "stderr"):
             if (sdir / f).exists():
-                (sdir / f).rename(sdir / f"{f}.attempt{attempt - 1}")
+                (sdir / f).rename(sdir / f"{f}.attempt{launch - 1}")
         for k in ("rc", "seconds", "attempts", "finished", "reasons", "warnings"):
             rec.pop(k, None)                    # the last attempt's verdict
         rec.update(status="running", attempt=attempt, started=rec.get("started") or now_iso())
@@ -178,6 +201,12 @@ def _attempts(st, rec, sdir, state, argv, expect, retries) -> dict:
         rc = _spawn(argv, tree, env, sdir, st.get("timeout_s"), rec)
         verdict = sv.step_verdict(rc, sdir / "stdout", sdir / "stderr", expect)
         verdict.update(rc=rc, seconds=round(time.time() - t0, 1), attempt=attempt)
+        if verdict["verdict"] == "paused":
+            pauses += 1
+            if _pause(st, rec, state, verdict, pauses):
+                attempt -= 1                    # a pause is not a failed attempt
+                continue
+            break
         if st.get("timeout_s") and verdict["seconds"] >= st["timeout_s"]:
             verdict["reasons"].append(f"timed out after {st['timeout_s']} s")
             verdict.update(ok=False, verdict="fail")
@@ -250,7 +279,9 @@ def _drain(qdir, q, state, todo, preflight, force) -> bool:
         rec.pop("pid", None)
         save_state(qdir, state)
         _print_step(st, v, status)
-        if status in ("fail", "stopped"):
+        if status == "fail" and not preflight:      # a pause alerted as it paused
+            alerts.alert(st["name"], "; ".join(v.get("reasons", [])) or status)
+        if status in ("fail", "stopped", "paused"):
             failed = True
             # preflight reports EVERY problem in one pass; a real run stops
             if status == "stopped" or (not preflight and st.get("on_fail", "stop") == "stop"):

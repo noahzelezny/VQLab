@@ -38,4 +38,4 @@ adapter, and a developer's own would be built the same way.
 - `roots.py`: the configured storage roots and the path guards every operation shares
 - `runs.py`: launch (allowlisted, detached, under the GPU lease), status, stop, list_runs
 - `storage.py`: read-only storage: where_is, list_artifacts, artifact_config, disk_free
-- `supervisor.py`: the detached process `runs.launch` starts: lease, run, retry, record
+- `supervisor.py`: the detached process `runs.launch` starts: lease, run, retry, record; a memory pause (exit 75) waits and relaunches without spending a retry

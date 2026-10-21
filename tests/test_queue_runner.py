@@ -50,3 +50,33 @@ def test_a_rerun_step_drops_the_last_attempts_verdict(tmp_path, monkeypatch):
     runner._attempts({}, rec, tmp_path, state, ["true"], {}, 0)
     assert seen["status"] == "running"
     assert not {"rc", "seconds", "attempts", "finished", "reasons", "warnings"} & seen.keys()
+
+
+def test_a_memory_pause_relaunches_without_spending_a_retry(tmp_path, monkeypatch):
+    rec = {"name": "s", "status": "pending"}
+    state = {"tree": str(tmp_path), "qdir": str(tmp_path), "steps": [rec]}
+    rcs, seen, rang = [75, 75, 0], [], []
+
+    def spawn(*a):
+        seen.append(rec["status"])
+        return rcs.pop(0)
+    monkeypatch.setattr(runner, "_spawn", spawn)
+    monkeypatch.setattr(runner._steps, "env", lambda state: {})
+    monkeypatch.setattr(runner.memory, "wait_for_room", lambda need, s, stopped: True)
+    monkeypatch.setattr(runner.alerts, "alert", lambda step, why: rang.append(step))
+    v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 0)
+    assert v["ok"] and v["attempt"] == 1 and rec["pauses"] == 2
+    assert rang == ["s", "s"] and seen == ["running"] * 3
+    assert sorted(p.name for p in tmp_path.glob("stdout*")) == []    # spawn wrote none
+
+
+def test_pauses_past_the_cap_end_the_step_paused(tmp_path, monkeypatch):
+    rec = {"name": "s", "status": "pending"}
+    state = {"tree": str(tmp_path), "qdir": str(tmp_path), "steps": [rec]}
+    monkeypatch.setattr(runner, "_spawn", lambda *a: 75)
+    monkeypatch.setattr(runner.memory, "MAX_PAUSES", 2)
+    monkeypatch.setattr(runner._steps, "env", lambda state: {})
+    monkeypatch.setattr(runner.memory, "wait_for_room", lambda need, s, stopped: True)
+    monkeypatch.setattr(runner.alerts, "alert", lambda step, why: None)
+    v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 5)
+    assert v["verdict"] == "paused" and rec["pauses"] == 3

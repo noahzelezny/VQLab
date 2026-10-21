@@ -34,3 +34,9 @@ def test_stale_scratch_flags_only_old_unclaimed_folders(tmp_path, monkeypatch):
     monkeypatch.setenv("VQLAB_FINDINGS_LOG", str(log))
     stale = [d["name"] for d in doctor.stale_scratch(root)]
     assert stale == ["night-20260901"]          # F123-* claimed, fresh too young, named in log
+
+
+def test_doctor_reports_available_memory():
+    m = doctor.memory_info()
+    assert 0 < m["available_gib"] <= m["ram_gib"]
+    assert m["pressure"] in ("normal", "warn", "critical")

@@ -12,12 +12,17 @@ unless it proves otherwise:
   * expect["min_lines"]: fewer matching lines     -> fail
   * expect["files"]: any listed path missing/empty-> fail
 
+One exit is not a failure: 75 (os.EX_TEMPFAIL, core/box/memory.PAUSED_EXIT)
+is a job that paused itself for memory after checkpointing -> "paused".
+The runner reruns it once memory frees, without counting a retry.
+
 The verdict carries the stderr tail, so a runner's log says WHY without anyone
 opening the step's files. `allow_traceback=True` in expect exempts a tool that
 prints a handled traceback on purpose (none known today).
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 
@@ -36,6 +41,10 @@ def _read(p) -> str:
 def step_verdict(rc: int, stdout_path=None, stderr_path=None, expect: dict | None = None) -> dict:
     expect = expect or {}
     out, err = _read(stdout_path), _read(stderr_path)
+    if rc == os.EX_TEMPFAIL:
+        return {"ok": False, "verdict": "paused",
+                "reasons": [f"paused for memory (exit {rc}); reruns when memory frees"],
+                "stderr_tail": err.strip().splitlines()[-TAIL:]}
     reasons = []
     if rc != 0:
         reasons.append(f"exit code {rc}")

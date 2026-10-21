@@ -22,6 +22,15 @@ verdict is `vqlab kl-ladder` on the exported artifact (E27/E28: a val loss
 With canary_stop on, a canary rising above its initial value stops the run
 and the best canary's parameters are the ones kept.
 
+MEMORY. `memory_estimate` sizes a step before anything loads (seeded from
+the 35B's measured peaks, then the run's own step-1 peak, kept in
+state.json, once it has one). The loop takes a `watchdog` between steps:
+on critical pressure it checkpoints the step just finished and raises
+core.box.memory.MemoryPressure (the CLI exits 75, a queue backs off and
+reruns, the rerun resumes). An MLX allocation failure inside a step
+propagates unsaved (a half-taken step is never checkpointed); the CLI
+reports it as the same pause, resumed from the last checkpoint.
+
 RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
 written, each whole (temp + rename). Re-running the same command resumes
 from the latest checkpoint; the data order is a pure function of (seed,
@@ -47,12 +56,13 @@ from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import Artifact
+from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Targets
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
-from vqlab.util.fs import read_json, write_json_atomic, write_text_atomic
+from vqlab.util.fs import GIB, read_json, write_json_atomic, write_text_atomic
 from vqlab.util.hashing import sha256_file
 
 STATE = "state.json"
@@ -112,6 +122,7 @@ class State:
     best_canary: float | None = None
     stopped: str | None = None
     done: bool = False
+    memory: dict = field(default_factory=dict)     # estimate, forced, step_peak_bytes
 
     @classmethod
     def read(cls, run: Path) -> State | None:
@@ -460,12 +471,15 @@ def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
 # ------------------------------------------------------------------ loop
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
-          build: Build | None = None) -> State:
+          build: Build | None = None, watchdog: Callable[[], None] | None = None,
+          memory_record: dict | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` into `run`, resuming from its latest checkpoint, with the
     strategy and checkpointer `build` makes (default `in_memory`); write
     final.safetensors (fp32, the params export reads) and return the final
-    state."""
+    state. `watchdog()` runs before every step and raises
+    memory.MemoryPressure to pause the run (checkpointed first);
+    `memory_record` (the preflight's estimate) joins state.memory."""
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
@@ -476,6 +490,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
+    state.memory.update(memory_record or {})
     log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[tuple[int, float]] = []
@@ -487,8 +502,12 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
         t0, first = time.time(), state.step
         while state.step < cfg.steps and state.stopped is None:
+            if watchdog is not None:
+                _pause_check(watchdog, state, ckpt, pending, run)
             loss = strategy.step(targets.batch(
                 batch_rows(len(targets), cfg.batch_size, cfg.seed, state.step)))
+            if "step_peak_bytes" not in state.memory:
+                state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
             state.step += 1
             state.last_loss = loss
             pending.append((state.step, loss))
@@ -515,6 +534,47 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     log(f"TRAIN-DONE at step {state.step}"
         + (f" (stopped: {state.stopped}; kept step {state.best_step})" if state.stopped else ""))
     return state
+
+
+def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
+                 pending: list[tuple[int, float]], run: Path) -> None:
+    """Run the watchdog between steps; on MemoryPressure checkpoint the
+    step just finished (a whole step), then let it propagate."""
+    try:
+        watchdog()
+    except memory.MemoryPressure:
+        if state.step:
+            _append_losses(run, pending)
+            pending.clear()
+            ckpt.save(state)
+        raise
+
+
+# Seeds for memory_estimate, measured on Qwen3.6-35B-A3B VQ (its text
+# shards ~17.9 GiB) on 2026-10-21: in memory 31 GB at 1024 tokens and
+# 99 GB at 4096; --stream resident 45 GiB at 4096. Each mode's peak is
+# (fixed + per_1k * tokens / 1024) times the artifact's bytes, scaled from
+# that reference by size (a proxy: activations really scale with width and
+# depth). A run's own measured step peak replaces the seed once it has one.
+ESTIMATE_REF_BYTES = 17.9 * GIB
+ESTIMATE_COEFFS = {           # mode: (fixed, per 1024 tokens), fractions of the ref
+    "": (0.44, 1.18),          # through (1024, 28.9 GiB) and (4096, 92.2 GiB)
+    "resident": (1.0, 0.38),   # weights held, plus (45 - 17.9) / 4 GiB per 1k
+    "disk": (0.1, 0.38),       # a layer's weights at a time, the resident slope
+}
+MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
+
+
+def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
+                    measured_peak: int | None = None) -> int:
+    """Bytes one training step of a `artifact_bytes` model will peak at with
+    `tokens` positions alive per forward (in memory: batch x seq; streamed:
+    one row), in mode `stream`; a run's measured step peak, when given,
+    replaces the seeded model."""
+    if measured_peak:
+        return int(measured_peak * MEASURED_MARGIN)
+    fixed, per_1k = ESTIMATE_COEFFS[stream]
+    return int(artifact_bytes * (fixed + per_1k * tokens / 1024))
 
 
 def _canary_step(state: State, kls: list[float], params: dict, init: dict, run: Path,

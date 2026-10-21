@@ -71,6 +71,7 @@ from vqlab.fit.kmeans import (
 
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.core.artifacts.artifact import Artifact, write_index
+from vqlab.core.box import memory
 from vqlab.util.hashing import sha256_file
 
 GSZ = 64
@@ -349,8 +350,7 @@ def main():
     _cfg.require_free(a.out, sum(os.path.getsize(f) for f in glob.glob(
         os.path.join(a.artifact, "*.safetensors"))), "geo-build")
 
-    mx.set_wired_limit(0)
-    mx.set_memory_limit(a.memory_limit_gb * GIB)
+    memory.apply_limit(a.memory_limit_gb * GIB)
     rng = np.random.default_rng(None if a.seed < 0 else a.seed)
     geo = read_json(a.geomap)
     if not geo:

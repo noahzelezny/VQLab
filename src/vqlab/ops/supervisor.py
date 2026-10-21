@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from vqlab.core.box import alerts, memory
 from vqlab.core.box.gpu_lease import acquire_lease, lease_path, release_lease
 from vqlab.ops.roots import REPO
 from vqlab.ops.runs import GPU_FREE, _read_meta
@@ -32,7 +33,10 @@ def _write(run_dir: Path, meta: Dict[str, Any]) -> None:
 def _attempts(run_dir: Path, meta: Dict[str, Any], argv: List[str],
               st: Dict[str, int]) -> None:
     """Run argv until it exits 0 or the retries are spent; st carries rc and
-    attempts (updated in place, so a SIGTERM mid-sleep still records them)."""
+    attempts (updated in place, so a SIGTERM mid-sleep still records them).
+    A memory pause (exit 75) is not a retry: the job alerts, shows paused,
+    and relaunches once memory fits again, up to memory.MAX_PAUSES times."""
+    pauses = 0
     with open(run_dir / "job.log", "ab") as log:
         while st["attempts"] <= int(meta.get("retries", 0)):
             st["attempts"] += 1
@@ -59,6 +63,16 @@ def _attempts(run_dir: Path, meta: Dict[str, Any], argv: List[str],
                 break
             log.write(f"=== exit {rc}\n".encode())
             log.flush()
+            if rc == memory.PAUSED_EXIT:
+                pauses += 1
+                alerts.alert(str(meta.get("cmd")), f"paused for memory (pause {pauses})")
+                if pauses > memory.MAX_PAUSES:
+                    return
+                meta.update(status="paused", pauses=pauses)
+                _write(run_dir, meta)
+                st["attempts"] -= 1                 # a pause is not a failed attempt
+                memory.wait_for_room(0, memory.PAUSE_SLEEP_S, lambda: False)
+                continue
             if attempts <= int(meta.get("retries", 0)):
                 time.sleep(60)
 
@@ -89,6 +103,8 @@ def supervise(run_dir: Path) -> int:
     finally:
         rc, attempts = st["rc"], st["attempts"]
         status = "stopped" if stopping["flag"] else ("completed" if rc == 0 else "failed")
+        if status == "failed":
+            alerts.alert(str(meta.get("cmd")), f"failed (exit {rc})")
         meta.update(status=status, exit_code=rc, attempts=attempts, finished=_now())
         _write(run_dir, meta)
         release_lease(fd)

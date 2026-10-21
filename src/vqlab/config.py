@@ -48,6 +48,15 @@ nothing; with no table the card has no support section::
     contact     = "you@example.com"          # email or URL
     blurb       = "One paragraph shown above the links."
     contract    = "One line on paid work you take, if any."
+
+Optional ``[alerts]`` table, read by the queue runner and the run
+supervisor (see `alert_command()`): a command run when a step PAUSES for
+memory or FAILS, given the step's name and a short report (the reason and
+the processes holding the most memory) as its two last arguments. Unset:
+nothing runs. Its exit status is ignored; it gets 30 s::
+
+    [alerts]
+    command = "/path/to/notify.sh"           # e.g. a push notification or a bell
 """
 from __future__ import annotations
 
@@ -55,6 +64,7 @@ import functools
 import os
 import pathlib
 import re
+import shlex
 import socket
 import tomllib
 
@@ -151,6 +161,12 @@ def _file_table(path: str, table: str) -> dict:
 def card() -> dict:
     """The [card] table (sponsor_url, contact, blurb, contract); {} when unset."""
     return dict(_file_table(str(config_file()), "card"))
+
+
+def alert_command() -> list[str]:
+    """The [alerts] command as argv words ([] when unset)."""
+    cmd = _file_table(str(config_file()), "alerts").get("command")
+    return shlex.split(cmd) if cmd else []
 
 
 def boxes() -> dict:

@@ -1,0 +1,177 @@
+"""This machine's memory: how much is available, who holds it, whether the
+system is under pressure, and the MLX allocation limit a job runs under.
+
+WHY. On 2026-10-21 the 96 GB box ran out of memory three times in one
+night: a job sized for an idle machine started next to others, swapped,
+and took the box down with it. Every long job now (1) refuses to load what
+does not fit the memory AVAILABLE now, (2) checks pressure as it runs and
+pauses itself with a checkpoint (exit 75, `PAUSED_EXIT`) instead of
+swapping, and (3) runs under an MLX limit set from what was available at
+its start. A pause names the processes holding the memory.
+
+It sits in core (box) so every stage can call it: fit's trainers, plan's
+preflight-ram, the queue runner and ops' supervisor. plan/preflight_ram.py
+keeps the artifact-size check on top of it.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import NamedTuple
+
+from vqlab.util.fs import GIB
+
+PAUSED_EXIT = os.EX_TEMPFAIL      # 75: "try again later": paused for memory, not failed
+# the watchdog's trip point when the OS reports no pressure level: the
+# fraction of physical RAM still available (5% of a 96 GB box is ~4.8 GB,
+# the margin at which swap took over on 2026-10-21)
+CRITICAL_AVAILABLE_FRACTION = 0.05
+HEADROOM_BYTES = 4 * GIB          # left free beyond a job's estimate
+MAX_PAUSES = 24                   # memory pauses one job may take before it counts as failed
+PAUSE_SLEEP_S = 300               # between memory checks while a job is paused
+_VM_COUNTED = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
+_PRESSURE = {1: "normal", 2: "warn", 4: "critical"}   # kern.memorystatus_vm_pressure_level
+
+
+class Holder(NamedTuple):
+    """A process and its resident memory."""
+    pid: int
+    rss_bytes: int
+    name: str
+
+    def __str__(self) -> str:
+        return f"{self.name} (pid {self.pid}) {self.rss_bytes / GIB:.1f} GiB"
+
+
+class MemoryPressure(Exception):
+    """The machine cannot hold this job now; it paused (or refused to start)
+    and should be rerun later. Carries the processes holding the memory."""
+
+    def __init__(self, message: str, holders: list[Holder] | None = None) -> None:
+        self.holders = holders if holders is not None else top_holders()
+        super().__init__(message)
+
+    def report(self) -> str:
+        """The PAUSED-MEMORY text a job prints before exiting PAUSED_EXIT."""
+        names = "\n".join(f"  {h}" for h in self.holders)
+        return f"PAUSED-MEMORY: {self}\nholding the most memory:\n{names}"
+
+
+def ram_bytes() -> int:
+    """This machine's physical RAM."""
+    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+
+
+def parse_vm_stat(text: str) -> int:
+    """macOS `vm_stat` output -> bytes available (free + inactive +
+    speculative + purgeable pages)."""
+    page = int(re.search(r"page size of (\d+) bytes", text).group(1))
+    pages = dict(re.findall(r"^([^:\"]+):\s+(\d+)\.", text, re.MULTILINE))
+    return page * sum(int(pages.get(k, 0)) for k in _VM_COUNTED)
+
+
+def parse_meminfo(text: str) -> int:
+    """Linux /proc/meminfo -> MemAvailable in bytes."""
+    return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.MULTILINE).group(1)) * 1024
+
+
+def available_bytes() -> int:
+    """Memory a new allocation can take without swapping, now."""
+    if sys.platform == "darwin":
+        return parse_vm_stat(subprocess.run(["vm_stat"], capture_output=True, text=True,
+                                            check=True).stdout)
+    return parse_meminfo(Path("/proc/meminfo").read_text())
+
+
+def top_holders(n: int = 5) -> list[Holder]:
+    """The `n` processes with the most resident memory (ps; [] if it fails)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,rss=,comm="], capture_output=True,
+                             text=True, check=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for ln in out.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows.append(Holder(int(parts[0]), int(parts[1]) * 1024, Path(parts[2]).name))
+    return sorted(rows, key=lambda h: -h.rss_bytes)[:n]
+
+
+def pressure() -> str:
+    """"normal", "warn" or "critical": the kernel's own level where it has
+    one (macOS kern.memorystatus_vm_pressure_level), else from the
+    available fraction against CRITICAL_AVAILABLE_FRACTION."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                                 capture_output=True, text=True, check=True, timeout=10)
+            return _PRESSURE.get(int(out.stdout.strip()), "warn")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    frac = available_bytes() / ram_bytes()
+    if frac < CRITICAL_AVAILABLE_FRACTION:
+        return "critical"
+    return "warn" if frac < 2 * CRITICAL_AVAILABLE_FRACTION else "normal"
+
+
+def check_bytes(need: int, headroom: int = HEADROOM_BYTES) -> tuple[bool, int]:
+    """(whether `need` bytes plus `headroom` fit in what is available now,
+    the bytes available)."""
+    avail = available_bytes()
+    return need + headroom <= avail, avail
+
+
+def require_bytes(need: int, what: str, headroom: int = HEADROOM_BYTES) -> None:
+    """Refuse a job before it loads: ValueError when `need` exceeds this
+    machine's RAM outright (it can never run here), MemoryPressure when it
+    exceeds only what is available now (it can, later)."""
+    if need + headroom > ram_bytes():
+        raise ValueError(f"{what} needs ~{need / GIB:.1f} GiB and this machine has "
+                         f"{ram_bytes() / GIB:.0f} GiB of RAM; run it on a larger machine "
+                         f"or shrink it (fewer tokens per step, --stream)")
+    ok, avail = check_bytes(need, headroom)
+    if not ok:
+        raise MemoryPressure(f"{what} needs ~{need / GIB:.1f} GiB (+{headroom / GIB:.0f} "
+                             f"GiB headroom) and {avail / GIB:.1f} GiB is available now; "
+                             f"rerun when memory frees (a queue retries on its own)")
+
+
+def watchdog(what: str) -> None:
+    """Raise MemoryPressure when the machine is at critical pressure (the
+    caller checkpoints first, or has just checkpointed)."""
+    if pressure() == "critical":
+        raise MemoryPressure(f"memory pressure is critical during {what} "
+                             f"({available_bytes() / GIB:.1f} GiB available)")
+
+
+def apply_limit(limit: int) -> None:
+    """Cap MLX's allocations at `limit` bytes and wire none (the memory of a
+    job that outgrows its estimate then raises inside MLX instead of growing
+    without bound; MLX enforces it once RAM and swap are short)."""
+    import mlx.core as mx
+    mx.set_wired_limit(0)
+    mx.set_memory_limit(int(limit))
+
+
+def is_allocation_failure(err: BaseException) -> bool:
+    """Whether an MLX error is an allocation that did not fit."""
+    return isinstance(err, RuntimeError) and bool(
+        re.search(r"alloc|out of memory|memory limit", str(err), re.IGNORECASE))
+
+
+def wait_for_room(need: int, sleep_s: float, stopped: Callable[[], bool],
+                  headroom: int = HEADROOM_BYTES) -> bool:
+    """Sleep in `sleep_s` steps until `need` bytes fit what is available and
+    pressure is not critical (a paused job's relaunch gate) -> True, or
+    False once `stopped()` says to give up."""
+    while not stopped():
+        time.sleep(sleep_s)
+        if check_bytes(need, headroom)[0] and pressure() != "critical":
+            return True
+    return False

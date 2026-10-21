@@ -99,6 +99,18 @@ def distinct_ngrams(ids: list[int], n: int) -> float:
     return len(set(grams)) / max(1, len(grams))
 
 
+LOGIT_COPIES = 2       # a batch's bf16 logits, and topk_cache's fp32 slice work (~2x)
+
+
+def memory_estimate(teacher_bytes: int, batch_size: int, seq_len: int, vocab: int) -> int:
+    """Bytes the targets pass peaks at: the teacher's weights plus one
+    batch's full-vocab logits (bf16) and topk_cache's fp32 position slices
+    (POSITION_SLICE x vocab, logprobs and their partition)."""
+    logits = batch_size * seq_len * vocab * 2
+    slices = batch_size * min(seq_len, topk_cache.POSITION_SLICE) * vocab * 4 * LOGIT_COPIES
+    return teacher_bytes + logits + slices
+
+
 def split_identity(source_fields: dict, split: str, seq_len: int, top_k: int,
                    batch_size: int) -> dict:
     """Everything that decides a split's numbers: the source's fields
@@ -135,11 +147,14 @@ def split_done(d: Path, identity: dict, n_rows: int) -> bool:
 
 def write_split(model, d: Path, identity: dict, n_rows: int,
                 rows: Callable[[], np.ndarray], progress=None,
-                check: Callable[[], None] | None = None) -> dict | None:
+                check: Callable[[], None] | None = None,
+                record: dict | None = None) -> dict | None:
     """Score one split into `d` unless `split_done` keeps it (-> None):
     `rows()` (called only when the partial does not hold them yet) through
     the teacher, batch by batch, into `d`.partial, renamed to `d` when
-    whole -> the meta. `check()` runs before every teacher batch."""
+    whole -> the meta. `check()` runs before every teacher batch (a kill
+    or a pause there keeps the batches done); `record` joins the meta
+    without being identity (e.g. the memory preflight)."""
     if split_done(d, identity, n_rows):
         return None
     part = d.with_name(d.name + PARTIAL)
@@ -158,7 +173,7 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
     flat = toks.reshape(-1).tolist()
     meta = topk_cache.write_sharded(model, toks, identity["top_k"], identity["batch_size"],
                                     part, {
-        **identity, "num_samples": len(toks),
+        **(record or {}), **identity, "num_samples": len(toks),
         "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
                       "distinct_3": round(distinct_ngrams(flat, 3), 4)}}, progress, check)
     (part / PARTIAL_IDENTITY).unlink()

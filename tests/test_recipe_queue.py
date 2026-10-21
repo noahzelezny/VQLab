@@ -615,7 +615,8 @@ def test_the_bar_is_build_or_preflight_against_this_boxs_ram(fams, monkeypatch):
 def test_the_bar_is_read_from_the_machine(monkeypatch):
     calls = []
     pages = {"SC_PHYS_PAGES": 96 << 18, "SC_PAGE_SIZE": 4096}
-    monkeypatch.setattr(rq.preflight_ram.os, "sysconf", lambda k: calls.append(k) or pages[k])
+    from vqlab.core.box import memory
+    monkeypatch.setattr(memory.os, "sysconf", lambda k: calls.append(k) or pages[k])
     assert rq.preflight_ram.bar_gib() == pytest.approx(96 * 0.90)
     assert sorted(calls) == ["SC_PAGE_SIZE", "SC_PHYS_PAGES"]
 

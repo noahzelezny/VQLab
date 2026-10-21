@@ -70,3 +70,60 @@ def test_export_refuses_an_unfinished_run(tmp_path):
 def test_selftest_names_its_module():
     with pytest.raises(SystemExit, match=r"vqlab\.selftest\.distill_checks"):
         distill.main(["selftest"])
+
+
+def _tiny_run_inputs(tmp_path):
+    import numpy as np
+
+    from vqlab.selftest import synthetic_model as sm
+    teacher = sm.tiny_lm()
+    student, _ = sm.tiny_vq_student(teacher)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    rows = np.zeros((2, 16), dtype=np.int32)
+    return base, sm.tiny_targets(teacher, rows, tmp_path / "targets")
+
+
+def _machine(monkeypatch, ram_gib, avail_gib):
+    from vqlab.core.box import memory
+    monkeypatch.setattr(memory, "ram_bytes", lambda: ram_gib * 2**30)
+    monkeypatch.setattr(memory, "available_bytes", lambda: avail_gib * 2**30)
+    monkeypatch.setattr(memory, "top_holders", lambda n=5: [memory.Holder(9, 2**30, "hog")])
+    loaded = []
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact",
+                        lambda *a, **k: loaded.append(a) or (_ for _ in ()).throw(AssertionError))
+    return loaded
+
+
+def test_train_pauses_with_exit_75_before_loading_when_memory_is_busy(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    base, cache = _tiny_run_inputs(tmp_path)
+    loaded = _machine(monkeypatch, 96, 0)
+    argv = ["train", "--artifact", str(base), "--targets", str(cache),
+            "--out", str(tmp_path / "run")]
+    with pytest.raises(SystemExit) as e:
+        distill.main(argv)
+    assert e.value.code == 75 and not loaded
+    err = capsys.readouterr().err
+    assert err.startswith("PAUSED-MEMORY:") and "hog (pid 9)" in err
+
+
+def test_train_refuses_a_step_larger_than_the_machine(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    base, cache = _tiny_run_inputs(tmp_path)
+    loaded = _machine(monkeypatch, 0, 0)
+    with pytest.raises(SystemExit, match=r"REFUSED: .*larger machine"):
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                      "--out", str(tmp_path / "run")])
+    assert not loaded
+
+
+def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
+    _machine(monkeypatch, 0, 0)
+    assert distill._memory_guard(10 * 2**30, "x", True) == {"estimate_gib": 10.0,
+                                                             "forced": True}
+
+
+def test_targets_estimate_is_weights_plus_one_batchs_logits():
+    from vqlab.fit import targets
+    assert targets.memory_estimate(100, 1, 1024, 10) == 100 + 1024 * 10 * 2 + 512 * 10 * 4 * 2

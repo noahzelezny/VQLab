@@ -1,0 +1,76 @@
+"""core/box/memory.py: what is available, who holds it, the pressure
+watchdog and the preflight refusals (no allocation; the machine's numbers
+are faked)."""
+import pytest
+
+from vqlab.core.box import memory as M
+from vqlab.util.fs import GIB
+
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  100.
+Pages active:                                 999.
+Pages inactive:                              200.
+Pages speculative:                            30.
+Pages wired down:                             999.
+Pages purgeable:                               4.
+"""
+
+
+def test_vm_stat_counts_free_inactive_speculative_purgeable():
+    assert M.parse_vm_stat(VM_STAT) == 16384 * 334
+
+
+def test_meminfo_reads_mem_available():
+    assert M.parse_meminfo("MemTotal: 10 kB\nMemAvailable:    2048 kB\n") == 2048 * 1024
+
+
+def test_the_live_machine_answers():
+    assert 0 < M.available_bytes() <= M.ram_bytes()
+    assert M.pressure() in ("normal", "warn", "critical")
+    assert all(h.rss_bytes >= 0 for h in M.top_holders(2))
+
+
+def _machine(monkeypatch, ram_gib, avail_gib):
+    monkeypatch.setattr(M, "ram_bytes", lambda: ram_gib * GIB)
+    monkeypatch.setattr(M, "available_bytes", lambda: avail_gib * GIB)
+    monkeypatch.setattr(M, "top_holders", lambda n=5: [M.Holder(7, 3 * GIB, "hog")])
+
+
+def test_require_bytes_refuses_too_big_and_pauses_too_busy(monkeypatch):
+    _machine(monkeypatch, 96, 20)
+    with pytest.raises(ValueError, match="larger machine"):
+        M.require_bytes(100 * GIB, "x")
+    with pytest.raises(M.MemoryPressure) as e:
+        M.require_bytes(30 * GIB, "x")
+    assert "hog (pid 7) 3.0 GiB" in e.value.report()
+    assert e.value.report().startswith("PAUSED-MEMORY:")
+    M.require_bytes(10 * GIB, "x")
+
+
+def test_pressure_falls_back_to_the_available_fraction(monkeypatch):
+    monkeypatch.setattr(M.sys, "platform", "linux")
+    _machine(monkeypatch, 100, 3)
+    assert M.pressure() == "critical"
+    with pytest.raises(M.MemoryPressure, match="critical"):
+        M.watchdog("training")
+    _machine(monkeypatch, 100, 8)
+    assert M.pressure() == "warn"
+    _machine(monkeypatch, 100, 50)
+    assert M.pressure() == "normal"
+    M.watchdog("training")
+
+
+def test_wait_for_room_until_it_fits_or_stops(monkeypatch):
+    monkeypatch.setattr(M.sys, "platform", "linux")
+    monkeypatch.setattr(M.time, "sleep", lambda s: None)
+    avail = iter([1] * 4 + [60] * 4)
+    monkeypatch.setattr(M, "ram_bytes", lambda: 100 * GIB)
+    monkeypatch.setattr(M, "available_bytes", lambda: next(avail) * GIB)
+    assert M.wait_for_room(10 * GIB, 0, lambda: False)
+    assert not M.wait_for_room(10 * GIB, 0, lambda: True)
+
+
+def test_allocation_failures_are_recognized():
+    assert M.is_allocation_failure(RuntimeError("[metal::malloc] Unable to allocate 9 bytes"))
+    assert not M.is_allocation_failure(RuntimeError("shape mismatch"))
+    assert not M.is_allocation_failure(ValueError("alloc"))

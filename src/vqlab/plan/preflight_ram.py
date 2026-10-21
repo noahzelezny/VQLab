@@ -13,20 +13,19 @@ Exit 0 if the artifact's safetensors fit in physical RAM with headroom.
 Exit 2 otherwise, naming the box, the artifact and where it CAN run.
 Tools that load a model call check() in-process. Scoring is exempt: the
 streaming referee streams by design.
+
+The machine's memory itself (RAM, what is available NOW, who holds it, the
+pressure watchdog, the MLX limit) is core/box/memory.py, which every
+stage can import; this module is the artifact-size check on top of it.
 """
 import argparse
-import os
 import pathlib
 import sys
 
+from vqlab.core.box.memory import available_bytes, ram_bytes
 from vqlab.util.fs import GIB
 
 HEADROOM = 0.90
-
-
-def ram_bytes() -> int:
-    """This box's physical RAM, read from the machine."""
-    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
 def bar_gib(headroom: float = HEADROOM) -> float:
@@ -48,7 +47,8 @@ def report(artifact, headroom: float = HEADROOM) -> tuple[bool, str]:
     """check(), with the verdict as the text main() prints."""
     ok, art, ram = check(artifact, headroom)
     text = (f"PREFLIGHT  artifact {art / GIB:.3f} GiB   box RAM {ram / GIB:.0f} GiB   "
-            f"bar {ram * headroom / GIB:.1f} GiB ({headroom:.0%})   -> {'OK' if ok else 'FAIL'}")
+            f"bar {ram * headroom / GIB:.1f} GiB ({headroom:.0%})   available now "
+            f"{available_bytes() / GIB:.1f} GiB   -> {'OK' if ok else 'FAIL'}")
     if not ok:
         text += (f"\nPREFLIGHT FAIL: {pathlib.Path(artifact).name} needs {art / GIB:.3f} GiB "
                  f"resident and this box has {ram / GIB:.0f} GiB. A generation smoke or "

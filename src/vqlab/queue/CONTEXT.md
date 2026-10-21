@@ -48,6 +48,6 @@ steps/NN-name/{cmd,stdout,stderr,verdict.json}, tree/ while running).
 - `remote.py`: `queue run --on BOX`: launch on another box after checking every path reads there
 - `report.py`: `queue status | list | wait`: read queue state, never change it
 - `reserve.py`: `lab reserve`: who has a box until when, visible to every box
-- `runner.py`: `lab queue`: run a list of steps from pinned code, under the GPU lease, failing loudly
+- `runner.py`: `lab queue`: run a list of steps from pinned code, under the GPU lease, failing loudly; a memory pause (exit 75) backs off and relaunches without spending a retry, and a pause or failure runs the `[alerts] command`
 - `steps.py`: queue steps: the schema, the arguments a step really runs with, pre-run checks
 - `validate.py`: `gate validate`: drain artifacts through the release gates overnight; never publish
