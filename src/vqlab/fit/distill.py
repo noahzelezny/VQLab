@@ -173,7 +173,7 @@ def cmd_targets(a) -> int:
 
 
 def shard_of(prompt_id: str, n: int) -> int:
-    """The `--shard i/n` a prompt belongs to: a stable hash of its id, so
+    """The `--shard` (of `n`) a prompt belongs to: a stable hash of its id, so
     two boxes split one file without overlap and a resume keeps its half."""
     import zlib
     return zlib.crc32(prompt_id.encode()) % n
@@ -228,14 +228,14 @@ def cmd_generate(a) -> int:
     `targets --text`, so a fast 8-bit writer costs no target fidelity), loaded
     here and batched, or served at `--endpoint` (Knurlogic, thinking at
     `--effort`, e.g. auto). Appends {id, category, holdout, tokens, ...} lines
-    to --out and resumes by id; `--shard i/n` takes one box's share."""
+    to --out and resumes by id; `--shard`/`--shards` take one box's share."""
     out = Path(a.out)
     config.require_storage(out.parent)
     done = {r["id"] for r in read_jsonl(out)} if out.exists() else set()
-    i, n = (int(x) for x in a.shard.split("/"))
     todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
-            if r["id"] not in done and shard_of(r["id"], n) == i]
-    _log(f"{len(done)} answered already, {len(todo)} to go (shard {a.shard}) -> {out}")
+            if r["id"] not in done and shard_of(r["id"], a.shards) == a.shard]
+    _log(f"{len(done)} answered already, {len(todo)} to go "
+         f"(shard {a.shard} of {a.shards}) -> {out}")
     if not todo:
         return 0
     if a.endpoint:
@@ -478,7 +478,9 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
     g.add_argument("--served-name", help="the served model's name (default: --model's dir name)")
     g.add_argument("--effort", default="auto", help="reasoning_effort sent with --endpoint")
     g.add_argument("--concurrency", type=int, default=32, help="requests in flight (--endpoint)")
-    g.add_argument("--shard", default="0/1", help="i/n: this box's share of the prompts")
+    g.add_argument("--shard", type=int, default=0, help="this box's share of the prompts: "
+                   "the ones whose id hashes to it modulo --shards")
+    g.add_argument("--shards", type=int, default=1, help="boxes splitting the prompt file")
 
 
 def parser() -> argparse.ArgumentParser:
