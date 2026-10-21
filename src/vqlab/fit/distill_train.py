@@ -44,7 +44,7 @@ import contextlib
 import dataclasses
 import json
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -80,7 +80,10 @@ FP16_MAX = 65504.0
 
 # TrainConfig fields recorded only away from these defaults, so a run
 # recorded before the field existed still resumes
-LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu"}
+# (bias_correction's default here is what a run recorded before it existed
+# did: plain Adam, whose first steps are ~3.2x-5.4x lr)
+LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
+               "affine_lr": 0.0, "bias_correction": False}
 
 
 @dataclass(frozen=True)
@@ -104,12 +107,29 @@ class TrainConfig:
     stream: str = ""             # "": in memory; "resident" / "disk": layer-streamed
     cpu_stream_load: bool = False    # disk mode: layer reads bound to the CPU stream (IV.1)
     device: str = "gpu"          # "cpu": everything on the CPU (different kernels)
+    affine_lr: float = 0.0       # the affine group's own lr (0: lr)
+    bias_correction: bool = True     # Adam's, as mlx-lm's DWQ: a first step of lr, not ~3.2x lr
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
         d = dataclasses.asdict(self)
         d["groups"] = sorted(g.value for g in self.groups)
         return {k: v for k, v in d.items() if k not in LATE_FIELDS or v != LATE_FIELDS[k]}
+
+    def adam(self, params: dict[str, mx.array]) -> optim.Adam:
+        """This run's optimizer, initialized on `params`."""
+        return make_adam(self.lr, params, self.bias_correction)
+
+    def lr_scale(self, keys: Iterable[str]) -> dict[str, float]:
+        """Each of `keys`' lr as a multiple of the run's lr (`adam_step`): the
+        affine group's own lr when one is set. An affine scale's loss is
+        sharp along Adam's sign-like step (Qwen3.5-2B: a step of 1e-6 per
+        element cuts the batch KL 38%, 1e-5 multiplies it by 4.8), so it
+        wants an lr a decade or two under the VQ codebooks'."""
+        if not self.affine_lr:
+            return {}
+        return {k: self.affine_lr / self.lr for k in keys
+                if vq_train.key_group(k) is vq_train.Group.AFFINE}
 
 
 @dataclass
@@ -199,18 +219,28 @@ def rel_delta(params: dict[str, mx.array], init: dict[str, mx.array]) -> dict[st
     return out
 
 
-def make_adam(lr: float, params: dict[str, mx.array]) -> optim.Adam:
-    """The run's optimizer (Adam, no weight decay), initialized on `params`."""
-    opt = optim.Adam(learning_rate=lr)
+def make_adam(lr: float, params: dict[str, mx.array],
+              bias_correction: bool = True) -> optim.Adam:
+    """The run's optimizer (Adam, no weight decay), initialized on `params`.
+    Without bias correction mlx's Adam moves every element ~3.2x lr on the
+    first step and ~5.4x by the fourth (m and v start at zero)."""
+    opt = optim.Adam(learning_rate=lr, bias_correction=bias_correction)
     opt.init(tree_unflatten(list(params.items())))
     return opt
 
 
 def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
-              opt: optim.Optimizer) -> dict[str, mx.array]:
-    """One optimizer update of `params` (its state lives in `opt`)."""
+              opt: optim.Optimizer, lr_scale: Mapping[str, float] | None = None
+              ) -> dict[str, mx.array]:
+    """One optimizer update of `params` (its state lives in `opt`), each
+    key's update scaled by its `lr_scale` (TrainConfig.lr_scale). Adam's
+    moments do not depend on the lr, so this is exactly that key's own
+    Adam at lr x scale."""
     tree = tree_unflatten(list(params.items()))
     out = dict(tree_flatten(opt.apply_gradients(tree_unflatten(list(grads.items())), tree)))
+    for k, s in (lr_scale or {}).items():
+        if k in out:
+            out[k] = params[k] + s * (out[k] - params[k])
     mx.eval(out, opt.state)
     return out
 
@@ -364,7 +394,8 @@ class InMemory:
                  dtypes: dict) -> None:
         self.model, self.cfg, self.dtypes = model, cfg, dtypes
         self.p = dict(init)
-        self.opt = make_adam(cfg.lr, self.p)
+        self.opt = cfg.adam(self.p)
+        self.lr_scale = cfg.lr_scale(self.p)
 
         def loss_fn(tree, x, t_idx, t_lp):
             p = dict(tree_flatten(tree))
@@ -378,7 +409,7 @@ class InMemory:
 
     def step(self, batch: Batch) -> float:
         loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
-        self.p = adam_step(self.p, dict(tree_flatten(grads)), self.opt)
+        self.p = adam_step(self.p, dict(tree_flatten(grads)), self.opt, self.lr_scale)
         return float(loss.item())
 
     def params(self) -> dict[str, mx.array]:

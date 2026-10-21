@@ -83,7 +83,6 @@ from vqlab.fit.distill_train import (
     apply_params,
     canary_kl,
     distill_loss,
-    make_adam,
     mean_kl,
     microbatches,
     pack_page,
@@ -243,9 +242,9 @@ class Pager:
     Adam state; fresh masters from the model's values when a layer has no
     state yet at step 0."""
 
-    def __init__(self, model: nn.Module, pages: Pages, lr: float,
+    def __init__(self, model: nn.Module, pages: Pages, cfg: TrainConfig,
                  init: dict[str, mx.array], dtypes: dict) -> None:
-        self.model, self.pages, self.lr, self.step = model, pages, lr, 0
+        self.model, self.pages, self.cfg, self.step = model, pages, cfg, 0
         self.init, self.dtypes = init, dtypes
         self.layers = decoder_stack(model).layers
         self.n = len(self.layers)
@@ -263,14 +262,14 @@ class Pager:
         the run's initial values at step 0; missing later is refused."""
         got = self.pages.read(i, self.step)
         if got is not None:
-            params, opt = got[0], make_adam(self.lr, got[0])
+            params, opt = got[0], self.cfg.adam(got[0])
             opt.state = got[1]
             return params, opt
         if self.step:
             raise DistillError(f"layer {i} has no page at step {self.step}; the run "
                                f"dir is not at the step its state.json records")
         params = {k: self.init[k] for k in self.keys[i]}
-        return params, make_adam(self.lr, params)
+        return params, self.cfg.adam(params)
 
     def page_in(self, i: int) -> tuple[dict[str, mx.array], optim.Optimizer]:
         """Layer i's weights in, its masters applied -> (masters, optimizer)."""
@@ -284,7 +283,7 @@ class Pager:
                  opt: optim.Optimizer) -> None:
         """Adam on layer i's params, the result kept for step+1, the layer's
         weights out."""
-        new = adam_step(params, grads, opt) if params else params
+        new = adam_step(params, grads, opt, self.cfg.lr_scale(params)) if params else params
         self.pages.write(i, self.step + 1, (new, opt.state))
         self.pages.weights_out(i)
 
@@ -437,7 +436,7 @@ class Streamed:
             raise DistillError("--anchor is not streamed (it sums over every layer's "
                                "params at once); train it in memory")
         self.model, self.cfg = model, cfg
-        self.pager = Pager(model, pages, cfg.lr, init, dtypes)
+        self.pager = Pager(model, pages, cfg, init, dtypes)
 
     def graph(self) -> contextlib.AbstractContextManager[None]:
         """Each layer stage is already a recompute unit: no layer checkpoints."""

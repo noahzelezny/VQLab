@@ -42,6 +42,8 @@ TRAINABLE GROUPS (`--train`, Group):
              (attention, linear-attention projections, a quantized shared
              expert): what mlx-lm's DWQ tunes. Expert stacks
              (QuantizedSwitchLinear) and embeddings stay frozen.
+             Its loss is sharp along Adam's step: give it its own
+             `--affine-lr` (~1e-7 to 3e-7; TrainConfig.lr_scale).
   norms      RMSNorm/LayerNorm weights, and linear attention's gated
              output norm (RMSNormGated, qwen3_5)
 VQEmbedding, codes, routers and bf16 weights are always frozen.
@@ -153,6 +155,18 @@ def module_keys(module: nn.Module, groups: frozenset[Group]) -> list[str]:
             and "weight" in module:
         keys.append("weight")
     return keys
+
+
+# a trainable parameter's own name -> its group (the names module_keys
+# unfreezes)
+_KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
+               "scales": Group.AFFINE, "biases": Group.AFFINE, "weight": Group.NORMS}
+
+
+def key_group(path: str) -> Group:
+    """The group a trainable parameter path (as `unfreeze` returns it)
+    belongs to."""
+    return _KEY_GROUPS[path.rsplit(".", 1)[-1]]
 
 
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:

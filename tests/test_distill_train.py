@@ -71,6 +71,35 @@ def test_adam_step_matches_the_optimizer_and_make_adam_initializes():
     assert out["w"][0] < p["w"][0] and out["w"][1] > p["w"][1]
 
 
+def test_first_adam_step_is_lr_per_element():
+    """Bias-corrected Adam (mlx-lm DWQ's): a first step moves each element by
+    lr. Uncorrected it moved ~3.2x lr, which on affine scales took
+    Qwen3.6-35B-A3B's canary from 343 to 3366 mnats in one step."""
+    p = {"w": mx.array([1.0, 2.0, 3.0])}
+    g = {"w": mx.array([0.5, -2.0, 1e-6])}
+    out = T.adam_step(p, g, T.make_adam(1e-2, p))
+    assert mx.allclose(mx.abs(out["w"] - p["w"]), mx.full((3,), 1e-2), rtol=1e-2).item()
+
+
+def test_affine_lr_scales_only_the_affine_group():
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS | {vq_train.Group.AFFINE},
+                        lr=1e-2, affine_lr=1e-4)
+    keys = ["m.layers.0.self_attn.q_proj.scales", "m.layers.0.self_attn.q_proj.biases",
+            "m.layers.0.mlp.experts.codebook", "m.layers.0.mlp.experts.vq_scales"]
+    p = {k: mx.ones((2,)) for k in keys}
+    out = T.adam_step(p, {k: mx.ones((2,)) for k in keys}, cfg.adam(p), cfg.lr_scale(p))
+    step = {k: float(mx.max(mx.abs(out[k] - p[k])).item()) for k in keys}
+    assert step[keys[0]] == pytest.approx(1e-4, rel=1e-2) == step[keys[1]]
+    assert step[keys[2]] == pytest.approx(1e-2, rel=1e-2) == step[keys[3]]
+    assert T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).lr_scale(keys) == {}
+
+
+def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
+    assert cfg.as_json()["bias_correction"] is True
+    assert "affine_lr" not in cfg.as_json()
+
+
 def test_train_resume_export_round_trip(tmp_path, monkeypatch):
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     out = distill_checks.check_train_export(tmp_path)

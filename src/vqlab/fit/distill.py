@@ -273,7 +273,7 @@ def cmd_train(a) -> int:
     gated, then the loop runs."""
     _use_device(a.device)
     cfg = distill_train.TrainConfig(
-        groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr,
+        groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
@@ -408,6 +408,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "to the default (e.g. +affine)")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
+    r.add_argument("--affine-lr", type=float, default=0.0,
+                   help="the affine group's own lr (0: --lr); its scales are sharp "
+                        "along Adam's step, so give it ~1e-7 to 3e-7 beside a 1e-5 --lr")
     r.add_argument("--batch-size", type=int, default=1)
     r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")

@@ -60,7 +60,8 @@ def test_one_layer_refused():
     model, _ = sm.tiny_distill_batch(rows=2, seq=8, n_micro=1, layers=1)
     init, dtypes = T.masters(model)
     with pytest.raises(DistillError, match="two decoder layers"):
-        S.Pager(model, S.HeldPages(), 1e-3, init, dtypes)
+        S.Pager(model, S.HeldPages(), T.TrainConfig(groups=vq_train.DEFAULT_GROUPS),
+                init, dtypes)
 
 
 def test_anchor_refused():
