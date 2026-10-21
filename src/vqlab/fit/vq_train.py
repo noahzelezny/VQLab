@@ -19,7 +19,13 @@ train mode: every fused entry point of the runtime module raises while the
 block is open (`FusedKernelCalled`).
 The model is also put in training mode for the span: mlx-lm's own switch
 from kernels with no vjp to plain mx ops (linear attention's gated delta,
-`use_kernel=not self.training`).
+`use_kernel=not self.training`). That ops path is a per-token loop (~27 s
+a forward+backward on a 2B model at 256 tokens, past Metal's buffer limit
+at 1024), so for the span it is rerouted to the runtime's chunked form of
+the same rule (`runtime/gated_delta_chunked.py`, WY/UT, T/C sequential
+steps, pure mx ops and so differentiable; equal to the ops to float32
+rounding, forward and gradient). Only this block reroutes; serving keeps
+its kernels.
 
 TRAINABLE GROUPS (`--train`, Group):
   codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
@@ -35,12 +41,15 @@ from __future__ import annotations
 
 import contextlib
 import enum
-from collections.abc import Iterator
+import importlib
+import sys
+from collections.abc import Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
 from mlx import nn
 
+from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime.vq_dense import _decode, _unpack_rows
 
 
@@ -58,6 +67,20 @@ DEFAULT_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES})
 # inside a train step means the graph is not the one being differentiated
 FUSED_ENTRIES = ("_fused", "_prefill", "_dense_fused", "_resolve_kernel", "wdec_decode",
                  "_expand_weights", "_decode_chunk", "_gemmseg_prefill")
+
+
+# linear attention's entry into the gated-delta scan, as the arch modules
+# name it (mlx-lm / mlx-vlm gated_delta_update, knurlogic's vendored
+# gated_delta), and the per-token ops paths behind it in the gated_delta
+# module it calls: the one that defines it, or one it imports inside its
+# body (knurlogic's `from knurlogic.engine.gated_delta import recurrence`)
+RECURRENCE_CALLERS = ("gated_delta_update", "gated_delta")
+RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
+
+
+# a gate that underflowed to 0.0 has log -inf, whose decay ratios are NaN;
+# the smallest normal float32 decays the state to 0 just as surely
+_GATE_FLOOR = float(np.finfo(np.float32).tiny)
 
 
 class FusedKernelCalled(RuntimeError):
@@ -172,10 +195,49 @@ def _first_layer(model: nn.Module) -> nn.Module | None:
     return None
 
 
+def _recurrence_namespaces(model: nn.Module) -> list[dict]:
+    """The globals of every gated_delta module the model's own code calls
+    into, found through its classes' __call__ globals rather than by
+    package: a bundle's arch may be registered under another package's
+    name (knurlogic's vendored qwen3_5 is `mlx_lm.models.qwen3_5`)."""
+    found: dict[int, dict] = {}
+    for g in {id(g): g for g in (type(m).__call__.__globals__
+                                 for _, m in model.named_modules())}.values():
+        for fn in (g[n] for n in RECURRENCE_CALLERS if hasattr(g.get(n), "__code__")):
+            found[id(fn.__globals__)] = fn.__globals__
+            for mod in fn.__code__.co_names:
+                if mod.endswith("gated_delta") and "." in mod:
+                    ns = vars(sys.modules.get(mod) or importlib.import_module(mod))
+                    found[id(ns)] = ns
+    return [g for g in found.values() if str(g.get("__name__", "")).endswith("gated_delta")]
+
+
+def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
+                 ) -> Callable[..., tuple[mx.array, mx.array]]:
+    """`per_token` (gated_delta_ops' signature: q, k [B, T, Hk, Dk], v
+    [B, T, Hv, Dv], g, beta [B, T, Hv], state, mask) computed by the
+    chunked recurrence: y in q's dtype, the state float32, as the ops.
+    A masked position's y is 0 (the kernel's value; the ops emit a
+    throwaway product there, and padding is never scored). Per-Dk gates
+    (g [B, T, Hv, Dk]), which the chunked core does not take, and single
+    tokens stay on `per_token`."""
+    def scan(q, k, v, g, beta, state=None, mask=None):
+        if g.shape != beta.shape or q.shape[1] == 1:
+            return per_token(q, k, v, g, beta, state, mask)
+        if state is None:
+            b, _, _, dk = q.shape
+            state = mx.zeros((b, *v.shape[-2:], dk), dtype=mx.float32)
+        lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
+        y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
+        return y.astype(q.dtype), s
+    return scan
+
+
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
-    non-differentiable kernels), the VQ classes run their graph calls, every fused
+    non-differentiable kernels), linear attention's per-token ops scan runs
+    the chunked recurrence instead, the VQ classes run their graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
     decoder layer recomputes its activations in backward instead of storing
     them, so a decoded weight is never held across layers. Classes are
@@ -191,6 +253,11 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
             if name in g:
                 entries.append((g, name, g[name]))
                 g[name] = _refuse(name)
+    for g in _recurrence_namespaces(model):
+        for name in RECURRENCE_OPS:
+            if callable(g.get(name)):
+                entries.append((g, name, g[name]))
+                g[name] = chunked_scan(g[name])
     was_training = model.training
     model.train(True)
     for cls in classes:
