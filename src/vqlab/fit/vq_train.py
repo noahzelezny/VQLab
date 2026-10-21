@@ -7,21 +7,24 @@ swaps the runtime classes' __call__ for a graph-only decode while a
 `train_graph` block is open and restores it on exit.
 
 THE TRAINING GRAPH. A VQ weight is `codebook[codes] * scales` (the
-runtime's own `vq_dense._decode`, pure mx ops), so it is differentiable in
-the codebook (a scatter-add over code indices) and the scales; codes are
-frozen. The codebook gather carries its own vjp (`gather_codebook`): mlx's
-autodiff scatter-adds the fp16 cotangent with fp16 atomics, a
-compare-and-swap loop that serialises on the few hot rows a skewed code
-histogram has (~11 s of a 12 s step on Qwen3.5-2B at 256 tokens); the
-custom vjp adds in float32, whose atomics are native, and is the more
-exact sum besides. Dense VQLinear decodes its whole weight, exactly the
-runtime's large-N decode-then-GEMM arm. VQSwitchLinear decodes only the
-experts the batch routes to and multiplies with `gather_mm`: an unrouted
-expert is absent from the graph, so its scales get exactly zero gradient, while the
-codebook (shared by every expert of a tensor) learns from every routed
-token. The fused Metal kernels are never differentiable and never run in
-train mode: every fused entry point of the runtime module raises while the
-block is open (`FusedKernelCalled`).
+runtime's own `vq_dense._decode`, pure mx ops); codes are frozen. Each VQ
+linear is one custom function: its forward is the decode-then-GEMM arm
+(dense: the whole weight, the runtime's large-N arm; switch: only the
+experts the batch routes to, then `gather_mm`, so an unrouted expert's
+scales get exactly zero gradient), and its vjp forms dX, d codebook and
+d scales from X, dY and the codes in TILES of output rows (dense) or
+CHUNKS of routed experts with their own (token, expert) pairs only
+(switch, segmented_mm), so neither the dense weight nor dW ever exists
+whole. The codebook gradient is a float32 scatter-add (fp16's atomics
+are a compare-and-swap loop that serialised ~11 s of a 12 s step on the
+hot codes of a skewed histogram). Under a gradient transformation mlx
+keeps every traced array's inputs alive until the step is released, so a
+lazy tile loop alone frees nothing: tiles, VQ outputs and (`eager_layer`)
+each decoder layer's boundary are evaluated and cut (`_detached`). On
+Qwen3.6-35B-A3B that took one gradient at 1024 tokens from ~151 GB to a
+31 GB peak. The fused Metal kernels are never differentiable and never
+run in train mode: every fused entry point of the runtime module raises
+while the block is open (`FusedKernelCalled`).
 The model is also put in training mode for the span: mlx-lm's own switch
 from kernels with no vjp to plain mx ops (linear attention's gated delta,
 `use_kernel=not self.training`). That ops path is a per-token loop (~27 s
@@ -49,10 +52,12 @@ import enum
 import importlib
 import sys
 from collections.abc import Callable, Iterator
+from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
 from mlx import nn
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime.vq_dense import _unpack_rows
@@ -141,68 +146,207 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
 
 
 # ------------------------------------------------------------ graph calls
-@mx.custom_function
-def gather_codebook(codebook: mx.array, codes: mx.array) -> mx.array:
-    """codebook[codes] in fp16: the runtime's gather, bit for bit."""
-    return codebook.astype(mx.float16)[codes]
+def _detached(a: mx.array) -> mx.array:
+    """`a` evaluated and cut from the graph that made it. Inside a gradient
+    transformation every array is a tracer, and mlx keeps a tracer's inputs
+    until the whole step is released: a decoded weight, a dW tile or a
+    layer's activations would all stay alive at once (measured: one 512 MB
+    expert weight per projection per layer on Qwen3.6-35B-A3B). A copy of
+    the value has no inputs, so what made it is freed as soon as it is
+    unreferenced. The copy goes through the host (unified memory; a
+    bit-exact view, bf16 included)."""
+    mx.eval(a)
+    bits = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size]
+    return mx.array(np.array(a.view(bits))).view(a.dtype)
 
 
-@gather_codebook.vjp
-def _gather_codebook_vjp(primals: tuple[mx.array, mx.array], cotangent: mx.array,
-                         _output: mx.array) -> tuple[mx.array, mx.array]:
-    """dL/dcodebook as a float32 scatter-add (native atomics, not fp16's
-    compare-and-swap loop); codes are integer and get none."""
-    codebook, codes = primals
-    grad = mx.zeros(codebook.shape, mx.float32).at[codes].add(cotangent.astype(mx.float32))
-    return grad.astype(codebook.dtype), mx.zeros_like(codes)
+# a backward tile's float32 dW holds at most this many elements (64 MiB):
+# the backward's peak above the forward is about one tile, whatever the
+# layer's size
+TILE_ELEMS = 1 << 24
 
 
-def _decode_graph(codes: mx.array, codebook: mx.array, scales: mx.array,
-                  group_size: int, out_d: int, in_d: int) -> mx.array:
-    """`vq_dense._decode` with the gather through `gather_codebook`: the same
-    ops in the same order, so the same fp16 weight."""
-    w = gather_codebook(codebook, codes.reshape(-1)).reshape(out_d, -1, group_size)
-    return (w * scales[..., None]).reshape(out_d, in_d)
+class VQSpec(NamedTuple):
+    """A VQ linear's static shape: what decoding a row of codes needs."""
+    in_d: int
+    out_d: int
+    dim: int
+    group_size: int
+    pack_bits: int
+
+
+def _codes_rows(codes: mx.array, spec: VQSpec) -> mx.array:
+    """Stored code rows [R, *] -> one code per subvector [R, in_d/dim]."""
+    if spec.pack_bits:
+        return _unpack_rows(codes, spec.in_d // spec.dim, spec.pack_bits)
+    return codes
+
+
+def _gathered(codes: mx.array, codebook: mx.array, spec: VQSpec) -> mx.array:
+    """codebook[codes] in fp16 [R, groups, group_size]: the runtime's gather."""
+    rows = codes.shape[0]
+    return codebook.astype(mx.float16)[codes.reshape(-1)].reshape(rows, -1, spec.group_size)
+
+
+def _decode_rows(codes: mx.array, codebook: mx.array, scales: mx.array,
+                 spec: VQSpec) -> mx.array:
+    """`vq_dense._decode` of unpacked code rows: the same ops in the same
+    order, so the same fp16 weight [R, in_d]."""
+    return (_gathered(codes, codebook, spec) * scales[..., None]).reshape(-1, spec.in_d)
+
+
+def _row_grads(dw: mx.array, codes: mx.array, codebook: mx.array, scales: mx.array,
+               spec: VQSpec, d_cb: mx.array) -> tuple[mx.array, mx.array]:
+    """One tile's dW [R, in_d] (float32) reduced onto its parameters without
+    a dense weight: d scales [R, groups] = sum over the group of dW times
+    the gathered codeword; d codebook += dW times the row's scale,
+    scatter-added in float32 (native atomics; fp16's are a compare-and-swap
+    loop that serialises on a skewed histogram's hot codes) at the codes."""
+    dw = dw.reshape(codes.shape[0], -1, spec.group_size)
+    d_s = mx.sum(dw * _gathered(codes, codebook, spec).astype(mx.float32), axis=-1)
+    d_g = (dw * scales[..., None].astype(mx.float32)).reshape(-1, spec.dim)
+    return d_s, d_cb.at[codes.reshape(-1)].add(d_g)
+
+
+def _dense_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.array,
+                   spec: VQSpec) -> mx.array:
+    """VQLinear's decode-then-GEMM arm, whole weight, no kernel."""
+    w = _decode_rows(_codes_rows(codes, spec), codebook, scales, spec)
+    xf = x.reshape(-1, spec.in_d)
+    return (xf @ w.T.astype(xf.dtype)).reshape(*x.shape[:-1], spec.out_d)
+
+
+def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
+                    spec: VQSpec) -> tuple[mx.array, ...]:
+    """dX, d codebook, d scales of `_dense_forward`, in tiles of output rows:
+    each tile decodes its rows of W for dX = dY W and forms its rows of dW
+    = dY^T X, reduced at once by `_row_grads`; neither W nor dW exists
+    whole."""
+    x, codebook, scales, codes = primals
+    xf = x.reshape(-1, spec.in_d).astype(mx.float32)
+    dy = cotangent.reshape(-1, spec.out_d).astype(mx.float32)
+    d_x = mx.zeros(xf.shape, mx.float32)
+    d_cb = mx.zeros(codebook.shape, mx.float32)
+    d_s = []
+    step = max(1, TILE_ELEMS // spec.in_d)
+    for o0 in range(0, spec.out_d, step):
+        rows = slice(o0, min(o0 + step, spec.out_d))
+        c = _codes_rows(codes[rows], spec)
+        w = _decode_rows(c, codebook, scales[rows], spec)
+        d_x = d_x + dy[:, rows] @ w.astype(mx.float32)
+        ds_t, d_cb = _row_grads(dy[:, rows].T @ xf, c, codebook, scales[rows], spec, d_cb)
+        d_x, d_cb, ds_t = map(_detached, (d_x, d_cb, ds_t))
+        d_s.append(ds_t)
+    return (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
+            mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
+
+
+def _vq_spec(module: nn.Module, group_size: int) -> VQSpec:
+    """A VQLinear / VQSwitchLinear's `VQSpec`."""
+    return VQSpec(module.input_dims, module.output_dims, int(module.codebook.shape[1]),
+                  group_size, int(module.pack_bits or 0))
 
 
 def dense_graph_call(self, x: mx.array) -> mx.array:
-    """VQLinear in train mode: the runtime's decode-then-GEMM arm, whole
-    weight, no kernel."""
-    in_d, out_d = self.input_dims, self.output_dims
-    codes = self.codes
-    if self.pack_bits:
-        codes = _unpack_rows(codes, in_d // int(self.codebook.shape[1]), self.pack_bits)
-    w = _decode_graph(codes, self.codebook, self.vq_scales,
-                      self.group_size, out_d, in_d)
-    xf = x.reshape(-1, in_d)
-    return (xf @ w.T.astype(xf.dtype)).reshape(*x.shape[:-1], out_d)
+    """VQLinear in train mode: `_dense_forward` with the tiled backward."""
+    spec = _vq_spec(self, self.group_size)
+    fn = mx.custom_function(lambda *a: _detached(_dense_forward(*a, spec)))
+    fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec))
+    return fn(x, self.codebook, self.vq_scales, self.codes)
+
+
+def _compute_dtype() -> mx.Dtype:
+    """The runtime's fp16 compute; the CPU's gather_mm is fp32-only."""
+    return mx.float16 if mx.default_device() == mx.gpu else mx.float32
+
+
+def _switch_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.array,
+                    sel: mx.array, rhs: mx.array, spec: VQSpec,
+                    sorted_indices: bool) -> mx.array:
+    """VQSwitchLinear's routed arm: decode the experts `sel` names, then
+    gather_mm with `rhs` (each pair's position in `sel`), the runtime's fp16
+    compute and output cast."""
+    n_used = int(sel.shape[0])
+    rows = n_used * spec.out_d
+    c = _codes_rows(codes[sel].reshape(rows, -1), spec)
+    w = _decode_rows(c, codebook, scales[sel].reshape(rows, -1), spec)
+    w = w.reshape(n_used, spec.out_d, spec.in_d)
+    ct = _compute_dtype()
+    y = mx.gather_mm(x.astype(ct), w.swapaxes(-1, -2).astype(ct), rhs_indices=rhs,
+                     sorted_indices=sorted_indices)
+    return y.astype(x.dtype)
+
+
+def _sum_to(a: mx.array, shape: tuple[int, ...]) -> mx.array:
+    """`a` summed over the axes broadcasting expanded from `shape`."""
+    lead = a.ndim - len(shape)
+    axes = [*range(lead), *(lead + i for i, n in enumerate(shape)
+                            if n == 1 and a.shape[lead + i] != 1)]
+    return mx.sum(a, axis=axes, keepdims=True).reshape(shape) if axes else a
+
+
+def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
+                     pairs: np.ndarray, spec: VQSpec) -> tuple[mx.array, ...]:
+    """dX, d codebook, d scales of `_switch_forward`, a chunk of routed
+    experts at a time: (token, expert) pairs are sorted by expert, so a
+    chunk's pairs are one contiguous run; the chunk decodes its experts for
+    dX (gather_mm) and forms each expert's dW from its own pairs only
+    (segmented_mm), reduced at once by `_row_grads`. `pairs` is the routed
+    position (in `sel`) of every pair, host-side. Unrouted experts get
+    exactly zero scales gradient."""
+    x, codebook, scales, codes, sel, rhs = primals
+    m = x.shape[-2]
+    n_pairs, n_used = pairs.size, int(sel.shape[0])
+    order = np.argsort(pairs.reshape(-1), kind="stable")
+    bounds = np.concatenate([[0], np.cumsum(np.bincount(pairs.reshape(-1), minlength=n_used))])
+    xs = mx.broadcast_to(x, (*pairs.shape, m, spec.in_d)).reshape(n_pairs, m, spec.in_d)
+    xs = xs[mx.array(order)].astype(mx.float32)
+    dys = cotangent.reshape(n_pairs, m, spec.out_d)[mx.array(order)].astype(mx.float32)
+    d_cb = mx.zeros(codebook.shape, mx.float32)
+    d_s, d_xs = [], []
+    step = max(1, TILE_ELEMS // (spec.out_d * spec.in_d))
+    for e0 in range(0, n_used, step):
+        e1 = min(e0 + step, n_used)
+        lo, hi = int(bounds[e0]), int(bounds[e1])
+        rows = (e1 - e0) * spec.out_d
+        c = _codes_rows(codes[sel[e0:e1]].reshape(rows, -1), spec)
+        sc = scales[sel[e0:e1]].reshape(rows, -1)
+        w = _decode_rows(c, codebook, sc, spec).reshape(e1 - e0, spec.out_d, spec.in_d)
+        local = mx.array((pairs.reshape(-1)[order[lo:hi]] - e0).astype(np.uint32))
+        d_xs.append(_detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
+                                           rhs_indices=local, sorted_indices=True)))
+        seg = mx.array(np.stack([bounds[e0:e1] - lo, bounds[e0 + 1:e1 + 1] - lo], -1) * m)
+        dw = mx.segmented_mm(dys[lo:hi].reshape(-1, spec.out_d).T,
+                             xs[lo:hi].reshape(-1, spec.in_d), seg.astype(mx.uint32))
+        ds_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, codebook, sc, spec, d_cb)
+        ds_t, d_cb = _detached(ds_t), _detached(d_cb)
+        d_s.append(ds_t)
+    d_x = mx.concatenate(d_xs)[mx.array(np.argsort(order))]
+    d_x = _sum_to(d_x.reshape(*pairs.shape, m, spec.in_d), x.shape)
+    d_sc = mx.zeros(scales.shape, mx.float32).at[sel].add(
+        mx.concatenate(d_s).reshape(n_used, *scales.shape[1:]))
+    return (d_x.astype(x.dtype), d_cb.astype(codebook.dtype), d_sc.astype(scales.dtype),
+            mx.zeros_like(codes), mx.zeros_like(sel), mx.zeros_like(rhs))
 
 
 def switch_graph_call(self, x: mx.array, indices: mx.array,
                       sorted_indices: bool = False) -> mx.array:
-    """VQSwitchLinear in train mode: decode the routed experts only, then
-    gather_mm, with the runtime's fp16 compute and output cast."""
+    """VQSwitchLinear in train mode: `_switch_forward` over the experts the
+    batch routes to (an unrouted one is absent from the graph) with the
+    chunked backward."""
     if self.skipzero:
         raise NotImplementedError("train mode does not cover skip-zero (row_table) modules")
-    in_d, out_d = self.input_dims, self.output_dims
-    n_exp = int(self.codes.shape[0])
-    used = np.unique(np.array(indices))
-    remap = np.zeros(n_exp, dtype=np.uint32)
+    spec = _vq_spec(self, self.input_dims // int(self.vq_scales.shape[-1]))
+    idx = np.array(indices)
+    used = np.unique(idx)
+    remap = np.zeros(int(self.codes.shape[0]), dtype=np.uint32)
     remap[used] = np.arange(len(used), dtype=np.uint32)
-    sel = mx.array(used.astype(np.uint32))
-    rows = len(used) * out_d
-    codes = self.codes[sel].reshape(rows, -1)
-    if self.pack_bits:
-        codes = _unpack_rows(codes, in_d // int(self.codebook.shape[1]), self.pack_bits)
-    scales = self.vq_scales[sel].reshape(rows, -1)
-    w = _decode_graph(codes, self.codebook, scales,
-                      in_d // int(scales.shape[-1]), rows, in_d).reshape(len(used), out_d, in_d)
-    # fp16, as the runtime computes; the CPU's gather_mm is fp32-only
-    ct = mx.float16 if mx.default_device() == mx.gpu else mx.float32
-    xe = x.astype(ct)
-    y = mx.gather_mm(xe, w.swapaxes(-1, -2).astype(ct), rhs_indices=mx.array(remap)[indices],
-                     sorted_indices=sorted_indices)
-    return y.astype(x.dtype).reshape(*indices.shape, 1, out_d)
+    pairs = remap[idx]
+    fn = mx.custom_function(lambda *a: _detached(_switch_forward(*a, spec, sorted_indices)))
+    fn.vjp(lambda primals, cot, _out: _switch_backward(primals, cot, pairs, spec))
+    y = fn(x, self.codebook, self.vq_scales, self.codes,
+           mx.array(used.astype(np.uint32)), mx.array(pairs))
+    return y.reshape(*indices.shape, 1, spec.out_d)
 
 
 GRAPH_CALLS = {"VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call}
@@ -222,6 +366,38 @@ def _first_layer(model: nn.Module) -> nn.Module | None:
         if name == "layers.0" or name.endswith(".layers.0"):
             return m
     return None
+
+
+def eager_layer(layer: nn.Module) -> None:
+    """Make every instance of type(layer) a gradient boundary: its forward
+    output and, in backward, its input and parameter gradients are
+    evaluated and cut (`_detached`), and backward recomputes the layer's
+    forward (checkpointing). So a step holds one layer's graph at a time
+    plus the residual stream at each boundary, instead of the whole step's
+    graph, which mlx keeps alive under a transformation and which
+    `mx.checkpoint` alone does not release. The layer's output must be one
+    array (a decoder layer's hidden state; training passes no cache)."""
+    fn = type(layer).__call__
+
+    def call(module, x, *args, **kwargs):
+        flat = tree_flatten(module.trainable_parameters())
+        names, values = [n for n, _ in flat], [v for _, v in flat]
+
+        def inner(h, *params):
+            module.update(tree_unflatten(list(zip(names, params, strict=True))))
+            return fn(module, h, *args, **kwargs)
+
+        bounded = mx.custom_function(lambda *a: _detached(inner(*a)))
+
+        @bounded.vjp
+        def _backward(primals, cotangent, _output):
+            _, grads = mx.vjp(inner, list(primals), [cotangent])
+            mx.eval(grads)
+            return tuple(_detached(g) for g in grads)
+
+        return bounded(x, *values)
+
+    type(layer).__call__ = call
 
 
 def _recurrence_namespaces(model: nn.Module) -> list[dict]:
@@ -268,13 +444,12 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
     non-differentiable kernels), linear attention's per-token ops scan runs
     the chunked recurrence instead, the VQ classes run their graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
-    decoder layer recomputes its activations in backward instead of storing
-    them, so a decoded weight is never held across layers. Classes are
+    decoder layer is a gradient boundary (`eager_layer`): its activations
+    are recomputed in backward and nothing it made outlives it. Classes are
     found on the loaded model by name, and the fused entries in the globals
     of the code that defines them: a bundle's runtime is its own module
     (loaded from model.py, not always registered in sys.modules), not
     vqlab.runtime."""
-    from mlx_lm.tuner.trainer import grad_checkpoint
     classes = {type(m) for _, m in model.named_modules() if type(m).__name__ in GRAPH_CALLS}
     calls, entries = [], []
     for g in {id(c.__call__.__globals__): c.__call__.__globals__ for c in classes}.values():
@@ -295,7 +470,7 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
     layer = _first_layer(model) if checkpoint_layers else None
     if layer is not None:
         calls.append((type(layer), type(layer).__call__))
-        grad_checkpoint(layer)
+        eager_layer(layer)
     try:
         yield
     finally:

@@ -543,7 +543,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--canary-rows", type=int, default=8)
     r.add_argument("--no-canary-stop", action="store_true",
                    help="keep training when the canary rises above its step-0 value")
-    r.add_argument("--no-grad-checkpoint", action="store_true")
+    r.add_argument("--no-grad-checkpoint", action="store_true",
+                   help="no per-layer gradient boundary: the whole step's graph stays "
+                        "alive (several times the memory; for diagnosis)")
     r.add_argument("--parity-tokens", type=int, default=16,
                    help="tokens for the graph-vs-runtime logit check (0: skip, e.g. on CPU)")
     r.add_argument("--parity-tol", type=float, default=1e-2,

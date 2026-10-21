@@ -91,55 +91,109 @@ def _vq_module(switch: bool, packed: bool):
                     in_features=in_d if packed else None)
 
 
-def test_codebook_vjp_is_the_float32_sum():
-    """gather_codebook's codebook gradient is the exact per-code sum of the
-    cotangent subvectors (float64 reference), to float32 rounding, on a
-    skewed code histogram; the forward is the runtime's fp16 gather."""
-    rng = np.random.default_rng(5)
-    k, dim, n = 256, 4, 20000
-    codes = np.minimum(rng.geometric(0.05, n) - 1, k - 1).astype(np.uint32)
-    cb = mx.array(rng.standard_normal((k, dim)).astype(np.float32))
-    cot = rng.standard_normal((n, dim)).astype(np.float16)
-    out, (grad,) = mx.vjp(lambda c: vq_train.gather_codebook(c, mx.array(codes)), [cb],
-                          [mx.array(cot)])
-    assert mx.array_equal(out[0], cb.astype(mx.float16)[mx.array(codes)])
-    want = np.zeros((k, dim))
-    np.add.at(want, codes, cot.astype(np.float64))
-    assert np.abs(np.array(grad) - want).max() / np.abs(want).max() < 1e-5
+def _graph_grads(m, call, args, r, plain: bool):
+    """Forward and (dX, d codebook, d scales) of `sum(call(...) * r)`; with
+    `plain`, mlx's own autodiff through the undecorated forward instead of
+    the tiled vjp."""
+    if plain:
+        def dense(_self, x):
+            spec = vq_train._vq_spec(m, m.group_size)
+            return vq_train._dense_forward(x, m.codebook, m.vq_scales, m.codes, spec)
+
+        def switch(_self, x, idx):
+            used = np.unique(np.array(idx))
+            remap = np.zeros(int(m.codes.shape[0]), np.uint32)
+            remap[used] = np.arange(len(used))
+            spec = vq_train._vq_spec(m, m.input_dims // int(m.vq_scales.shape[-1]))
+            return vq_train._switch_forward(x, m.codebook, m.vq_scales, m.codes,
+                                            mx.array(used.astype(np.uint32)),
+                                            mx.array(remap[np.array(idx)]), spec,
+                                            False).reshape(*idx.shape, 1, spec.out_d)
+        call = switch if call is vq_train.switch_graph_call else dense
+
+    def loss(x, cbk, scl):
+        m.codebook, m.vq_scales = cbk, scl
+        return mx.sum(call(m, x, *args[1:]) * r)
+    cb, sc = m.codebook, m.vq_scales
+    fwd = call(m, *args)
+    _, grads = mx.value_and_grad(loss, argnums=(0, 1, 2))(args[0], cb, sc)
+    m.codebook, m.vq_scales = cb, sc
+    return fwd, [np.array(g.astype(mx.float32)) for g in grads]
 
 
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("switch", [False, True])
-def test_codebook_vjp_matches_plain_gather_autodiff(monkeypatch, switch, packed):
-    """Through the graph calls the custom codebook vjp gives mlx's own
-    gather gradient (which sums the fp16 cotangent in fp16, hence the fp16
-    tolerance); the forward and scales gradients are bit-identical, and an
-    unrouted expert's scales stay at zero."""
+def test_tiled_backward_matches_autodiff(monkeypatch, switch, packed):
+    """The tiled vjp (tiles forced small: several row tiles / expert
+    chunks) gives the decode graph's own autodiff gradients for X, the
+    codebook and the scales, to float32-summation tolerance (mlx's codebook
+    scatter sums in fp16, hence its looser bound), forms the identical
+    forward, and leaves an unrouted expert's scales at exactly zero."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
     m = _vq_module(switch, packed)
+    m.codebook = m.codebook.astype(mx.float32)
     rng = np.random.default_rng(3)
     call = vq_train.switch_graph_call if switch else vq_train.dense_graph_call
     x = mx.array(rng.standard_normal((6, 1, 1, 128) if switch else (5, 128)).astype(np.float32))
     idx = mx.array(np.array([[0, 2]] * 3 + [[2, 3]] * 3, dtype=np.uint32))
     args = (x, idx) if switch else (x,)
     r = mx.array(rng.standard_normal(call(m, *args).shape).astype(np.float32))
-
-    def grads():
-        def loss(cbk, scl):
-            m.codebook, m.vq_scales = cbk, scl
-            return mx.sum(call(m, *args) * r)
-        return mx.value_and_grad(loss, argnums=(0, 1))(
-            m.codebook.astype(mx.float32), m.vq_scales)
-
-    (y, (g_cb, g_sc)), fwd = grads(), call(m, *args)
-    monkeypatch.setattr(vq_train, "gather_codebook",
-                        lambda cb, c: cb.astype(mx.float16)[c])      # mlx's own vjp
-    (y_ref, (ref_cb, ref_sc)), fwd_ref = grads(), call(m, *args)
-    assert mx.array_equal(fwd, fwd_ref) and float(y) == float(y_ref)
-    assert mx.array_equal(g_sc, ref_sc)
-    want = np.array(ref_cb)
-    assert np.abs(np.array(g_cb) - want).max() / np.abs(want).max() < 4e-3
+    fwd, got = _graph_grads(m, call, args, r, plain=False)
+    fwd_ref, want = _graph_grads(m, call, args, r, plain=True)
+    assert mx.array_equal(fwd, fwd_ref)
+    tols = (1e-5, 4e-3, 2e-3)
+    for name, g, w, tol in zip(("x", "codebook", "scales"), got, want, tols, strict=True):
+        err = np.abs(g - w).max() / np.abs(w).max()
+        assert err < tol, f"d{name} off autodiff by {err:.3g}"
     if switch:
-        assert not np.array(g_sc.astype(mx.float32))[1].any()
+        assert not got[2][1].any()
+
+
+def test_tiled_backward_is_the_float64_sum(monkeypatch):
+    """The dense vjp's codebook and scales gradients against a float64
+    closed form, to float32 rounding, on a skewed code histogram."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
+    m = _vq_module(False, False)
+    m.codebook = m.codebook.astype(mx.float32)
+    rng = np.random.default_rng(4)
+    x = rng.standard_normal((7, 128)).astype(np.float32)
+    r = rng.standard_normal((7, 8)).astype(np.float32)
+    _, (_, g_cb, g_sc) = _graph_grads(m, vq_train.dense_graph_call, (mx.array(x),),
+                                      mx.array(r), plain=False)
+    codes = np.array(m.codes).astype(np.int64)
+    cb = np.array(m.codebook.astype(mx.float32)).astype(np.float64)
+    sc = np.array(m.vq_scales.astype(mx.float32)).astype(np.float64)
+    dw = (r.T.astype(np.float64) @ x).reshape(8, 4, 32)
+    want_sc = (dw * cb[codes].reshape(8, 4, 32)).sum(-1)
+    want_cb = np.zeros_like(cb)
+    np.add.at(want_cb, codes, (dw * sc[..., None]).reshape(8, 32, 4))
+    assert np.abs(g_sc - want_sc).max() / np.abs(want_sc).max() < 2e-3   # fp16 scales out
+    assert np.abs(g_cb - want_cb).max() / np.abs(want_cb).max() < 1e-5
+
+
+def test_layer_boundary_keeps_the_gradients():
+    """`eager_layer` (train_graph's checkpoint_layers) changes only when
+    things are evaluated: the loss and every trainable gradient equal the
+    unbounded graph's, a layer without trainable parameters included."""
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    vq_train.unfreeze(student, vq_train.parse_groups("codebooks,scales,+norms"))
+    student.model.layers[0].freeze()
+    x = mx.array(np.random.default_rng(2).integers(0, 64, (2, 12)).astype(np.int32))
+
+    def grads(bounded: bool):
+        def loss(p):
+            student.update(p)
+            return mx.sum(student(x).astype(mx.float32) ** 2) / x.size
+        with vq_train.train_graph(student, checkpoint_layers=bounded):
+            out = mx.value_and_grad(loss)(student.trainable_parameters())
+            mx.eval(out)
+        return out[0], dict(_flat(out[1]))
+
+    (l1, g1), (l0, g0) = grads(True), grads(False)
+    assert float(l1) == float(l0) and g1.keys() == g0.keys()
+    assert not any(k.startswith("model.layers.0.") for k in g1)
+    for k, g in g1.items():
+        assert np.allclose(np.array(g), np.array(g0[k]), rtol=1e-5, atol=1e-6), k
 
 
 def test_fused_entries_refused_and_restored():
