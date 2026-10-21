@@ -93,7 +93,9 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from vqlab.util.fs import GIB, read_json
+from vqlab.core.source import topk_cache
+from vqlab.core.source.topk_cache import forward_logprobs
+from vqlab.util.fs import GIB
 
 
 # --------------------------------------------------------------------------
@@ -161,12 +163,6 @@ def build_chunks(tokenizer, corpus_paths, num_samples, seq_len, chat, seed):
     return arr
 
 
-def forward_logprobs(model, batch):
-    """[B,S] tokens -> [B,S,V] full-vocab logprobs (fp32)."""
-    logits = model(mx.array(batch)).astype(mx.float32)
-    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-
-
 def _build(model_dir, model):
     """The numerics build (family.version_stamp) this direct forward runs under. The
     variant is None: load_direct calls the model as mlx-lm builds it and
@@ -188,42 +184,21 @@ def cmd_cache(args):
           f"({'chat-wrapped' if not args.raw else 'raw'})", flush=True)
     arr = build_chunks(tok, args.corpus, args.num_samples, args.seq_len,
                        not args.raw, args.seed)
-    mx.save_safetensors(str(out / "tokens.safetensors"),
-                        {"tokens": mx.array(arr)})
-
     print(f"[3/3] teacher forward, top-{args.top_k}", flush=True)
-    all_idx, all_lp, mass = [], [], []
     t0 = time.time()
-    for s in range(0, len(arr), args.batch_size):
-        lp = forward_logprobs(model, arr[s:s + args.batch_size])
-        idx = mx.argpartition(-lp, kth=args.top_k - 1, axis=-1)[..., :args.top_k]
-        top = mx.take_along_axis(lp, idx, axis=-1)
-        m = mx.sum(mx.exp(top), axis=-1)
-        mx.eval(idx, top, m)
-        all_idx.append(idx.astype(mx.int32))
-        all_lp.append(top.astype(mx.float16))
-        mass.append(float(mx.mean(m).item()))
-        del lp, idx, top
-        gc.collect()
-        mx.clear_cache()
-        print(f"  {s + args.batch_size}/{len(arr)} "
-              f"({time.time() - t0:.0f}s, peak "
+
+    def progress(done, total):
+        print(f"  {done}/{total} ({time.time() - t0:.0f}s, peak "
               f"{mx.get_peak_memory() / GIB:.1f}G)", flush=True)
 
-    idx = mx.concatenate(all_idx, axis=0)
-    lp = mx.concatenate(all_lp, axis=0)
-    mx.save_safetensors(str(out / "teacher_topk.safetensors"),
-                        {"indices": idx, "logprobs": lp})
-    captured = float(np.mean(mass))
-    (out / "meta.json").write_text(json.dumps({
+    top = topk_cache.teacher_topk(model, arr, args.top_k, args.batch_size, progress)
+    topk_cache.write(out, arr, top, {
         "teacher": args.model, "corpus": args.corpus,
         "num_samples": args.num_samples, "seq_len": args.seq_len,
         "batch_size": args.batch_size, "seed": args.seed,
-        "top_k": args.top_k, "chat_wrapped": not args.raw,
-        "shape": list(idx.shape), "captured_mass": round(captured, 6),
-        "format": "dwq_cache_teacher-compatible",
-        "numerics": build,
-    }, indent=1))
+        "chat_wrapped": not args.raw, "numerics": build,
+    })
+    idx, captured = top.indices, top.captured_mass
     print(f"\ndone -> {out}  indices {idx.shape}")
     print(f"captured_mass {captured:.4f}  "
           f"(top-{args.top_k} holds this fraction of the teacher's "
@@ -233,10 +208,7 @@ def cmd_cache(args):
 # --------------------------------------------------------------------------
 def cmd_score(args):
     cache = Path(args.cache_dir)
-    meta = read_json(cache / "meta.json")
-    toks = np.array(mx.load(str(cache / "tokens.safetensors"))["tokens"])
-    t = mx.load(str(cache / "teacher_topk.safetensors"))
-    t_idx, t_lp = t["indices"], t["logprobs"]
+    toks, t_idx, t_lp, meta = topk_cache.read(cache)
     B = args.batch_size or meta["batch_size"]
 
     print(f"cache: {meta['teacher']}")
@@ -257,11 +229,7 @@ def cmd_score(args):
         s_lp_full = forward_logprobs(model, toks[s:e])
         ti = t_idx[s:e]
         tl = t_lp[s:e].astype(mx.float32)
-        # student logprobs at the TEACHER's top-k indices
-        sl = mx.take_along_axis(s_lp_full, ti, axis=-1)
-        p = mx.exp(tl)
-        # KL(P_teacher || P_student) restricted to the teacher's top-k
-        kl = mx.sum(p * (tl - sl), axis=-1)
+        kl = topk_cache.topk_kl(s_lp_full, ti, tl)
         # secondary, directly interpretable: does the student still rank the
         # teacher's argmax first?
         s_top = mx.argmax(s_lp_full, axis=-1)
@@ -272,7 +240,7 @@ def cmd_score(args):
         kl_sum += float(mx.sum(kl).item())
         agree += float(mx.sum(ag).item())
         n_tok += kl.size
-        del s_lp_full, sl, p, kl, ag
+        del s_lp_full, kl, ag
         gc.collect()
         mx.clear_cache()
         print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s)", flush=True)

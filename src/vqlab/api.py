@@ -48,7 +48,7 @@ __all__ = [
     "to_json",
     "commands", "run", "run_status", "stop", "list_runs", "gpu_state",
     "where_is", "list_artifacts", "disk_free", "artifact_info", "artifact_size",
-    "fit", "geo_build", "score", "bench",
+    "fit", "geo_build", "distill", "score", "bench",
     "bundle", "gate", "kl_pair", "release_prep", "card",
     "fits", "findings_tail", "next_f_number", "release_f_number", "findings_append",
     "version_stamp",
@@ -359,6 +359,36 @@ def geo_build(*, artifact: str, teacher: str, family: str, geomap: str, out: str
     if reuse:
         argv += ["--reuse", reuse]
     return run(command="geo-build", args=argv + _flags(opts), tag=tag, retries=retries)
+
+
+# the inputs each `vqlab fit distill` step requires, by flag
+_DISTILL_INPUTS = {"targets": ("teacher",), "train": ("artifact", "targets"),
+                   "export": ("run_dir",)}
+
+
+def distill(*, step: Literal["targets", "train", "export"], out: str,
+            teacher: str | None = None, artifact: str | None = None,
+            targets: str | None = None, run_dir: str | None = None,
+            opts: Mapping[str, OptValue] | None = None, tag: str = "",
+            retries: int | None = None) -> RunHandle:
+    """One step of output-level distillation (``vqlab fit distill``):
+    ``targets`` (teacher self-generation -> top-k cache at ``out``; needs
+    teacher), ``train`` (tune an artifact against a cache into the run dir
+    ``out``, resuming it; needs artifact, targets; ``opts.train`` picks the
+    groups, e.g. "+affine"), ``export`` (a finished run -> a NEW artifact at
+    ``out``; needs run_dir, the train step's ``out``). GPU, minutes to
+    hours; returns a RunHandle at once."""
+    _choice("step", step, tuple(_DISTILL_INPUTS))
+    given = {"teacher": teacher, "artifact": artifact, "targets": targets, "run_dir": run_dir}
+    _need(out=out, **{k: given[k] for k in _DISTILL_INPUTS[step]})
+    extra = [k for k, v in given.items() if v and k not in _DISTILL_INPUTS[step]]
+    if extra:
+        raise ApiError("INVALID_ARG", f"distill {step} takes no {', '.join(extra)}")
+    argv = [step]
+    for k in _DISTILL_INPUTS[step]:
+        argv += ["--run" if k == "run_dir" else f"--{k}", str(given[k])]
+    argv += ["--out", out]
+    return run(command="distill", args=argv + _flags(opts), tag=tag, retries=retries)
 
 
 _SCORE = {"kl": "kl", "kl-ladder": "kl-ladder", "ppl": "score", "tasks": "tasks"}

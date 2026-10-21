@@ -1,4 +1,5 @@
-"""core/artifacts/artifact.py: the teacher files a build copies verbatim."""
+"""core/artifacts/artifact.py: the teacher files a build copies verbatim, the
+single-file index, and the replace-some-tensors writer (write_with_tensors)."""
 from vqlab.core.artifacts.artifact import copy_config_files, copy_tokenizer_files
 
 
@@ -58,4 +59,38 @@ def test_a_single_file_checkpoint_is_indexed_from_its_header(tmp_path):
     (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\0" * 4)
     assert Artifact(tmp_path).index == {"a.weight": "model.safetensors",
                                         "b.weight": "model.safetensors"}
+
+
+def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):
+    import json
+    import os
+
+    import mlx.core as mx
+    import pytest
+
+    from vqlab.core.artifacts.artifact import INDEX, RECORDS, Artifact, write_with_tensors
+    src = tmp_path / "base"
+    (src / "sub").mkdir(parents=True)
+    mx.save_safetensors(str(src / "a.safetensors"), {"x.codebook": mx.zeros((4, 2), mx.float16)})
+    mx.save_safetensors(str(src / "b.safetensors"), {"y.weight": mx.ones((3,))})
+    mx.save_safetensors(str(src / "mtp-head.safetensors"), {"h": mx.ones((1,))})  # unindexed
+    (src / INDEX).write_text(json.dumps({"weight_map": {"x.codebook": "a.safetensors",
+                                                        "y.weight": "b.safetensors"}}))
+    (src / "config.json").write_text("{}")
+    (src / RECORDS[0]).write_text("{}")
+    (src / "sub" / "processor.json").write_text("{}")
+    new = {"x.codebook": mx.full((4, 2), 2.0, mx.float16)}
+    out = tmp_path / "out"
+    assert write_with_tensors(Artifact(src), out, new) == {"a.safetensors"}
+    assert mx.array_equal(mx.load(str(out / "a.safetensors"))["x.codebook"], new["x.codebook"])
+    assert not (out / "a.safetensors").is_symlink()
+    assert os.path.realpath(out / "b.safetensors") == os.path.realpath(src / "b.safetensors")
+    assert (out / "mtp-head.safetensors").is_symlink()
+    assert (out / "sub" / "processor.json").exists() and (out / "config.json").exists()
+    assert not (out / RECORDS[0]).exists()
+    with pytest.raises(ValueError, match="would replace"):
+        write_with_tensors(Artifact(src), tmp_path / "o2", {"x.codebook": mx.zeros((4, 2))})
+    assert not (tmp_path / "o2").exists()                  # a failed write leaves nothing
+    with pytest.raises(ValueError, match="not in"):
+        write_with_tensors(Artifact(src), tmp_path / "o3", {"z": mx.zeros((1,))})
 

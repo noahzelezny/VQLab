@@ -1,7 +1,8 @@
 """The selftest's tiny synthetic models: a dense checkpoint, a qwen3_5-shaped
 MoE teacher + VQ base (geo-build), an affine MoE base (fit-moe), an
-unknown-family teacher (family-profile / onboard), and a decoder that turns
-any VQ artifact back into dense weights."""
+unknown-family teacher (family-profile / onboard), a decoder that turns any
+VQ artifact back into dense weights, and a 2-layer llama teacher with its VQ
+student (fit distill)."""
 from __future__ import annotations
 
 import pathlib
@@ -134,3 +135,47 @@ def decode_all(art: pathlib.Path):
 def np_of(a):
     import numpy as np
     return np.array(a)
+
+
+# ---------------------------------------------------------------- distill
+DISTILL_VOCAB = 96
+
+
+def tiny_lm(seed: int = 0):
+    """A 2-layer mlx-lm llama small enough to train on the CPU in seconds."""
+    from mlx_lm.models import llama
+    mx.random.seed(seed)
+    model = llama.Model(llama.ModelArgs(
+        model_type="llama", hidden_size=64, num_hidden_layers=2, intermediate_size=128,
+        num_attention_heads=4, num_key_value_heads=4, rms_norm_eps=1e-5,
+        vocab_size=DISTILL_VOCAB, tie_word_embeddings=False))
+    mx.eval(model.parameters())
+    return model
+
+
+def tiny_vq_student(teacher, k: int = 16, dim: int = 2, group: int = 32):
+    """A copy of `teacher` whose MLP linears are VQLinear fits of its weights
+    (fit_dense_vq.fit_tensor, unpacked codes) -> (student, VQ module names)."""
+    from vqlab.fit.fit_dense_vq import fit_tensor
+    from vqlab.runtime.vq_dense import VQLinear
+    student = tiny_lm()
+    student.update(teacher.parameters())
+    names = []
+    for li, layer in enumerate(student.model.layers):
+        for proj in PROJS:
+            w = getattr(layer.mlp, proj).weight
+            codes, cb, scales, _ = fit_tensor(w, k, dim, group, iters=4, init_cap=4096)
+            setattr(layer.mlp, proj, VQLinear(codes[0], cb, scales[0], group_size=group))
+            names.append(f"model.layers.{li}.mlp.{proj}")
+    mx.eval(student.parameters())
+    return student, names
+
+
+def save_tiny_artifact(model, d: pathlib.Path) -> pathlib.Path:
+    """`model`'s parameters as a one-shard artifact keyed by parameter path."""
+    from mlx.utils import tree_flatten
+    d.mkdir(parents=True)
+    mx.save_safetensors(str(d / "model.safetensors"), dict(tree_flatten(model.parameters())))
+    write_json(d / "config.json", {"model_type": "llama", "vocab_size": DISTILL_VOCAB})
+    (d / "tokenizer.json").write_text("{}")
+    return d

@@ -84,29 +84,23 @@ import argparse
 import glob
 import json
 import os
-import shutil
 import sys
 import time
 
 import numpy as np
 
 from vqlab import config
+from vqlab.fit import selfgen
 from vqlab.runtime import vq_pack
 from vqlab.records import provenance
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 from vqlab.util.fs import GIB, read_json, write_json
-from vqlab.core.artifacts.artifact import Artifact, INDEX
+from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
 
 SCHEMA = "vqlab.reselect.grams/1"
 MANIFEST = "manifest.json"
 
-# overnight_reselect.py SEEDS, verbatim (F69/F70 plain-sampling recipe)
-SEEDS = ["The", "In", "A", "One", "When", "It", "We", "After", "Every",
-         "def", "import", "class", "if", "for", "Let", "Suppose",
-         "Given", "x", "1", "#"]
-TEMP = 1.0
-MAX_PER_SEED = 512
 CAPTURE_CHUNK = 2048
 SCALE_EPS = 1e-8
 MODULE_CLASS = "VQSwitchLinear"
@@ -204,9 +198,9 @@ def cmd_calibrate(a):
         "model_role": "base artifact (VQ student): the recipe of record "
                       "generates from and captures the artifact itself (F68)",
         "seed": a.seed if a.seed >= 0 else "unseeded",
-        "seeds": SEEDS, "tokens": a.tokens,
-        "sampling": {"temp": TEMP, "top_p": None, "top_k": None,
-                     "max_tokens_per_seed": MAX_PER_SEED,
+        "seeds": selfgen.SEEDS, "tokens": a.tokens,
+        "sampling": {"temp": selfgen.TEMP, "top_p": None, "top_k": None,
+                     "max_tokens_per_seed": selfgen.MAX_PER_SEED,
                      "sampler": "mlx_lm.sample_utils.make_sampler(temp=1.0)"},
         "capture": {"chunk": CAPTURE_CHUNK, "module_class": MODULE_CLASS,
                     "gram": "full IN x IN, fp32, / rows seen",
@@ -226,7 +220,6 @@ def cmd_calibrate(a):
     os.makedirs(a.out, exist_ok=False)
 
     import mlx.core as mx
-    from mlx_lm import stream_generate
     from mlx_lm.sample_utils import make_sampler
     if a.seed >= 0:
         mx.random.seed(a.seed)
@@ -239,16 +232,9 @@ def cmd_calibrate(a):
         sys.exit("no VQ expert modules found -- wrong artifact?")
 
     _log(f"self-generating {a.tokens} calibration tokens")
-    sampler = make_sampler(temp=TEMP)
-    pool, si, used = [], 0, []
-    while len(pool) < a.tokens:
-        p = SEEDS[si % len(SEEDS)]
-        si += 1
-        out = "".join(r.text for r in stream_generate(
-            model, tok, p, max_tokens=MAX_PER_SEED, sampler=sampler))
-        pool += tok.encode(p + out)
-        used.append(p)
-    ids = pool[:a.tokens]
+    gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
+                                   selfgen.MAX_PER_SEED)
+    ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
     np.save(os.path.join(a.out, "tokens.npy"), np.array(ids, dtype=np.int64))
 
     _log("capturing per-module Grams")
@@ -445,30 +431,7 @@ def cmd_apply(a):
     new = {}
     for n in mods:
         new.update(mx.load(os.path.join(parts, _fname(n))))
-    os.makedirs(a.out)
-    touched = {aix.map[k] for k in new}
-    for f in sorted(glob.glob(os.path.join(a.artifact, "*"))):
-        b = os.path.basename(f)
-        if b == "__pycache__" or b == provenance.RECORD or os.path.isdir(f):
-            continue
-        dst = os.path.join(a.out, b)
-        if b.endswith(".safetensors"):
-            if f in touched:
-                tens = mx.load(f)                  # link path keeps the extension
-                out = {}
-                for k, v in tens.items():
-                    if k in new:
-                        assert new[k].shape == v.shape and new[k].dtype == v.dtype, k
-                        out[k] = new[k]
-                    else:
-                        out[k] = v
-                mx.save_safetensors(dst, out, metadata={"format": "mlx"})
-                del tens, out
-                mx.clear_cache()
-            else:
-                os.symlink(os.path.realpath(f), dst)
-        else:
-            shutil.copy(os.path.realpath(f), dst)   # config/model.py: real copies
+    write_with_tensors(Artifact(a.artifact), a.out, new)
     write_json(os.path.join(a.out, "reselect_report.json"), report, indent=1)
     provenance.write_build_record(
         a.out, tool="reselect", script=__file__, ap=_AP, args=a,

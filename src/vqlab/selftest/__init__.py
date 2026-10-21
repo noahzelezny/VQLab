@@ -17,9 +17,10 @@ Layout (untangle step 14; was gate/selftest.py): this file is the runner and
 the PASS/FAIL/SKIP reporting. The tiny fixtures are synthetic_model.py; every
 check lives in the module for the pipeline stage it exercises (fit_checks,
 gate_checks, build_checks, records_checks, kernel_checks, family_checks,
-skipzero_checks, plan_checks, queue_checks, layout_checks). The self-checks
-that used to sit inside production tools (reselect, sz-check, sz-bitexact)
-are reselect_fixture.py, sz_check_fixture.py and sz_bitexact_cpu.py; the
+skipzero_checks, plan_checks, queue_checks, layout_checks, distill_checks).
+The self-checks that used to sit inside production tools (reselect, sz-check,
+sz-bitexact) are reselect_fixture.py, sz_check_fixture.py and
+sz_bitexact_cpu.py; `vqlab fit distill selftest` is distill_checks.py; the
 CLI routes those tools' self-check flags here (vqlab.commands.SELFTEST_ROUTES).
 """
 
@@ -83,9 +84,9 @@ class Ctx:
 
 
 def _stages():
-    from vqlab.selftest import (build_checks, family_checks, fit_checks, gate_checks,
-                                kernel_checks, layout_checks, plan_checks, queue_checks,
-                                records_checks, skipzero_checks)
+    from vqlab.selftest import (build_checks, distill_checks, family_checks, fit_checks,
+                                gate_checks, kernel_checks, layout_checks, plan_checks,
+                                queue_checks, records_checks, skipzero_checks)
     # In the order they print. A stage returning False stops the run (only
     # the first fit can: nothing downstream has an artifact without it).
     return [fit_checks.check_fitter, gate_checks.check_outlier_gate,
@@ -94,7 +95,7 @@ def _stages():
             kernel_checks.check_runtime_kernels, fit_checks.check_fit_moe,
             records_checks.check_cli_build_records, family_checks.check_family_profile,
             family_checks.check_onboard, gate_checks.check_pin_and_step_verdict,
-            fit_checks.check_reselect, fit_checks.check_additive,
+            fit_checks.check_reselect, distill_checks.check_distill, fit_checks.check_additive,
             skipzero_checks.check_skipzero, plan_checks.check_zero_groups,
             family_checks.check_teacher_naming, queue_checks.check_queue,
             layout_checks.check_corpus_locator, gate_checks.check_spelling,

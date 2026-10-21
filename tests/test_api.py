@@ -183,7 +183,22 @@ def test_fit_geo_build_score_bench_build_argv(launched, lab):
     assert len(launched) == 5
 
 
+def test_distill_argv(launched, lab):
+    r = str(lab["root"])
+    h = api.distill(step="train", artifact=r, targets=r, out=r, opts={"train": "+affine"})
+    meta = json.loads((Path(h.run_dir) / "meta.json").read_text())
+    assert meta["cmd"] == "distill"
+    assert meta["args"] == ["train", "--artifact", r, "--targets", r, "--out", r,
+                            "--train", "+affine"]
+    h = api.distill(step="export", run_dir=r, out=r)
+    assert json.loads((Path(h.run_dir) / "meta.json").read_text())["args"] == [
+        "export", "--run", r, "--out", r]
+
+
 @pytest.mark.parametrize("call", [
+    lambda: api.distill(step="train", artifact="a", out="o"),         # no targets
+    lambda: api.distill(step="export", run_dir="r", teacher="t", out="o"),
+    lambda: api.distill(step="fit", out="o"),
     lambda: api.fit(kind="ple", src="x", out="y"),
     lambda: api.fit(kind="moe", src="x", out="y"),               # no base / vq_layers
     lambda: api.fit(kind="dense", src="x", out="y", base="z"),

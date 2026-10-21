@@ -80,6 +80,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        'rebuild an artifact under a new per-layer geometry map (diff-style)'),
     _C('reselect', 'vqlab.fit.reselect', 'reselect.py', 'fit', False, True,
        'activation-aware code re-selection: calibrate (self-gen Gram bank) / apply (new artifact, codes only)'),
+    _C('distill', 'vqlab.fit.distill', 'distill.py', 'fit', True, True,
+       'output-level distillation: targets (teacher self-gen top-k cache) / '
+       'train (codebooks, scales, +affine, +norms) / export (new artifact)'),
     _C('fit-additive', 'vqlab.fit.fit_additive', 'fit_additive.py', 'fit', False, True,
        'additive VQ: two small codebooks per module, expanded to one d4-K(K1*K2) fit for zero-kernel KL tests'),
     _C('harvest-parts', 'vqlab.fit.harvest_parts', 'harvest_parts.py', 'fit', False, True,
@@ -292,6 +295,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'additive': 'fit-additive',
         'geo-build': 'geo-build',
         'reselect': 'reselect',
+        'distill': 'distill',
         'harvest-parts': 'harvest-parts',
     }),
     'build': ('codes -> an artifact that loads (the build/ stage)', {
@@ -459,6 +463,7 @@ def routed(text):
 # {flat command: (flag or leading subcommand, module)}.
 SELFTEST_ROUTES = {
     "reselect": ("selftest", "vqlab.selftest.reselect_fixture"),
+    "distill": ("selftest", "vqlab.selftest.distill_checks"),
     "sz-check": ("--selftest", "vqlab.selftest.sz_check_fixture"),
     "sz-bitexact": ("--selftest", "vqlab.selftest.sz_bitexact_cpu"),
 }
@@ -476,7 +481,8 @@ def selftest_route(cmd, rest):
 
 # Resumable builds: on a failure (GPU timeouts under disk contention) the MCP
 # supervisor and the queue runner retry them DEFAULT_RETRIES times.
-RESUMABLE = frozenset({"fit-moe", "fit-dense", "geo-build", "alloc-sweep", "validate"})
+RESUMABLE = frozenset({"fit-moe", "fit-dense", "geo-build", "alloc-sweep", "validate",
+                       "distill"})
 DEFAULT_RETRIES = 2
 
 

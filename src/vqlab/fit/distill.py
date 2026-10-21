@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""vqlab fit distill -- output-level distillation of a VQ artifact.
+
+    vqlab fit distill targets --teacher T --out CACHE [--tokens 65536] [--top-k 1024]
+    vqlab fit distill train --artifact A --targets CACHE --out RUN [--train +affine]
+    vqlab fit distill export --run RUN --out NEW
+    vqlab fit distill selftest                CPU synthetic check, no model
+
+WHAT IT DOES. Tunes an artifact's continuous parameters (VQ codebooks and
+scales by default; affine attention scales/biases and norms on request)
+against the teacher's OUTPUT distribution, whole model, top-k KL at
+temperature T: DWQ (mlx_lm/quant/dwq.py) for VQ. Codes, geometry and bytes
+do not change, so the kernels, the threadgroup budget and the runtime
+profile are the base's; the result loads under the existing runtime.
+
+WHY THESE CHOICES (lab/docs/DISTILL-PLAN-2026-10-20.md):
+  * calibration is the TEACHER's own generations (targets): the plain
+    one-word-seed sampling of `fit reselect` (fit/selfgen.py, F69/F70) plus
+    a bare BOS and an empty chat turn, no external text, house corpora held
+    out. A held-out `valid/` split is generated under a different seed.
+  * targets are one batched teacher forward over that pool, stored in the
+    `score kl` cache format (core/source/topk_cache.py), so the teacher is
+    unloaded before training and the cache is itself scoreable.
+  * whole-model output KL only: block-wise distillation hurt at 35B (E20).
+  * `--train` groups are first-class arms (fit/vq_train.py): codebooks,
+    scales (default), +affine (what DWQ tunes: attention, linear-attention,
+    shared expert), +norms. E27/E28 collapsed OOD tuning attention at
+    2 bits; the canary (valid split + any --canary-cache) watches for that,
+    and the paired 3-corpus `vqlab kl-ladder` is the only verdict.
+  * training runs the differentiable decode graph, never a fused kernel;
+    a parity check against the runtime's logits runs before the first step.
+
+NAMING. "v3" is a build/release name only, never a runtime profile value:
+an exported artifact keeps its base's config and runtime profile.
+
+Seeded by default (1234; -1 = unseeded). Every write lands under the
+configured storage (vqlab.config).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from vqlab import config
+from vqlab.core.artifacts.artifact import Artifact, write_with_tensors
+from vqlab.core.source import topk_cache
+from vqlab.fit import distill_train, selfgen, vq_train
+from vqlab.records import provenance
+from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.hashing import sha256_file
+from vqlab.util.log import make_log
+
+RUN_JSON = "run.json"
+RUN_SCHEMA = "vqlab.distill.run/1"
+VALID = "valid"
+_log = make_log(stamp=True)
+
+
+def _use_device(name: str) -> None:
+    """`--device cpu` runs everything on the CPU (a smoke on a busy GPU box;
+    the runtime's Metal kernels cannot run there, so skip parity)."""
+    if name == "cpu":
+        import mlx.core as mx
+        mx.set_default_device(mx.cpu)
+
+
+# ================================================================ targets
+def distinct_ngrams(ids: list[int], n: int) -> float:
+    """Distinct n-gram rate: a narrow, repetitive pool scores low."""
+    grams = [tuple(ids[i:i + n]) for i in range(len(ids) - n + 1)]
+    return len(set(grams)) / max(1, len(grams))
+
+
+def prompts_for(tok, seeds: str) -> tuple[list, list[str]]:
+    """(prompts, their names) for `--seeds`: `text` = the 20 one-word seeds;
+    `builtin` adds a bare BOS and an empty chat turn where the tokenizer has
+    them (raw and chat-framed generations both, plan risk 2)."""
+    prompts, names = list(selfgen.SEEDS), list(selfgen.SEEDS)
+    if seeds == "builtin":
+        for name, ids in selfgen.bare_prompts(tok).items():
+            prompts.append(ids)
+            names.append(f"<{name}>")
+    return prompts, names
+
+
+def selfgen_rows(model, tok, prompts, n_tokens: int, seq_len: int, gen_seed: int,
+                 temp: float, max_per_seed: int) -> np.ndarray:
+    """[n_tokens // seq_len, seq_len] rows of teacher-generated tokens."""
+    import mlx.core as mx
+    from mlx_lm.sample_utils import make_sampler
+    if gen_seed >= 0:
+        mx.random.seed(gen_seed)
+    gen = selfgen.stream_generator(model, tok, make_sampler(temp=temp), max_per_seed)
+    pool, _ = selfgen.generate_pool(gen, prompts, n_tokens)
+    n = len(pool) // seq_len
+    return np.array(pool[:n * seq_len], dtype=np.int32).reshape(n, seq_len)
+
+
+def cmd_targets(a) -> int:
+    n_valid = max(1, round(a.tokens * a.valid_frac / a.seq_len)) if a.valid_frac else 0
+    plan = {"teacher": a.teacher, "out": a.out, "rows": a.tokens // a.seq_len,
+            "valid_rows": n_valid, "seq_len": a.seq_len, "top_k": a.top_k,
+            "seeds": a.seeds, "temp": a.temp, "gen_seed": a.seed}
+    if a.dry_run:
+        print("DRY RUN -- nothing loaded, nothing written. Plan:")
+        print(json.dumps(plan, indent=1))
+        return 0
+    if a.tokens < a.seq_len:
+        sys.exit(f"REFUSED: --tokens {a.tokens} < --seq-len {a.seq_len}: no full row")
+    out = Path(a.out)
+    config.require_storage(out.parent)
+    from vqlab.family import version_stamp
+    from vqlab.family.model_loader import load_artifact
+    _use_device(a.device)
+    model, tok = load_artifact(a.teacher)
+    build = version_stamp.build(model_dir=a.teacher, model=model, variant=None)
+    prompts, names = prompts_for(tok, a.seeds)
+    splits = [(out, a.tokens // a.seq_len, a.seed)]
+    if n_valid:
+        # a DIFFERENT generation seed, so the canary is not the training text
+        splits.append((out / VALID, n_valid, a.seed + 1 if a.seed >= 0 else -1))
+    for d, n_rows, gen_seed in splits:
+        if _split_done(d, n_rows, a.seq_len, a.top_k, gen_seed):
+            _log(f"{d}: already written with these settings (resumed)")
+            continue
+        _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
+        rows = selfgen_rows(model, tok, prompts, n_rows * a.seq_len, a.seq_len,
+                            gen_seed, a.temp, a.max_per_seed)
+        top = topk_cache.teacher_topk(model, rows, a.top_k, a.batch_size,
+                                      lambda i, n: _log(f"  teacher forward {i}/{n}"))
+        flat = rows.reshape(-1).tolist()
+        meta = topk_cache.write(d, rows, top, {
+            "teacher": a.teacher, "source": "teacher_selfgen",
+            "split": "valid" if d != out else "train",
+            "seeds": names, "temp": a.temp, "max_tokens_per_seed": a.max_per_seed,
+            "gen_seed": gen_seed if gen_seed >= 0 else "unseeded",
+            "num_samples": len(rows), "seq_len": a.seq_len,
+            "batch_size": a.batch_size, "seed": a.seed, "chat_wrapped": False,
+            "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
+                          "distinct_3": round(distinct_ngrams(flat, 3), 4)},
+            "numerics": build})
+        _log(f"captured_mass {meta['captured_mass']:.4f} (>0.99: the truncated KL is "
+             f"tight; else raise --top-k), distinct-3 {meta['diversity']['distinct_3']}")
+    del model
+    _log(f"TARGETS-DONE -> {out}")
+    return 0
+
+
+def _split_done(d: Path, n_rows: int, seq_len: int, top_k: int, gen_seed: int) -> bool:
+    """A split written by an earlier attempt with the same settings is kept
+    (a queue retry resumes); any other content in its place is refused."""
+    if not (d / topk_cache.META).exists():
+        if d.exists() and any(f.name != VALID for f in d.iterdir()):
+            sys.exit(f"REFUSED: {d} holds files but no cache meta; give a new --out")
+        return False
+    m = read_json(d / topk_cache.META)
+    want = {"source": "teacher_selfgen", "num_samples": n_rows, "seq_len": seq_len,
+            "top_k": top_k, "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
+    if any(m.get(k) != v for k, v in want.items()) or gen_seed < 0:
+        sys.exit(f"REFUSED: {d} is a different (or unseeded) targets cache; give a new --out")
+    return True
+
+
+# ================================================================== train
+def check_exportable(artifact: Path, params: dict, paths: list[str]) -> None:
+    """Every trainable parameter must be a tensor of the artifact, same shape
+    and dtype, and BIT-EQUAL to what the model loaded: a value the loader's
+    sanitize() transformed (a norm offset, a renamed key) would export
+    tuned numbers into the wrong place."""
+    import mlx.core as mx
+    art = Artifact.open(artifact)
+    missing = [p for p in paths if p not in art.index]
+    if missing:
+        sys.exit(f"REFUSED: {len(missing)} trainable parameters are not artifact tensors "
+                 f"(renamed by the loader?), e.g. {missing[:3]}; export could not place them")
+    for shard in sorted({art.index[p] for p in paths}):
+        with mx.stream(mx.cpu):
+            # by the LINK path: a hub snapshot's realpath is an extension-less
+            # blob whose format mx.load cannot infer
+            stored = mx.load(str(art.dir / shard))
+            for p in (p for p in paths if art.index[p] == shard):
+                s, v = stored[p], params[p]
+                if s.shape != v.shape or s.dtype != v.dtype or not mx.array_equal(s, v).item():
+                    sys.exit(f"REFUSED: {p} as loaded differs from the artifact's bytes "
+                             f"(the loader transforms it); it cannot be trained and exported")
+        del stored
+
+
+def run_record(artifact: Path, targets: Path, canary_caches: list[Path],
+               cfg: distill_train.TrainConfig, model) -> dict:
+    """What a run IS (a resume must match it exactly, export reads it):
+    inputs by identity, the settings, and each trainable tensor's storage
+    dtype. Unfreezes `model`'s selected groups."""
+    paths = vq_train.unfreeze(model, cfg.groups)
+    dtypes = {k: v.dtype for k, v in distill_train.flat_trainable(model).items()}
+    return {"schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
+            "artifact_fingerprint": provenance.shard_fingerprint(artifact),
+            "targets": str(targets.resolve()),
+            "targets_meta_sha256": sha256_file(targets / topk_cache.META),
+            "canary_caches": [str(c.resolve()) for c in canary_caches],
+            "config": cfg.as_json(), "trainable": paths,
+            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
+
+
+def cmd_train(a) -> int:
+    import mlx.core as mx
+    _use_device(a.device)
+    cfg = distill_train.TrainConfig(
+        groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr,
+        batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
+        ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
+        canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint)
+    run = Path(a.out)
+    config.require_storage(run.parent)
+    from vqlab.family.model_loader import load_artifact
+    model, _ = load_artifact(a.artifact)
+    rec = run_record(Path(a.artifact), Path(a.targets), [Path(c) for c in a.canary_cache],
+                     cfg, model)
+    if (run / RUN_JSON).exists():
+        old = read_json(run / RUN_JSON)
+        diff = sorted(k for k in rec if old.get(k) != rec[k])
+        if diff:
+            sys.exit(f"REFUSED: {run} holds a different run ({', '.join(diff)} differ); "
+                     f"give a new --out")
+        rec["parity"] = old.get("parity")
+    else:
+        check_exportable(Path(a.artifact), distill_train.flat_trainable(model),
+                         rec["trainable"])
+        targets = distill_train.Targets.load(Path(a.targets), rows=1)
+        acfg = Artifact.open(a.artifact).config
+        vocab = acfg.get("vocab_size") or acfg.get("text_config", {}).get("vocab_size")
+        if vocab and int(mx.max(targets.indices).item()) >= vocab:
+            sys.exit("REFUSED: the targets index tokens beyond the student's vocabulary "
+                     "(a different tokenizer?)")
+        rec["parity"] = parity_gate(model, targets.tokens, a.parity_tokens, a.parity_tol)
+        run.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(run / RUN_JSON, rec)
+    targets = distill_train.Targets.load(Path(a.targets))
+    canaries = [distill_train.Targets.load(Path(c), cfg.canary_rows)
+                for c in [*_valid_split(Path(a.targets)), *a.canary_cache]]
+    _log(f"{len(targets.tokens)} target rows x {targets.tokens.shape[1]}, "
+         f"{len(canaries)} canary caches; teacher {targets.meta.get('teacher')}")
+    distill_train.train(model, targets, run, cfg, canaries, _log)
+    return 0
+
+
+def _valid_split(targets: Path) -> list[Path]:
+    return [targets / VALID] if (targets / VALID / topk_cache.META).exists() else []
+
+
+def parity_gate(model, tokens: np.ndarray, n_tokens: int, tol: float) -> dict:
+    """Run vq_train.parity on the first n_tokens of the first row; refuse
+    above tol (relative to max |logit|). n_tokens 0 records a skip, for a
+    CPU run where the runtime's Metal kernels cannot execute."""
+    if n_tokens <= 0:
+        _log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
+        return {"skipped": True}
+    rep = vq_train.parity(model, tokens[:1, :n_tokens])
+    rep["tol"] = tol
+    _log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
+         f"|logit|), argmax agreement {rep['argmax_agreement']:.4f}")
+    if rep["max_rel_diff"] > tol:
+        sys.exit(f"REFUSED: the training graph's logits differ from the runtime's by "
+                 f"{rep['max_rel_diff']:.2e} (> --parity-tol {tol}); tuned params would "
+                 f"be tuned for a different interpreter")
+    return rep
+
+
+# ================================================================= export
+def cmd_export(a) -> int:
+    import mlx.core as mx
+    run, out = Path(a.run), Path(a.out)
+    rec = read_json(run / RUN_JSON)
+    state = read_json(run / distill_train.STATE)
+    if not state.get("done"):
+        sys.exit(f"REFUSED: {run} has not finished training (step {state.get('step')})")
+    base = Path(rec["artifact"])
+    if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
+        sys.exit(f"REFUSED: {base} changed since training (shard fingerprint); the tuned "
+                 f"params describe the artifact as it was")
+    if out.exists() or out.resolve() == base.resolve():
+        sys.exit(f"REFUSED: {out} exists; export always writes a NEW dir")
+    config.require_storage(out.parent)
+    dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
+    final = dict(mx.load(str(run / distill_train.FINAL)))
+    init = dict(mx.load(str(run / distill_train.INIT)))
+    new = distill_train.storage_cast(final, dtypes)
+    drift = distill_train.rel_delta(final, init)
+    modules = {k: {"rel_delta": drift[k], "dtype": rec["dtypes"][k],
+                   "max_abs_init": float(mx.max(mx.abs(init[k])).item()),
+                   "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32))).item())}
+               for k in sorted(new)}
+    unchanged = [k for k in new if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
+    if len(unchanged) == len(new):
+        sys.exit("REFUSED: after rounding to the storage dtype no tuned tensor differs from "
+                 "the base; nothing to write")
+    write_with_tensors(Artifact.open(base), out, new)
+    tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
+    provenance.write_build_record(
+        out, tool="distill", script=__file__, ap=parser(), args=a,
+        method={"recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
+                          "against the teacher, codes and geometry frozen",
+                "calibration": "the teacher's own generations (fit distill targets); "
+                               "no external data; house corpora held out",
+                "calibration_source": tmeta.get("source"),
+                "calibration_teacher": tmeta.get("teacher"),
+                "calibration_seeds": tmeta.get("seeds"),
+                "calibration_gen_seed": tmeta.get("gen_seed"),
+                "calibration_temp": tmeta.get("temp"),
+                "targets_meta_sha256": rec["targets_meta_sha256"],
+                "trainable_groups": rec["config"]["groups"],
+                "train_config": rec["config"],
+                "steps_run": state["step"], "stopped": state.get("stopped"),
+                "kept_step": state["best_step"] if state.get("stopped") else state["step"],
+                "parity": rec.get("parity"),
+                "unchanged_after_rounding": sorted(unchanged),
+                "runtime_profile": "unchanged: the base's config and runtime",
+                "naming": "v3 is a build/release name only, never a runtime profile value"},
+        inputs=[("base", base), ("targets", Path(rec["targets"])), ("run", run)],
+        modules=modules)
+    worst = max(drift, key=drift.get)
+    _log(f"EXPORT-DONE: {len(new)} tensors ({len(unchanged)} unchanged after rounding), "
+         f"max rel delta {drift[worst]:.2e} ({worst}) -> {out}")
+    return 0
+
+
+# =================================================================== main
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="vqlab fit distill", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("targets", help="self-generate from the teacher, cache its top-k")
+    t.add_argument("--teacher", required=True, help="bf16 teacher dir (generates and is cached)")
+    t.add_argument("--out", required=True, help="new cache dir (score kl format; valid/ inside)")
+    t.add_argument("--tokens", type=int, default=65536, help="training tokens (rows x seq-len)")
+    t.add_argument("--seq-len", type=int, default=1024)
+    t.add_argument("--top-k", type=int, default=1024, help="raise until captured_mass > 0.99")
+    t.add_argument("--batch-size", type=int, default=1, help="rows per teacher forward")
+    t.add_argument("--valid-frac", type=float, default=0.05,
+                   help="held-out canary split, generated under seed+1 (0: none)")
+    t.add_argument("--seeds", choices=["builtin", "text"], default="builtin",
+                   help="builtin = the 20 one-word seeds + bare BOS + empty chat turn; "
+                        "text = the seeds only")
+    t.add_argument("--temp", type=float, default=selfgen.TEMP)
+    t.add_argument("--max-per-seed", type=int, default=selfgen.MAX_PER_SEED)
+    t.add_argument("--seed", type=int, default=1234, help="generation seed; -1 = unseeded")
+    t.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    t.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
+    r = sub.add_parser("train", help="tune the selected groups against a targets cache")
+    r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
+    r.add_argument("--targets", required=True, help="cache dir from `targets`")
+    r.add_argument("--out", required=True,
+                   help="run dir (checkpoints, state); re-running resumes it")
+    r.add_argument("--train", default="codebooks,scales",
+                   help="trainable groups: codebooks,scales,affine,norms; +name adds to the "
+                        "default (e.g. +affine)")
+    r.add_argument("--steps", type=int, default=200)
+    r.add_argument("--lr", type=float, default=1e-5)
+    r.add_argument("--batch-size", type=int, default=1)
+    r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
+    r.add_argument("--seed", type=int, default=1234, help="data-order seed")
+    r.add_argument("--anchor", type=float, default=0.0,
+                   help="relative-L2 pull toward the base values (0: off)")
+    r.add_argument("--ckpt-every", type=int, default=50)
+    r.add_argument("--eval-every", type=int, default=25, help="canary interval (steps)")
+    r.add_argument("--canary-cache", action="append", default=[],
+                   help="extra canary cache (e.g. a house-corpus slice); repeatable")
+    r.add_argument("--canary-rows", type=int, default=8)
+    r.add_argument("--no-canary-stop", action="store_true",
+                   help="keep training when the canary rises above its step-0 value")
+    r.add_argument("--no-grad-checkpoint", action="store_true")
+    r.add_argument("--parity-tokens", type=int, default=16,
+                   help="tokens for the graph-vs-runtime logit check (0: skip, e.g. on CPU)")
+    r.add_argument("--parity-tol", type=float, default=1e-2,
+                   help="max |logit diff| / max |logit| allowed")
+    r.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    e = sub.add_parser("export", help="write the tuned artifact into a NEW dir")
+    e.add_argument("--run", required=True, help="finished run dir from `train`")
+    e.add_argument("--out", required=True, help="new artifact dir (must not exist)")
+    sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
+    return ap
+
+
+def main(argv=None) -> int:
+    a = parser().parse_args(argv)
+    if a.cmd == "selftest":
+        # the check lives in vqlab.selftest.distill_checks; the CLI routes
+        # `vqlab fit distill selftest` there (commands.SELFTEST_ROUTES)
+        sys.exit("distill's self-check lives in vqlab.selftest.distill_checks: run "
+                 "`vqlab fit distill selftest`")
+    return {"targets": cmd_targets, "train": cmd_train, "export": cmd_export}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

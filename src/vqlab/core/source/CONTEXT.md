@@ -15,4 +15,5 @@ counting act-stats runs over a teacher.
 - `teacher_profiles.py`: reading teacher profiles (`read_profile`, `profiles_in`), shared by the fit store and family/registry.py
 - `mem_budget.py`: per-block eager-eval budget for the streamed probes
 - `ple_stream.py`: make qwen4_exp's PLE n-gram tables stream instead of going resident (`install_ple_stream()`)
+- `topk_cache.py`: the teacher top-k cache (dwq_cache_teacher format): writer, reader and the truncated KL that `score kl` and `fit distill` share
 - `clamps.py`: clamp counting for act-stats: `ClampCounter`, house-corpus ids (family/deepseek_v4's hook uses them)

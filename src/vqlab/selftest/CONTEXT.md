@@ -7,7 +7,7 @@ may import any of them, and nothing below may import it. Command:
 ## Inputs
 None: it synthesizes its own checkpoints in a temp workspace and points the
 fit store, manifest dir, families dir and queue dirs at it. Only the
-reselect fixture writes under configured scratch (and removes it).
+reselect and distill fixtures write under configured scratch (and remove it).
 
 ## Process
 - `__init__.py` — `main` (the runner: stages in print order), `check` /
@@ -16,7 +16,8 @@ reselect fixture writes under configured scratch (and removes it).
   fit-moe MoE fixtures, the unknown-family teacher, `decode_all`.
 - one module per stage checked: `fit_checks`, `gate_checks`,
   `build_checks`, `records_checks`, `kernel_checks`, `family_checks`,
-  `skipzero_checks`, `plan_checks`, `queue_checks`, `layout_checks`.
+  `skipzero_checks`, `plan_checks`, `queue_checks`, `layout_checks`,
+  `distill_checks` (also `vqlab fit distill selftest`).
 - tools' own self-checks, moved out of the tools: `reselect_fixture`
   (`vqlab reselect selftest`), `sz_check_fixture` (`vqlab sz-check
   --selftest`), `sz_bitexact_cpu` (`vqlab sz-bitexact --selftest`). The CLI
@@ -39,6 +40,7 @@ order; the line text is what users and CI compare.
 - `queue_checks.py`: the job queue: pinned tree, loud failure, preflight
 - `records_checks.py`: the records: manifest, build records, lineage, fit store recipes
 - `reselect_fixture.py`: the reselect tool's CPU self-check
+- `distill_checks.py`: `vqlab fit distill selftest`: closed-form decode gradients, MoE routing, fused-kernel guard, resume and export round trip on a tiny llama
 - `skipzero_checks.py`: vq-skipzero: pack -> expand on CPU, and the sz-bitexact CPU half
 - `synthetic_model.py`: the tiny synthetic models every check runs on
 - `sz_bitexact_cpu.py`: the sz-bitexact gate's CPU self-check
