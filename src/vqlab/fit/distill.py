@@ -116,7 +116,14 @@ def cmd_targets(a) -> int:
     from vqlab.family import version_stamp
     from vqlab.family.model_loader import load_artifact
     _use_device(a.device)
-    model, tok = load_artifact(a.teacher)
+    import mlx.core as mx
+    # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
+    # 35B bf16 teacher's reads inside a GPU command buffer trip the watchdog.
+    # These are training targets, not a gate number, so the load path's
+    # rounding is not a harness question.
+    with mx.stream(mx.cpu):
+        model, tok = load_artifact(a.teacher, lazy=True)
+        mx.eval(model.parameters())
     build = version_stamp.build(model_dir=a.teacher, model=model, variant=None)
     prompts, names = prompts_for(tok, a.seeds)
     splits = [(out, a.tokens // a.seq_len, a.seed)]
