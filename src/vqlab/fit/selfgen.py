@@ -6,7 +6,8 @@ temperature-1 sampling from one-word seeds beats steered seeds and a
 corpus for calibration, and needs no external text.
 
 Which model generates is the caller's choice; this module owns the seeds,
-the sampling settings of record and the pool assembly.
+the sampling settings of record, the pool assembly, and batched answers to
+a prompt file's conversations (`distill generate`).
 """
 from __future__ import annotations
 
@@ -76,3 +77,18 @@ def bare_prompts(tokenizer) -> dict[str, list[int]]:
     if ids:
         out["chat"] = [int(t) for t in ids]
     return out
+
+
+def batch_answers(model, tokenizer, conversations: Sequence[list[dict]], sampler,
+                  max_tokens: int, batch_size: int) -> list[list[int]]:
+    """Each conversation (chat messages ending in a user turn), chat-framed
+    with the generation prompt, plus the model's answer: prompt ids + answer
+    ids, decoded `batch_size` sequences at a time through mlx-lm's
+    BatchGenerator (one sequence at a time is bandwidth-idle on a MoE)."""
+    from mlx_lm import batch_generate
+    prompts = [[int(t) for t in tokenizer.apply_chat_template(
+        c, add_generation_prompt=True, tokenize=True)] for c in conversations]
+    out = batch_generate(model, tokenizer, prompts, max_tokens=max_tokens,
+                         return_token_ids=True, sampler=sampler,
+                         completion_batch_size=batch_size)
+    return [p + list(map(int, a)) for p, a in zip(prompts, out.token_ids, strict=True)]

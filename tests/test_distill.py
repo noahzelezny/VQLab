@@ -51,3 +51,29 @@ def test_export_refuses_an_unfinished_run(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"step": 3, "done": False}))
     with pytest.raises(SystemExit, match="not finished"):
         distill.main(["export", "--run", str(tmp_path), "--out", str(tmp_path / "o")])
+
+
+def _answers(tmp_path, rows):
+    f = tmp_path / "text.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return f
+
+
+def test_text_rows_pack_by_holdout_and_drop_the_tail(tmp_path):
+    f = _answers(tmp_path, [{"id": "a", "tokens": [1, 2, 3]},
+                            {"id": "h", "holdout": True, "tokens": [9, 9, 9, 9]},
+                            {"id": "b", "tokens": [4, 5, 6, 7, 8]}])
+    assert distill.text_rows(f, 4, False, 10).tolist() == [[1, 2, 3, 4], [5, 6, 7, 8]]
+    assert distill.text_rows(f, 4, True, 10).tolist() == [[9, 9, 9, 9]]
+    assert distill.text_rows(f, 4, False, 1).tolist() == [[1, 2, 3, 4]]
+
+
+def test_text_rows_refuse_a_split_without_a_row(tmp_path):
+    f = _answers(tmp_path, [{"id": "a", "tokens": [1, 2]}])
+    with pytest.raises(SystemExit, match="under one"):
+        distill.text_rows(f, 4, True, 10)
+
+
+def test_generate_parser_defaults():
+    a = distill.parser().parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
+    assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)

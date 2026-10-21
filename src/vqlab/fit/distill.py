@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """vqlab fit distill -- output-level distillation of a VQ artifact.
 
-    vqlab fit distill targets --teacher T --out CACHE [--tokens 65536] [--top-k 1024]
+    vqlab fit distill generate --model M --prompts P.jsonl --out TEXT.jsonl
+    vqlab fit distill targets --teacher T --out CACHE [--text TEXT.jsonl] [--tokens 65536]
     vqlab fit distill train --artifact A --targets CACHE --out RUN [--train +affine]
     vqlab fit distill export --run RUN --out NEW
     vqlab fit distill selftest                CPU synthetic check, no model
@@ -50,7 +51,7 @@ from vqlab.core.artifacts.artifact import Artifact, write_with_tensors
 from vqlab.core.source import topk_cache
 from vqlab.fit import distill_train, selfgen, vq_train
 from vqlab.records import provenance
-from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 
@@ -104,7 +105,7 @@ def cmd_targets(a) -> int:
     n_valid = max(1, round(a.tokens * a.valid_frac / a.seq_len)) if a.valid_frac else 0
     plan = {"teacher": a.teacher, "out": a.out, "rows": a.tokens // a.seq_len,
             "valid_rows": n_valid, "seq_len": a.seq_len, "top_k": a.top_k,
-            "seeds": a.seeds, "temp": a.temp, "gen_seed": a.seed}
+            "seeds": a.seeds, "temp": a.temp, "gen_seed": a.seed, "text": a.text}
     if a.dry_run:
         print("DRY RUN -- nothing loaded, nothing written. Plan:")
         print(json.dumps(plan, indent=1))
@@ -125,28 +126,37 @@ def cmd_targets(a) -> int:
         model, tok = load_artifact(a.teacher, lazy=True)
         mx.eval(model.parameters())
     build = version_stamp.build(model_dir=a.teacher, model=model, variant=None)
+    source = "teacher_scored_text" if a.text else "teacher_selfgen"
     prompts, names = prompts_for(tok, a.seeds)
     splits = [(out, a.tokens // a.seq_len, a.seed)]
     if n_valid:
         # a DIFFERENT generation seed, so the canary is not the training text
         splits.append((out / VALID, n_valid, a.seed + 1 if a.seed >= 0 else -1))
-    for d, n_rows, gen_seed in splits:
-        if _split_done(d, n_rows, a.seq_len, a.top_k, gen_seed):
+    for d, want_rows, gen_seed in splits:
+        n_rows = want_rows
+        if a.text:
+            # the valid split is the file's held-out conversations
+            rows = text_rows(Path(a.text), a.seq_len, d != out, want_rows)
+            n_rows = len(rows)
+        if _split_done(d, n_rows, a.seq_len, a.top_k, gen_seed, source):
             _log(f"{d}: already written with these settings (resumed)")
             continue
-        _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
-        rows = selfgen_rows(model, tok, prompts, n_rows * a.seq_len, a.seq_len,
-                            gen_seed, a.temp, a.max_per_seed)
+        if not a.text:
+            _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
+            rows = selfgen_rows(model, tok, prompts, n_rows * a.seq_len, a.seq_len,
+                                gen_seed, a.temp, a.max_per_seed)
         top = topk_cache.teacher_topk(model, rows, a.top_k, a.batch_size,
                                       lambda i, n: _log(f"  teacher forward {i}/{n}"))
         flat = rows.reshape(-1).tolist()
         meta = topk_cache.write(d, rows, top, {
-            "teacher": a.teacher, "source": "teacher_selfgen",
+            "teacher": a.teacher, "source": source,
             "split": "valid" if d != out else "train",
-            "seeds": names, "temp": a.temp, "max_tokens_per_seed": a.max_per_seed,
+            **({"text": str(Path(a.text).resolve()), "text_sha256": sha256_file(Path(a.text))}
+               if a.text else {"seeds": names, "temp": a.temp,
+                               "max_tokens_per_seed": a.max_per_seed}),
             "gen_seed": gen_seed if gen_seed >= 0 else "unseeded",
             "num_samples": len(rows), "seq_len": a.seq_len,
-            "batch_size": a.batch_size, "seed": a.seed, "chat_wrapped": False,
+            "batch_size": a.batch_size, "seed": a.seed, "chat_wrapped": bool(a.text),
             "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
                           "distinct_3": round(distinct_ngrams(flat, 3), 4)},
             "numerics": build})
@@ -157,7 +167,58 @@ def cmd_targets(a) -> int:
     return 0
 
 
-def _split_done(d: Path, n_rows: int, seq_len: int, top_k: int, gen_seed: int) -> bool:
+def cmd_generate(a) -> int:
+    """Answer every conversation of a prompt file with `--model` (any servable
+    build: generation only writes the TEXT; the bf16 teacher scores it in
+    `targets --text`, so a fast 8-bit writer costs no target fidelity).
+    Appends {id, category, holdout, tokens} lines to --out and resumes by id."""
+    import mlx.core as mx
+    from mlx_lm.sample_utils import make_sampler
+
+    from vqlab.family.model_loader import load_artifact
+    out = Path(a.out)
+    config.require_storage(out.parent)
+    done = {r["id"] for r in read_jsonl(out)} if out.exists() else set()
+    todo = [r for r in read_jsonl(Path(a.prompts), strict=True) if r["id"] not in done]
+    _log(f"{len(done)} answered already, {len(todo)} to go -> {out}")
+    if not todo:
+        return 0
+    _use_device(a.device)
+    if a.seed >= 0:
+        mx.random.seed(a.seed)
+    model, tok = load_artifact(a.model)
+    sampler = make_sampler(temp=a.temp)
+    n_tok = 0
+    with out.open("a") as f:
+        for i in range(0, len(todo), a.batch_size):
+            part = todo[i:i + a.batch_size]
+            ids = selfgen.batch_answers(model, tok, [r["messages"] for r in part], sampler,
+                                        a.max_tokens, a.batch_size)
+            for r, t in zip(part, ids, strict=True):
+                f.write(json.dumps({"id": r["id"], "category": r.get("category"),
+                                    "holdout": bool(r.get("holdout")), "tokens": t}) + "\n")
+            f.flush()
+            n_tok += sum(len(t) for t in ids)
+            _log(f"  answered {min(i + a.batch_size, len(todo))}/{len(todo)} ({n_tok} tokens)")
+    _log(f"GENERATE-DONE -> {out}")
+    return 0
+
+
+def text_rows(path: Path, seq_len: int, holdout: bool, n_rows: int) -> np.ndarray:
+    """[<= n_rows, seq_len] rows packed from a `generate` file's token lists
+    (those whose holdout flag is `holdout`), in file order, each sequence
+    whole before the next; the tail short of a full row is dropped."""
+    pool = [t for r in read_jsonl(path, strict=True) if bool(r.get("holdout")) == holdout
+            for t in r["tokens"]]
+    n = min(n_rows, len(pool) // seq_len)
+    if n == 0:
+        sys.exit(f"REFUSED: {path} has under one {seq_len}-token row of "
+                 f"{'held-out' if holdout else 'training'} text")
+    return np.array(pool[:n * seq_len], dtype=np.int32).reshape(n, seq_len)
+
+
+def _split_done(d: Path, n_rows: int, seq_len: int, top_k: int, gen_seed: int,
+                source: str = "teacher_selfgen") -> bool:
     """A split written by an earlier attempt with the same settings is kept
     (a queue retry resumes); any other content in its place is refused."""
     if not (d / topk_cache.META).exists():
@@ -165,9 +226,11 @@ def _split_done(d: Path, n_rows: int, seq_len: int, top_k: int, gen_seed: int) -
             sys.exit(f"REFUSED: {d} holds files but no cache meta; give a new --out")
         return False
     m = read_json(d / topk_cache.META)
-    want = {"source": "teacher_selfgen", "num_samples": n_rows, "seq_len": seq_len,
+    want = {"source": source, "num_samples": n_rows, "seq_len": seq_len,
             "top_k": top_k, "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
-    if any(m.get(k) != v for k, v in want.items()) or gen_seed < 0:
+    if source != "teacher_selfgen":
+        want.pop("gen_seed")
+    if any(m.get(k) != v for k, v in want.items()) or (gen_seed < 0 and "gen_seed" in want):
         sys.exit(f"REFUSED: {d} is a different (or unseeded) targets cache; give a new --out")
     return True
 
@@ -356,6 +419,18 @@ def parser() -> argparse.ArgumentParser:
     t.add_argument("--seed", type=int, default=1234, help="generation seed; -1 = unseeded")
     t.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     t.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
+    t.add_argument("--text", help="score this `generate` file instead of self-generating "
+                   "(training rows from its conversations, valid/ from its held-out ones)")
+    g = sub.add_parser("generate", help="answer a prompt file (any model writes the text)")
+    g.add_argument("--model", required=True, help="the writer: any servable build")
+    g.add_argument("--prompts", required=True,
+                   help="JSONL of {id, messages, category?, holdout?}")
+    g.add_argument("--out", required=True, help="JSONL of answered token lists (resumes)")
+    g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
+    g.add_argument("--batch-size", type=int, default=32, help="sequences decoded at once")
+    g.add_argument("--temp", type=float, default=0.7)
+    g.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     r = sub.add_parser("train", help="tune the selected groups against a targets cache")
     r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
     r.add_argument("--targets", required=True, help="cache dir from `targets`")
@@ -398,7 +473,8 @@ def main(argv=None) -> int:
         # `vqlab fit distill selftest` there (commands.SELFTEST_ROUTES)
         sys.exit("distill's self-check lives in vqlab.selftest.distill_checks: run "
                  "`vqlab fit distill selftest`")
-    return {"targets": cmd_targets, "train": cmd_train, "export": cmd_export}[a.cmd](a)
+    return {"generate": cmd_generate, "targets": cmd_targets, "train": cmd_train,
+            "export": cmd_export}[a.cmd](a)
 
 
 if __name__ == "__main__":
