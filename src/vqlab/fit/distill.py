@@ -354,7 +354,7 @@ def cmd_train(a) -> int:
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
-        snapshot_every=a.snapshot_every)
+        snapshot_every=a.snapshot_every, prefix=a.prefix)
     run = Path(a.out)
     config.require_storage(run.parent)
     from vqlab.family.model_loader import load_artifact
@@ -371,7 +371,7 @@ def cmd_train(a) -> int:
     else:
         check_exportable(Path(a.artifact), distill_train.flat_trainable(model),
                          rec["trainable"])
-        targets = distill_train.Targets.load(Path(a.targets), rows=1)
+        targets = distill_train.Targets.load(Path(a.targets), rows=1, prefix=cfg.prefix)
         acfg = Artifact.open(a.artifact).config
         vocab = acfg.get("vocab_size") or acfg.get("text_config", {}).get("vocab_size")
         if vocab and int(mx.max(targets.indices).item()) >= vocab:
@@ -380,8 +380,8 @@ def cmd_train(a) -> int:
         rec["parity"] = parity_gate(model, targets.tokens, a.parity_tokens, a.parity_tol)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / RUN_JSON, rec)
-    targets = distill_train.Targets.load(Path(a.targets))
-    canaries = [distill_train.Targets.load(Path(c), cfg.canary_rows)
+    targets = distill_train.Targets.load(Path(a.targets), prefix=cfg.prefix)
+    canaries = [distill_train.Targets.load(Path(c), cfg.canary_rows, prefix=cfg.prefix)
                 for c in [*_valid_split(Path(a.targets)), *a.canary_cache]]
     _log(f"{len(targets.tokens)} target rows x {targets.tokens.shape[1]}, "
          f"{len(canaries)} canary caches; teacher {targets.meta.get('teacher')}")
@@ -535,6 +535,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--anchor", type=float, default=0.0,
                    help="relative-L2 pull toward the base values (0: off)")
     r.add_argument("--ckpt-every", type=int, default=50)
+    r.add_argument("--prefix", type=int, default=0,
+                   help="train on each row's first N positions only (0: whole rows); "
+                        "bounds a step's memory, and stays exact (the teacher saw that prefix)")
     r.add_argument("--snapshot-every", type=int, default=0,
                    help="keep the tuned params every N steps (small; export --step N later)")
     r.add_argument("--eval-every", type=int, default=25, help="canary interval (steps)")

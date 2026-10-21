@@ -56,3 +56,13 @@ def test_snapshots_keep_the_params_at_their_steps(tmp_path):
     assert all(mx.array_equal(last[k], final[k]).item() for k in final)
     early = mx.load(str(T.snapshot(run, 2)))
     assert any(not mx.array_equal(early[k], final[k]).item() for k in final)
+
+
+def test_targets_prefix_keeps_each_rows_first_positions(tmp_path):
+    from vqlab.selftest import synthetic_model as sm
+    rows = np.arange(2 * 16, dtype=np.int32).reshape(2, 16) % sm.DISTILL_VOCAB
+    cache = distill_checks.teacher_cache(sm.tiny_lm(), rows, tmp_path / "t")
+    whole, head = T.Targets.load(cache), T.Targets.load(cache, prefix=4)
+    assert head.tokens.tolist() == whole.tokens[:, :4].tolist()
+    assert mx.array_equal(head.logprobs, whole.logprobs[:, :4]).item()
+    assert T.Targets.load(cache, prefix=99).tokens.shape == (2, 16)

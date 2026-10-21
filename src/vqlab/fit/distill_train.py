@@ -65,6 +65,7 @@ class TrainConfig:
     grad_checkpoint: bool = True
     keep_ckpts: int = 2
     snapshot_every: int = 0      # keep the params every N steps (0: off), for a curve
+    prefix: int = 0              # train on each row's first N positions (0: whole rows)
 
     def as_json(self) -> dict:
         d = dataclasses.asdict(self)
@@ -135,10 +136,16 @@ class Targets:
     meta: dict
 
     @classmethod
-    def load(cls, cache: Path, rows: int | None = None) -> Targets:
+    def load(cls, cache: Path, rows: int | None = None, prefix: int = 0) -> Targets:
+        """`rows` caps the row count; `prefix` keeps each row's first `prefix`
+        positions only (0: all). A prefix is exact: the teacher's top-k at
+        position p saw positions 0..p, which the prefix keeps. A window
+        starting later would not (the student would see less context than
+        the teacher did)."""
         toks, idx, lp, meta = topk_cache.read(cache)
         n = len(toks) if rows is None else min(rows, len(toks))
-        return cls(toks[:n], idx[:n], lp[:n], meta)
+        s = toks.shape[1] if not prefix else min(prefix, toks.shape[1])
+        return cls(toks[:n, :s], idx[:n, :s], lp[:n, :s], meta)
 
 
 def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
