@@ -246,7 +246,7 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
         splits.append((out / targets.VALID, n_valid, a.seed + 1 if a.seed >= 0 else -1))
     for d, n_rows, gen_seed in splits:
         source = {**common, "source": targets.SELFGEN, "seeds": names, "temp": a.temp,
-                  "max_tokens_per_seed": a.max_per_seed,
+                  "max_tokens_per_seed": a.max_per_seed, "gen_batch_size": a.gen_batch_size,
                   "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
         identity = targets.split_identity(source, targets.VALID if d != out else "train",
                                           a.seq_len, a.top_k, a.batch_size)
@@ -254,11 +254,11 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
         def rows(n_rows=n_rows, gen_seed=gen_seed, d=d, identity=identity) -> np.ndarray:
             text = d / selfgen.SELFGEN_TEXT
             _log(f"self-generating {n_rows} x {a.seq_len} from the teacher, "
-                 f"{a.batch_size} at a time -> {text}")
+                 f"{a.gen_batch_size} at a time -> {text}")
             d.mkdir(parents=True, exist_ok=True)
             selfgen.check_answer_record(text, identity)
             selfgen.selfgen_text(model, tok, prompts, text, n_rows * a.seq_len, gen_seed,
-                                 a.temp, a.max_per_seed, a.batch_size, _log)
+                                 a.temp, a.max_per_seed, a.gen_batch_size, _log)
             return selfgen.text_rows(text, a.seq_len, False, n_rows)[0]
         _report(d, targets.write_split(model, d, identity, n_rows, rows,
                                        _forward_progress, _watchdog(a, "the targets pass"),
@@ -388,7 +388,10 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--top-k", type=int, default=1024,
                    help="raise until captured_mass > 0.99")
     t.add_argument("--batch-size", type=int, default=1,
-                   help="rows per teacher forward, and sequences per self-generation batch")
+                   help="rows per teacher forward (the scoring pass's memory grows with it)")
+    t.add_argument("--gen-batch-size", type=int, default=16,
+                   help="sequences per self-generation batch (decode is bandwidth-bound, "
+                        "so this mostly costs KV cache, not weights)")
     t.add_argument("--valid-frac", type=float, default=0.05,
                    help="held-out canary split, generated under seed+1 (0: none)")
     t.add_argument("--seeds", choices=["builtin", "text"], default="builtin",

@@ -29,6 +29,8 @@ def test_parser_defaults():
     assert p.parse_args([*train, "--stream", "disk"]).stream == "disk"
     a = p.parse_args(["targets", "--teacher", "t", "--out", "o"])
     assert (a.seeds, a.top_k, a.seed, a.tokens) == ("builtin", 1024, 1234, None)
+    # generation batches wide; the teacher scores one row at a time unless asked
+    assert (a.gen_batch_size, a.batch_size) == (16, 1)
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
     assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)
 
