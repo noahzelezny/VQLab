@@ -19,6 +19,14 @@ deterministic difference, |t| will exceed 2 for an arbitrarily small real
 shift. A significant delta of 0.1 mnats against a rung sitting at 140 is not
 a quality event. This prints the delta as a PERCENTAGE of the reference arm's
 own KL for exactly that reason.
+
+COPY VS FIRST OCCURRENCE (`--split copy`). A position is "copy" when its
+(input token, next token) bigram already occurred earlier in the same
+sequence, else "first". A change that only helps the model copy what it
+has already seen (code repeats identifiers) and one that helps it predict
+new text look the same in the corpus mean; the split reports the delta, %
+and t on each subset. The token ids are the cache's own: the sidecar names
+the cache the array was scored on, and its tokens.safetensors holds them.
 """
 
 from __future__ import annotations
@@ -32,21 +40,81 @@ from safetensors.numpy import load_file
 
 from vqlab.util.fs import read_json
 
+SPLITS = ("copy",)          # --split choices
 
-def paired(fa: str, fb: str) -> dict:
-    """kl_ladder.paired(), applied across invocations. arm minus reference."""
-    x = load_file(fa)["kl_millinats"].astype(np.float64)
-    y = load_file(fb)["kl_millinats"].astype(np.float64)
+
+def _per_pos(f: str) -> np.ndarray:
+    """A saved per-position KL array, in mnats, as float64."""
+    return load_file(f)["kl_millinats"].astype(np.float64)
+
+
+def _stats(x: np.ndarray, y: np.ndarray) -> dict:
+    """The paired test of arm `x` minus reference `y` over the same
+    positions, with the delta as a % of the reference's own KL."""
+    d = x - y
+    n = d.size
+    sem = float(d.std(ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    m = float(d.mean()) if n else 0.0
+    ref = float(y.mean()) if n else 0.0
+    return {"delta": m, "sem": sem, "t": (m / sem) if sem else 0.0, "n": n,
+            "ref_mean": ref, "arm_mean": float(x.mean()) if n else 0.0,
+            "pct": m / ref * 100 if ref else 0.0}
+
+
+def _same_positions(x: np.ndarray, y: np.ndarray) -> None:
+    """Refuse two arrays that did not see the same positions."""
     if x.shape != y.shape:
         raise SystemExit(f"FAIL: shape mismatch {x.shape} vs {y.shape} — "
                          "these arms did not see the same positions, so they "
                          "cannot be paired.")
-    d = x - y
-    n = d.size
-    sem = float(d.std(ddof=1) / np.sqrt(n))
-    m = float(d.mean())
-    return {"delta": m, "sem": sem, "t": (m / sem) if sem else 0.0, "n": n,
-            "ref_mean": float(y.mean()), "arm_mean": float(x.mean())}
+
+
+def paired(fa: str, fb: str) -> dict:
+    """kl_ladder.paired(), applied across invocations. arm minus reference."""
+    x, y = _per_pos(fa), _per_pos(fb)
+    _same_positions(x, y)
+    return _stats(x, y)
+
+
+def copy_mask(ids: np.ndarray) -> np.ndarray:
+    """For each scored position p of the token sequence `ids` (p predicts
+    ids[p+1] from ids[:p+1]; len(ids)-1 positions): True when the bigram
+    (ids[p], ids[p+1]) already occurred at an earlier position."""
+    seen: set[tuple[int, int]] = set()
+    out = np.zeros(len(ids) - 1, dtype=bool)
+    for p, bigram in enumerate(zip(ids[:-1].tolist(), ids[1:].tolist(), strict=True)):
+        out[p] = bigram in seen
+        seen.add(bigram)
+    return out
+
+
+def cache_tokens(per_pos_file: str) -> np.ndarray:
+    """The token ids a per-position array was scored on: the cache its
+    sidecar names (kl_cache.dir, or kl-ladder's _cache_dir), first row of
+    its tokens.safetensors."""
+    try:
+        side = read_json(per_pos_file + ".json")
+    except (OSError, ValueError):
+        raise SystemExit(f"FAIL: {per_pos_file} has no readable .json sidecar; the "
+                         f"copy split needs the cache it was scored on") from None
+    cache = (side.get("kl_cache") or {}).get("dir") or side.get("_cache_dir")
+    if not cache:
+        raise SystemExit(f"FAIL: the sidecar of {per_pos_file} names no cache")
+    tokens = os.path.join(cache, "tokens.safetensors")
+    if not os.path.exists(tokens):
+        raise SystemExit(f"FAIL: {tokens} (the cache {per_pos_file} was scored on) "
+                         f"is not here")
+    return load_file(tokens)["tokens"].reshape(-1)
+
+
+def split_copy(x: np.ndarray, y: np.ndarray, ids: np.ndarray) -> dict:
+    """The paired test of `x` minus `y` on the copy and first-occurrence
+    positions of the scored sequence `ids` apart."""
+    mask = copy_mask(ids)
+    if mask.shape != y.shape:
+        raise SystemExit(f"FAIL: {len(mask)} cache positions vs a per-position array "
+                         f"of {y.shape}; the split cannot place them")
+    return {"copy": _stats(x[mask], y[mask]), "first": _stats(x[~mask], y[~mask])}
 
 
 def verify(fa: str, fb: str, allow: bool = False) -> list:
@@ -73,10 +141,11 @@ def verify(fa: str, fb: str, allow: bool = False) -> list:
 
 
 def pair_one(per_pos_dir: str, arm: str, ref: str, corpus: str,
-             allow: bool = False) -> dict:
+             allow: bool = False, split: str | None = None) -> dict:
     """One corpus's paired comparison of rung `arm` against rung `ref` from
     their saved per-position arrays: paired() plus the sidecar problems
-    (empty when verified) and the delta as a % of the reference's own KL.
+    (empty when verified) and the delta as a % of the reference's own KL;
+    with `split` "copy", also each subset's (`split_copy`) under "split".
     Raises SystemExit on a missing array or an unverifiable pairing."""
     fa = os.path.join(per_pos_dir, f"{arm}__{corpus}.safetensors")
     fb = os.path.join(per_pos_dir, f"{ref}__{corpus}.safetensors")
@@ -84,9 +153,18 @@ def pair_one(per_pos_dir: str, arm: str, ref: str, corpus: str,
         if not os.path.exists(f):
             raise SystemExit(f"FAIL: missing {f}")
     probs = verify(fa, fb, allow)
-    r = paired(fa, fb)
-    pct = r["delta"] / r["ref_mean"] * 100 if r["ref_mean"] else 0.0
-    return {"corpus": corpus, **r, "pct": pct, "problems": probs}
+    x, y = _per_pos(fa), _per_pos(fb)
+    _same_positions(x, y)
+    out = {"corpus": corpus, **_stats(x, y), "problems": probs}
+    if split == "copy":
+        out["split"] = split_copy(x, y, cache_tokens(fb))
+    return out
+
+
+def format_row(label: str, r: dict) -> str:
+    """One printed row: reference KL, arm KL, delta, %, sem, t."""
+    return (f"  {label:<10} {r['ref_mean']:>10.3f} {r['arm_mean']:>10.3f} "
+            f"{r['delta']:>+9.3f} {r['pct']:>+6.2f}% {r['sem']:>8.4f} {r['t']:>+8.2f}")
 
 
 def main(argv=None) -> int:
@@ -100,6 +178,10 @@ def main(argv=None) -> int:
                     help="pair arrays whose sidecars do not prove the same cache and "
                          "numerics build (old arrays, or a deliberate cross-build "
                          "comparison); every such corpus is flagged UNVERIFIED")
+    ap.add_argument("--split", choices=SPLITS, default=None,
+                    help="copy: also report the positions whose (token, next token) "
+                         "bigram occurred earlier in the sequence (copy) apart from "
+                         "the rest (first); the ids come from the scored cache")
     a = ap.parse_args(argv)
 
     print(f"\npaired KL: {a.arm} minus {a.ref}   (negative = arm is BETTER)\n")
@@ -109,14 +191,13 @@ def main(argv=None) -> int:
     worst = 0.0
     unverified = []
     for c in a.corpus:
-        r = pair_one(a.per_pos_dir, a.arm, a.ref, c, a.allow_unverified_pair)
-        probs, pct = r["problems"], r["pct"]
-        if probs:
-            unverified.append((c, probs))
-        worst = max(worst, abs(pct))
-        print(f"  {c:<10} {r['ref_mean']:>10.3f} {r['arm_mean']:>10.3f} "
-              f"{r['delta']:>+9.3f} {pct:>+6.2f}% {r['sem']:>8.4f} "
-              f"{r['t']:>+8.2f}")
+        r = pair_one(a.per_pos_dir, a.arm, a.ref, c, a.allow_unverified_pair, a.split)
+        if r["problems"]:
+            unverified.append((c, r["problems"]))
+        worst = max(worst, abs(r["pct"]))
+        print(format_row(c, r))
+        for name, sub in r.get("split", {}).items():
+            print(f"{format_row('  ' + name, sub)}  n={sub['n']}")
     print(f"\n  n = {r['n']} positions per corpus. |t|>2 is the F118 gate, but "
           f"at this n\n  it fires on trivial shifts -- the worst magnitude here "
           f"is {worst:.2f}% of\n  the reference arm's own KL.\n")

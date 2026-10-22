@@ -195,3 +195,33 @@ def test_runtime_equiv_is_a_routed_command():
     root = pathlib.Path(__file__).resolve().parents[1]
     assert "runtime-equiv" in commands.routed((root / "CONTEXT.md").read_text())
     assert "`runtime-equiv`" in (root / "src/vqlab/score/CONTEXT.md").read_text()
+
+
+def test_copy_mask_marks_a_repeated_bigram():
+    from vqlab.score import kl_pair
+    # positions: (5,6) (6,7) (7,5) (5,6)* (6,9) (9,7)
+    ids = np.array([5, 6, 7, 5, 6, 9, 7])
+    assert kl_pair.copy_mask(ids).tolist() == [False, False, False, True, False, False]
+
+
+def test_kl_pair_splits_copy_from_first_occurrence(tmp_path, monkeypatch, capsys):
+    from vqlab.score import kl_pair
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    save_file({"tokens": np.array([[5, 6, 7, 5, 6, 9, 7]], dtype=np.int32)},
+              str(cache / "tokens.safetensors"))
+    rec = {**_sidecar_rec(n=6), "kl_cache": {**_sidecar_rec()["kl_cache"], "dir": str(cache)}}
+    _arm(tmp_path, "r", [10, 10, 10, 10, 10, 10], rec)
+    _arm(tmp_path, "x", [11, 12, 11, 4, 12, 11], rec)
+    r = kl_pair.pair_one(str(tmp_path), "x", "r", "prose", split="copy")
+    assert r["split"]["copy"]["n"] == 1 and r["split"]["copy"]["delta"] == -6.0
+    assert r["split"]["first"]["n"] == 5 and r["split"]["first"]["pct"] == pytest.approx(14.0)
+    monkeypatch.setattr(sys, "argv", ["kl-pair", "--per-pos-dir", str(tmp_path), "--arm", "x",
+                                      "--ref", "r", "--corpus", "prose", "--split", "copy"])
+    assert kl_pair.main() == 0
+    out = capsys.readouterr().out
+    assert "  copy" in out and "n=5" in out
+    _arm(tmp_path, "r", [10] * 5, {**rec, "kl_positions": 5})
+    _arm(tmp_path, "x", [10] * 5, {**rec, "kl_positions": 5})
+    with pytest.raises(SystemExit, match="cannot place them"):
+        kl_pair.pair_one(str(tmp_path), "x", "r", "prose", split="copy")
