@@ -34,7 +34,6 @@ CRITICAL_AVAILABLE_FRACTION = 0.05
 HEADROOM_BYTES = 4 * GIB          # left free beyond a job's estimate
 MAX_PAUSES = 24                   # memory pauses one job may take before it counts as failed
 PAUSE_SLEEP_S = 300               # between memory checks while a job is paused
-_VM_COUNTED = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
 _PRESSURE = {1: "normal", 2: "warn", 4: "critical"}   # kern.memorystatus_vm_pressure_level
 
 
@@ -68,11 +67,22 @@ def ram_bytes() -> int:
 
 
 def parse_vm_stat(text: str) -> int:
-    """macOS `vm_stat` output -> bytes available (free + inactive +
-    speculative + purgeable pages)."""
+    """macOS `vm_stat` output -> bytes available: free + purgeable pages,
+    plus the larger of (inactive + speculative) and the file-backed pages.
+
+    WHY the file-backed term. macOS keeps freed file data as page cache and
+    drops it on demand, much of it on the ACTIVE list, so free + inactive
+    alone undercounts: on 2026-10-22 a 69.8 GiB job paused at "72.6 GiB
+    available" while memory_pressure reported 92% free on a 96 GiB box.
+    vm_stat does not say how file-backed pages split between the active and
+    inactive lists, so the two terms overlap; the larger one is a lower
+    bound on their union and never double counts. The kernel's pressure
+    level (`pressure`) stays the safety net while a job runs."""
     page = int(re.search(r"page size of (\d+) bytes", text).group(1))
-    pages = dict(re.findall(r"^([^:\"]+):\s+(\d+)\.", text, re.MULTILINE))
-    return page * sum(int(pages.get(k, 0)) for k in _VM_COUNTED)
+    pages = {k: int(v) for k, v in re.findall(r"^([^:\"]+):\s+(\d+)\.", text, re.MULTILINE)}
+    listed = pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)
+    reclaimable = max(listed, pages.get("File-backed pages", 0))
+    return page * (pages.get("Pages free", 0) + pages.get("Pages purgeable", 0) + reclaimable)
 
 
 def parse_meminfo(text: str) -> int:

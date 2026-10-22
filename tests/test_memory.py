@@ -20,6 +20,13 @@ def test_vm_stat_counts_free_inactive_speculative_purgeable():
     assert M.parse_vm_stat(VM_STAT) == 16384 * 334
 
 
+def test_vm_stat_counts_file_backed_cache_when_it_exceeds_the_inactive_list():
+    cached = VM_STAT + "File-backed pages:                          500.\n"
+    assert M.parse_vm_stat(cached) == 16384 * (100 + 4 + 500)
+    small = VM_STAT + "File-backed pages:                           50.\n"
+    assert M.parse_vm_stat(small) == 16384 * 334
+
+
 def test_meminfo_reads_mem_available():
     assert M.parse_meminfo("MemTotal: 10 kB\nMemAvailable:    2048 kB\n") == 2048 * 1024
 
