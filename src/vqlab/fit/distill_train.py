@@ -129,7 +129,7 @@ class TrainConfig:
         if not self.affine_lr:
             return {}
         return {k: self.affine_lr / self.lr for k in keys
-                if vq_train.key_group(k) is vq_train.Group.AFFINE}
+                if vq_train.key_group(k) in vq_train.AFFINE_GROUPS}
 
 
 @dataclass

@@ -31,7 +31,8 @@ def _cpu():
 @pytest.mark.parametrize("spec, want", [
     ("codebooks,scales", {G.CODEBOOKS, G.SCALES}),
     ("+affine", {G.CODEBOOKS, G.SCALES, G.AFFINE}),
-    ("+affine,+norms", set(G)),
+    ("+affine,+norms", {G.CODEBOOKS, G.SCALES, G.AFFINE, G.NORMS}),
+    ("+affine-mlp", {G.CODEBOOKS, G.SCALES, G.AFFINE_MLP}),
     ("codebooks", {G.CODEBOOKS}),
     ("scales,+norms", {G.SCALES, G.NORMS}),
 ])
@@ -56,6 +57,33 @@ def test_groups_select_exactly_their_parameters():
     assert "model.layers.1.self_attn.q_proj.weight" not in got       # bf16 stays frozen
     assert "model.norm.weight" in got and "model.embed_tokens.weight" not in got
     assert set(dict(_flat(student.trainable_parameters()))) == got
+
+
+def test_affine_splits_attention_from_mlp_and_leaves_the_head_frozen():
+    teacher = sm.tiny_lm()
+    student, _ = sm.tiny_vq_student(teacher)
+    nn.quantize(student.model.layers[0].self_attn, group_size=32, bits=4)
+    nn.quantize(student.lm_head, group_size=32, bits=4)
+    affine = {p for p in vq_train.unfreeze(student, vq_train.parse_groups("+affine"))
+              if vq_train.key_group(p) in vq_train.AFFINE_GROUPS}
+    assert affine == {f"model.layers.0.self_attn.{m}.{k}" for m in
+                      ("q_proj", "k_proj", "v_proj", "o_proj") for k in ("scales", "biases")}
+    assert vq_train.unfreeze(student, vq_train.parse_groups("+affine-attn")) == \
+        vq_train.unfreeze(student, vq_train.parse_groups("+affine"))
+    mlp_only = vq_train.unfreeze(student, vq_train.parse_groups("+affine-mlp"))
+    assert not any(vq_train.key_group(p) in vq_train.AFFINE_GROUPS for p in mlp_only)
+
+
+@pytest.mark.parametrize("name, group", [
+    ("language_model.model.layers.3.self_attn.q_proj", G.AFFINE_ATTN),
+    ("model.layers.0.linear_attn.in_proj_qkvz", G.AFFINE_ATTN),
+    ("model.layers.0.mlp.shared_expert.down_proj", G.AFFINE_MLP),
+    ("language_model.lm_head", None),
+])
+def test_affine_group_by_module_path(name, group):
+    assert vq_train.affine_group(name) is group
+    if group is not None:
+        assert vq_train.key_group(f"{name}.scales") is group
 
 
 def _flat(tree):

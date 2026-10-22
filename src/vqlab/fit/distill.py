@@ -28,8 +28,9 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     and the cache is itself scoreable.
   * whole-model output KL only: block-wise distillation hurt at 35B (E20).
   * `--train` groups are first-class arms (fit/vq_train.py): codebooks,
-    scales (default), +affine (what DWQ tunes: attention, linear-attention,
-    shared expert), +norms. E27/E28 collapsed OOD tuning attention at
+    scales (default), +affine (what DWQ tunes minus the lm_head: attention,
+    linear-attention, shared expert; split as +affine-attn / +affine-mlp),
+    +norms. E27/E28 collapsed OOD tuning attention at
     2 bits; the canary (valid split + any --canary-cache) watches for that,
     and the paired 3-corpus `vqlab kl-ladder` is the only verdict.
   * training runs the differentiable decode graph, never a fused kernel;
@@ -404,8 +405,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--out", required=True,
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
-                   help="trainable groups: codebooks,scales,affine,norms; +name adds "
-                        "to the default (e.g. +affine)")
+                   help="trainable groups: codebooks,scales,affine (= affine-attn + "
+                        "affine-mlp; never lm_head),norms; +name adds to the default "
+                        "(e.g. +affine-mlp)")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,

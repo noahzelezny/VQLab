@@ -38,12 +38,19 @@ its kernels.
 TRAINABLE GROUPS (`--train`, Group):
   codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
   scales     VQ per-group scales (vq_scales)
-  affine     scales/biases of affine-quantized NON-expert linears
-             (attention, linear-attention projections, a quantized shared
-             expert): what mlx-lm's DWQ tunes. Expert stacks
-             (QuantizedSwitchLinear) and embeddings stay frozen.
+  affine     scales/biases of affine-quantized NON-expert linears:
+             affine-attn + affine-mlp, what mlx-lm's DWQ tunes minus the
+             lm_head. Expert stacks (QuantizedSwitchLinear), embeddings
+             and the lm_head stay frozen.
              Its loss is sharp along Adam's step: give it its own
              `--affine-lr` (~1e-7 to 3e-7; TrainConfig.lr_scale).
+  affine-attn  the attention and linear-attention projections only
+             (under `self_attn` / `linear_attn`)
+  affine-mlp   every other affine non-expert linear (a quantized shared
+             expert, dense MLP projections). Training the attention and
+             linear-attention scales swings code KL in large, coherent
+             steps (reverting them at one snapshot removed about two thirds
+             of a +61% swing), so `+affine-mlp` trains the rest without them.
   norms      RMSNorm/LayerNorm weights, and linear attention's gated
              output norm (RMSNormGated, qwen3_5)
 VQEmbedding, codes, routers and bf16 weights are always frozen.
@@ -84,11 +91,17 @@ class Group(enum.Enum):
     """A set of parameters `--train` can select."""
     CODEBOOKS = "codebooks"
     SCALES = "scales"
-    AFFINE = "affine"
+    AFFINE = "affine"              # both of the two below
+    AFFINE_ATTN = "affine-attn"
+    AFFINE_MLP = "affine-mlp"
     NORMS = "norms"
 
 
 DEFAULT_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES})
+# the groups an affine scale/bias belongs to (`key_group` names the finer one)
+AFFINE_GROUPS = frozenset({Group.AFFINE_ATTN, Group.AFFINE_MLP})
+# a module under one of these path segments is attention for `affine-attn`
+_ATTENTION = ("self_attn", "linear_attn")
 
 # the runtime entry points that dispatch a Metal kernel; any of them running
 # inside a train step means the graph is not the one being differentiated
@@ -139,9 +152,25 @@ def parse_groups(spec: str) -> frozenset[Group]:
     return groups
 
 
-def module_keys(module: nn.Module, groups: frozenset[Group]) -> list[str]:
-    """The parameter names of `module` (its own, not its children's) that
-    `groups` make trainable."""
+def affine_group(name: str) -> Group | None:
+    """The finer affine group of the QuantizedLinear at module path `name`:
+    AFFINE_ATTN under attention, None for the lm_head (never trained),
+    else AFFINE_MLP."""
+    parts = name.split(".")
+    if parts[-1] == "lm_head":
+        return None
+    return Group.AFFINE_ATTN if any(p in _ATTENTION for p in parts) else Group.AFFINE_MLP
+
+
+def _affine_selected(name: str, groups: frozenset[Group]) -> bool:
+    """Whether `groups` train the affine linear at module path `name`."""
+    group = affine_group(name)
+    return group is not None and (Group.AFFINE in groups or group in groups)
+
+
+def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[str]:
+    """The parameter names of `module` at path `name` (its own, not its
+    children's) that `groups` make trainable."""
     cls = type(module).__name__
     keys = []
     if cls in ("VQLinear", "VQSwitchLinear"):
@@ -149,7 +178,7 @@ def module_keys(module: nn.Module, groups: frozenset[Group]) -> list[str]:
             keys.append("codebook")
         if Group.SCALES in groups:
             keys.append("vq_scales")
-    elif cls == "QuantizedLinear" and Group.AFFINE in groups and "biases" in module:
+    elif cls == "QuantizedLinear" and "biases" in module and _affine_selected(name, groups):
         keys += ["scales", "biases"]
     elif (cls.endswith("Norm") or cls == "RMSNormGated") and Group.NORMS in groups \
             and "weight" in module:
@@ -158,15 +187,18 @@ def module_keys(module: nn.Module, groups: frozenset[Group]) -> list[str]:
 
 
 # a trainable parameter's own name -> its group (the names module_keys
-# unfreezes)
-_KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
-               "scales": Group.AFFINE, "biases": Group.AFFINE, "weight": Group.NORMS}
+# unfreezes; an affine scale/bias is resolved by its module path)
+_KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES, "weight": Group.NORMS}
 
 
 def key_group(path: str) -> Group:
     """The group a trainable parameter path (as `unfreeze` returns it)
-    belongs to."""
-    return _KEY_GROUPS[path.rsplit(".", 1)[-1]]
+    belongs to: for an affine scale/bias, the finer one (AFFINE_ATTN or
+    AFFINE_MLP)."""
+    module, key = path.rsplit(".", 1) if "." in path else ("", path)
+    if key in ("scales", "biases"):
+        return affine_group(module) or Group.AFFINE      # lm_head: never unfrozen
+    return _KEY_GROUPS[key]
 
 
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
@@ -175,7 +207,7 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     model.freeze()
     paths = []
     for name, m in model.named_modules():
-        keys = module_keys(m, groups)
+        keys = module_keys(name, m, groups)
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
