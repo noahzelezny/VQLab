@@ -28,9 +28,10 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     and the cache is itself scoreable.
   * whole-model output KL only: block-wise distillation hurt at 35B (E20).
   * `--train` groups are first-class arms (fit/vq_train.py): codebooks,
-    scales (default), +affine (what DWQ tunes minus the lm_head: attention,
-    linear-attention, shared expert; split as +affine-attn / +affine-mlp),
-    +norms. E27/E28 collapsed OOD tuning attention at
+    scales (default), +affine (what DWQ tunes minus the lm_head and the
+    experts: attention, linear-attention, shared expert; split as
+    +affine-attn / +affine-mlp), +affine-experts (affine expert stacks),
+    +norms; affine groups skip 8-bit linears, as DWQ does. E27/E28 collapsed OOD tuning attention at
     2 bits; the paired 3-corpus `vqlab kl-ladder` is the only verdict, on
     the exported snapshots (`vqlab score kl-snapshots` scores them all).
     The canary (valid split + any --canary-cache) is opt-in (--eval-every
@@ -435,8 +436,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
-                        "affine-mlp; never lm_head),norms; +name adds to the default "
-                        "(e.g. +affine-mlp)")
+                        "affine-mlp; never lm_head),affine-experts,norms; +name adds to "
+                        "the default (e.g. +affine-mlp)")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,

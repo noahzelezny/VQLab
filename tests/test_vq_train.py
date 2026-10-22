@@ -10,6 +10,7 @@ from mlx import nn
 from mlx.utils import tree_flatten
 from mlx_lm.models import gated_delta as mlx_gd
 from mlx_lm.models import qwen3_5
+from mlx_lm.models.switch_layers import SwitchLinear
 
 from vqlab.fit import vq_train
 from vqlab.runtime import vq_pack, vq_switch
@@ -33,6 +34,7 @@ def _cpu():
     ("+affine", {G.CODEBOOKS, G.SCALES, G.AFFINE}),
     ("+affine,+norms", {G.CODEBOOKS, G.SCALES, G.AFFINE, G.NORMS}),
     ("+affine-mlp", {G.CODEBOOKS, G.SCALES, G.AFFINE_MLP}),
+    ("affine,affine-experts", {G.AFFINE, G.AFFINE_EXPERTS}),
     ("codebooks", {G.CODEBOOKS}),
     ("scales,+norms", {G.SCALES, G.NORMS}),
 ])
@@ -84,6 +86,46 @@ def test_affine_group_by_module_path(name, group):
     assert vq_train.affine_group(name) is group
     if group is not None:
         assert vq_train.key_group(f"{name}.scales") is group
+
+
+class _TinyMoE(nn.Module):
+    """A router (8-bit after quantize, as shipped) and a 4-bit expert stack."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = nn.Linear(64, 4, bias=False)
+        self.switch_mlp = SwitchLinear(64, 64, 4, bias=False)
+
+    def __call__(self, x):
+        idx = mx.argsort(-self.gate(x), axis=-1)[..., :2]
+        return self.switch_mlp(mx.expand_dims(x, (-2, -3)), idx).squeeze(-2).sum(axis=-2)
+
+
+def _tiny_moe() -> nn.Module:
+    moe = _TinyMoE()
+    nn.quantize(moe, group_size=32, bits=4,
+                class_predicate=lambda p, _: p != "gate")
+    nn.quantize(moe, group_size=32, bits=8, class_predicate=lambda p, _: p == "gate")
+    return moe
+
+
+def test_affine_experts_trains_the_expert_stack_not_the_8bit_router():
+    moe = _tiny_moe()
+    assert type(moe.switch_mlp).__name__ == "QuantizedSwitchLinear"
+    assert set(vq_train.unfreeze(moe, vq_train.parse_groups("affine-experts"))) == \
+        {"switch_mlp.scales", "switch_mlp.biases"}
+    with pytest.raises(vq_train.DistillError):          # `affine` is the non-expert set
+        vq_train.unfreeze(moe, vq_train.parse_groups("affine"))
+
+
+def test_affine_expert_scales_get_a_gradient():
+    moe = _tiny_moe()
+    vq_train.unfreeze(moe, vq_train.parse_groups("affine-experts"))
+    x = mx.random.normal((3, 64), key=mx.random.key(0))
+    grads = nn.value_and_grad(moe, lambda m: (m(x) ** 2).sum())(moe)[1]
+    g = dict(tree_flatten(grads))
+    assert set(g) == {"switch_mlp.scales", "switch_mlp.biases"}
+    assert all(float(mx.abs(v).sum()) > 0 for v in g.values())
 
 
 def _flat(tree):
