@@ -22,9 +22,10 @@ verdict is `vqlab kl-ladder` on the exported artifact (E27/E28: a val loss
 The canary is therefore OFF by default (eval_every 0): its held-out rows
 come from the training distribution, so it does not track the gate, and it
 costs a forward over every canary cache each time. Keep snapshots
-(`--snapshot-every`) and score their exports on the gate (`kl-ladder`)
-instead. With a canary on and canary_stop, a canary rising above its
-initial value stops the run and the best canary's parameters are kept.
+(`--snapshot-every`) and score them on the gate instead (`vqlab score
+kl-snapshots`: export, kl-ladder, kl-pair against the base). With a canary
+on and canary_stop, a canary rising above its initial value stops the run
+and the best canary's parameters are kept.
 
 MEMORY. `memory_estimate` sizes a step before anything loads (seeded from
 the 35B's measured peaks, then the run's own step-1 peak, kept in

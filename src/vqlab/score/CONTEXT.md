@@ -4,7 +4,7 @@
 An artifact, per-corpus teacher caches, and the house corpora in `referee/`.
 
 ## Process
-`vqlab kl-ladder` (THE release gate: paired, three corpora at 12288, |t|>2), `kl-pair` (pairs two already-scored runs, zero GPU; `--split copy` reports positions whose (token, next token) bigram already occurred in the sequence apart from first occurrences, the ids read from the cache the sidecar names), `kl`, `score` (ppl: printed, not gated), `tasks` (lm-eval task benchmarks, layer-streamed), `kernel-truth` (which rounding is closer to an exact float64 reference), `act-stats` (how often each clamp in a family's parity checklist fires on the house corpora; GPU, the family plugin's hook), `runtime-equiv` (one slice through two interpreters: bitwise equal or max |logit diff|; run whenever either env moves).
+`vqlab kl-ladder` (THE release gate: paired, three corpora at 12288, |t|>2), `kl-snapshots` (a distill run's snapshots on the gate: export, kl-ladder, kl-pair against the base, one step x corpus table), `kl-pair` (pairs two already-scored runs, zero GPU; `--split copy` reports positions whose (token, next token) bigram already occurred in the sequence apart from first occurrences, the ids read from the cache the sidecar names), `kl`, `score` (ppl: printed, not gated), `tasks` (lm-eval task benchmarks, layer-streamed), `kernel-truth` (which rounding is closer to an exact float64 reference), `act-stats` (how often each clamp in a family's parity checklist fires on the house corpora; GPU, the family plugin's hook), `runtime-equiv` (one slice through two interpreters: bitwise equal or max |logit diff|; run whenever either env moves).
 
 ## Outputs
 Per-position arrays and JSON records. kl-ladder resumes from them.
@@ -24,6 +24,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output
 - `kl_ladder.py`: `score kl-ladder`: rank rungs by KL against per-corpus teacher caches (the release gate)
 - `kl_pair.py`: `score kl-pair`: paired KL between two arms scored in separate runs
+- `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots exported, kl-laddered and paired against the base's saved arrays, one table
 - `ppl_resident.py`: resident referee ppl through the runtime the artifact ships (`python -m vqlab.score.ppl_resident`; alloc-sweep scores with it; `scripts/score_ppl_resident.py` is a wrapper)
 - `referee/score_streaming.py`: `score ppl`: the single-box streaming ppl referee over the house corpora
 - `runtime_equiv.py`: `score runtime-equiv`: one model slice through two interpreters, bitwise or not

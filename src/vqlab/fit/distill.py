@@ -32,9 +32,9 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     linear-attention, shared expert; split as +affine-attn / +affine-mlp),
     +norms. E27/E28 collapsed OOD tuning attention at
     2 bits; the paired 3-corpus `vqlab kl-ladder` is the only verdict, on
-    the exported snapshots. The canary (valid split + any
-    --canary-cache) is opt-in (--eval-every N): it is the training
-    distribution and does not track the gate.
+    the exported snapshots (`vqlab score kl-snapshots` scores them all).
+    The canary (valid split + any --canary-cache) is opt-in (--eval-every
+    N): it is the training distribution and does not track the gate.
   * training runs the differentiable decode graph, never a fused kernel;
     a parity check against the runtime's logits runs before the first step.
   * `--stream` (fit/stream_train.py) runs the same loop over the
@@ -435,7 +435,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--eval-every", type=int, default=0,
                    help="canary interval in steps (0, the default: no canary; the canary "
                         "is the training distribution and does not track the gate, so "
-                        "gate --snapshot-every snapshots with kl-ladder instead)")
+                        "score --snapshot-every snapshots with `vqlab score kl-snapshots`)")
     r.add_argument("--canary-cache", action="append", default=[],
                    help="extra canary cache (e.g. a house-corpus slice); repeatable")
     r.add_argument("--canary-rows", type=int, default=8)

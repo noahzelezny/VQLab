@@ -200,6 +200,8 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        "how often each clamp/limit in a family's parity checklist fires on the house corpora (GPU, streamed teacher)"),
     _C('kl-pair', 'vqlab.score.kl_pair', 'kl_pair.py', 'score', True, True,
        'paired KL between two arms scored in SEPARATE runs (env-var arms)'),
+    _C('kl-snapshots', 'vqlab.score.kl_snapshots', 'kl_snapshots.py', 'score', True, True,
+       "a distill run's snapshots on the KL gate: export, one kl-ladder, kl-pair vs the base's arrays"),
     _C('runtime-equiv', 'vqlab.score.runtime_equiv', 'runtime_equiv.py', 'score', False, True,
        'same model slice through two interpreters: bitwise equal, or max |logit diff| (F194; run whenever an env moves)'),
     _C('kl-ladder', 'vqlab.score.kl_ladder', 'kl_ladder.py', 'score', True, True,
@@ -362,6 +364,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
     'score': ('how much damage does it carry', {
         'kl-ladder': 'kl-ladder',
         'kl-pair': 'kl-pair',
+        'kl-snapshots': 'kl-snapshots',
         'kl': 'kl',
         'ppl': 'score',
         'stream-score': 'stream-score',
