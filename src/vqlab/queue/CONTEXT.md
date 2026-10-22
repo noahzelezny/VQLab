@@ -26,7 +26,8 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
 - `report.py` — `status` (with ETA), `list_queues`, `wait` (judged from
   state.json; a dead runner is terminal).
 - `remote.py` — `queue run --on BOX`: reservation, remote path READ check
-  over ssh, fast-forward the box's clone, launch detached there.
+  over ssh, fast-forward the box's clone, launch detached there; `stop_on`
+  stops such a queue over the same ssh path.
 - `eta.py` — ETAs from progress lines or past runs of the same step.
 - `reserve.py` — `vqlab reserve`: who has a box until when; `queue run`
   refuses a box reserved for someone else.
@@ -45,7 +46,7 @@ steps/NN-name/{cmd,stdout,stderr,verdict.json}, tree/ while running).
 ## Files
 - `eta.py`: ETAs for `queue status` / MCP queue_status, from the data
 - `files.py`: queue files on disk: where queues live, state.json, creating one
-- `remote.py`: `queue run --on BOX`: launch on another box after checking every path reads there
+- `remote.py`: `queue run --on BOX`: launch on another box after checking every path reads there; stop it there
 - `report.py`: `queue status | list | wait`: read queue state, never change it
 - `reserve.py`: `lab reserve`: who has a box until when, visible to every box
 - `runner.py`: `lab queue`: run a list of steps from pinned code, under the GPU lease, failing loudly; a memory pause (exit 75) backs off and relaunches without spending a retry, and a pause or failure runs the `[alerts] command`

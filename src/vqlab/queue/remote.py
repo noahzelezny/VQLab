@@ -1,5 +1,6 @@
 """`vqlab queue run --on BOX`: launch a queue file on another box over ssh,
-after checking that every path it names READS there."""
+after checking that every path it names READS there; `queue stop` of such a
+queue reaches its runner over the same path (`stop_on`)."""
 from __future__ import annotations
 
 import json
@@ -139,17 +140,45 @@ def _fast_forward(clone: pathlib.Path) -> str:
     return head
 
 
-def _remote_command(name, b, file, clone, fwd, preflight, force, override_reservation) -> str:
+def _remote_cli(name, b, fwd="") -> str:
+    """The shell prefix that runs `vqlab` in box `name`'s clone with that
+    box's config and queue dir (append the subcommand)."""
     # VQLAB_BOX names the box there (its reservation, its `teachers` override);
     # the override is forwarded too, since that box's own config may not carry it
     ident = f"VQLAB_BOX={shlex.quote(name)} VQLAB_WHO={shlex.quote(resv.who())}" + (
         f" VQLAB_TEACHERS_DIR={shlex.quote(b['teachers'])}" if b.get("teachers") else "")
-    return (f"cd {shlex.quote(str(clone))} && {fwd} {ident} VQLAB_CONFIG={shlex.quote(b['config'])} "
+    return (f"cd {shlex.quote(b['repo'])} && {fwd} {ident} VQLAB_CONFIG={shlex.quote(b['config'])} "
             f"VQLAB_QUEUE_DIR={shlex.quote(b['queue_dir'])} PYTHONPATH=src "
-            f"{shlex.quote(b['python'])} -m vqlab.cli queue run "
+            f"{shlex.quote(b['python'])} -m vqlab.cli")
+
+
+def _remote_command(name, b, file, fwd, preflight, force, override_reservation) -> str:
+    return (f"{_remote_cli(name, b, fwd)} queue run "
             f"{shlex.quote(str(pathlib.Path(file).resolve()))} --detach"
             + (" --preflight" if preflight else "") + (" --force" if force else "")
             + (" --override-reservation" if override_reservation else ""))
+
+
+def _queue_box(name) -> dict:
+    """[boxes.NAME], refused unless it names what running queues there needs."""
+    b = _config.boxes().get(name)
+    if not b:
+        raise SystemExit(f"no [boxes.{name}] in {_config.config_file()}")
+    missing = [k for k in ("repo", "python", "config", "queue_dir") if not b.get(k)]
+    if missing:
+        raise SystemExit(f"[boxes.{name}] cannot run queues: it names no {', '.join(missing)} "
+                         "(a vqlab clone on that box, its python, config and a shared queue dir)")
+    return b
+
+
+def stop_on(name, qdir) -> int:
+    """`vqlab queue stop QDIR` on box `name`, over the same ssh path and
+    environment `run --on` launched it with (its runner's pid means nothing
+    here); that box's exit status."""
+    b = _queue_box(name)
+    remote = f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}"
+    print(f"{name}: stopping {qdir} over ssh {b['ssh']}", flush=True)
+    return subprocess.call(["ssh", "-o", "ConnectTimeout=10", b["ssh"], remote])
 
 
 def run_on(name, file, preflight=False, force=False, override_reservation=False) -> int:
@@ -158,13 +187,7 @@ def run_on(name, file, preflight=False, force=False, override_reservation=False)
     clone (shared storage) to this repo's HEAD, then `queue run --detach` there
     over ssh with that box's config and a SHARED queue dir, so `vqlab queue
     wait <qdir>` works from here. The queue still pins its own worktree there."""
-    b = _config.boxes().get(name)
-    if not b:
-        raise SystemExit(f"no [boxes.{name}] in {_config.config_file()}")
-    missing = [k for k in ("repo", "python", "config", "queue_dir") if not b.get(k)]
-    if missing:
-        raise SystemExit(f"[boxes.{name}] cannot run queues: it names no {', '.join(missing)} "
-                         "(a vqlab clone on that box, its python, config and a shared queue dir)")
+    b = _queue_box(name)
     why = resv.refusal(name, override_reservation)
     if why:
         raise SystemExit(why)
@@ -181,7 +204,7 @@ def run_on(name, file, preflight=False, force=False, override_reservation=False)
     # scorer variants such as VQLAB_DS4_SHARED_CLAMP): forward the ones set here
     fwd = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(os.environ.items())
                    if k.startswith(("VQ_", "VQLAB_DS4_")))
-    remote = _remote_command(name, b, file, clone, fwd, preflight, force, override_reservation)
+    remote = _remote_command(name, b, file, fwd, preflight, force, override_reservation)
     print(f"{name}: paths readable, clone at {head[:10]}; launching over ssh {b['ssh']}"
           + (f" with {fwd}" if fwd else ""), flush=True)
     return subprocess.call(["ssh", "-o", "ConnectTimeout=10", b["ssh"], remote])

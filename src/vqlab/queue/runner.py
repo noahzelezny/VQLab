@@ -104,7 +104,7 @@ from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
 from vqlab.queue.files import (REPO, cli_launch, create, git, load_queue, load_state,
                                package_hash, save_state)
-from vqlab.queue.remote import run_on
+from vqlab.queue.remote import run_on, stop_on
 from vqlab.records import step_verdict as sv
 from vqlab.util.clock import now_iso, slug
 
@@ -388,8 +388,8 @@ def _parser() -> argparse.ArgumentParser:
     pw.add_argument("qdirs", nargs="*")
     pw.add_argument("--timeout", type=float)
     pw.add_argument("--poll", type=float, default=15.0)
-    pst = sub.add_parser("stop", help="end a queue run's running step on this machine "
-                                      "(resumable)")
+    pst = sub.add_parser("stop", help="end a queue run's running step (resumable); a "
+                                      "queue launched with --on is stopped on its box")
     pst.add_argument("qdir")
     return ap
 
@@ -464,6 +464,26 @@ def stop(qdir: pathlib.Path) -> int:
     return pid
 
 
+def _cmd_stop(qdir: pathlib.Path) -> int:
+    """`queue stop`: this machine's runner by its pid; a queue another box
+    ran (`run --on`) on the [boxes.NAME] its recorded host names, over ssh."""
+    state = load_state(qdir)
+    if not report.ran_here(state):
+        box = _config.box_for_host(state.get("host"))
+        if box is None:
+            print(f"FAIL: {qdir} ran on {state.get('host')}, which no [boxes.NAME] in "
+                  f"{_config.config_file()} names; stop it there")
+            return 1
+        return stop_on(box, state.get("qdir") or qdir)
+    try:
+        print(f"stopped the runner (pid {stop(qdir)}); "
+              f"resume with `vqlab queue run --resume {qdir}`")
+    except ValueError as e:
+        print(f"FAIL: {e}")
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     ap = _parser()
     a = ap.parse_args(argv)
@@ -474,13 +494,7 @@ def main(argv=None) -> int:
     if a.cmd == "wait":
         return report.wait(a.qdirs, a.timeout, a.poll)
     if a.cmd == "stop":
-        try:
-            print(f"stopped the runner (pid {stop(pathlib.Path(a.qdir))}); "
-                  f"resume with `vqlab queue run --resume {a.qdir}`")
-        except ValueError as e:
-            print(f"FAIL: {e}")
-            return 1
-        return 0
+        return _cmd_stop(pathlib.Path(a.qdir))
     return _cmd_run(ap, a)
 
 

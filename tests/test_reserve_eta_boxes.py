@@ -191,6 +191,30 @@ def test_run_on_refuses_before_launch(cfg, monkeypatch):
 
 
 
+def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):
+    d = cfg / "q-m4" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7, "host": "m4",
+                                              "qdir": "/shared/q-m4/night", "steps": []}))
+    sent = []
+    monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
+    monkeypatch.setattr(runner.os, "kill", lambda *a: pytest.fail("signalled a local pid"))
+    assert runner.main(["stop", str(d)]) == 0
+    (argv,) = sent
+    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@m4"]
+    assert f"cd {cfg}/clone && " in argv[-1] and f"VQLAB_CONFIG={cfg}/m4.toml" in argv[-1]
+    assert argv[-1].endswith("-m vqlab.cli queue stop /shared/q-m4/night")
+    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7,
+                                              "host": "nobox", "steps": []}))
+    assert runner.main(["stop", str(d)]) == 1 and len(sent) == 1
+    assert "no [boxes.NAME]" in capsys.readouterr().out
+
+
+def test_box_for_host_matches_name_or_hostname(cfg):
+    assert C.box_for_host("M4") == "m4" and C.box_for_host("elsewhere") is None
+    assert C.box_for_host(None) is None
+
+
 def test_a_box_with_no_clone_cannot_run_queues_and_says_so(cfg, monkeypatch):
     # reachable for Knurlogic and the leak guard, but no vqlab clone there
     (cfg / "config.toml").write_text('[boxes.peer]\nssh = "u@peer"\nmodels = "/m"\n')

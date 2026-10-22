@@ -209,12 +209,16 @@ def this_box() -> str | None:
     """The [boxes.NAME] this process runs on: $VQLAB_BOX (`queue run --on`
     sets it on the remote), else the box whose NAME or `hostname` is this
     machine's short hostname, else None (this is the home box)."""
-    env = os.environ.get("VQLAB_BOX")
-    if env:
-        return env
-    host = short_host().lower()
+    return os.environ.get("VQLAB_BOX") or box_for_host(short_host())
+
+
+def box_for_host(host: str | None) -> str | None:
+    """The [boxes.NAME] whose NAME or `hostname` is the short hostname
+    `host` (as queue state records it), or None."""
+    if not host:
+        return None
     for name, b in boxes().items():
-        if host in (name.lower(), str(b.get("hostname", "")).lower()):
+        if host.lower() in (name.lower(), str(b.get("hostname", "")).lower()):
             return name
     return None
 
