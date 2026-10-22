@@ -99,8 +99,19 @@ from vqlab.util.fs import GIB
 
 
 # --------------------------------------------------------------------------
-def load_direct(path, allow_unmatched=False):
-    """Load whole (not lazy-streamed). See DIRECT FORWARD note above."""
+def load_direct(path, allow_unmatched=False, cpu_stream=False):
+    """Load whole (not lazy-streamed). See DIRECT FORWARD note above.
+
+    cpu_stream reads the weights on the CPU stream and evaluates them there
+    (load_for_family explains why the binding must happen at load): a whole
+    bf16 teacher read from a slow volume otherwise outlasts the GPU watchdog
+    inside one command buffer. Opt-in, since it is not arithmetic-neutral
+    on every family."""
+    if cpu_stream:
+        with mx.stream(mx.cpu):
+            model, tok = load_direct(path, allow_unmatched)
+            mx.eval(model.parameters())
+        return model, tok
     from vqlab.family.model_loader import load_artifact
     try:
         return load_artifact(path)
@@ -217,7 +228,7 @@ def cmd_score(args):
           f"captured_mass {meta.get('captured_mass')}")
     print(f"student: {args.model}\n", flush=True)
 
-    model, _ = load_direct(args.model, args.allow_unmatched)
+    model, _ = load_direct(args.model, args.allow_unmatched, args.cpu_stream_load)
     from vqlab.family import version_stamp as numerics
     build = _build(args.model, model)
     build_check = numerics.check_cache(meta, build, allow=args.allow_build_mismatch)
@@ -259,6 +270,7 @@ def cmd_score(args):
         "chat_wrapped": meta.get("chat_wrapped"),
         "numerics": build,
         "numerics_check": build_check,
+        "cpu_stream_load": args.cpu_stream_load,
     }
     from vqlab.records.provenance import measured
     result["measured"] = measured(args.model)
@@ -303,6 +315,9 @@ def main():
     s.add_argument("--allow-build-mismatch", action="store_true",
                    help="score against a cache built with different numerics "
                         "(mlx, mlx-lm, arch file); recorded in the result")
+    s.add_argument("--cpu-stream-load", action="store_true",
+                   help="read the weights on the CPU stream (a big model on a "
+                        "slow volume times the GPU out at load); recorded")
     s.set_defaults(func=cmd_score)
 
     args = ap.parse_args()
