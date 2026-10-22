@@ -30,6 +30,7 @@ import mlx.core as mx
 import numpy as np
 
 from vqlab.core.source import topk_cache
+from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
 from vqlab.util.fs import read_json, write_json_atomic
 
@@ -38,6 +39,9 @@ SELFGEN = "teacher_selfgen"
 SCORED_TEXT = "teacher_scored_text"
 PARTIAL = ".partial"     # a split being written: <split>.partial, renamed when whole
 PARTIAL_IDENTITY = "identity.json"
+# what a split dir may hold before its cache lands: the valid split, and the
+# self-generated text (and its record) the split is scored from
+KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SELFGEN_TEXT)).name}
 
 Batch = tuple[mx.array, mx.array, mx.array]     # tokens, teacher indices, logprobs
 
@@ -131,7 +135,7 @@ def split_done(d: Path, identity: dict, n_rows: int) -> bool:
     refused, naming the keys that differ. An unseeded self-generated split
     cannot be matched and is always refused."""
     if not (d / topk_cache.META).exists():
-        if d.exists() and any(f.name != VALID for f in d.iterdir()):
+        if d.exists() and any(f.name not in KEPT for f in d.iterdir()):
             raise DistillError(f"{d} holds files but no cache meta; remove it or give a "
                                f"new --out")
         return False
@@ -177,7 +181,10 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
         "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
                       "distinct_3": round(distinct_ngrams(flat, 3), 4)}}, progress, check)
     (part / PARTIAL_IDENTITY).unlink()
-    if d.exists():
-        d.rmdir()        # split_done allowed only an empty dir here
-    part.rename(d)
+    if d.exists():       # split_done allowed only KEPT files here
+        for f in part.iterdir():
+            f.rename(d / f.name)
+        part.rmdir()
+    else:
+        part.rename(d)
     return meta

@@ -13,7 +13,9 @@ order, and is "ETA unknown" when neither applies (never a guess):
      --preflight). Resumed cells are excluded from the rate.
    * distill (`fit distill train`) prints ``step i/N loss L (Ss/step, peak
      ...)`` every 10 steps, S this attempt's mean seconds per step
-     (fit/distill_train.py).
+     (fit/distill_train.py); `fit distill targets` prints ``generated N/M
+     sequences, T tokens, X tok/s`` while it self-generates (fit/selfgen.py),
+     M an estimate, so the rest is (M - N) x T/N tokens at X tok/s.
    Remaining = per-unit time x units left - time since the last unit line.
 2. past runs of the SAME step (same cmd/script and identical args) that
    passed in a non-preflight queue under the queues dir: their median
@@ -34,6 +36,7 @@ _FIT = re.compile(r"^\[(\d+)/(\d+)\]\s+\S+\s+\((\d+(?:\.\d+)?)s\)\s*$", re.M)
 _KL_CELL = re.compile(r"^[ \t]+KL[ \t]", re.M)
 _KL_RESUMED = re.compile(r"^[ \t]+\(resumed from saved record\)", re.M)
 _DISTILL = re.compile(r"\bstep (\d+)/(\d+) loss \S+ \((\d+(?:\.\d+)?)s/step\b")
+_SELFGEN = re.compile(r"\bgenerated (\d+)/(\d+) sequences, (\d+) tokens, (\d+(?:\.\d+)?) tok/s")
 
 
 def _ts(iso):
@@ -104,12 +107,25 @@ def _fit_moe(o: _Output):
 
 
 def _distill(o: _Output):
-    """distill train's `step i/N loss L (Ss/step, ...)` lines."""
+    """distill train's `step i/N loss L (Ss/step, ...)` lines, or targets'
+    `generated N/M sequences, T tokens, X tok/s` while it self-generates."""
     ms = _DISTILL.findall(o.text)
     if not ms:
-        return None
+        return _selfgen(o)
     i, n, per = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
     return (max(0.0, per * (n - i) - o.since_last), f"distill step {i}/{n} at {per:.1f} s/step")
+
+
+def _selfgen(o: _Output):
+    """targets' self-generation lines; None once the estimate is reached."""
+    ms = _SELFGEN.findall(o.text)
+    if not ms:
+        return None
+    n, m, t, rate = int(ms[-1][0]), int(ms[-1][1]), int(ms[-1][2]), float(ms[-1][3])
+    if n >= m or not n or rate <= 0:
+        return None
+    return (max(0.0, (m - n) * t / n / rate - o.since_last),
+            f"self-generated {n}/{m} sequences at {rate:.1f} tok/s")
 
 
 def _kl_ladder(o: _Output):

@@ -251,10 +251,15 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
         identity = targets.split_identity(source, targets.VALID if d != out else "train",
                                           a.seq_len, a.top_k, a.batch_size)
 
-        def rows(n_rows=n_rows, gen_seed=gen_seed, d=d) -> np.ndarray:
-            _log(f"self-generating {n_rows} x {a.seq_len} from the teacher -> {d}")
-            return selfgen.selfgen_rows(model, tok, prompts, n_rows * a.seq_len,
-                                        a.seq_len, gen_seed, a.temp, a.max_per_seed)
+        def rows(n_rows=n_rows, gen_seed=gen_seed, d=d, identity=identity) -> np.ndarray:
+            text = d / selfgen.SELFGEN_TEXT
+            _log(f"self-generating {n_rows} x {a.seq_len} from the teacher, "
+                 f"{a.batch_size} at a time -> {text}")
+            d.mkdir(parents=True, exist_ok=True)
+            selfgen.check_answer_record(text, identity)
+            selfgen.selfgen_text(model, tok, prompts, text, n_rows * a.seq_len, gen_seed,
+                                 a.temp, a.max_per_seed, a.batch_size, _log)
+            return selfgen.text_rows(text, a.seq_len, False, n_rows)[0]
         _report(d, targets.write_split(model, d, identity, n_rows, rows,
                                        _forward_progress, _watchdog(a, "the targets pass"),
                                        {"memory": mem}))
@@ -382,7 +387,8 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--seq-len", type=int, default=1024)
     t.add_argument("--top-k", type=int, default=1024,
                    help="raise until captured_mass > 0.99")
-    t.add_argument("--batch-size", type=int, default=1, help="rows per teacher forward")
+    t.add_argument("--batch-size", type=int, default=1,
+                   help="rows per teacher forward, and sequences per self-generation batch")
     t.add_argument("--valid-frac", type=float, default=0.05,
                    help="held-out canary split, generated under seed+1 (0: none)")
     t.add_argument("--seeds", choices=["builtin", "text"], default="builtin",

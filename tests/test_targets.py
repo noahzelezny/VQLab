@@ -152,3 +152,21 @@ def test_write_split_discards_a_partial_of_another_identity(tmp_path):
     assert meta["top_k"] == 6
     toks = np.array(mx.load(str(tmp_path / "c" / "tokens.safetensors"))["tokens"])
     assert (toks == other).all()
+
+
+def test_write_split_lands_beside_the_selfgen_text_it_scored(tmp_path):
+    """The self-generated text (and its record) lives in the split dir before
+    the cache lands; the split is still written there and the text kept."""
+    d = tmp_path / "c"
+    d.mkdir()
+    for name in T.KEPT - {T.VALID}:
+        (d / name).write_text("{}\n")
+    rows = np.random.default_rng(1).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 5, 1)
+    assert T.write_split(sm.tiny_lm(), d, ident, 2, lambda: rows) is not None
+    assert T.KEPT - {T.VALID} <= {f.name for f in d.iterdir()}
+    assert not d.with_name("c" + T.PARTIAL).exists()
+    (d / "meta.json").unlink()
+    (d / "stray").write_text("")
+    with pytest.raises(DistillError, match="no cache meta"):
+        T.split_done(d, ident, 2)

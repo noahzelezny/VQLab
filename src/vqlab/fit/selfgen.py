@@ -7,7 +7,9 @@ temperature-1 sampling from one-word seeds beats steered seeds and a
 corpus for calibration, and needs no external text.
 
 Which model generates is the caller's choice; this module owns the seeds,
-the sampling settings of record, the pool assembly into rows, and answers
+the sampling settings of record, reselect's one-at-a-time pool
+(`generate_pool`), distill's batched, resumable self-generated text file
+(`selfgen_text`, `--text`'s format, one line per sequence), and answers
 to a prompt file's conversations (`distill generate`): batched here or
 served by Knurlogic, split across boxes by `shard_of`, and packed into
 training rows by `text_rows`. Nothing here scores text: the teacher's
@@ -23,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import time
 import zlib
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -113,17 +116,46 @@ def prompts_for(tok, seeds: str) -> tuple[list, list[str]]:
     return prompts, names
 
 
-def selfgen_rows(model, tok, prompts, n_tokens: int, seq_len: int, gen_seed: int,
-                 temp: float, max_per_seed: int) -> np.ndarray:
-    """[n_tokens // seq_len, seq_len] rows of `model`'s generations."""
+SELFGEN_TEXT = "selfgen.jsonl"    # a split's self-generated text, `--text`'s format
+
+
+def _seed_ids(tok, prompt: str | list[int]) -> list[int]:
+    """A seed's prompt ids: a text seed encoded, a token prompt as is."""
+    return [int(t) for t in (tok.encode(prompt) if isinstance(prompt, str) else prompt)]
+
+
+def selfgen_text(model, tok, prompts: Sequence[str | list[int]], out: Path, n_tokens: int,
+                 gen_seed: int, temp: float, max_per_seed: int, batch_size: int,
+                 log: Callable[[str], None]) -> None:
+    """Self-generate into `out` (one `--text`-format line per sequence:
+    seed ids + sampled ids) until it holds >= n_tokens, `batch_size`
+    sequences at a time through `batch_continue`. Sequence j continues
+    prompts[j % len(prompts)]; batch b is sampled under gen_seed + b, so a
+    killed run resumes from the lines on disk and writes what an unkilled
+    run would have (the caller's `check_answer_record` keeps one writer)."""
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
-    if gen_seed >= 0:
-        mx.random.seed(gen_seed)
-    gen = stream_generator(model, tok, make_sampler(temp=temp), max_per_seed)
-    pool, _ = generate_pool(gen, prompts, n_tokens)
-    n = len(pool) // seq_len
-    return np.array(pool[:n * seq_len], dtype=np.int32).reshape(n, seq_len)
+    if not prompts:
+        raise ValueError("no prompts to generate from")
+    drop_torn_tail(out)
+    done = _answers(out) if Path(out).exists() else []
+    n, have = len(done), sum(len(r["tokens"]) for r in done)
+    sampler = make_sampler(temp=temp)
+    estimate = max(n, -(-n_tokens // max_per_seed))
+    with _answer_sink(out, estimate, log, "generated", "sequences", n, have) as put:
+        j = n - n % batch_size       # the first batch not whole on disk
+        while have < n_tokens:
+            if gen_seed >= 0:
+                mx.random.seed((gen_seed + j // batch_size) & SEED_MASK)
+            ids = batch_continue(model, tok, [_seed_ids(tok, prompts[(j + i) % len(prompts)])
+                                              for i in range(batch_size)],
+                                 sampler, max_per_seed, batch_size)
+            for t in ids[n - j:]:
+                if not t:
+                    raise RuntimeError("a seed contributed no tokens")
+                put({"id": f"selfgen-{n}", "category": None, "holdout": False, "tokens": t})
+                n, have = n + 1, have + len(t)
+            j += batch_size
 
 
 # ---------------------------------------------------------------- answers
@@ -221,20 +253,32 @@ def drop_torn_tail(out: Path) -> None:
 
 
 @contextlib.contextmanager
-def _answer_sink(out: Path, total: int, log: Callable[[str], None]
+def _answer_sink(out: Path, total: int, log: Callable[[str], None], verb: str = "answered",
+                 noun: str = "prompts", done: int = 0, n_tok: int = 0
                  ) -> Iterator[Callable[[dict], None]]:
-    """put(answer): appended to `out` as one flushed line, progress logged
-    every 16 answers and at the last."""
-    done, n_tok = 0, 0
+    """put(record): appended to `out` as one flushed line, progress logged
+    every 16 records, at `total` and at the end as `<verb> N/total <noun>, T tokens,
+    X tok/s` (queue/eta.py reads it). `done`/`n_tok` are what a resumed
+    file already holds; the rate counts this run's tokens only."""
+    t0, fresh, logged = time.monotonic(), 0, done
+
+    def report() -> None:
+        nonlocal logged
+        rate = fresh / max(time.monotonic() - t0, 1e-9)
+        log(f"  {verb} {done}/{total} {noun}, {n_tok} tokens, {rate:.1f} tok/s")
+        logged = done
+
     with Path(out).open("a") as f:
         def put(rec: dict) -> None:
-            nonlocal done, n_tok
+            nonlocal done, n_tok, fresh
             f.write(json.dumps(rec) + "\n")
             f.flush()
-            done, n_tok = done + 1, n_tok + len(rec["tokens"])
+            done, n_tok, fresh = done + 1, n_tok + len(rec["tokens"]), fresh + len(rec["tokens"])
             if done % 16 == 0 or done == total:
-                log(f"  answered {done}/{total} ({n_tok} tokens)")
+                report()
         yield put
+    if done != logged:
+        report()
 
 
 def generate_served(endpoint: str, served: str, tok, todo: list[dict], out: Path,
@@ -253,9 +297,16 @@ def batch_answers(model, tokenizer, conversations: Sequence[list[dict]], sampler
     with the generation prompt, plus the model's answer: prompt ids + answer
     ids, decoded `batch_size` sequences at a time through mlx-lm's
     BatchGenerator (one sequence at a time is bandwidth-idle on a MoE)."""
+    return batch_continue(model, tokenizer, [[int(t) for t in tokenizer.apply_chat_template(
+        c, add_generation_prompt=True, tokenize=True)] for c in conversations],
+        sampler, max_tokens, batch_size)
+
+
+def batch_continue(model, tokenizer, prompts: Sequence[list[int]], sampler,
+                   max_tokens: int, batch_size: int) -> list[list[int]]:
+    """Each prompt's ids plus the model's continuation of it, decoded
+    `batch_size` sequences at a time (answers and self-generation both)."""
     from mlx_lm import batch_generate
-    prompts = [[int(t) for t in tokenizer.apply_chat_template(
-        c, add_generation_prompt=True, tokenize=True)] for c in conversations]
     out = batch_generate(model, tokenizer, prompts, max_tokens=max_tokens,
                          return_token_ids=True, sampler=sampler,
                          completion_batch_size=batch_size)

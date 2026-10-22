@@ -347,3 +347,17 @@ def test_box_models_resolves_peer_root(cfg):
     assert C.box_models("u@m4") == "/peer/models"
     assert C.box_models("m4") == "/peer/models"
     assert C.box_models("other@elsewhere") is None
+
+
+def test_eta_distill_targets_from_its_selfgen_lines(tmp_path):
+    st = {"name": "targets", "cmd": "distill", "args": ["targets"]}
+    d = _queue(tmp_path, "q1", [st], [{"name": "targets", "status": "running",
+                                       "started": "2026-10-03T00:00:00+00:00"}])
+    sd = d / "steps" / "00-targets"
+    sd.mkdir(parents=True)
+    (sd / "stdout").write_text("[13:44:37]   generated 16/128 sequences, 65536 tokens, "
+                               "64.0 tok/s\n")
+    now = (sd / "stdout").stat().st_mtime + 24
+    e = queue_eta.queue_eta(d, tmp_path, now=now)
+    assert e["steps"][0]["eta_s"] == round(112 * 4096 / 64.0 - 24)
+    assert e["steps"][0]["basis"] == "self-generated 16/128 sequences at 64.0 tok/s"

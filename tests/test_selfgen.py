@@ -157,3 +157,53 @@ def test_warn_unanswered_names_the_missing_prompts(tmp_path):
     said = []
     selfgen.warn_unanswered(out, said.append)
     assert len(said) == 1 and "3 of 4 prompts are unanswered" in said[0]
+
+
+class _SeedTok:
+    def encode(self, s):
+        return [len(s)]
+
+
+def _fake_continue(calls):
+    """batch_continue stand-in: each prompt plus 3 ids drawn from mlx's RNG,
+    so a batch's text depends on its seed exactly as sampling does."""
+    import mlx.core as mx
+
+    def go(model, tok, prompts, sampler, max_tokens, batch_size):
+        calls.append(len(prompts))
+        draw = mx.random.randint(0, 1000, (len(prompts), 3)).tolist()
+        return [p + d for p, d in zip(prompts, draw, strict=True)]
+    return go
+
+
+def _selfgen(out, n_tokens, said=None):
+    selfgen.selfgen_text(None, _SeedTok(), ["ab", [7, 8]], out, n_tokens, 1234, 1.0, 3, 2,
+                         (said if said is not None else []).append)
+
+
+def test_selfgen_text_batches_logs_and_writes_text_format(tmp_path, monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(selfgen, "batch_continue", _fake_continue(calls))
+    out, said = tmp_path / "selfgen.jsonl", []
+    _selfgen(out, 20, said)
+    recs = [json.loads(ln) for ln in out.read_text().splitlines()]
+    assert calls == [2, 2, 2] and len(recs) == 6
+    assert [r["tokens"][:1] for r in recs[:2]] == [[2], [7]]     # seeds cycle
+    assert sum(len(r["tokens"]) for r in recs) >= 20
+    assert any(ln.startswith("  generated 6/") and "tok/s" in ln for ln in said)
+    assert selfgen.text_rows(out, 4, False)[0].shape[1] == 4
+
+
+def test_selfgen_text_resumes_a_killed_run_without_regenerating(tmp_path, monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(selfgen, "batch_continue", _fake_continue(calls))
+    whole, part = tmp_path / "whole.jsonl", tmp_path / "part.jsonl"
+    _selfgen(whole, 20)
+    lines = whole.read_text().splitlines(keepends=True)
+    part.write_text("".join(lines[:3]) + lines[3][:5])      # killed mid-batch, torn
+    calls.clear()
+    _selfgen(part, 20)
+    assert part.read_text() == whole.read_text() and calls == [2, 2]
+    calls.clear()
+    _selfgen(part, 20)                                      # finished: nothing to do
+    assert calls == []
