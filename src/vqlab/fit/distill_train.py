@@ -19,8 +19,12 @@ WHAT IS AND IS NOT EVIDENCE. The training loss and the canary (held-out
 self-generated rows, plus any `--canary-cache`) are canaries only; the
 verdict is `vqlab kl-ladder` on the exported artifact (E27/E28: a val loss
 "aced" on calibration data while the model collapsed out of distribution).
-With canary_stop on, a canary rising above its initial value stops the run
-and the best canary's parameters are the ones kept.
+The canary is therefore OFF by default (eval_every 0): its held-out rows
+come from the training distribution, so it does not track the gate, and it
+costs a forward over every canary cache each time. Keep snapshots
+(`--snapshot-every`) and score their exports on the gate (`kl-ladder`)
+instead. With a canary on and canary_stop, a canary rising above its
+initial value stops the run and the best canary's parameters are kept.
 
 MEMORY. `memory_estimate` sizes a step before anything loads (seeded from
 the 35B's measured peaks, then the run's own step-1 peak, kept in
@@ -97,7 +101,7 @@ class TrainConfig:
     seed: int = 1234
     anchor: float = 0.0          # relative-L2 pull toward the initial values (0: off)
     ckpt_every: int = 50
-    eval_every: int = 25
+    eval_every: int = 0          # canary interval (0: no canary, the default)
     canary_rows: int = 8         # rows per canary cache
     canary_stop: bool = True
     grad_checkpoint: bool = True
@@ -525,6 +529,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[tuple[int, float]] = []
+    canaries = canaries if cfg.eval_every else []
     with strategy.graph():
         if not state.canary and canaries:
             state.canary.append([0, strategy.evaluate(canaries, cfg.batch_size)])

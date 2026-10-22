@@ -31,8 +31,10 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     scales (default), +affine (what DWQ tunes minus the lm_head: attention,
     linear-attention, shared expert; split as +affine-attn / +affine-mlp),
     +norms. E27/E28 collapsed OOD tuning attention at
-    2 bits; the canary (valid split + any --canary-cache) watches for that,
-    and the paired 3-corpus `vqlab kl-ladder` is the only verdict.
+    2 bits; the paired 3-corpus `vqlab kl-ladder` is the only verdict, on
+    the exported snapshots. The canary (valid split + any
+    --canary-cache) is opt-in (--eval-every N): it is the training
+    distribution and does not track the gate.
   * training runs the differentiable decode graph, never a fused kernel;
     a parity check against the runtime's logits runs before the first step.
   * `--stream` (fit/stream_train.py) runs the same loop over the
@@ -280,6 +282,9 @@ def cmd_train(a) -> int:
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
         cpu_stream_load=a.cpu_stream_load, device=a.device)
+    if a.canary_cache and not cfg.eval_every:
+        raise DistillError("--canary-cache needs --eval-every N (the canary is off by "
+                           "default)")
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
     from vqlab.core.artifacts.artifact import Artifact
@@ -310,7 +315,8 @@ def cmd_train(a) -> int:
         write_json_atomic(run / distill_train.RUN_JSON, rec)
     tg = targets.Targets.load(cache, prefix=cfg.prefix)
     canaries = [targets.Targets.load(c, cfg.canary_rows, prefix=cfg.prefix)
-                for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]]
+                for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]
+                ] if cfg.eval_every else []
     _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
          f"teacher {tg.meta.get('teacher')}")
     build = stream_train.streamed(model, cfg, run, artifact) if cfg.stream else None
@@ -426,7 +432,10 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--snapshot-every", type=int, default=0,
                    help="keep the tuned params every N steps (small; export --step N "
                         "later)")
-    r.add_argument("--eval-every", type=int, default=25, help="canary interval (steps)")
+    r.add_argument("--eval-every", type=int, default=0,
+                   help="canary interval in steps (0, the default: no canary; the canary "
+                        "is the training distribution and does not track the gate, so "
+                        "gate --snapshot-every snapshots with kl-ladder instead)")
     r.add_argument("--canary-cache", action="append", default=[],
                    help="extra canary cache (e.g. a house-corpus slice); repeatable")
     r.add_argument("--canary-rows", type=int, default=8)

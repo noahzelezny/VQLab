@@ -133,6 +133,16 @@ def test_snapshots_keep_the_params_and_tuned_params_finds_them(tmp_path):
         T.tuned_params(run, 3, T.WholeCheckpointer(run))
 
 
+def test_no_canary_by_default_even_when_canaries_are_given(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=2, lr=1e-3)
+    assert cfg.eval_every == 0
+    run = tmp_path / "run"
+    run.mkdir()
+    st = T.train(student, tg, run, cfg, [tg], lambda *_a: None)
+    assert st.step == 2 and st.canary == [] and not (run / T.BEST).exists()
+
+
 def test_tuned_params_refuses_an_unfinished_run(tmp_path):
     with pytest.raises(DistillError, match="not finished"):
         T.tuned_params(tmp_path, 0)

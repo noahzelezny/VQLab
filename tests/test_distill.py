@@ -23,7 +23,7 @@ def test_parser_defaults():
     a = p.parse_args(["train", "--artifact", "a", "--targets", "t", "--out", "o"])
     assert (a.train, a.seed, a.temp, a.parity_tokens) == ("codebooks,scales", 1234, 2.0,
                                                           16)
-    assert a.stream is None
+    assert a.stream is None and a.eval_every == 0
     train = ["train", "--artifact", "a", "--targets", "t", "--out", "o"]
     assert p.parse_args([*train, "--stream"]).stream == "resident"
     assert p.parse_args([*train, "--stream", "disk"]).stream == "disk"
@@ -127,3 +127,9 @@ def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
 def test_targets_estimate_is_weights_plus_one_batchs_logits():
     from vqlab.fit import targets
     assert targets.memory_estimate(100, 1, 1024, 10) == 100 + 1024 * 10 * 2 + 512 * 10 * 4 * 2
+
+
+def test_a_canary_cache_needs_a_canary_interval(tmp_path):
+    with pytest.raises(SystemExit, match="REFUSED: --canary-cache needs --eval-every"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--canary-cache", "c"])
