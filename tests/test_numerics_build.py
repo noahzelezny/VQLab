@@ -225,3 +225,11 @@ def test_kl_pair_splits_copy_from_first_occurrence(tmp_path, monkeypatch, capsys
     _arm(tmp_path, "x", [10] * 5, {**rec, "kl_positions": 5})
     with pytest.raises(SystemExit, match="cannot place them"):
         kl_pair.pair_one(str(tmp_path), "x", "r", "prose", split="copy")
+
+
+def test_kl_ladder_reads_the_corpus_list_kl_cache_records():
+    from vqlab.score import kl_ladder as KL
+    one = KL.cache_corpus({"corpus": ["src/vqlab/score/referee/referee_corpus.txt"]}, "c")
+    assert one == KL.cache_corpus({"corpus": "src/vqlab/score/referee/referee_corpus.txt"}, "c")
+    with pytest.raises(SystemExit):
+        KL.cache_corpus({"corpus": ["a/x.txt", "a/y.txt"]}, "c")

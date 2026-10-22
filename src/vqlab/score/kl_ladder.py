@@ -43,6 +43,24 @@ def _kv(pairs, what):
     return out
 
 
+def cache_corpus(meta: dict, cache_dir: str) -> str:
+    """The corpus file a teacher cache was built from, resolved to a path: a
+    house corpus name, a repo-relative path, or the one-element list that
+    `kl cache` records for its --corpus."""
+    corpus = meta["corpus"]
+    if isinstance(corpus, list):
+        if len(corpus) != 1:
+            raise SystemExit(f"kl-ladder: cache {cache_dir} was built from {len(corpus)} "
+                             "corpora; it scores one corpus per cache")
+        corpus = corpus[0]
+    if "/" not in corpus:                    # a house corpus NAME (prose / code / lit)
+        corpus = str(_layout.corpus(corpus))
+    elif not os.path.isabs(corpus):
+        corpus = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.dirname(HERE))), corpus)     # repo root
+    return _layout.legacy_path(corpus)    # pre-split caches
+
+
 def score_one(python, model, cache_dir, corpus, tokens, chunk, stream_ple,
               lazy_over_gb, per_pos=None, allow_build_mismatch=False):
     cmd = [python, "-m", "vqlab.score.stream_score", "--model", model,
@@ -159,13 +177,7 @@ def main():
     meta = {}
     for name, d in caches.items():
         m = read_json(os.path.join(d, "meta.json"))
-        corpus = m["corpus"]
-        if "/" not in corpus:                    # a house corpus NAME (prose / code / lit)
-            corpus = str(_layout.corpus(corpus))
-        elif not os.path.isabs(corpus):
-            corpus = os.path.join(os.path.dirname(os.path.dirname(
-                os.path.dirname(HERE))), corpus)     # repo root
-        corpus = _layout.legacy_path(corpus)    # pre-split caches
+        corpus = cache_corpus(m, d)
         meta[name] = {"dir": d, "corpus": corpus,
                       "tokens": m.get("seq_len") or (m["tokens"] - 1),
                       "chunk": m.get("chunk", 512)}
