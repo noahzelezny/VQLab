@@ -29,6 +29,10 @@ def test_parser_defaults():
     assert p.parse_args([*train, "--stream", "disk"]).stream == "disk"
     a = p.parse_args(["targets", "--teacher", "t", "--out", "o"])
     assert (a.seeds, a.top_k, a.seed, a.tokens) == ("builtin", 1024, 1234, None)
+    assert (a.seeds_file, a.seed_framing) == (None, "raw")
+    with pytest.raises(SystemExit):
+        p.parse_args(["targets", "--teacher", "t", "--out", "o", "--seeds", "text",
+                      "--seeds-file", "f"])
     # generation batches wide; the teacher scores one row at a time unless asked
     assert (a.gen_batch_size, a.batch_size) == (16, 1)
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
@@ -52,6 +56,14 @@ def test_targets_text_dry_run_plans_every_row(capsys):
                   "--dry-run"])
     plan = json.loads(capsys.readouterr().out.split("Plan:")[1])
     assert plan["rows"] == "all" and plan["valid_rows"] == "the file's held-out rows"
+
+
+def test_targets_refuses_an_empty_seeds_file_before_loading(tmp_path):
+    f = tmp_path / "topics.tsv"
+    f.write_text("# nothing yet\n")
+    with pytest.raises(SystemExit, match=r"REFUSED: .*holds no seeds"):
+        distill.main(["targets", "--teacher", "t", "--out", "o", "--seeds-file", str(f),
+                      "--dry-run"])
 
 
 def test_library_refusals_become_exits(tmp_path, monkeypatch):
@@ -135,3 +147,23 @@ def test_a_canary_cache_needs_a_canary_interval(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --canary-cache needs --eval-every"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
                       str(tmp_path / "run"), "--canary-cache", "c"])
+
+
+def _selfgen_identity(tmp_path, monkeypatch, body, framing):
+    from vqlab.fit import targets
+    f = tmp_path / "topics.tsv"
+    f.write_text(body)
+    seen = []
+    monkeypatch.setattr(targets, "write_split", lambda _m, _d, identity, *_a: seen.append(identity))
+    a = distill.parser().parse_args(["targets", "--teacher", "t", "--out", str(tmp_path / "c"),
+                                     "--seeds-file", str(f), "--seed-framing", framing,
+                                     "--valid-frac", "0"])
+    distill._score_selfgen(a, None, None, tmp_path / "c", 1, 0, {}, {})
+    return seen[0]
+
+
+def test_the_split_identity_covers_the_seeds_file_and_framing(tmp_path, monkeypatch):
+    raw = _selfgen_identity(tmp_path, monkeypatch, "a\nb\t2\n", "raw")
+    assert raw["seed_framing"] == "raw" and raw["seeds_n"] == 3 and "seeds" not in raw
+    assert _selfgen_identity(tmp_path, monkeypatch, "a\nb\t3\n", "raw") != raw
+    assert _selfgen_identity(tmp_path, monkeypatch, "a\nb\t2\n", "raw") == raw

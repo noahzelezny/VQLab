@@ -168,13 +168,16 @@ def cmd_targets(a) -> int:
     --seed (valid under seed+1), or a `generate` file's rows (--text: every
     full row by default, its held-out conversations as valid/)."""
     text = Path(a.text) if a.text else None
+    if a.seeds_file and not text:
+        selfgen.read_seeds_file(Path(a.seeds_file))     # refuse a bad file before loading
     tokens = a.tokens if a.tokens is not None else (None if text else SELFGEN_TOKENS)
     n_train = None if tokens is None else tokens // a.seq_len
     n_valid = (max(1, round(tokens * a.valid_frac / a.seq_len))
                if tokens is not None and a.valid_frac and not text else 0)
     plan = {"teacher": a.teacher, "out": a.out, "rows": n_train or "all",
             "valid_rows": n_valid if not text else "the file's held-out rows",
-            "seq_len": a.seq_len, "top_k": a.top_k, "seeds": a.seeds, "temp": a.temp,
+            "seq_len": a.seq_len, "top_k": a.top_k, "seeds": a.seeds_file or a.seeds,
+            "seed_framing": a.seed_framing, "temp": a.temp,
             "gen_seed": a.seed, "text": a.text}
     if a.dry_run:
         print("DRY RUN -- nothing loaded, nothing written. Plan:")
@@ -240,12 +243,16 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
                    common: dict, mem: dict) -> None:
     """targets without --text: the teacher's own generations under --seed,
     and a valid/ split under seed+1 so the canary is not the training text."""
-    prompts, names = selfgen.prompts_for(tok, a.seeds)
+    seeds_file = Path(a.seeds_file) if a.seeds_file else None
+    prompts, names = selfgen.prompts_for(tok, a.seeds, seeds_file, a.seed_framing)
+    seeds = ({"seeds_file_sha256": sha256_file(seeds_file), "seeds_n": len(names)}
+             if seeds_file else {"seeds": names})
     splits = [(out, n_train, a.seed)]
     if n_valid:
         splits.append((out / targets.VALID, n_valid, a.seed + 1 if a.seed >= 0 else -1))
     for d, n_rows, gen_seed in splits:
-        source = {**common, "source": targets.SELFGEN, "seeds": names, "temp": a.temp,
+        source = {**common, "source": targets.SELFGEN, **seeds,
+                  "seed_framing": a.seed_framing, "temp": a.temp,
                   "max_tokens_per_seed": a.max_per_seed, "gen_batch_size": a.gen_batch_size,
                   "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
         identity = targets.split_identity(source, targets.VALID if d != out else "train",
@@ -394,9 +401,16 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                         "so this mostly costs KV cache, not weights)")
     t.add_argument("--valid-frac", type=float, default=0.05,
                    help="held-out canary split, generated under seed+1 (0: none)")
-    t.add_argument("--seeds", choices=["builtin", "text"], default="builtin",
-                   help="builtin = the 20 one-word seeds + bare BOS + empty chat turn; "
-                        "text = the seeds only")
+    seeds = t.add_mutually_exclusive_group()
+    seeds.add_argument("--seeds", choices=["builtin", "text"], default="builtin",
+                       help="builtin = the 20 one-word seeds + bare BOS + empty chat turn; "
+                            "text = the seeds only")
+    seeds.add_argument("--seeds-file",
+                       help="seeds instead, one per line ('<seed>\\t<weight>' repeats it; "
+                            "blank and '#' lines skipped), cycled like the builtin ones")
+    t.add_argument("--seed-framing", choices=["raw", "chat"], default="raw",
+                   help="raw = each seed is a text prefix; chat = a user turn through the "
+                        "chat template, so the teacher answers it")
     t.add_argument("--temp", type=float, default=selfgen.TEMP)
     t.add_argument("--max-per-seed", type=int, default=selfgen.MAX_PER_SEED)
     t.add_argument("--seed", type=int, default=1234,

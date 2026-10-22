@@ -104,12 +104,42 @@ def bare_prompts(tokenizer) -> dict[str, list[int]]:
     return out
 
 
-def prompts_for(tok, seeds: str) -> tuple[list, list[str]]:
-    """(prompts, their names) for `--seeds`: `text` = the 20 one-word seeds;
-    `builtin` adds a bare BOS and an empty chat turn where the tokenizer has
-    them (raw and chat-framed generations both)."""
-    prompts, names = list(SEEDS), list(SEEDS)
-    if seeds == "builtin":
+def read_seeds_file(path: Path) -> list[str]:
+    """`--seeds-file`'s seeds, expanded: one per line, `<seed>\\t<weight>`
+    repeating it `weight` (a positive int, default 1) times in place; blank
+    lines and `#` comments skipped. An empty list is refused."""
+    seeds: list[str] = []
+    for n, line in enumerate(Path(path).read_text().splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        seed, _, weight = line.partition("\t")
+        try:
+            k = int(weight) if weight.strip() else 1
+        except ValueError:
+            k = 0
+        if k < 1 or not seed.strip():
+            raise DistillError(f"{path}:{n}: want '<seed>' or '<seed>\\t<positive int>', "
+                               f"got {line!r}")
+        seeds += [seed.strip()] * k
+    if not seeds:
+        raise DistillError(f"{path} holds no seeds")
+    return seeds
+
+
+def prompts_for(tok, seeds: str, seeds_file: Path | None = None, framing: str = "raw"
+                ) -> tuple[list, list[str]]:
+    """(prompts, their names) for `--seeds` / `--seeds-file`: `text` = the 20
+    one-word seeds; `builtin` adds a bare BOS and an empty chat turn where the
+    tokenizer has them (raw and chat-framed generations both). A seeds file
+    replaces both (`read_seeds_file`). `framing` = `raw` uses each seed as a
+    text prefix; `chat` sends it as a user turn through the chat template."""
+    names = read_seeds_file(seeds_file) if seeds_file is not None else list(SEEDS)
+    prompts: list = list(names)
+    if framing == "chat":
+        prompts = [[int(t) for t in tok.apply_chat_template(
+            [{"role": "user", "content": s}], add_generation_prompt=True, tokenize=True)]
+            for s in names]
+    if seeds_file is None and seeds == "builtin":
         for name, ids in bare_prompts(tok).items():
             prompts.append(ids)
             names.append(f"<{name}>")

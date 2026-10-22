@@ -207,3 +207,37 @@ def test_selfgen_text_resumes_a_killed_run_without_regenerating(tmp_path, monkey
     calls.clear()
     _selfgen(part, 20)                                      # finished: nothing to do
     assert calls == []
+
+
+class _FramingTok:
+    bos_token_id = 1
+
+    def apply_chat_template(self, msgs, add_generation_prompt, tokenize):
+        return [7, len(msgs[0]["content"]), 8]
+
+
+def test_seeds_file_expands_weights_and_skips_comments(tmp_path):
+    f = tmp_path / "topics.tsv"
+    f.write_text("# header\n\nSQL window functions\nwriting a cover letter\t3\n  # code\nx\n")
+    assert selfgen.read_seeds_file(f) == ["SQL window functions", *["writing a cover letter"] * 3,
+                                          "x"]
+    prompts, names = selfgen.prompts_for(_FramingTok(), "builtin", f)
+    assert prompts == names and len(names) == 5      # no bare prompts beside a file
+
+
+@pytest.mark.parametrize("body", ["", "# only a comment\n\n", "a\t0\n", "a\tmany\n"])
+def test_a_seeds_file_without_seeds_or_with_a_bad_weight_is_refused(tmp_path, body):
+    f = tmp_path / "topics.tsv"
+    f.write_text(body)
+    with pytest.raises(DistillError):
+        selfgen.read_seeds_file(f)
+
+
+def test_chat_framing_sends_each_seed_as_a_user_turn(tmp_path):
+    f = tmp_path / "topics.tsv"
+    f.write_text("abc\nde\t2\n")
+    prompts, names = selfgen.prompts_for(_FramingTok(), "builtin", f, "chat")
+    assert names == ["abc", "de", "de"]
+    assert prompts == [[7, 3, 8], [7, 2, 8], [7, 2, 8]]
+    prompts, names = selfgen.prompts_for(_FramingTok(), "text", None, "chat")
+    assert names == selfgen.SEEDS and prompts[0] == [7, 3, 8]
