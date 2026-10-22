@@ -171,6 +171,7 @@
   "probe-init",
   "provenance",
   "registry",
+  "route-probe",
   "runs",
   "score",
   "selftest",

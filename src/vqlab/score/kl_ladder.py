@@ -61,11 +61,28 @@ def cache_corpus(meta: dict, cache_dir: str) -> str:
     return _layout.legacy_path(corpus)    # pre-split caches
 
 
+def read_caches(caches: dict[str, str]) -> dict[str, dict]:
+    """Each named cache's dir, corpus file, token count and chunk, read from
+    its meta.json: the positions and chunking every arm scored on it uses."""
+    meta = {}
+    for name, d in caches.items():
+        m = read_json(os.path.join(d, "meta.json"))
+        corpus = cache_corpus(m, d)
+        meta[name] = {"dir": d, "corpus": corpus,
+                      "tokens": m.get("seq_len") or (m["tokens"] - 1),
+                      "chunk": m.get("chunk", 512)}
+        if not os.path.exists(corpus):
+            raise SystemExit(f"FAIL: cache {name} names a corpus that is not "
+                             f"here: {corpus}")
+    return meta
+
+
 def score_one(python, model, cache_dir, corpus, tokens, chunk, stream_ple,
-              lazy_over_gb, per_pos=None, allow_build_mismatch=False):
+              lazy_over_gb, per_pos=None, allow_build_mismatch=False, extra=()):
+    """One stream_score cell; `extra` is appended to its arguments."""
     cmd = [python, "-m", "vqlab.score.stream_score", "--model", model,
            "--corpus", corpus, "--tokens", str(tokens), "--chunk", str(chunk),
-           "--kl-cache", cache_dir, "--lazy-over-gb", str(lazy_over_gb)]
+           "--kl-cache", cache_dir, "--lazy-over-gb", str(lazy_over_gb), *extra]
     if per_pos:
         cmd += ["--kl-per-position", per_pos]
     if stream_ple:
@@ -174,16 +191,7 @@ def main():
         print(f"PREFLIGHT: {a.cache[0]} x {a.rung[0]} only", flush=True)
 
     caches, rungs = _kv(a.cache, "cache"), _kv(a.rung, "rung")
-    meta = {}
-    for name, d in caches.items():
-        m = read_json(os.path.join(d, "meta.json"))
-        corpus = cache_corpus(m, d)
-        meta[name] = {"dir": d, "corpus": corpus,
-                      "tokens": m.get("seq_len") or (m["tokens"] - 1),
-                      "chunk": m.get("chunk", 512)}
-        if not os.path.exists(corpus):
-            raise SystemExit(f"FAIL: cache {name} names a corpus that is not "
-                             f"here: {corpus}")
+    meta = read_caches(caches)
 
     # A pinned rung (vqlab pin) must have passed its smoke; checked for EVERY
     # rung before the first GPU minute is spent. Unpinned dirs pass unchanged.

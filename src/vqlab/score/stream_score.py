@@ -36,6 +36,7 @@ import mlx.core as mx
 
 from vqlab.family import model_loader as runtime_load
 from vqlab.core.source.mem_budget import stream_layers
+from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
 
 
@@ -441,7 +442,21 @@ def main():
                          "(mlx, mlx-lm, arch file, scorer variant). REFUSED by "
                          "default; when allowed, the mismatch is recorded in the "
                          "result (numerics_check).")
+    ap.add_argument("--route-record", default=None,
+                    help="record every MoE layer's top-k expert indices and router "
+                         "probabilities per position here (safetensors); the output "
+                         "is unchanged (vqlab route-probe)")
+    ap.add_argument("--route-replay", default=None,
+                    help="force every MoE layer's routing to the indices recorded "
+                         "in this --route-record file (vqlab route-probe)")
+    ap.add_argument("--route-weights", choices=[w.value for w in routing.Weights],
+                    default=routing.Weights.OWN.value,
+                    help="with --route-replay: own = this model's gate weights "
+                         "renormalized over the forced experts; recorded = the "
+                         "recorded probabilities")
     a = ap.parse_args()
+    if a.route_record and a.route_replay:
+        raise SystemExit("FAIL: --route-record and --route-replay are one each per run")
 
     from mlx_lm.utils import load_tokenizer
     mp = pathlib.Path(a.model)
@@ -473,6 +488,14 @@ def main():
         from vqlab.core.source import ple_stream
         if not ple_stream.install_ple_stream(model, str(mp)):
             print("[ple_stream] no sharded n-gram tables found", flush=True)
+    probe = None
+    if a.route_record or a.route_replay:
+        probe = routing.Probe(
+            mode=routing.Mode.RECORD if a.route_record else routing.Mode.REPLAY,
+            weights=routing.Weights(a.route_weights),
+            routes=routing.load_routes(a.route_replay) if a.route_replay else {})
+        print(f"[route probe] {probe.mode.value}: "
+              f"{routing.install(model, probe)} MoE blocks", flush=True)
     tok = load_tokenizer(mp)
     from vqlab import _layout
     ids = tok.encode(pathlib.Path(_layout.corpus(a.corpus)).read_text())[: a.tokens + 1]
@@ -494,6 +517,12 @@ def main():
             allow=a.allow_build_mismatch)
 
     logits = entry["fn"](model, ids, a)
+    if probe is not None and a.route_replay:
+        probe.check_consumed()
+    if probe is not None and a.route_record:
+        probe.save(a.route_record, {"model": str(mp), "corpus": a.corpus,
+                                    "tokens": str(len(ids) - 1),
+                                    "chunk": str(_chunk(a))})
     tgt = mx.array(ids[1:])
     lse = mx.logsumexp(logits, axis=-1)
     pk = mx.take_along_axis(logits, tgt[:, None].astype(mx.int64), axis=-1)[:, 0]
@@ -503,6 +532,9 @@ def main():
            "tokens": len(ids) - 1, "ppl": round(ppl, 6)}
     if variant:
         rec["scorer_variant"] = variant
+    if probe is not None:
+        rec["route_probe"] = {"record": a.route_record, "replay": a.route_replay,
+                              "weights": a.route_weights if a.route_replay else None}
     rec["numerics"] = build
     if build_check is not None:
         rec["numerics_check"] = build_check
