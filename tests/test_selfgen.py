@@ -159,6 +159,15 @@ def test_warn_unanswered_names_the_missing_prompts(tmp_path):
     assert len(said) == 1 and "3 of 4 prompts are unanswered" in said[0]
 
 
+def test_warn_unanswered_skips_a_selfgen_file(tmp_path):
+    out = tmp_path / "selfgen.jsonl"
+    out.write_text(json.dumps({"id": "selfgen-0", "tokens": [1]}) + "\n")
+    selfgen.answer_record_path(out).write_text(json.dumps({"source": "teacher_selfgen"}))
+    said = []
+    selfgen.warn_unanswered(out, said.append)
+    assert said == []
+
+
 class _SeedTok:
     def encode(self, s):
         return [len(s)]

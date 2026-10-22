@@ -374,11 +374,14 @@ def _answers(path: Path) -> list[dict]:
 
 def warn_unanswered(path: Path, log: Callable[[str], None]) -> None:
     """Log how many of the prompt file's ids (this file's shard) the answer
-    file lacks, from its record; nothing when it has no record."""
+    file lacks, from its record; nothing when it has no record or its record
+    names no prompt file (a self-generated text file answers no prompts)."""
     rec_f = answer_record_path(path)
     if not rec_f.exists():
         return
     rec = read_json(rec_f)
+    if "prompts" not in rec:
+        return
     prompts = Path(rec["prompts"])
     if not prompts.exists() or sha256_file(prompts) != rec["prompts_sha256"]:
         log(f"WARNING: {prompts} moved or changed since {path} was written; unanswered "
