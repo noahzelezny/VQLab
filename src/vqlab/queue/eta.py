@@ -11,6 +11,9 @@ order, and is "ETA unknown" when neither applies (never a guess):
      cell, ``(resumed from saved record)`` for a cell it did not recompute;
      the cell count is --rung x --cache from the step's args (1 under
      --preflight). Resumed cells are excluded from the rate.
+   * distill (`fit distill train`) prints ``step i/N loss L (Ss/step, peak
+     ...)`` every 10 steps, S this attempt's mean seconds per step
+     (fit/distill_train.py).
    Remaining = per-unit time x units left - time since the last unit line.
 2. past runs of the SAME step (same cmd/script and identical args) that
    passed in a non-preflight queue under the queues dir: their median
@@ -30,6 +33,7 @@ from vqlab.util.clock import slug
 _FIT = re.compile(r"^\[(\d+)/(\d+)\]\s+\S+\s+\((\d+(?:\.\d+)?)s\)\s*$", re.M)
 _KL_CELL = re.compile(r"^[ \t]+KL[ \t]", re.M)
 _KL_RESUMED = re.compile(r"^[ \t]+\(resumed from saved record\)", re.M)
+_DISTILL = re.compile(r"\bstep (\d+)/(\d+) loss \S+ \((\d+(?:\.\d+)?)s/step\b")
 
 
 def _ts(iso):
@@ -97,6 +101,13 @@ def _from_progress(st, stdout: pathlib.Path, started, now):
         per = t / i
         return (max(0.0, per * (n - i) - since_last),
                 f"fit-moe {i}/{n} shards at {per:.0f} s/shard")
+    if cmd == "distill":
+        ms = _DISTILL.findall(text)
+        if not ms:
+            return None
+        i, n, per = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
+        return (max(0.0, per * (n - i) - since_last),
+                f"distill step {i}/{n} at {per:.1f} s/step")
     if cmd == "kl-ladder":
         args = [str(a) for a in st.get("args", [])]
         total = 1 if "--preflight" in args else _count_flag(args, "--rung") * _count_flag(args, "--cache")

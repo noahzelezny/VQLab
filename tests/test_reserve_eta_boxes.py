@@ -272,6 +272,22 @@ def test_eta_fit_moe_from_progress(tmp_path):
     assert e["eta_s"] == 2150
 
 
+def test_eta_distill_train_from_its_step_lines(tmp_path):
+    st = {"name": "train", "cmd": "distill", "args": ["train", "--steps", "602"]}
+    d = _queue(tmp_path, "q1", [st], [{"name": "train", "status": "running",
+                                       "started": "2026-10-03T00:00:00+00:00"}])
+    sd = d / "steps" / "00-train"
+    sd.mkdir(parents=True)
+    (sd / "stdout").write_text(
+        "[13:44:37] 602 target rows x 4096, 0 canary caches; teacher t\n"
+        "[13:52:57] step 10/602 loss 0.03043 (50.02s/step, peak 42.4G)\n"
+        "[14:01:17] step 20/602 loss 0.02911 (50.00s/step, peak 42.4G)\n")
+    now = (sd / "stdout").stat().st_mtime + 30
+    e = queue_eta.queue_eta(d, tmp_path, now=now)
+    assert e["steps"][0]["eta_s"] == round(50.0 * 582 - 30)
+    assert e["steps"][0]["basis"] == "distill step 20/602 at 50.0 s/step"
+
+
 def test_eta_kl_ladder_cells(tmp_path):
     st = {"name": "kl", "cmd": "kl-ladder",
           "args": ["--cache", "p=/a", "--cache", "c=/b", "--rung", "r1=/x", "--rung", "r2=/y"]}
