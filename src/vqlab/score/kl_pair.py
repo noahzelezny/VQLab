@@ -32,8 +32,8 @@ the cache the array was scored on, and its tokens.safetensors holds them.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
+from pathlib import Path
 
 import numpy as np
 from safetensors.numpy import load_file
@@ -100,11 +100,11 @@ def cache_tokens(per_pos_file: str) -> np.ndarray:
     cache = (side.get("kl_cache") or {}).get("dir") or side.get("_cache_dir")
     if not cache:
         raise SystemExit(f"FAIL: the sidecar of {per_pos_file} names no cache")
-    tokens = os.path.join(cache, "tokens.safetensors")
-    if not os.path.exists(tokens):
+    tokens = Path(cache) / "tokens.safetensors"
+    if not tokens.exists():
         raise SystemExit(f"FAIL: {tokens} (the cache {per_pos_file} was scored on) "
                          f"is not here")
-    return load_file(tokens)["tokens"].reshape(-1)
+    return load_file(str(tokens))["tokens"].reshape(-1)
 
 
 def split_copy(x: np.ndarray, y: np.ndarray, ids: np.ndarray) -> dict:
@@ -133,8 +133,8 @@ def verify(fa: str, fb: str, allow: bool = False) -> list:
             return None
     probs = pairing_problems(side(fa), side(fb))
     if probs and not allow:
-        raise SystemExit(f"FAIL: cannot verify that {os.path.basename(fa)} and "
-                         f"{os.path.basename(fb)} are pairable: " + "; ".join(probs)
+        raise SystemExit(f"FAIL: cannot verify that {Path(fa).name} and "
+                         f"{Path(fb).name} are pairable: " + "; ".join(probs)
                          + ". Pass --allow-unverified-pair to pair them anyway "
                          "(the output says so).")
     return probs
@@ -147,10 +147,10 @@ def pair_one(per_pos_dir: str, arm: str, ref: str, corpus: str,
     (empty when verified) and the delta as a % of the reference's own KL;
     with `split` "copy", also each subset's (`split_copy`) under "split".
     Raises SystemExit on a missing array or an unverifiable pairing."""
-    fa = os.path.join(per_pos_dir, f"{arm}__{corpus}.safetensors")
-    fb = os.path.join(per_pos_dir, f"{ref}__{corpus}.safetensors")
+    fa = str(Path(per_pos_dir) / f"{arm}__{corpus}.safetensors")
+    fb = str(Path(per_pos_dir) / f"{ref}__{corpus}.safetensors")
     for f in (fa, fb):
-        if not os.path.exists(f):
+        if not Path(f).exists():
             raise SystemExit(f"FAIL: missing {f}")
     probs = verify(fa, fb, allow)
     x, y = _per_pos(fa), _per_pos(fb)

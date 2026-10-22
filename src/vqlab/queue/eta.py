@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import pathlib
 import re
 import statistics
 import time
+from typing import NamedTuple
 from vqlab.util.clock import slug
 
 _FIT = re.compile(r"^\[(\d+)/(\d+)\]\s+\S+\s+\((\d+(?:\.\d+)?)s\)\s*$", re.M)
@@ -84,41 +84,63 @@ def median_past(past: dict, st: dict) -> float | None:
     return statistics.median(runs) if runs else None
 
 
+class _Output(NamedTuple):
+    """A running step's output, as its progress reader sees it."""
+    args: list[str]             # the step's args
+    text: str                   # its stdout so far
+    started: float | None       # this attempt's start
+    mtime: float                # when it last printed
+    since_last: float           # seconds since then
+
+
+def _fit_moe(o: _Output):
+    """fit-moe's `[i/N] <shard>  (Ts)` lines."""
+    ms = _FIT.findall(o.text)
+    if not ms:
+        return None
+    i, n, t = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
+    per = t / i
+    return (max(0.0, per * (n - i) - o.since_last), f"fit-moe {i}/{n} shards at {per:.0f} s/shard")
+
+
+def _distill(o: _Output):
+    """distill train's `step i/N loss L (Ss/step, ...)` lines."""
+    ms = _DISTILL.findall(o.text)
+    if not ms:
+        return None
+    i, n, per = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
+    return (max(0.0, per * (n - i) - o.since_last), f"distill step {i}/{n} at {per:.1f} s/step")
+
+
+def _kl_ladder(o: _Output):
+    """kl-ladder's cells, fresh ones only in the rate."""
+    total = 1 if "--preflight" in o.args else \
+        _count_flag(o.args, "--rung") * _count_flag(o.args, "--cache")
+    done = len(_KL_CELL.findall(o.text))
+    fresh = done - len(_KL_RESUMED.findall(o.text))
+    if not total or fresh <= 0 or o.started is None:
+        return None
+    per = max(0.0, o.mtime - o.started) / fresh
+    return (max(0.0, per * (total - done) - o.since_last),
+            f"kl-ladder {done}/{total} cells at {per:.0f} s/cell")
+
+
+# a step's cmd -> the reader of its progress lines
+_PROGRESS = {"fit-moe": _fit_moe, "distill": _distill, "kl-ladder": _kl_ladder}
+
+
 def _from_progress(st, stdout: pathlib.Path, started, now):
     """(remaining s, basis) from the step's own output, or None."""
+    reader = _PROGRESS.get(st.get("cmd"))
+    if reader is None:
+        return None
     try:
         text = stdout.read_text(errors="replace")
         mtime = stdout.stat().st_mtime
     except OSError:
         return None
-    since_last = max(0.0, now - mtime)
-    cmd = st.get("cmd")
-    if cmd == "fit-moe":
-        ms = _FIT.findall(text)
-        if not ms:
-            return None
-        i, n, t = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
-        per = t / i
-        return (max(0.0, per * (n - i) - since_last),
-                f"fit-moe {i}/{n} shards at {per:.0f} s/shard")
-    if cmd == "distill":
-        ms = _DISTILL.findall(text)
-        if not ms:
-            return None
-        i, n, per = int(ms[-1][0]), int(ms[-1][1]), float(ms[-1][2])
-        return (max(0.0, per * (n - i) - since_last),
-                f"distill step {i}/{n} at {per:.1f} s/step")
-    if cmd == "kl-ladder":
-        args = [str(a) for a in st.get("args", [])]
-        total = 1 if "--preflight" in args else _count_flag(args, "--rung") * _count_flag(args, "--cache")
-        done = len(_KL_CELL.findall(text))
-        fresh = done - len(_KL_RESUMED.findall(text))
-        if not total or fresh <= 0 or started is None:
-            return None
-        per = max(0.0, mtime - started) / fresh
-        return (max(0.0, per * (total - done) - since_last),
-                f"kl-ladder {done}/{total} cells at {per:.0f} s/cell")
-    return None
+    return reader(_Output([str(a) for a in st.get("args", [])], text, started, mtime,
+                          max(0.0, now - mtime)))
 
 
 def step_eta(st: dict, rec: dict, sdir: pathlib.Path, qroot: pathlib.Path,
@@ -133,7 +155,7 @@ def step_eta(st: dict, rec: dict, sdir: pathlib.Path, qroot: pathlib.Path,
     if status == "running":
         stdout = pathlib.Path(sdir) / "stdout"
         try:          # this attempt's start: retries rename the earlier stdout away
-            started = getattr(os.stat(stdout), "st_birthtime", None) or started
+            started = getattr(stdout.stat(), "st_birthtime", None) or started
         except OSError:
             pass
         got = _from_progress(st, stdout, started, now)

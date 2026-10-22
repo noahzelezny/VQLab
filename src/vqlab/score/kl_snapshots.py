@@ -117,9 +117,9 @@ def format_table(rows: dict[int, dict[str, dict]], ref: str, corpora: list[str])
     for step, by_corpus in rows.items():
         lines.append(str(step).ljust(14) + "".join(cell(by_corpus[c]) for c in corpora))
         subsets = next(iter(by_corpus.values())).get("split", {})
-        for name in subsets:
-            lines.append(f"  {name}".ljust(14)
-                         + "".join(cell(by_corpus[c]["split"][name]) for c in corpora))
+        lines.extend(f"  {name}".ljust(14)
+                     + "".join(cell(by_corpus[c]["split"][name]) for c in corpora)
+                     for name in subsets)
     return "\n".join(lines)
 
 
