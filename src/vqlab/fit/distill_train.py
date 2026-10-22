@@ -707,17 +707,20 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
 
 
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
-                log: Callable[..., None]) -> dict:
-    """vq_train.parity on the first n_tokens of the first row; refuse above
-    tol (relative to max |logit|). n_tokens 0 records a skip, for a CPU run
-    where the runtime's Metal kernels cannot execute."""
+                top_k: int, log: Callable[..., None]) -> dict:
+    """vq_train.parity on the first n_tokens of the first row, its KL over
+    the targets' `top_k`; refuse above tol (the max |diff| relative to max
+    |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
+    records a skip, for a CPU run where the runtime's Metal kernels cannot
+    execute."""
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
-    rep = vq_train.parity(model, tokens[:1, :n_tokens])
+    rep = vq_train.parity(model, tokens[:1, :n_tokens], top_k)
     rep["tol"] = tol
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
-        f"|logit|), argmax agreement {rep['argmax_agreement']:.4f}")
+        f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
+        f"{rep['argmax_agreement']:.4f}")
     if rep["max_rel_diff"] > tol:
         raise DistillError(f"the training graph's logits differ from the runtime's by "
                            f"{rep['max_rel_diff']:.2e} (> --parity-tol {tol}); tuned params "

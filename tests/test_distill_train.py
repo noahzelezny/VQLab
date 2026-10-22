@@ -268,3 +268,12 @@ def test_memory_estimate_reproduces_its_seeds_and_prefers_a_measurement():
     assert T.memory_estimate(ref, 4096, "resident") / GIB == pytest.approx(45.0, abs=0.3)
     assert T.memory_estimate(ref, 4096, "disk") < T.memory_estimate(ref, 4096, "resident")
     assert T.memory_estimate(ref, 4096, measured_peak=10 * GIB) == int(11 * GIB)
+
+
+def test_parity_gate_records_the_kl_beside_the_logit_diff():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    tokens = np.zeros((2, 64), np.int32)
+    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
+    assert rep["tokens"] == 16 and rep["tol"] == 1e-2 and rep["top_k"] == 8
+    assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
+    assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}

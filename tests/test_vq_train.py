@@ -232,8 +232,20 @@ def test_parity_is_exact_on_the_decode_arm():
     teacher = sm.tiny_lm()
     student, _ = sm.tiny_vq_student(teacher)
     tokens = mx.zeros((1, 128), dtype=mx.int32)
-    rep = vq_train.parity(student, tokens)
+    rep = vq_train.parity(student, tokens, top_k=8)
     assert rep["max_abs_diff"] == 0.0 and rep["argmax_agreement"] == 1.0
+    assert rep["topk_kl_mnats"] == 0.0 and rep["top_k"] == 8
+
+
+def test_parity_kl_reads_a_graph_runtime_gap_in_mnats(monkeypatch):
+    teacher = sm.tiny_lm()
+    student, _ = sm.tiny_vq_student(teacher)
+    real = vq_train.traced_forward
+    monkeypatch.setattr(vq_train, "traced_forward",
+                        lambda fn, p, x: real(fn, p, x) * 1.05)      # a sharper graph
+    rep = vq_train.parity(student, np.arange(32, dtype=np.int32)[None], top_k=16)
+    # restricted to the top-k, the gate's KL can take either sign
+    assert abs(rep["topk_kl_mnats"]) > 1.0 and rep["max_abs_diff"] > 0.0
 
 
 class _ModeProbe(nn.Module):

@@ -83,6 +83,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.core.source.topk_cache import topk_kl
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime.vq_dense import _unpack_rows
 
@@ -98,6 +99,8 @@ class Group(enum.Enum):
 
 
 DEFAULT_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES})
+# the runtime's top-k the parity KL is taken over when no cache names one
+PARITY_TOP_K = 64
 # the groups an affine scale/bias belongs to (`key_group` names the finer one)
 AFFINE_GROUPS = frozenset({Group.AFFINE_ATTN, Group.AFFINE_MLP})
 # a module under one of these path segments is attention for `affine-attn`
@@ -623,13 +626,16 @@ def traced_forward(fn: Callable[[list[mx.array], mx.array], mx.array],
     return out
 
 
-def parity(model: nn.Module, tokens: np.ndarray) -> dict:
+def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K) -> dict:
     """Training-graph logits vs the runtime's on `tokens` [B, S]: the tuned
     parameters are only worth exporting if the graph they were tuned in
     computes what the runtime computes. The graph's logits are taken under
     the gradient transform the step runs in (`traced_forward` over the
     trainable parameters), since kernel paths differ there. Returns max
-    |diff|, that relative to max |logit|, and argmax agreement."""
+    |diff|, that relative to max |logit|, argmax agreement, and the mean
+    top-k KL(runtime || graph) in mnats over the runtime's own top `top_k`
+    (`topk_cache.topk_kl`, the gate's measure, so the gap reads in the
+    gate's units)."""
     x = mx.array(tokens)
     ref = model(x).astype(mx.float32)
     mx.eval(ref)
@@ -647,5 +653,10 @@ def parity(model: nn.Module, tokens: np.ndarray) -> dict:
     diff = float(mx.max(mx.abs(got - ref)).item())
     scale = float(mx.max(mx.abs(ref)).item()) or 1.0
     agree = float(mx.mean(mx.argmax(got, -1) == mx.argmax(ref, -1)).item())
+    ref_lp = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
+    idx = mx.argpartition(-ref_lp, kth=top_k - 1, axis=-1)[..., :top_k]
+    kl = topk_kl(got - mx.logsumexp(got, axis=-1, keepdims=True), idx,
+                 mx.take_along_axis(ref_lp, idx, axis=-1))
     return {"tokens": int(x.size), "max_abs_diff": diff, "max_rel_diff": diff / scale,
-            "argmax_agreement": agree}
+            "argmax_agreement": agree, "top_k": top_k,
+            "topk_kl_mnats": float(mx.mean(kl).item()) * 1000.0}
