@@ -160,12 +160,33 @@ def cmd_generate(a) -> int:
                                 load_tokenizer(Path(a.model)), todo, out, how,
                                 a.concurrency, _log)
     else:
-        from vqlab.family.model_loader import load_artifact
-        _use_device(a.device)
-        model, tok = load_artifact(a.model)
-        selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log)
+        _generate_here(a, todo, out, how)
     _log(f"GENERATE-DONE -> {out}")
     return 0
+
+
+def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling) -> None:
+    """`generate` with the model loaded here: its peak estimated before it
+    loads (selfgen.memory_estimate over the longest prompt) and guarded as
+    targets/train are, pressure checked while it decodes; the guard's record
+    joins the answer file's `runs`."""
+    from mlx_lm.utils import load_tokenizer
+
+    from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.family.model_loader import load_artifact
+    art = Artifact.open(a.model)
+    longest = max(len(selfgen.chat_prompt(load_tokenizer(Path(a.model)), r["messages"]))
+                  for r in todo)
+    batch = min(a.batch_size, len(todo))
+    mem = _memory_guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
+                                                a.max_tokens),
+                        "generation", a.force_memory)
+    selfgen.note_answer_run(out, {"memory": mem, "batch_size": a.batch_size,
+                                  "longest_prompt": longest})
+    _use_device(a.device)
+    model, tok = load_artifact(a.model)
+    selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
+                           _watchdog(a, "generation"))
 
 
 # ================================================================ targets
@@ -374,11 +395,14 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                    help="JSONL of answered token lists (resumes)")
     g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
     g.add_argument("--batch-size", type=int, default=32,
-                   help="sequences decoded at once")
+                   help="sequences decoded at once (refilled as each finishes)")
     g.add_argument("--temp", type=float, default=0.7)
     g.add_argument("--seed", type=int, default=1234,
                    help="sampling seed; -1 = unseeded")
     g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    g.add_argument("--force-memory", action="store_true",
+                   help="skip the memory preflight, limit and watchdog (recorded in the "
+                        "answer file's record)")
     g.add_argument("--endpoint",
                    help="a served model's URL (Knurlogic) instead of loading --model "
                         "here; --model then only supplies the chat template")

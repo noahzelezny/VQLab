@@ -110,15 +110,131 @@ def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
 
 
 def test_generate_local_appends_one_line_per_answer(tmp_path, monkeypatch):
-    monkeypatch.setattr(selfgen, "batch_answers",
-                        lambda model, tok, convs, *_a: [[1, 2]] * len(convs))
+    monkeypatch.setattr(selfgen, "continuous_answers",
+                        lambda model, tok, prompts, *_a: ((i, [1, 2]) for i in (1, 0)))
     out = tmp_path / "out.jsonl"
     todo = [{"id": "a", "messages": []}, {"id": "b", "messages": [], "holdout": True}]
-    selfgen.generate_local(None, None, todo, out, selfgen.Sampling(4, 0.7, -1), 1,
+    selfgen.generate_local(None, _Tiny, todo, out, selfgen.Sampling(4, 0.7, -1), 1,
                            lambda *_: None)
     recs = [json.loads(ln) for ln in out.read_text().splitlines()]
-    assert [r["id"] for r in recs] == ["a", "b"] and recs[1]["holdout"] is True
-    assert recs[0]["tokens"] == [1, 2]
+    assert [r["id"] for r in recs] == ["b", "a"] and recs[0]["holdout"] is True
+    assert recs[1]["tokens"] == [1, 2]
+
+
+# qwen3.8-27B's text config, the shape that swapped a 96 GB box at batch 32
+QWEN_27B = {"num_hidden_layers": 64, "full_attention_interval": 4,
+            "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+            "hidden_size": 5120, "vocab_size": 248320, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48}
+
+
+def test_kv_bytes_count_only_full_attention_layers():
+    assert selfgen.full_attention_layers(QWEN_27B) == 16
+    assert selfgen.kv_bytes_per_token(QWEN_27B) == 2 * 16 * 4 * 256 * 2     # 64 KiB
+    typed = {**QWEN_27B, "layer_types": ["linear_attention"] * 60 + ["full_attention"] * 4}
+    assert selfgen.full_attention_layers(typed) == 4
+    dense = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32,
+             "vocab_size": 40}
+    assert selfgen.kv_bytes_per_token(dense) == 2 * 2 * 4 * 8 * 2
+    assert selfgen.recurrent_bytes_per_sequence(dense) == 0
+
+
+def test_memory_estimate_adds_weights_kv_state_and_logits():
+    state = 48 * (3 * (2 * 16 * 128 + 48 * 128) * 2 + 48 * 128 * 128 * 4)
+    assert selfgen.recurrent_bytes_per_sequence(QWEN_27B) == state
+    got = selfgen.memory_estimate(10, {"text_config": QWEN_27B}, 32, 192, 8000)
+    assert got == 10 + 32 * 8192 * 65536 + 32 * state + 32 * 248320 * 8
+
+
+class _Tiny:
+    """A tokenizer for the tiny model: six end tokens, so answers end at
+    different lengths and the batch refills."""
+    eos_token_ids = frozenset(range(6))
+
+    @staticmethod
+    def decode(_ids):
+        return ""
+
+    @staticmethod
+    def apply_chat_template(messages, add_generation_prompt, tokenize):
+        return [int(m["content"]) for m in messages]
+
+
+PROMPTS = [[7 + i, 9, 11 + 2 * i][: 1 + i % 3] for i in range(9)]
+
+
+@pytest.fixture(scope="module")
+def tiny():
+    """A 2-layer llama on the CPU, seeded so its greedy answers end early
+    for some prompts (indices 5 and 6) and run to the cap for the rest."""
+    import mlx.core as mx
+    from mlx_lm.models import llama
+    with mx.stream(mx.cpu):
+        mx.random.seed(2)
+        m = llama.Model(llama.ModelArgs(
+            model_type="llama", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
+            num_attention_heads=4, rms_norm_eps=1e-5, vocab_size=40, num_key_value_heads=2))
+        mx.eval(m.parameters())
+    return m
+
+
+@pytest.fixture
+def on_cpu():
+    import mlx.core as mx
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    yield
+    mx.set_default_device(dev)
+
+
+def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, on_cpu):
+    from mlx_lm import batch_generate
+    from mlx_lm.sample_utils import make_sampler
+    greedy = make_sampler(temp=0.0)
+    fixed = []
+    for i in range(0, len(PROMPTS), 3):        # the old path: one call per batch
+        part = PROMPTS[i:i + 3]
+        o = batch_generate(tiny, _Tiny, part, max_tokens=12, return_token_ids=True,
+                           sampler=greedy, completion_batch_size=3)
+        fixed += [p + a for p, a in zip(part, o.token_ids, strict=True)]
+    assert len({len(f) for f in fixed}) > 2     # answers of different lengths
+    assert selfgen.batch_continue(tiny, _Tiny, PROMPTS, greedy, 12, 3) == fixed
+
+
+def test_a_finished_sequence_admits_the_next_prompt(tiny, on_cpu):
+    from mlx_lm.sample_utils import make_sampler
+    order = [i for i, _ in selfgen.continuous_answers(tiny, _Tiny, PROMPTS,
+                                                      make_sampler(temp=0.0), 12, 3)]
+    # prompt 6 enters when the short answer 5 leaves, and ends before 3 and 4
+    assert sorted(order) == list(range(9))
+    assert order.index(6) < order.index(4)
+
+
+def test_a_memory_pause_keeps_finished_answers_and_the_rerun_resumes(
+        tiny, on_cpu, tmp_path, monkeypatch):
+    from vqlab.core.box import memory
+    todo = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
+            for i, p in enumerate(PROMPTS)]
+    how = selfgen.Sampling(12, 0.0, 1234)
+    whole = tmp_path / "whole.jsonl"
+    selfgen.generate_local(tiny, _Tiny, todo, whole, how, 3, lambda *_: None)
+    levels = iter(["normal"] * 3 + ["critical"])
+    monkeypatch.setattr(memory, "pressure", lambda: next(levels, "normal"))
+    monkeypatch.setattr(memory, "top_holders", lambda n=5: [])
+    monkeypatch.setattr(selfgen, "CHECK_EVERY_STEPS", 4)
+    out = tmp_path / "out.jsonl"
+    with pytest.raises(memory.MemoryPressure):
+        selfgen.generate_local(tiny, _Tiny, todo, out, how, 3, lambda *_: None,
+                               lambda: memory.watchdog("generation"))
+    kept = [json.loads(ln) for ln in out.read_text().splitlines()]
+    assert 0 < len(kept) < len(todo)        # paused mid-run, finished answers whole
+    done = {r["id"] for r in kept}
+    selfgen.generate_local(tiny, _Tiny, [r for r in todo if r["id"] not in done], out,
+                           how, 3, lambda *_: None)
+    want = {r["id"]: r["tokens"] for r in map(json.loads, whole.read_text().splitlines())}
+    got = {r["id"]: r["tokens"] for r in map(json.loads, out.read_text().splitlines())}
+    assert got == want
 
 
 def _record(tmp_path, **over):

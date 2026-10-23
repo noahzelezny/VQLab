@@ -2,6 +2,7 @@
 DistillError -> exit mapping); the run is test_distill_train.py, the text
 test_selfgen.py, the cache test_targets.py."""
 import json
+from typing import ClassVar
 
 import pytest
 
@@ -37,6 +38,57 @@ def test_parser_defaults():
     assert (a.gen_batch_size, a.batch_size) == (16, 1)
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
     assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)
+    assert a.force_memory is False
+
+
+def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypatch):
+    import argparse
+
+    import mlx_lm.utils
+
+    import vqlab.family.model_loader as loader
+    from vqlab.core.artifacts import artifact
+    from vqlab.core.box import memory
+    from vqlab.fit import selfgen
+
+    class Art:
+        config: ClassVar[dict] = {"num_hidden_layers": 2, "num_attention_heads": 4,
+                                  "hidden_size": 32, "vocab_size": 40}
+
+        @staticmethod
+        def size():
+            return 1000
+
+    class Tok:
+        @staticmethod
+        def apply_chat_template(messages, add_generation_prompt, tokenize):
+            return [1] * len(messages)
+
+    def refuse(*_a, **_k):
+        raise AssertionError("loaded a model past the memory guard")
+    asked = {}
+
+    def require(need, what):
+        asked["need"] = need
+        raise memory.MemoryPressure(f"{what} does not fit now", holders=[])
+    monkeypatch.setattr(artifact.Artifact, "open", staticmethod(lambda _p: Art))
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
+    monkeypatch.setattr(loader, "load_artifact", refuse)
+    monkeypatch.setattr(memory, "require_bytes", require)
+    out = tmp_path / "a.jsonl"
+    selfgen.answer_record_path(out).write_text("{}")
+    a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
+                           device="cpu")
+    todo = [{"id": "x", "messages": [{}] * 3}, {"id": "y", "messages": [{}]}]
+    with pytest.raises(memory.MemoryPressure):
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234))
+    # two live sequences (fewer prompts than --batch-size), each 3 + 100 tokens
+    assert asked["need"] == selfgen.memory_estimate(1000, Art.config, 2, 3, 100)
+    a.force_memory = True                     # forced: no guard, and the record says so
+    with pytest.raises(AssertionError, match="past the memory guard"):
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234))
+    run = json.loads(selfgen.answer_record_path(out).read_text())["runs"][-1]
+    assert run["memory"]["forced"] is True and run["longest_prompt"] == 3
 
 
 def test_targets_dry_run_loads_nothing(capsys, monkeypatch):

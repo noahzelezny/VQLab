@@ -10,10 +10,11 @@ Which model generates is the caller's choice; this module owns the seeds,
 the sampling settings of record, reselect's one-at-a-time pool
 (`generate_pool`), distill's batched, resumable self-generated text file
 (`selfgen_text`, `--text`'s format, one line per sequence), and answers
-to a prompt file's conversations (`distill generate`): batched here or
-served by Knurlogic, split across boxes by `shard_of`, and packed into
-training rows by `text_rows`. Nothing here scores text: the teacher's
-top-k over it is fit/targets.py's.
+to a prompt file's conversations (`distill generate`): continuously
+batched here (`continuous_answers`, with the peak `memory_estimate` the
+command guards before loading) or served by Knurlogic, split across
+boxes by `shard_of`, and packed into training rows by `text_rows`.
+Nothing here scores text: the teacher's top-k over it is fit/targets.py's.
 
 An answer file carries a sidecar record (`<out>.json`, `answer_record`):
 how it was sampled, by which model or endpoint, from which prompt file (by
@@ -195,6 +196,13 @@ ANSWER_TIMEOUT_S = 4 * 3600
 # cache beyond its system prompt, so 1,700 of them do not churn it
 NO_CACHE_KEEP = {"X-Cache-Keep": "none"}
 SEED_MASK = 0x7FFFFFFF     # a request seed is a non-negative 31-bit int
+# local generation: memory checked every this many decode steps (~3 s at the
+# ~10 tok/s per row ANSWER_TIMEOUT_S is sized from)
+CHECK_EVERY_STEPS = 32
+PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
+KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
+RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
+BATCHING = "continuous"    # answer records name it: refill as sequences finish
 
 
 @dataclass(frozen=True)
@@ -254,7 +262,16 @@ def answer_record(how: Sampling, model: Path, endpoint: str | None, served: str 
     return {"sampling": dataclasses.asdict(how), "model": str(Path(model).resolve()),
             "endpoint": endpoint, "served_name": served if endpoint else None,
             "prompts": str(Path(prompts).resolve()), "prompts_sha256": sha256_file(prompts),
-            "shard": shard, "shards": shards}
+            "shard": shard, "shards": shards, "batching": BATCHING}
+
+
+def note_answer_run(out: Path, run: dict) -> None:
+    """Append one run's own facts (its memory guard: estimate, limit,
+    `--force-memory`) to `out`'s record under `runs`; never compared on a
+    resume, since each attempt sees different free memory."""
+    f = answer_record_path(out)
+    rec = read_json(f)
+    write_json_atomic(f, {**rec, "runs": [*rec.get("runs", []), run]})
 
 
 def check_answer_record(out: Path, record: dict) -> None:
@@ -321,45 +338,128 @@ def generate_served(endpoint: str, served: str, tok, todo: list[dict], out: Path
             put(fut.result())
 
 
-def batch_answers(model, tokenizer, conversations: Sequence[list[dict]], sampler,
-                  max_tokens: int, batch_size: int) -> list[list[int]]:
-    """Each conversation (chat messages ending in a user turn), chat-framed
-    with the generation prompt, plus the model's answer: prompt ids + answer
-    ids, decoded `batch_size` sequences at a time through mlx-lm's
-    BatchGenerator (one sequence at a time is bandwidth-idle on a MoE)."""
-    return batch_continue(model, tokenizer, [[int(t) for t in tokenizer.apply_chat_template(
-        c, add_generation_prompt=True, tokenize=True)] for c in conversations],
-        sampler, max_tokens, batch_size)
-
-
 def batch_continue(model, tokenizer, prompts: Sequence[list[int]], sampler,
                    max_tokens: int, batch_size: int) -> list[list[int]]:
     """Each prompt's ids plus the model's continuation of it, decoded
-    `batch_size` sequences at a time (answers and self-generation both)."""
-    from mlx_lm import batch_generate
-    out = batch_generate(model, tokenizer, prompts, max_tokens=max_tokens,
-                         return_token_ids=True, sampler=sampler,
-                         completion_batch_size=batch_size)
-    return [p + list(map(int, a)) for p, a in zip(prompts, out.token_ids, strict=True)]
+    `batch_size` sequences at a time (`continuous_answers`, collected back
+    into prompt order)."""
+    out: list[list[int]] = [[] for _ in prompts]
+    for i, ids in continuous_answers(model, tokenizer, prompts, sampler, max_tokens,
+                                     batch_size):
+        out[i] = ids
+    return out
+
+
+def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
+                       max_tokens: int, batch_size: int,
+                       check: Callable[[], None] | None = None
+                       ) -> Iterator[tuple[int, list[int]]]:
+    """(index into `prompts`, its ids plus the continuation) as each sequence
+    finishes, through ONE mlx-lm BatchGenerator holding `batch_size` live
+    sequences: a finished sequence's rows leave the batch's caches and the
+    next prompt is admitted, so memory follows the live sequences, not the
+    longest answer of a fixed batch. An EOS ends a sequence and is not kept,
+    as batch_generate does. `check()` runs every CHECK_EVERY_STEPS decode steps
+    (memory.watchdog: it raises, and the answers already yielded stand)."""
+    from mlx_lm.generate import BatchGenerator
+    gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
+                         sampler=sampler, max_tokens=max_tokens,
+                         completion_batch_size=batch_size,
+                         prefill_batch_size=min(batch_size, PREFILL_BATCH))
+    try:
+        uids = gen.insert([list(p) for p in prompts])
+        index = {u: i for i, u in enumerate(uids)}
+        got: dict[int, list[int]] = {u: [] for u in uids}
+        steps = 0
+        while responses := gen.next_generated():
+            for r in responses:
+                if r.finish_reason != "stop":
+                    got[r.uid].append(int(r.token))
+                if r.finish_reason is not None:
+                    i = index[r.uid]
+                    yield i, [int(t) for t in prompts[i]] + got.pop(r.uid)
+            steps += 1
+            if check is not None and steps % CHECK_EVERY_STEPS == 0:
+                check()
+    finally:
+        gen.close()
 
 
 def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch_size: int,
-                   log: Callable[[str], None]) -> None:
-    """Answer `todo` with a loaded model, `batch_size` conversations at a
-    time (`batch_answers`), appending one line per answer to `out`."""
+                   log: Callable[[str], None], check: Callable[[], None] | None = None
+                   ) -> None:
+    """Answer `todo` with a loaded model, `batch_size` live conversations at
+    a time (`continuous_answers`), appending each answer to `out` as it
+    finishes, so a pause (`check` raising memory.MemoryPressure) keeps every
+    finished answer and a rerun resumes by id."""
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
     if how.seed >= 0:
         mx.random.seed(how.seed)
-    sampler = make_sampler(temp=how.temp)
+    prompts = [chat_prompt(tok, r["messages"]) for r in todo]
     with _answer_sink(out, len(todo), log) as put:
-        for i in range(0, len(todo), batch_size):
-            part = todo[i:i + batch_size]
-            ids = batch_answers(model, tok, [r["messages"] for r in part], sampler,
-                                how.max_tokens, batch_size)
-            for r, t in zip(part, ids, strict=True):
-                put({"id": r["id"], "category": r.get("category"),
-                     "holdout": bool(r.get("holdout")), "tokens": t})
+        for i, ids in continuous_answers(model, tok, prompts, make_sampler(temp=how.temp),
+                                         how.max_tokens, batch_size, check):
+            r = todo[i]
+            put({"id": r["id"], "category": r.get("category"),
+                 "holdout": bool(r.get("holdout")), "tokens": ids})
+
+
+def chat_prompt(tok, messages: list[dict]) -> list[int]:
+    """A conversation chat-framed with the generation prompt, as ids."""
+    return [int(t) for t in tok.apply_chat_template(messages, add_generation_prompt=True,
+                                                    tokenize=True)]
+
+
+def full_attention_layers(cfg: dict) -> int:
+    """Decoder layers holding a KV cache that grows with the sequence: all of
+    them, except a hybrid's linear-attention layers (`layer_types`, or every
+    `full_attention_interval`-th layer full as qwen3_5 builds it). A
+    sliding-window layer counts as full (its cache is bounded, so this
+    overstates it)."""
+    n = cfg["num_hidden_layers"]
+    if cfg.get("layer_types"):
+        return sum(t != "linear_attention" for t in cfg["layer_types"][:n])
+    if cfg.get("full_attention_interval"):
+        return n // cfg["full_attention_interval"]
+    return n
+
+
+def kv_bytes_per_token(cfg: dict) -> int:
+    """KV-cache bytes one token of one sequence adds: keys and values over
+    the full-attention layers, in the activations' dtype."""
+    heads = cfg["num_attention_heads"]
+    head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
+    kv_heads = cfg.get("num_key_value_heads") or heads
+    return 2 * full_attention_layers(cfg) * kv_heads * head_dim * KV_DTYPE_BYTES
+
+
+def recurrent_bytes_per_sequence(cfg: dict) -> int:
+    """A hybrid's fixed per-sequence state over its linear-attention layers:
+    the conv window (activations' dtype) and the gated-delta state, fp32
+    [value heads, key dim, value dim] (mlx-lm's ArraysCache). 0 otherwise."""
+    linear = cfg["num_hidden_layers"] - full_attention_layers(cfg)
+    if not linear or "linear_num_value_heads" not in cfg:
+        return 0
+    kd, vd = cfg["linear_key_head_dim"], cfg["linear_value_head_dim"]
+    vh = cfg["linear_num_value_heads"]
+    conv_dim = 2 * cfg["linear_num_key_heads"] * kd + vh * vd
+    conv = (cfg.get("linear_conv_kernel_dim", 4) - 1) * conv_dim * KV_DTYPE_BYTES
+    return linear * (conv + vh * kd * vd * RECURRENT_STATE_BYTES)
+
+
+def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_tokens: int,
+                    max_tokens: int) -> int:
+    """Bytes `generate` peaks at: the weights, plus `batch_size` live
+    sequences each as long as the longest prompt plus every answer token
+    (the batch's KV cache is padded to its longest live row), their
+    recurrent state, and one decode step's fp32 logits and logprobs. `cfg`
+    is a config.json dict (a VLM's text_config is used)."""
+    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    kv = batch_size * (prompt_tokens + max_tokens) * kv_bytes_per_token(t)
+    state = batch_size * recurrent_bytes_per_sequence(t)
+    logits = batch_size * t["vocab_size"] * 4 * 2
+    return weights_bytes + kv + state + logits
 
 
 def _answers(path: Path) -> list[dict]:
