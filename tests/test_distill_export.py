@@ -61,6 +61,8 @@ def test_materialize_decodes_every_module_with_its_offsets(tmp_path):
     assert not any(k.endswith((".codes", ".codebook", ".vq_scales")) for k in got.index)
     assert got.index["model.norm.weight"] == "model-0.safetensors"
     assert (out / "mtp-head.safetensors").is_symlink()
+    # mlx-lm's loader globs model*.safetensors: a weight file it skips is a missing weight
+    assert all(f.startswith("model") for f in got.index.values())
     w = {m: mx.load(str(out / got.index[f"{m}.weight"]))[f"{m}.weight"] for m in map(_mod, (0, 1))}
     assert all(v.dtype == mx.bfloat16 and v.shape == (E, OUT, IN) for v in w.values())
     want0 = ref[_mod(0)].reshape(E, OUT, IN // G, G) + off.astype(mx.float32)[..., None]

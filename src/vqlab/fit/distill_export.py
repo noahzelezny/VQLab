@@ -10,7 +10,7 @@ MATERIALIZED. A run that trained `vq-offsets` (a probe the VQ format and
 its kernels do not carry) is written as plain weights instead: every VQ
 module becomes `<module>.weight`, the training graph's own decode
 (`vq_train.decode_weight`, scales*codebook[codes] + offset) cast to the
-model's dtype, one `materialized-LNNN.safetensors` per layer, its config
+model's dtype, one `model-materialized-LNNN.safetensors` per layer, its config
 entry dropped, so the arch's own (Switch)Linear runs it and scoring needs
 no kernel. `--init` writes the run's step-0 params the same way: the
 reference a trained arm pairs against, so both sides share one harness
@@ -48,8 +48,9 @@ from vqlab.util.fs import read_json
 PARTIAL = ".partial"
 # a VQ module's stored tensors, which a materialized artifact drops
 VQ_TENSORS = ("codes", "codebook", "vq_scales")
-# what a materialized artifact keeps its decoded weights in, one file per layer
-MATERIALIZED = "materialized-L{:03d}.safetensors"
+# what a materialized artifact keeps its decoded weights in, one file per
+# layer: mlx-lm loads only `model*.safetensors`, whatever the index says
+MATERIALIZED = "model-materialized-L{:03d}.safetensors"
 
 
 def checkpointer(run: Path) -> distill_train.Checkpointer:
