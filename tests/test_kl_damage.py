@@ -17,3 +17,32 @@ def test_load_direct_cpu_stream_evaluates_weights_on_the_cpu_stream(monkeypatch)
     model, tok = kl_damage.load_direct("x", cpu_stream=True)
     assert tok == "tok" and isinstance(model, nn.Linear)
     assert seen["device"] == mx.default_stream(mx.cpu)
+
+
+def test_score_per_position_keeps_every_positions_kl_and_match(monkeypatch, tmp_path):
+    import argparse
+
+    import mlx.core as mx
+    from mlx import nn
+
+    from vqlab.score import kl_damage
+
+    vocab, n, seq, k = 8, 3, 5, 4
+    toks = mx.random.randint(0, vocab, (n, seq))
+    idx = mx.broadcast_to(mx.arange(k), (n, seq, k)).astype(mx.int32)
+    lp = mx.log(mx.full((n, seq, k), 1.0 / k)).astype(mx.float16)
+    meta = {"teacher": "t", "num_samples": n, "seq_len": seq, "top_k": k,
+            "batch_size": 2}
+    monkeypatch.setattr(kl_damage.topk_cache, "read", lambda d: (toks, idx, lp, meta))
+    monkeypatch.setattr(kl_damage, "load_direct", lambda *a: (nn.Embedding(vocab, vocab), None))
+    monkeypatch.setattr(kl_damage, "_build", lambda *a: {})
+    monkeypatch.setattr("vqlab.family.version_stamp.check_cache", lambda *a, **k: None)
+    monkeypatch.setattr("vqlab.records.provenance.measured", lambda *a: {})
+    out = tmp_path / "pp.safetensors"
+    kl_damage.cmd_score(argparse.Namespace(
+        cache_dir=str(tmp_path), batch_size=None, out=None, allow_unmatched=False,
+        allow_build_mismatch=False, cpu_stream_load=False, model="m",
+        per_position=str(out)))
+    arrs = mx.load(str(out))
+    assert arrs["kl_millinats"].shape == (n, seq) == arrs["top1_agree"].shape
+    assert float(mx.min(arrs["kl_millinats"])) >= -1e-3

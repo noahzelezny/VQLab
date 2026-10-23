@@ -115,6 +115,10 @@ class Group(enum.Enum):
     AFFINE_MLP = "affine-mlp"
     AFFINE_EXPERTS = "affine-experts"
     NORMS = "norms"
+    # a modifier, no parameters of its own: the selected affine groups also
+    # take linears at AFFINE_MAX_BITS and above (a probe on an 8-bit base,
+    # which DWQ's rule would leave with nothing to train)
+    AFFINE_8BIT = "affine-8bit"
 
 
 DEFAULT_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES})
@@ -200,10 +204,13 @@ def affine_group(name: str, expert: bool = False) -> Group | None:
 
 def _affine_selected(name: str, module: nn.Module, groups: frozenset[Group]) -> bool:
     """Whether `groups` train the affine linear `module` at path `name`:
-    one with biases (affine mode) below AFFINE_MAX_BITS, in a selected
-    group (`affine` names the non-expert two)."""
+    one with biases (affine mode) below AFFINE_MAX_BITS (any width under
+    `affine-8bit`), in a selected group (`affine` names the non-expert two)."""
     expert = type(module).__name__ == "QuantizedSwitchLinear"
-    if "biases" not in module or getattr(module, "bits", AFFINE_MAX_BITS) >= AFFINE_MAX_BITS:
+    if "biases" not in module:
+        return False
+    if Group.AFFINE_8BIT not in groups \
+            and getattr(module, "bits", AFFINE_MAX_BITS) >= AFFINE_MAX_BITS:
         return False
     group = affine_group(name, expert)
     return group is not None and (group in groups or (Group.AFFINE in groups and not expert))

@@ -21,7 +21,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `act_stats.py`: `score act-stats`: how often each clamp in a family's parity list fires
 - `kernel_truth.py`: `score kernel-truth`: which dense VQ path is closer to exact float64
 - `kernel_truth_moe.py`: `score kernel-truth-moe`: the MoE twin of kernel-truth
-- `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output
+- `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output (`score --per-position` keeps each position's KL and top-1 match)
 - `kl_ladder.py`: `score kl-ladder`: rank rungs by KL against per-corpus teacher caches (the release gate)
 - `kl_pair.py`: `score kl-pair`: paired KL between two arms scored in separate runs
 - `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots exported, kl-laddered and paired against the base's saved arrays, one table

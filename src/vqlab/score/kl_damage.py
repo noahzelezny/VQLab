@@ -234,6 +234,7 @@ def cmd_score(args):
     build_check = numerics.check_cache(meta, build, allow=args.allow_build_mismatch)
 
     kl_sum = n_tok = agree = 0.0
+    per_kl, per_ag = [], []
     t0 = time.time()
     for s in range(0, len(toks), B):
         e = min(s + B, len(toks))
@@ -251,6 +252,9 @@ def cmd_score(args):
         kl_sum += float(mx.sum(kl).item())
         agree += float(mx.sum(ag).item())
         n_tok += kl.size
+        if args.per_position:
+            per_kl.append(np.array(kl * 1000.0, dtype=np.float32))
+            per_ag.append(np.array(ag, dtype=np.uint8))
         del s_lp_full, kl, ag
         gc.collect()
         mx.clear_cache()
@@ -279,6 +283,14 @@ def cmd_score(args):
           f"top-1 agreement {agree / n_tok:.2%}")
     print("LOWER KL = less damage. Compare rungs at matched size; the knee "
           "is where KL starts climbing faster than bytes are saved.")
+    if args.per_position:
+        # every position's KL and argmax match, so a caller can split them by
+        # span (or pair two students) without re-scoring
+        Path(args.per_position).parent.mkdir(parents=True, exist_ok=True)
+        mx.save_safetensors(args.per_position, {
+            "kl_millinats": mx.array(np.concatenate(per_kl)),
+            "top1_agree": mx.array(np.concatenate(per_ag))})
+        print(f"wrote {args.per_position}")
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(result, indent=1))
@@ -312,6 +324,9 @@ def main():
     s.add_argument("--batch-size", type=int, default=None)
     s.add_argument("--out", default=None, help="write result JSON here")
     s.add_argument("--allow-unmatched", action="store_true")
+    s.add_argument("--per-position", default=None,
+                   help="write each position's KL (millinats) and top-1 match "
+                        "here (safetensors, [N, S] each)")
     s.add_argument("--allow-build-mismatch", action="store_true",
                    help="score against a cache built with different numerics "
                         "(mlx, mlx-lm, arch file); recorded in the result")

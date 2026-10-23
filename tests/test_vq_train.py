@@ -118,6 +118,19 @@ def test_affine_experts_trains_the_expert_stack_not_the_8bit_router():
         vq_train.unfreeze(moe, vq_train.parse_groups("affine"))
 
 
+def test_affine_8bit_lifts_dwq_rule_for_the_selected_group_only():
+    m = nn.Module()
+    m.self_attn = nn.Module()
+    m.self_attn.q_proj = nn.Linear(64, 64)
+    m.mlp = nn.Module()
+    m.mlp.up_proj = nn.Linear(64, 64)
+    nn.quantize(m, group_size=32, bits=8)
+    with pytest.raises(vq_train.DistillError):           # DWQ's rule: 8-bit is left alone
+        vq_train.unfreeze(m, vq_train.parse_groups("affine-attn"))
+    assert set(vq_train.unfreeze(m, vq_train.parse_groups("affine-attn,affine-8bit"))) == \
+        {"self_attn.q_proj.scales", "self_attn.q_proj.biases"}
+
+
 def test_affine_expert_scales_get_a_gradient():
     moe = _tiny_moe()
     vq_train.unfreeze(moe, vq_train.parse_groups("affine-experts"))

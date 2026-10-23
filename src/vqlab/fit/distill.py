@@ -35,7 +35,8 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     MATERIALIZED (plain weights) and do not load under the base's runtime:
     vq-offsets (a per-group offset) and codebooks-per-expert (each switch
     module's codebook untied into private per-expert copies, its own
-    --codebook-lr). Affine groups skip 8-bit linears, as DWQ does.
+    --codebook-lr). Affine groups skip 8-bit linears, as DWQ does, unless
+    the affine-8bit modifier is selected (a probe on an 8-bit base).
     E27/E28 collapsed OOD tuning attention at 2 bits; the paired 3-corpus
     `vqlab kl-ladder` is the only verdict, on the exported snapshots
     (`vqlab score kl-snapshots` scores them all).
@@ -447,7 +448,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
-                        "affine-mlp; never lm_head),affine-experts,norms; probes that "
+                        "affine-mlp; never lm_head),affine-experts,norms; affine-8bit "
+                        "lets the affine groups take 8-bit linears; probes that "
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
