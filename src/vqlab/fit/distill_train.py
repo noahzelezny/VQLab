@@ -690,8 +690,9 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
     """Every named parameter must be a tensor of the artifact, same shape
     and dtype, and BIT-EQUAL to what the model loaded: a value the loader's
     sanitize() transformed (a norm offset, a renamed key) would export
-    tuned numbers into the wrong place."""
-    paths = list(paths)
+    tuned numbers into the wrong place. The vq-offsets probe is no artifact
+    tensor (export materializes it into plain weights) and is not checked."""
+    paths = [p for p in paths if not p.endswith(f".{vq_train.OFFSETS}")]
     art = Artifact.open(artifact)
     missing = [p for p in paths if p not in art.index]
     if missing:

@@ -38,6 +38,12 @@ its kernels.
 TRAINABLE GROUPS (`--train`, Group):
   codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
   scales     VQ per-group scales (vq_scales)
+  vq-offsets a per-group additive offset the VQ format does not carry,
+             W = scales*codebook[codes] + offset (affine's scale*q + bias),
+             shaped like vq_scales and zero-initialised (step 0 is the
+             base). A PROBE: the runtime kernels do not read it, so a run
+             with it exports only through `export --materialize` (plain
+             weights) and refuses `--stream`.
   affine     scales/biases of affine-quantized NON-expert linears below
              8 bits: affine-attn + affine-mlp, what mlx-lm's DWQ tunes
              minus the lm_head and the expert stacks. Embeddings, the
@@ -96,6 +102,7 @@ class Group(enum.Enum):
     """A set of parameters `--train` can select."""
     CODEBOOKS = "codebooks"
     SCALES = "scales"
+    VQ_OFFSETS = "vq-offsets"
     AFFINE = "affine"              # both of the two below
     AFFINE_ATTN = "affine-attn"
     AFFINE_MLP = "affine-mlp"
@@ -113,6 +120,8 @@ _ATTENTION = ("self_attn", "linear_attn")
 # DWQ's rule: an affine linear at this many bits or more is left as it is
 # (routers and their gates ship at 8)
 AFFINE_MAX_BITS = 8
+# the training-graph-only parameter `vq-offsets` adds to a VQ module
+OFFSETS = "vq_offsets"
 
 # the runtime entry points that dispatch a Metal kernel; any of them running
 # inside a train step means the graph is not the one being differentiated
@@ -196,6 +205,8 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
             keys.append("codebook")
         if Group.SCALES in groups:
             keys.append("vq_scales")
+        if Group.VQ_OFFSETS in groups:
+            keys.append(OFFSETS)
     elif cls in ("QuantizedLinear", "QuantizedSwitchLinear") \
             and _affine_selected(name, module, groups):
         keys += ["scales", "biases"]
@@ -207,7 +218,8 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
 
 # a trainable parameter's own name -> its group (the names module_keys
 # unfreezes; an affine scale/bias is resolved by its module path)
-_KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES, "weight": Group.NORMS}
+_KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
+               OFFSETS: Group.VQ_OFFSETS, "weight": Group.NORMS}
 
 
 def key_group(path: str) -> Group:
@@ -222,12 +234,16 @@ def key_group(path: str) -> Group:
 
 
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
-    """Freeze `model`, then unfreeze exactly the selected groups. Returns the
-    trainable parameter paths (sorted); raises DistillError if none match."""
+    """Freeze `model`, then unfreeze exactly the selected groups (giving
+    each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected).
+    Returns the trainable parameter paths (sorted); raises DistillError if
+    none match."""
     model.freeze()
     paths = []
     for name, m in model.named_modules():
         keys = module_keys(name, m, groups)
+        if OFFSETS in keys and OFFSETS not in m:
+            setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
@@ -320,29 +336,48 @@ def _gathered(codes: mx.array, codebook: mx.array, spec: VQSpec) -> mx.array:
 
 
 def _decode_rows(codes: mx.array, codebook: mx.array, scales: mx.array,
-                 spec: VQSpec) -> mx.array:
+                 spec: VQSpec, offsets: mx.array | None = None) -> mx.array:
     """`vq_dense._decode` of unpacked code rows: the same ops in the same
-    order, so the same fp16 weight [R, in_d]."""
-    return (_gathered(codes, codebook, spec) * scales[..., None]).reshape(-1, spec.in_d)
+    order, so the same fp16 weight [R, in_d]; `offsets` [R, groups] (the
+    vq-offsets probe) added per group after the scale."""
+    w = _gathered(codes, codebook, spec) * scales[..., None]
+    if offsets is not None:
+        w = w + offsets[..., None]
+    return w.reshape(-1, spec.in_d)
+
+
+def decode_weight(codes: mx.array, codebook: mx.array, scales: mx.array, spec: VQSpec,
+                  offsets: mx.array | None = None) -> mx.array:
+    """A VQ module's whole weight as the training graph decodes it: stored
+    codes [*lead, R, *] and scales [*lead, R, groups] (lead: the expert
+    axis of a switch module, none for a dense one) -> fp16 [*lead, R, in_d]."""
+    lead = scales.shape[:-1]
+    rows = int(np.prod(lead))
+    c = _codes_rows(codes.reshape(rows, -1), spec)
+    off = None if offsets is None else offsets.reshape(rows, -1)
+    return _decode_rows(c, codebook, scales.reshape(rows, -1), spec, off).reshape(
+        *lead, spec.in_d)
 
 
 def _row_grads(dw: mx.array, codes: mx.array, codebook: mx.array, scales: mx.array,
-               spec: VQSpec, d_cb: mx.array) -> tuple[mx.array, mx.array]:
+               spec: VQSpec, d_cb: mx.array) -> tuple[mx.array, mx.array, mx.array]:
     """One tile's dW [R, in_d] (float32) reduced onto its parameters without
     a dense weight: d scales [R, groups] = sum over the group of dW times
-    the gathered codeword; d codebook += dW times the row's scale,
-    scatter-added in float32 (native atomics; fp16's are a compare-and-swap
-    loop that serialises on a skewed histogram's hot codes) at the codes."""
+    the gathered codeword; d offsets [R, groups] = sum over the group of dW;
+    d codebook += dW times the row's scale, scatter-added in float32 (native
+    atomics; fp16's are a compare-and-swap loop that serialises on a skewed
+    histogram's hot codes) at the codes. An offset does not enter the
+    codebook's or the scales' gradient (W is linear in it)."""
     dw = dw.reshape(codes.shape[0], -1, spec.group_size)
     d_s = mx.sum(dw * _gathered(codes, codebook, spec).astype(mx.float32), axis=-1)
     d_g = (dw * scales[..., None].astype(mx.float32)).reshape(-1, spec.dim)
-    return d_s, d_cb.at[codes.reshape(-1)].add(d_g)
+    return d_s, mx.sum(dw, axis=-1), d_cb.at[codes.reshape(-1)].add(d_g)
 
 
 def _dense_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.array,
-                   spec: VQSpec) -> mx.array:
+                   spec: VQSpec, offsets: mx.array | None = None) -> mx.array:
     """VQLinear's decode-then-GEMM arm, whole weight, no kernel."""
-    w = _decode_rows(_codes_rows(codes, spec), codebook, scales, spec)
+    w = _decode_rows(_codes_rows(codes, spec), codebook, scales, spec, offsets)
     xf = x.reshape(-1, spec.in_d)
     return (xf @ w.T.astype(xf.dtype)).reshape(*x.shape[:-1], spec.out_d)
 
@@ -352,24 +387,29 @@ def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     """dX, d codebook, d scales of `_dense_forward`, in tiles of output rows:
     each tile decodes its rows of W for dX = dY W and forms its rows of dW
     = dY^T X, reduced at once by `_row_grads`; neither W nor dW exists
-    whole."""
-    x, codebook, scales, codes = primals
+    whole. A fifth primal is the vq-offsets, whose gradient is returned
+    last."""
+    x, codebook, scales, codes, *offsets = primals
+    off = offsets[0] if offsets else None
     xf = x.reshape(-1, spec.in_d).astype(mx.float32)
     dy = cotangent.reshape(-1, spec.out_d).astype(mx.float32)
     d_x = mx.zeros(xf.shape, mx.float32)
     d_cb = mx.zeros(codebook.shape, mx.float32)
-    d_s = []
+    d_s, d_b = [], []
     step = max(1, TILE_ELEMS // spec.in_d)
     for o0 in range(0, spec.out_d, step):
         rows = slice(o0, min(o0 + step, spec.out_d))
         c = _codes_rows(codes[rows], spec)
-        w = _decode_rows(c, codebook, scales[rows], spec)
+        w = _decode_rows(c, codebook, scales[rows], spec, None if off is None else off[rows])
         d_x = d_x + dy[:, rows] @ w.astype(mx.float32)
-        ds_t, d_cb = _row_grads(dy[:, rows].T @ xf, c, codebook, scales[rows], spec, d_cb)
-        d_x, d_cb, ds_t = map(_detached, (d_x, d_cb, ds_t))
+        ds_t, db_t, d_cb = _row_grads(dy[:, rows].T @ xf, c, codebook, scales[rows], spec,
+                                      d_cb)
+        d_x, d_cb, ds_t, db_t = map(_detached, (d_x, d_cb, ds_t, db_t))
         d_s.append(ds_t)
-    return (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
-            mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
+        d_b.append(db_t)
+    grads = (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
+             mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
+    return grads if off is None else (*grads, mx.concatenate(d_b).astype(off.dtype))
 
 
 def _vq_spec(module: nn.Module, group_size: int) -> VQSpec:
@@ -378,12 +418,17 @@ def _vq_spec(module: nn.Module, group_size: int) -> VQSpec:
                   group_size, int(module.pack_bits or 0))
 
 
+def _offsets(module: nn.Module) -> tuple[mx.array, ...]:
+    """The module's vq-offsets as a trailing primal, or none."""
+    return (module[OFFSETS],) if OFFSETS in module else ()
+
+
 def dense_graph_call(self, x: mx.array) -> mx.array:
     """VQLinear in train mode: `_dense_forward` with the tiled backward."""
     spec = _vq_spec(self, self.group_size)
-    fn = mx.custom_function(lambda *a: _detached(_dense_forward(*a, spec)))
+    fn = mx.custom_function(lambda *a: _detached(_dense_forward(*a[:4], spec, *a[4:])))
     fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec))
-    return fn(x, self.codebook, self.vq_scales, self.codes)
+    return fn(x, self.codebook, self.vq_scales, self.codes, *_offsets(self))
 
 
 def _compute_dtype() -> mx.Dtype:
@@ -393,15 +438,12 @@ def _compute_dtype() -> mx.Dtype:
 
 def _switch_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.array,
                     sel: mx.array, rhs: mx.array, spec: VQSpec,
-                    sorted_indices: bool) -> mx.array:
+                    sorted_indices: bool, offsets: mx.array | None = None) -> mx.array:
     """VQSwitchLinear's routed arm: decode the experts `sel` names, then
     gather_mm with `rhs` (each pair's position in `sel`), the runtime's fp16
     compute and output cast."""
-    n_used = int(sel.shape[0])
-    rows = n_used * spec.out_d
-    c = _codes_rows(codes[sel].reshape(rows, -1), spec)
-    w = _decode_rows(c, codebook, scales[sel].reshape(rows, -1), spec)
-    w = w.reshape(n_used, spec.out_d, spec.in_d)
+    w = decode_weight(codes[sel], codebook, scales[sel], spec,
+                      None if offsets is None else offsets[sel])
     ct = _compute_dtype()
     y = mx.gather_mm(x.astype(ct), w.swapaxes(-1, -2).astype(ct), rhs_indices=rhs,
                      sorted_indices=sorted_indices)
@@ -424,8 +466,10 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     dX (gather_mm) and forms each expert's dW from its own pairs only
     (segmented_mm), reduced at once by `_row_grads`. `pairs` is the routed
     position (in `sel`) of every pair, host-side. Unrouted experts get
-    exactly zero scales gradient."""
-    x, codebook, scales, codes, sel, rhs = primals
+    exactly zero scales (and offsets) gradient. A seventh primal is the
+    vq-offsets, whose gradient is returned last."""
+    x, codebook, scales, codes, sel, rhs, *offsets = primals
+    off = offsets[0] if offsets else None
     m = x.shape[-2]
     n_pairs, n_used = pairs.size, int(sel.shape[0])
     order = np.argsort(pairs.reshape(-1), kind="stable")
@@ -434,7 +478,7 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     xs = xs[mx.array(order)].astype(mx.float32)
     dys = cotangent.reshape(n_pairs, m, spec.out_d)[mx.array(order)].astype(mx.float32)
     d_cb = mx.zeros(codebook.shape, mx.float32)
-    d_s, d_xs = [], []
+    d_s, d_b, d_xs = [], [], []
     step = max(1, TILE_ELEMS // (spec.out_d * spec.in_d))
     for e0 in range(0, n_used, step):
         e1 = min(e0 + step, n_used)
@@ -442,22 +486,29 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
         rows = (e1 - e0) * spec.out_d
         c = _codes_rows(codes[sel[e0:e1]].reshape(rows, -1), spec)
         sc = scales[sel[e0:e1]].reshape(rows, -1)
-        w = _decode_rows(c, codebook, sc, spec).reshape(e1 - e0, spec.out_d, spec.in_d)
+        ob = None if off is None else off[sel[e0:e1]].reshape(rows, -1)
+        w = _decode_rows(c, codebook, sc, spec, ob).reshape(e1 - e0, spec.out_d, spec.in_d)
         local = mx.array((pairs.reshape(-1)[order[lo:hi]] - e0).astype(np.uint32))
         d_xs.append(_detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
                                            rhs_indices=local, sorted_indices=True)))
         seg = mx.array(np.stack([bounds[e0:e1] - lo, bounds[e0 + 1:e1 + 1] - lo], -1) * m)
         dw = mx.segmented_mm(dys[lo:hi].reshape(-1, spec.out_d).T,
                              xs[lo:hi].reshape(-1, spec.in_d), seg.astype(mx.uint32))
-        ds_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, codebook, sc, spec, d_cb)
-        ds_t, d_cb = _detached(ds_t), _detached(d_cb)
+        ds_t, db_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, codebook, sc, spec,
+                                      d_cb)
+        ds_t, db_t, d_cb = map(_detached, (ds_t, db_t, d_cb))
         d_s.append(ds_t)
+        d_b.append(db_t)
     d_x = mx.concatenate(d_xs)[mx.array(np.argsort(order))]
     d_x = _sum_to(d_x.reshape(*pairs.shape, m, spec.in_d), x.shape)
-    d_sc = mx.zeros(scales.shape, mx.float32).at[sel].add(
-        mx.concatenate(d_s).reshape(n_used, *scales.shape[1:]))
-    return (d_x.astype(x.dtype), d_cb.astype(codebook.dtype), d_sc.astype(scales.dtype),
-            mx.zeros_like(codes), mx.zeros_like(sel), mx.zeros_like(rhs))
+
+    def routed(parts: list[mx.array], like: mx.array) -> mx.array:
+        """Per routed expert rows -> the whole [E, out, groups] gradient."""
+        return mx.zeros(like.shape, mx.float32).at[sel].add(
+            mx.concatenate(parts).reshape(n_used, *like.shape[1:])).astype(like.dtype)
+    grads = (d_x.astype(x.dtype), d_cb.astype(codebook.dtype), routed(d_s, scales),
+             mx.zeros_like(codes), mx.zeros_like(sel), mx.zeros_like(rhs))
+    return grads if off is None else (*grads, routed(d_b, off))
 
 
 def switch_graph_call(self, x: mx.array, indices: mx.array,
@@ -473,10 +524,11 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     remap = np.zeros(int(self.codes.shape[0]), dtype=np.uint32)
     remap[used] = np.arange(len(used), dtype=np.uint32)
     pairs = remap[idx]
-    fn = mx.custom_function(lambda *a: _detached(_switch_forward(*a, spec, sorted_indices)))
+    fn = mx.custom_function(lambda *a: _detached(
+        _switch_forward(*a[:6], spec, sorted_indices, *a[6:])))
     fn.vjp(lambda primals, cot, _out: _switch_backward(primals, cot, pairs, spec))
     y = fn(x, self.codebook, self.vq_scales, self.codes,
-           mx.array(used.astype(np.uint32)), mx.array(pairs))
+           mx.array(used.astype(np.uint32)), mx.array(pairs), *_offsets(self))
     return y.reshape(*indices.shape, 1, spec.out_d)
 
 

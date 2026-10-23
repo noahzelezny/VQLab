@@ -6,6 +6,16 @@ the base's other files (core.artifacts.write_with_tensors), with a build
 record naming the calibration and the groups. Codes, geometry and runtime
 are the base's.
 
+MATERIALIZED. A run that trained `vq-offsets` (a probe the VQ format and
+its kernels do not carry) is written as plain weights instead: every VQ
+module becomes `<module>.weight`, the training graph's own decode
+(`vq_train.decode_weight`, scales*codebook[codes] + offset) cast to the
+model's dtype, one `materialized-LNNN.safetensors` per layer, its config
+entry dropped, so the arch's own (Switch)Linear runs it and scoring needs
+no kernel. `--init` writes the run's step-0 params the same way: the
+reference a trained arm pairs against, so both sides share one harness
+(the plain path is not the VQ kernels' numerics).
+
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
 dir without one, and a rerun after a kill removes the stale partial and
@@ -21,14 +31,25 @@ from pathlib import Path
 import mlx.core as mx
 
 from vqlab import config
-from vqlab.core.artifacts.artifact import Artifact, write_with_tensors
+from vqlab.core.artifacts.artifact import (
+    Artifact,
+    layer_of,
+    write_config,
+    write_index,
+    write_rewritten,
+    write_with_tensors,
+)
 from vqlab.core.source import topk_cache
-from vqlab.fit import distill_train, stream_train
+from vqlab.fit import distill_train, stream_train, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json
 
 PARTIAL = ".partial"
+# a VQ module's stored tensors, which a materialized artifact drops
+VQ_TENSORS = ("codes", "codebook", "vq_scales")
+# what a materialized artifact keeps its decoded weights in, one file per layer
+MATERIALIZED = "materialized-L{:03d}.safetensors"
 
 
 def checkpointer(run: Path) -> distill_train.Checkpointer:
@@ -39,7 +60,8 @@ def checkpointer(run: Path) -> distill_train.Checkpointer:
     return distill_train.WholeCheckpointer(run)
 
 
-def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str]) -> dict:
+def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
+            at_init: bool, plain: bool) -> dict:
     """The build record's method block."""
     tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
     return {"recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
@@ -50,7 +72,9 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "calibration_teacher": tmeta.get("teacher"),
             "calibration_seeds": tmeta.get("seeds"),
             "calibration_gen_seed": tmeta.get("gen_seed"),
-            "exported_step": step or state.step,
+            "exported_step": 0 if at_init else step or state.step,
+            "materialized": "VQ modules decoded to plain weights (vq-offsets probe)"
+                            if plain else None,
             "calibration_temp": tmeta.get("temp"),
             "targets_meta_sha256": rec["targets_meta_sha256"],
             "trainable_groups": rec["config"]["groups"],
@@ -59,19 +83,80 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "kept_step": state.best_step if state.stopped else state.step,
             "parity": rec.get("parity"),
             "unchanged_after_rounding": sorted(unchanged),
-            "runtime_profile": "unchanged: the base's config and runtime",
+            "runtime_profile": "the arch's plain linears for the VQ modules" if plain
+                               else "unchanged: the base's config and runtime",
             "naming": "v3 is a build/release name only, never a runtime profile value"}
 
 
+def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: mx.Dtype,
+                log: Callable[[str], None]) -> None:
+    """Write the NEW dir `out`: `base` with every VQ module as a plain
+    `<module>.weight` in `dtype`, decoded from `params` where they name its
+    tensor (codebook, vq_scales, vq_offsets) and the base's otherwise."""
+    if base.config.get("vq_skipzero") or any(
+            base.config.get(k) for k in ("vq_linear", "vq_embed", "vq_ple")):
+        raise DistillError("materialize covers vq_modules only (no skip-zero, dense VQ "
+                           "linear, VQ embedding or PLE)")
+    mods = base.map("vq_modules")
+    stored = {f"{m}.{t}" for m in mods for t in VQ_TENSORS}
+    write_rewritten(base, out, {base.index[k] for k in stored},
+                    lambda tens: {k: v for k, v in tens.items() if k not in stored})
+    weight_map = {k: f for k, f in base.index.items() if k not in stored}
+    by_layer: dict[int, list[str]] = {}
+    for m in sorted(mods):
+        by_layer.setdefault(layer_of(m), []).append(m)
+    for layer, names in sorted(by_layer.items()):
+        tensors = {}
+        for m in names:
+            e = mods[m]
+            src = {t: params.get(f"{m}.{t}") for t in (*VQ_TENSORS, vq_train.OFFSETS)}
+            for t in VQ_TENSORS:
+                if src[t] is None:
+                    with mx.stream(mx.cpu):
+                        src[t] = mx.load(str(base.dir / base.index[f"{m}.{t}"]))[f"{m}.{t}"]
+            spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"],
+                                   int(e.get("pack_bits", 0)))
+            w = vq_train.decode_weight(src["codes"], src["codebook"].astype(mx.float16),
+                                       src["vq_scales"].astype(mx.float16), spec,
+                                       None if src[vq_train.OFFSETS] is None
+                                       else src[vq_train.OFFSETS].astype(mx.float16))
+            tensors[f"{m}.weight"] = w.astype(dtype)
+            mx.eval(tensors[f"{m}.weight"])
+        name = MATERIALIZED.format(layer)
+        mx.save_safetensors(str(out / name), tensors, metadata={"format": "mlx"})
+        weight_map.update(dict.fromkeys(tensors, name))
+        del tensors
+        mx.clear_cache()
+        log(f"materialized layer {layer}: {len(names)} modules")
+    cfg = dict(base.config, vq_modules={})
+    write_config(out, cfg)
+    write_index(out, weight_map)
+
+
+def _model_dtype(base: Artifact) -> mx.Dtype:
+    """The dtype the base's activations run in (its text config's), which a
+    materialized weight is cast to."""
+    name = (base.config.get("text_config") or base.config).get("dtype") \
+        or base.config.get("torch_dtype", "bfloat16")
+    return getattr(mx, name)
+
+
 def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
-           args: argparse.Namespace, log: Callable[[str], None]) -> Path:
-    """Write the run's params at `step` (0: final) into the NEW dir `out`;
-    `ap`/`args` are the command line the build record keeps. Raises
-    DistillError when the run, the base or `out` forbids it."""
+           args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False) -> Path:
+    """Write the run's params at `step` (0: final; `at_init`: its step-0
+    params, materialized runs only) into the NEW dir `out`; `ap`/`args` are
+    the command line the build record keeps. A run that trained vq-offsets
+    is materialized (module docstring). Raises DistillError when the run,
+    the base or `out` forbids it."""
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
-    final = distill_train.tuned_params(run, step, checkpointer(run))
+    plain = vq_train.Group.VQ_OFFSETS.value in rec.get("config", {}).get("groups", [])
+    if at_init and not plain:
+        raise DistillError("--init exports the step-0 params, which are the base itself "
+                           "unless the run is materialized (vq-offsets)")
+    final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
+             else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(rec["artifact"])
     if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
@@ -89,18 +174,21 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
                    "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32))).item())}
                for k in sorted(new)}
     unchanged = [k for k in new if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
-    if len(unchanged) == len(new):
+    if len(unchanged) == len(new) and not plain:
         raise DistillError("after rounding to the storage dtype no tuned tensor differs "
                            "from the base; nothing to write")
     part = out.with_name(out.name + PARTIAL)
     if part.exists():
         log(f"removing a stale {part.name} (an earlier export was interrupted)")
         shutil.rmtree(part)
-    write_with_tensors(Artifact.open(base), part, new)
+    if plain:
+        materialize(Artifact.open(base), part, new, _model_dtype(Artifact.open(base)), log)
+    else:
+        write_with_tensors(Artifact.open(base), part, new)
     try:
         provenance.write_build_record(
             part, tool="distill", script=__file__, ap=ap, args=args,
-            method=_method(rec, state, step, unchanged),
+            method=_method(rec, state, step, unchanged, at_init, plain),
             inputs=[("base", base), ("targets", Path(rec["targets"])), ("run", run)],
             modules=modules)
     except BaseException:

@@ -21,6 +21,7 @@ import re
 import shutil
 import struct
 import subprocess
+from collections.abc import Callable
 from functools import cached_property
 
 INDEX = "model.safetensors.index.json"
@@ -197,49 +198,55 @@ def copy_other_files(src: Artifact, out) -> None:
 def write_with_tensors(src: Artifact, out, new: dict) -> set[str]:
     """Write a NEW artifact dir `out` that is `src` with the tensors in `new`
     ({name: mx.array}) replaced, each the same shape and dtype as the one it
-    replaces. A shard holding a replaced tensor is rewritten; every other
-    .safetensors file (shards and unindexed sidecars such as an MTP head) is
-    symlinked to its real file; subdirectories are copied with their links
-    kept; other files (config, index, model.py, tokenizer, processor
-    configs) are real copies. Build records are not carried: the caller
-    writes its own. On any failure `out` is removed, so a retry starts clean.
-    Returns the names of the shards rewritten."""
-    out = pathlib.Path(out)
+    replaces (`write_rewritten`). Returns the names of the shards rewritten."""
     missing = sorted(set(new) - set(src.index))
     if missing:
         raise ValueError(f"{len(missing)} tensors not in {src.dir}, e.g. {missing[:3]}")
     touched = {src.index[k] for k in new}
-    out.mkdir(parents=True)
-    try:
-        _write_dir(src, out, new, touched)
-    except BaseException:
-        shutil.rmtree(out, ignore_errors=True)
-        raise
+
+    def replace(tens: dict) -> dict:
+        for k in set(tens) & set(new):
+            if new[k].shape != tens[k].shape or new[k].dtype != tens[k].dtype:
+                raise ValueError(f"{k}: {new[k].shape}/{new[k].dtype} would replace "
+                                 f"{tens[k].shape}/{tens[k].dtype}")
+            tens[k] = new[k]
+        return tens
+    write_rewritten(src, out, touched, replace)
     return touched
 
 
-def _write_dir(src: Artifact, out: pathlib.Path, new: dict, touched: set[str]) -> None:
+def write_rewritten(src: Artifact, out, touched: set[str],
+                    rewrite: Callable[[dict], dict]) -> None:
+    """Write a NEW artifact dir `out` from `src`: each shard named in
+    `touched` is rewritten as `rewrite(its tensors)`; every other
+    .safetensors file (shards and unindexed sidecars such as an MTP head) is
+    symlinked to its real file; subdirectories are copied with their links
+    kept; other files (config, index, model.py, tokenizer, processor
+    configs) are real copies, for the caller to amend when the tensors it
+    wrote need it. Build records are not carried: the caller writes its
+    own. On any failure `out` is removed, so a retry starts clean."""
     import mlx.core as mx
-    for f in sorted(src.dir.iterdir()):
-        dst = out / f.name
-        if f.name == "__pycache__" or f.name in RECORDS:
-            continue
-        if f.is_dir():
-            shutil.copytree(f, dst, symlinks=True)
-        elif f.name in touched:
-            tens = mx.load(str(f))                     # the link path keeps the extension
-            for k in set(tens) & set(new):
-                if new[k].shape != tens[k].shape or new[k].dtype != tens[k].dtype:
-                    raise ValueError(f"{k}: {new[k].shape}/{new[k].dtype} would replace "
-                                     f"{tens[k].shape}/{tens[k].dtype}")
-                tens[k] = new[k]
-            mx.save_safetensors(str(dst), tens, metadata={"format": "mlx"})
-            del tens
-            mx.clear_cache()
-        elif f.name.endswith(".safetensors"):
-            place(os.path.realpath(f), dst)
-        else:
-            shutil.copy(os.path.realpath(f), dst)
+    out = pathlib.Path(out)
+    out.mkdir(parents=True)
+    try:
+        for f in sorted(src.dir.iterdir()):
+            dst = out / f.name
+            if f.name == "__pycache__" or f.name in RECORDS:
+                continue
+            if f.is_dir():
+                shutil.copytree(f, dst, symlinks=True)
+            elif f.name in touched:
+                tens = rewrite(mx.load(str(f)))       # the link path keeps the extension
+                mx.save_safetensors(str(dst), tens, metadata={"format": "mlx"})
+                del tens
+                mx.clear_cache()
+            elif f.name.endswith(".safetensors"):
+                place(os.path.realpath(f), dst)
+            else:
+                shutil.copy(os.path.realpath(f), dst)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
 
 
 # ------------------------------------------------------------------- sizes

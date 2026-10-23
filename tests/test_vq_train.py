@@ -162,13 +162,15 @@ def _vq_module(switch: bool, packed: bool):
 
 
 def _graph_grads(m, call, args, r, plain: bool):
-    """Forward and (dX, d codebook, d scales) of `sum(call(...) * r)`; with
-    `plain`, mlx's own autodiff through the undecorated forward instead of
-    the tiled vjp."""
+    """Forward and (dX, d codebook, d scales[, d vq_offsets]) of
+    `sum(call(...) * r)`; with `plain`, mlx's own autodiff through the
+    undecorated forward instead of the tiled vjp."""
+    off = vq_train.OFFSETS in m
     if plain:
         def dense(_self, x):
             spec = vq_train._vq_spec(m, m.group_size)
-            return vq_train._dense_forward(x, m.codebook, m.vq_scales, m.codes, spec)
+            return vq_train._dense_forward(x, m.codebook, m.vq_scales, m.codes, spec,
+                                           *vq_train._offsets(m))
 
         def switch(_self, x, idx):
             used = np.unique(np.array(idx))
@@ -178,16 +180,21 @@ def _graph_grads(m, call, args, r, plain: bool):
             return vq_train._switch_forward(x, m.codebook, m.vq_scales, m.codes,
                                             mx.array(used.astype(np.uint32)),
                                             mx.array(remap[np.array(idx)]), spec,
-                                            False).reshape(*idx.shape, 1, spec.out_d)
+                                            False, *vq_train._offsets(m)
+                                            ).reshape(*idx.shape, 1, spec.out_d)
         call = switch if call is vq_train.switch_graph_call else dense
 
-    def loss(x, cbk, scl):
+    def loss(x, cbk, scl, *ofs):
         m.codebook, m.vq_scales = cbk, scl
+        if ofs:
+            m.vq_offsets = ofs[0]
         return mx.sum(call(m, x, *args[1:]) * r)
-    cb, sc = m.codebook, m.vq_scales
+    params = (m.codebook, m.vq_scales, *vq_train._offsets(m))
     fwd = call(m, *args)
-    _, grads = mx.value_and_grad(loss, argnums=(0, 1, 2))(args[0], cb, sc)
-    m.codebook, m.vq_scales = cb, sc
+    _, grads = mx.value_and_grad(loss, argnums=tuple(range(3 + off)))(args[0], *params)
+    m.codebook, m.vq_scales = params[:2]
+    if off:
+        m.vq_offsets = params[2]
     return fwd, [np.array(g.astype(mx.float32)) for g in grads]
 
 
@@ -217,6 +224,75 @@ def test_tiled_backward_matches_autodiff(monkeypatch, switch, packed):
         assert err < tol, f"d{name} off autodiff by {err:.3g}"
     if switch:
         assert not got[2][1].any()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("switch", [False, True])
+def test_offsets_backward_matches_autodiff(monkeypatch, switch, packed):
+    """With vq-offsets (W = s*c + b per group, nonzero b) the tiled vjp
+    gives autodiff's gradients for X, the codebook, the scales AND the
+    offsets, forms the identical forward, and leaves an unrouted expert's
+    offsets at exactly zero."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
+    m = _vq_module(switch, packed)
+    m.codebook = m.codebook.astype(mx.float32)
+    rng = np.random.default_rng(5)
+    m.vq_offsets = mx.array((rng.standard_normal(m.vq_scales.shape) * 0.1).astype(np.float16))
+    call = vq_train.switch_graph_call if switch else vq_train.dense_graph_call
+    x = mx.array(rng.standard_normal((6, 1, 1, 128) if switch else (5, 128)).astype(np.float32))
+    idx = mx.array(np.array([[0, 2]] * 3 + [[2, 3]] * 3, dtype=np.uint32))
+    args = (x, idx) if switch else (x,)
+    r = mx.array(rng.standard_normal(call(m, *args).shape).astype(np.float32))
+    fwd, got = _graph_grads(m, call, args, r, plain=False)
+    fwd_ref, want = _graph_grads(m, call, args, r, plain=True)
+    assert mx.array_equal(fwd, fwd_ref)
+    assert len(got) == 4
+    for name, g, w, tol in zip(("x", "codebook", "scales", "offsets"), got, want,
+                               (1e-5, 4e-3, 2e-3, 2e-3), strict=True):
+        err = np.abs(g - w).max() / np.abs(w).max()
+        assert err < tol, f"d{name} off autodiff by {err:.3g}"
+    if switch:
+        assert not got[3][1].any()
+
+
+def test_offsets_closed_form():
+    """d offsets is the group sum of dW = dY^T X (float64 reference), and
+    the forward adds the offset to every weight of its group."""
+    m = _vq_module(False, False)
+    rng = np.random.default_rng(6)
+    b = rng.standard_normal(m.vq_scales.shape).astype(np.float16) * np.float16(0.1)
+    x = rng.standard_normal((7, 128)).astype(np.float32)
+    r = rng.standard_normal((7, 8)).astype(np.float32)
+    w0 = np.array(vq_train._dense_forward(mx.eye(128), m.codebook, m.vq_scales, m.codes,
+                                          vq_train._vq_spec(m, 32))).T
+    m.vq_offsets = mx.array(b)
+    w1 = np.array(vq_train._dense_forward(mx.eye(128), m.codebook, m.vq_scales, m.codes,
+                                          vq_train._vq_spec(m, 32), m.vq_offsets)).T
+    assert np.allclose(w1 - w0, np.repeat(b.astype(np.float32), 32, axis=-1), atol=2e-3)
+    _, (*_, g_b) = _graph_grads(m, vq_train.dense_graph_call, (mx.array(x),), mx.array(r),
+                                plain=False)
+    want = (r.T.astype(np.float64) @ x).reshape(8, 4, 32).sum(-1)
+    assert np.abs(g_b - want).max() / np.abs(want).max() < 2e-3          # fp16 offsets out
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_zero_offsets_leave_the_forward_bit_identical(switch):
+    """`unfreeze` with vq-offsets gives every VQ module a zero offset that
+    is trainable, and the step-0 graph forward equals the forward without
+    it bit for bit."""
+    m = _vq_module(switch, True)
+    rng = np.random.default_rng(8)
+    call = vq_train.switch_graph_call if switch else vq_train.dense_graph_call
+    x = mx.array(rng.standard_normal((6, 1, 1, 128) if switch else (5, 128)).astype(np.float32))
+    args = (x, mx.array(np.array([[0, 2]] * 6, dtype=np.uint32))) if switch else (x,)
+    before = call(m, *args)
+    wrap = nn.Module()
+    wrap.lin = m
+    paths = vq_train.unfreeze(wrap, vq_train.parse_groups("vq-offsets"))
+    assert paths == ["lin.vq_offsets"]
+    assert vq_train.key_group(paths[0]) is G.VQ_OFFSETS
+    assert m.vq_offsets.shape == m.vq_scales.shape and not m.vq_offsets.any()
+    assert mx.array_equal(call(m, *args), before)
 
 
 def test_tiled_backward_is_the_float64_sum(monkeypatch):

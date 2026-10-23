@@ -1,0 +1,87 @@
+"""fit/distill_export.py: the materialized export (VQ modules decoded to plain
+weights, the vq-offsets probe's only way out)."""
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from vqlab.core.artifacts.artifact import Artifact, write_index
+from vqlab.fit import distill_export
+from vqlab.fit.vq_train import DistillError
+from vqlab.runtime import vq_pack
+from vqlab.selftest import synthetic_model as sm
+from vqlab.util.fs import read_json, write_json
+
+E, OUT, IN, K, DIM, G = 3, 4, 64, 16, 2, 32
+
+
+def _mod(layer: int) -> str:
+    return f"model.layers.{layer}.mlp.switch_mlp.up_proj"
+
+
+def _vq_artifact(d):
+    """Two VQ switch modules (layer 1's codes packed at 4 bits), one plain
+    tensor sharing layer 0's shard, and an unindexed sidecar."""
+    d.mkdir()
+    rng = np.random.default_rng(0)
+    entries, index = {}, {}
+    for layer, pack in ((0, 0), (1, 4)):
+        codes, cb, sc = sm.random_vq(rng, E * OUT, IN, K, DIM, G)
+        codes = codes.reshape(E, OUT, -1)
+        stored = vq_pack.pack(codes, pack) if pack else codes
+        m, shard = _mod(layer), f"model-{layer}.safetensors"
+        tens = {f"{m}.codes": mx.array(stored), f"{m}.codebook": mx.array(cb),
+                f"{m}.vq_scales": mx.array(sc.reshape(E, OUT, -1))}
+        if layer == 0:
+            tens["model.norm.weight"] = mx.ones((IN,), mx.bfloat16)
+        mx.save_safetensors(str(d / shard), tens)
+        index.update(dict.fromkeys(tens, shard))
+        entries[m] = {"experts": E, "out": OUT, "in": IN, "k": K, "dim": DIM, "group": G,
+                      "pack_bits": pack}
+    mx.save_safetensors(str(d / "mtp-head.safetensors"), {"x": mx.zeros((2,))})
+    write_json(d / "config.json", {"model_type": "qwen3_5_moe", "vq_modules": entries,
+                                   "text_config": {"dtype": "bfloat16"}})
+    write_index(d, index)
+    return Artifact.open(d)
+
+
+def test_materialize_decodes_every_module_with_its_offsets(tmp_path):
+    """Every VQ module becomes `<module>.weight` = scales*codebook[codes] +
+    offset (decode_all's float32 reference, rounded to the model dtype),
+    taking tuned params where given; its VQ tensors and config entry are
+    gone and everything else is kept."""
+    base = _vq_artifact(tmp_path / "base")
+    ref = sm.decode_all(base.dir)
+    off = mx.array(np.random.default_rng(1).standard_normal((E, OUT, IN // G)).astype(np.float16))
+    cb = mx.load(str(base.dir / "model-1.safetensors"))[f"{_mod(1)}.codebook"] * 2
+    params = {f"{_mod(0)}.vq_offsets": off, f"{_mod(1)}.codebook": cb}
+    out = tmp_path / "plain"
+    distill_export.materialize(base, out, params, mx.bfloat16, lambda *_: None)
+    got = Artifact.open(out)
+    assert read_json(out / "config.json")["vq_modules"] == {}
+    assert not any(k.endswith((".codes", ".codebook", ".vq_scales")) for k in got.index)
+    assert got.index["model.norm.weight"] == "model-0.safetensors"
+    assert (out / "mtp-head.safetensors").is_symlink()
+    w = {m: mx.load(str(out / got.index[f"{m}.weight"]))[f"{m}.weight"] for m in map(_mod, (0, 1))}
+    assert all(v.dtype == mx.bfloat16 and v.shape == (E, OUT, IN) for v in w.values())
+    want0 = ref[_mod(0)].reshape(E, OUT, IN // G, G) + off.astype(mx.float32)[..., None]
+    want1 = ref[_mod(1)] * 2
+    for m, want in ((_mod(0), want0), (_mod(1), want1)):
+        err = mx.max(mx.abs(w[m].astype(mx.float32) - want.reshape(E, OUT, IN))).item()
+        assert err <= 2 ** -7 * mx.max(mx.abs(want)).item(), (m, err)
+
+
+def test_materialize_refuses_formats_it_does_not_cover(tmp_path):
+    base = _vq_artifact(tmp_path / "base")
+    cfg = read_json(base.dir / "config.json")
+    write_json(base.dir / "config.json", dict(cfg, vq_skipzero={"x": {}}))
+    with pytest.raises(DistillError, match="vq_modules only"):
+        distill_export.materialize(Artifact.open(base.dir), tmp_path / "o", {}, mx.bfloat16,
+                                   lambda *_: None)
+
+
+def test_init_export_is_for_materialized_runs_only(tmp_path):
+    """--init (the step-0 reference) of a run without vq-offsets would be
+    the base itself; it is refused before anything is read."""
+    write_json(tmp_path / "run.json", {"config": {"groups": ["codebooks", "scales"]}})
+    with pytest.raises(DistillError, match="materialized"):
+        distill_export.export(tmp_path, tmp_path / "o", 0, None, None, print, at_init=True)

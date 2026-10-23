@@ -4,7 +4,7 @@
     vqlab fit distill generate --model M --prompts P.jsonl --out TEXT.jsonl
     vqlab fit distill targets --teacher T --out CACHE [--text TEXT.jsonl] [--tokens N]
     vqlab fit distill train --artifact A --targets CACHE --out RUN [--train +affine]
-    vqlab fit distill export --run RUN --out NEW [--step N]
+    vqlab fit distill export --run RUN --out NEW [--step N | --init]
     vqlab fit distill selftest                CPU synthetic check, no model
 
 WHAT IT DOES. Tunes an artifact's continuous parameters (VQ codebooks and
@@ -31,7 +31,9 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     scales (default), +affine (what DWQ tunes minus the lm_head and the
     experts: attention, linear-attention, shared expert; split as
     +affine-attn / +affine-mlp), +affine-experts (affine expert stacks),
-    +norms; affine groups skip 8-bit linears, as DWQ does. E27/E28 collapsed OOD tuning attention at
+    +norms, vq-offsets (a probe: a per-group offset the VQ format does not
+    carry, so its run exports MATERIALIZED, plain weights, and does not
+    load under the base's runtime); affine groups skip 8-bit linears, as DWQ does. E27/E28 collapsed OOD tuning attention at
     2 bits; the paired 3-corpus `vqlab kl-ladder` is the only verdict, on
     the exported snapshots (`vqlab score kl-snapshots` scores them all).
     The canary (valid split + any --canary-cache) is opt-in (--eval-every
@@ -295,6 +297,9 @@ def cmd_train(a) -> int:
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
         cpu_stream_load=a.cpu_stream_load, device=a.device)
+    if cfg.stream and vq_train.Group.VQ_OFFSETS in cfg.groups:
+        raise DistillError("vq-offsets are no artifact tensor, so a streamed run has no "
+                           "page to keep them in; train them in memory")
     if a.canary_cache and not cfg.eval_every:
         raise DistillError("--canary-cache needs --eval-every N (the canary is off by "
                            "default)")
@@ -348,7 +353,7 @@ def cmd_train(a) -> int:
 # ================================================================= export
 def cmd_export(a) -> int:
     """distill_export.export: the run's tuned params into a NEW artifact."""
-    distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log)
+    distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log, a.init)
     return 0
 
 
@@ -436,8 +441,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
-                        "affine-mlp; never lm_head),affine-experts,norms; +name adds to "
-                        "the default (e.g. +affine-mlp)")
+                        "affine-mlp; never lm_head),affine-experts,norms,vq-offsets (a "
+                        "probe: exports materialized only); +name adds to the default "
+                        "(e.g. +affine-mlp)")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,
@@ -509,6 +515,9 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--step", type=int, default=0,
                    help="export the params kept at this step (a snapshot or a retained "
                         "checkpoint) instead of the final params")
+    e.add_argument("--init", action="store_true",
+                   help="a materialized (vq-offsets) run only: export its step-0 params, "
+                        "the plain-weight reference its steps pair against")
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 
