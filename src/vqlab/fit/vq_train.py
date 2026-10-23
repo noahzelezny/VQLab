@@ -42,8 +42,14 @@ TRAINABLE GROUPS (`--train`, Group):
              W = scales*codebook[codes] + offset (affine's scale*q + bias),
              shaped like vq_scales and zero-initialised (step 0 is the
              base). A PROBE: the runtime kernels do not read it, so a run
-             with it exports only through `export --materialize` (plain
+             with it exports only MATERIALIZED (`export` writes plain
              weights) and refuses `--stream`.
+  codebooks-per-expert  a PROBE likewise: each VQSwitchLinear's shared
+             codebook [K, d] untied into a private per-expert stack
+             `expert_codebooks` [E, K, d], E identical copies (step 0 is the
+             base), each expert decoding through its own; it replaces
+             `codebooks` on switch modules (dense VQ linears keep theirs).
+             Materialized export only, no `--stream`; its own `--codebook-lr`.
   affine     scales/biases of affine-quantized NON-expert linears below
              8 bits: affine-attn + affine-mlp, what mlx-lm's DWQ tunes
              minus the lm_head and the expert stacks. Embeddings, the
@@ -103,6 +109,7 @@ class Group(enum.Enum):
     CODEBOOKS = "codebooks"
     SCALES = "scales"
     VQ_OFFSETS = "vq-offsets"
+    CODEBOOKS_PER_EXPERT = "codebooks-per-expert"
     AFFINE = "affine"              # both of the two below
     AFFINE_ATTN = "affine-attn"
     AFFINE_MLP = "affine-mlp"
@@ -122,6 +129,13 @@ _ATTENTION = ("self_attn", "linear_attn")
 AFFINE_MAX_BITS = 8
 # the training-graph-only parameter `vq-offsets` adds to a VQ module
 OFFSETS = "vq_offsets"
+# the training-graph-only per-expert codebook stack `codebooks-per-expert` adds
+EXPERT_CODEBOOKS = "expert_codebooks"
+# parameters no artifact carries: a run training one exports materialized
+PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
+PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
+# the groups `--codebook-lr` sets the lr of
+CODEBOOK_GROUPS = frozenset({Group.CODEBOOKS, Group.CODEBOOKS_PER_EXPERT})
 
 # the runtime entry points that dispatch a Metal kernel; any of them running
 # inside a train step means the graph is not the one being differentiated
@@ -201,7 +215,10 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
     cls = type(module).__name__
     keys = []
     if cls in ("VQLinear", "VQSwitchLinear"):
-        if Group.CODEBOOKS in groups:
+        per_expert = cls == "VQSwitchLinear" and Group.CODEBOOKS_PER_EXPERT in groups
+        if per_expert:
+            keys.append(EXPERT_CODEBOOKS)
+        elif Group.CODEBOOKS in groups:
             keys.append("codebook")
         if Group.SCALES in groups:
             keys.append("vq_scales")
@@ -219,7 +236,8 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
 # a trainable parameter's own name -> its group (the names module_keys
 # unfreezes; an affine scale/bias is resolved by its module path)
 _KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
-               OFFSETS: Group.VQ_OFFSETS, "weight": Group.NORMS}
+               OFFSETS: Group.VQ_OFFSETS, EXPERT_CODEBOOKS: Group.CODEBOOKS_PER_EXPERT,
+               "weight": Group.NORMS}
 
 
 def key_group(path: str) -> Group:
@@ -235,7 +253,8 @@ def key_group(path: str) -> Group:
 
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     """Freeze `model`, then unfreeze exactly the selected groups (giving
-    each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected).
+    each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected, and
+    each switch module E copies of its codebook when CODEBOOKS_PER_EXPERT is).
     Returns the trainable parameter paths (sorted); raises DistillError if
     none match."""
     model.freeze()
@@ -244,6 +263,9 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         keys = module_keys(name, m, groups)
         if OFFSETS in keys and OFFSETS not in m:
             setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
+        if EXPERT_CODEBOOKS in keys and EXPERT_CODEBOOKS not in m:
+            setattr(m, EXPERT_CODEBOOKS,
+                    mx.repeat(m.codebook[None], int(m.codes.shape[0]), axis=0))
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
@@ -335,6 +357,20 @@ def _gathered(codes: mx.array, codebook: mx.array, spec: VQSpec) -> mx.array:
     return codebook.astype(mx.float16)[codes.reshape(-1)].reshape(rows, -1, spec.group_size)
 
 
+def _expert_rows(codes: mx.array, codebook: mx.array, experts: mx.array
+                 ) -> tuple[mx.array, mx.array]:
+    """Unpacked code rows [R, *] and a per-expert codebook stack [E, K, d]
+    -> the same rows indexing one flat [E*K, d] codebook: each row's codes
+    offset by its expert's K-block (`experts`: the expert of each equal run
+    of rows, in order). A shared [K, d] codebook passes through."""
+    if codebook.ndim == 2:
+        return codes, codebook
+    k = int(codebook.shape[1])
+    base = mx.repeat(experts.astype(mx.uint32) * k, codes.shape[0] // experts.size)
+    flat = codebook.reshape(-1, codebook.shape[-1])
+    return codes.astype(mx.uint32) + base[:, None], flat
+
+
 def _decode_rows(codes: mx.array, codebook: mx.array, scales: mx.array,
                  spec: VQSpec, offsets: mx.array | None = None) -> mx.array:
     """`vq_dense._decode` of unpacked code rows: the same ops in the same
@@ -347,13 +383,19 @@ def _decode_rows(codes: mx.array, codebook: mx.array, scales: mx.array,
 
 
 def decode_weight(codes: mx.array, codebook: mx.array, scales: mx.array, spec: VQSpec,
-                  offsets: mx.array | None = None) -> mx.array:
+                  offsets: mx.array | None = None,
+                  experts: mx.array | None = None) -> mx.array:
     """A VQ module's whole weight as the training graph decodes it: stored
     codes [*lead, R, *] and scales [*lead, R, groups] (lead: the expert
-    axis of a switch module, none for a dense one) -> fp16 [*lead, R, in_d]."""
+    axis of a switch module, none for a dense one) -> fp16 [*lead, R, in_d].
+    A per-expert codebook [E, K, d] is indexed by `experts` (the expert id
+    of each lead entry; default all E in order)."""
     lead = scales.shape[:-1]
     rows = int(np.prod(lead))
     c = _codes_rows(codes.reshape(rows, -1), spec)
+    if codebook.ndim == 3:
+        ex = experts if experts is not None else mx.arange(lead[0], dtype=mx.uint32)
+        c, codebook = _expert_rows(c, codebook, ex)
     off = None if offsets is None else offsets.reshape(rows, -1)
     return _decode_rows(c, codebook, scales.reshape(rows, -1), spec, off).reshape(
         *lead, spec.in_d)
@@ -441,9 +483,10 @@ def _switch_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx
                     sorted_indices: bool, offsets: mx.array | None = None) -> mx.array:
     """VQSwitchLinear's routed arm: decode the experts `sel` names, then
     gather_mm with `rhs` (each pair's position in `sel`), the runtime's fp16
-    compute and output cast."""
+    compute and output cast. `codebook` is shared [K, d] or per expert
+    [E, K, d]."""
     w = decode_weight(codes[sel], codebook, scales[sel], spec,
-                      None if offsets is None else offsets[sel])
+                      None if offsets is None else offsets[sel], sel)
     ct = _compute_dtype()
     y = mx.gather_mm(x.astype(ct), w.swapaxes(-1, -2).astype(ct), rhs_indices=rhs,
                      sorted_indices=sorted_indices)
@@ -466,8 +509,8 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     dX (gather_mm) and forms each expert's dW from its own pairs only
     (segmented_mm), reduced at once by `_row_grads`. `pairs` is the routed
     position (in `sel`) of every pair, host-side. Unrouted experts get
-    exactly zero scales (and offsets) gradient. A seventh primal is the
-    vq-offsets, whose gradient is returned last."""
+    exactly zero scales (and offsets, and per-expert codebook) gradient. A
+    seventh primal is the vq-offsets, whose gradient is returned last."""
     x, codebook, scales, codes, sel, rhs, *offsets = primals
     off = offsets[0] if offsets else None
     m = x.shape[-2]
@@ -477,24 +520,25 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     xs = mx.broadcast_to(x, (*pairs.shape, m, spec.in_d)).reshape(n_pairs, m, spec.in_d)
     xs = xs[mx.array(order)].astype(mx.float32)
     dys = cotangent.reshape(n_pairs, m, spec.out_d)[mx.array(order)].astype(mx.float32)
-    d_cb = mx.zeros(codebook.shape, mx.float32)
+    d_cb = mx.zeros((int(np.prod(codebook.shape[:-1])), spec.dim), mx.float32)
     d_s, d_b, d_xs = [], [], []
     step = max(1, TILE_ELEMS // (spec.out_d * spec.in_d))
     for e0 in range(0, n_used, step):
         e1 = min(e0 + step, n_used)
         lo, hi = int(bounds[e0]), int(bounds[e1])
         rows = (e1 - e0) * spec.out_d
-        c = _codes_rows(codes[sel[e0:e1]].reshape(rows, -1), spec)
+        c, cb = _expert_rows(_codes_rows(codes[sel[e0:e1]].reshape(rows, -1), spec),
+                             codebook, sel[e0:e1])
         sc = scales[sel[e0:e1]].reshape(rows, -1)
         ob = None if off is None else off[sel[e0:e1]].reshape(rows, -1)
-        w = _decode_rows(c, codebook, sc, spec, ob).reshape(e1 - e0, spec.out_d, spec.in_d)
+        w = _decode_rows(c, cb, sc, spec, ob).reshape(e1 - e0, spec.out_d, spec.in_d)
         local = mx.array((pairs.reshape(-1)[order[lo:hi]] - e0).astype(np.uint32))
         d_xs.append(_detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
                                            rhs_indices=local, sorted_indices=True)))
         seg = mx.array(np.stack([bounds[e0:e1] - lo, bounds[e0 + 1:e1 + 1] - lo], -1) * m)
         dw = mx.segmented_mm(dys[lo:hi].reshape(-1, spec.out_d).T,
                              xs[lo:hi].reshape(-1, spec.in_d), seg.astype(mx.uint32))
-        ds_t, db_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, codebook, sc, spec,
+        ds_t, db_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, cb, sc, spec,
                                       d_cb)
         ds_t, db_t, d_cb = map(_detached, (ds_t, db_t, d_cb))
         d_s.append(ds_t)
@@ -506,7 +550,8 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
         """Per routed expert rows -> the whole [E, out, groups] gradient."""
         return mx.zeros(like.shape, mx.float32).at[sel].add(
             mx.concatenate(parts).reshape(n_used, *like.shape[1:])).astype(like.dtype)
-    grads = (d_x.astype(x.dtype), d_cb.astype(codebook.dtype), routed(d_s, scales),
+    grads = (d_x.astype(x.dtype), d_cb.reshape(codebook.shape).astype(codebook.dtype),
+             routed(d_s, scales),
              mx.zeros_like(codes), mx.zeros_like(sel), mx.zeros_like(rhs))
     return grads if off is None else (*grads, routed(d_b, off))
 
@@ -515,7 +560,7 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
                       sorted_indices: bool = False) -> mx.array:
     """VQSwitchLinear in train mode: `_switch_forward` over the experts the
     batch routes to (an unrouted one is absent from the graph) with the
-    chunked backward."""
+    chunked backward; through its private `expert_codebooks` when it has them."""
     if self.skipzero:
         raise NotImplementedError("train mode does not cover skip-zero (row_table) modules")
     spec = _vq_spec(self, self.input_dims // int(self.vq_scales.shape[-1]))
@@ -527,7 +572,8 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     fn = mx.custom_function(lambda *a: _detached(
         _switch_forward(*a[:6], spec, sorted_indices, *a[6:])))
     fn.vjp(lambda primals, cot, _out: _switch_backward(primals, cot, pairs, spec))
-    y = fn(x, self.codebook, self.vq_scales, self.codes,
+    codebook = self.get(EXPERT_CODEBOOKS, self.codebook)
+    y = fn(x, codebook, self.vq_scales, self.codes,
            mx.array(used.astype(np.uint32)), mx.array(pairs), *_offsets(self))
     return y.reshape(*indices.shape, 1, spec.out_d)
 

@@ -94,6 +94,18 @@ def test_affine_lr_scales_only_the_affine_group():
     assert T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).lr_scale(keys) == {}
 
 
+
+def test_codebook_lr_scales_only_the_codebook_groups():
+    """--codebook-lr sets the shared and the per-expert codebooks' lr;
+    scales keep --lr, and an unset codebook lr is not recorded."""
+    groups = frozenset({vq_train.Group.CODEBOOKS_PER_EXPERT, vq_train.Group.SCALES})
+    cfg = T.TrainConfig(groups=groups, lr=1e-6, codebook_lr=1e-5)
+    keys = ["m.layers.0.mlp.experts.expert_codebooks", "m.layers.0.attn.q.codebook",
+            "m.layers.0.mlp.experts.vq_scales"]
+    ten = pytest.approx(10)
+    assert cfg.lr_scale(keys) == {keys[0]: ten, keys[1]: ten}
+    assert "codebook_lr" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
+
 def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
     assert cfg.as_json()["bias_correction"] is True

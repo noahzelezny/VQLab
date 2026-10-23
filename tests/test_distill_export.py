@@ -72,6 +72,28 @@ def test_materialize_decodes_every_module_with_its_offsets(tmp_path):
         assert err <= 2 ** -7 * mx.max(mx.abs(want)).item(), (m, err)
 
 
+def test_materialize_decodes_each_expert_with_its_own_codebook(tmp_path):
+    """A per-expert codebook stack replaces the shared codebook: expert e's
+    weight is its scales times ITS codebook at its codes (E identical copies
+    give the base's decode bit for bit)."""
+    base = _vq_artifact(tmp_path / "base")
+    ref = sm.decode_all(base.dir)
+    cb = mx.load(str(base.dir / "model-0.safetensors"))[f"{_mod(0)}.codebook"]
+    same = mx.repeat(cb[None], E, axis=0)
+    scaled = same * mx.arange(1, E + 1, dtype=cb.dtype)[:, None, None]
+    arms = (("same", same, [1] * E), ("scaled", scaled, range(1, E + 1)))
+    for name, stack, mult in arms:
+        out = tmp_path / name
+        distill_export.materialize(base, out, {f"{_mod(0)}.expert_codebooks": stack},
+                                   mx.bfloat16, lambda *_: None)
+        got = Artifact.open(out)
+        w = mx.load(str(out / got.index[f"{_mod(0)}.weight"]))[f"{_mod(0)}.weight"]
+        for e, k in enumerate(mult):
+            want = ref[_mod(0)].reshape(E, OUT, IN)[e] * k
+            err = mx.max(mx.abs(w[e].astype(mx.float32) - want)).item()
+            assert err <= 2 ** -7 * mx.max(mx.abs(want)).item(), (name, e, err)
+
+
 def test_materialize_refuses_formats_it_does_not_cover(tmp_path):
     base = _vq_artifact(tmp_path / "base")
     cfg = read_json(base.dir / "config.json")

@@ -88,7 +88,7 @@ FP16_MAX = 65504.0
 # (bias_correction's default here is what a run recorded before it existed
 # did: plain Adam, whose first steps are ~3.2x-5.4x lr)
 LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
-               "affine_lr": 0.0, "bias_correction": False}
+               "affine_lr": 0.0, "codebook_lr": 0.0, "bias_correction": False}
 
 
 @dataclass(frozen=True)
@@ -113,6 +113,7 @@ class TrainConfig:
     cpu_stream_load: bool = False    # disk mode: layer reads bound to the CPU stream (IV.1)
     device: str = "gpu"          # "cpu": everything on the CPU (different kernels)
     affine_lr: float = 0.0       # the affine group's own lr (0: lr)
+    codebook_lr: float = 0.0     # the codebook groups' own lr (0: lr)
     bias_correction: bool = True     # Adam's, as mlx-lm's DWQ: a first step of lr, not ~3.2x lr
 
     def as_json(self) -> dict:
@@ -130,11 +131,12 @@ class TrainConfig:
         affine group's own lr when one is set. An affine scale's loss is
         sharp along Adam's sign-like step (Qwen3.5-2B: a step of 1e-6 per
         element cuts the batch KL 38%, 1e-5 multiplies it by 4.8), so it
-        wants an lr a decade or two under the VQ codebooks'."""
-        if not self.affine_lr:
-            return {}
-        return {k: self.affine_lr / self.lr for k in keys
-                if vq_train.key_group(k) in vq_train.AFFINE_GROUPS}
+        wants an lr a decade or two under the VQ codebooks'. A codebook's
+        entries are O(0.3), so it may want one above the scales'."""
+        own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
+               (self.codebook_lr, vq_train.CODEBOOK_GROUPS))
+        return {k: lr / self.lr for k in keys for lr, groups in own
+                if lr and vq_train.key_group(k) in groups}
 
 
 @dataclass
@@ -690,9 +692,10 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
     """Every named parameter must be a tensor of the artifact, same shape
     and dtype, and BIT-EQUAL to what the model loaded: a value the loader's
     sanitize() transformed (a norm offset, a renamed key) would export
-    tuned numbers into the wrong place. The vq-offsets probe is no artifact
-    tensor (export materializes it into plain weights) and is not checked."""
-    paths = [p for p in paths if not p.endswith(f".{vq_train.OFFSETS}")]
+    tuned numbers into the wrong place. A probe's parameters (vq-offsets,
+    per-expert codebooks) are no artifact tensors (export materializes them
+    into plain weights) and are not checked."""
+    paths = [p for p in paths if p.rsplit(".", 1)[-1] not in vq_train.PROBE_PARAMS]
     art = Artifact.open(artifact)
     missing = [p for p in paths if p not in art.index]
     if missing:

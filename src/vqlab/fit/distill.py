@@ -31,11 +31,14 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     scales (default), +affine (what DWQ tunes minus the lm_head and the
     experts: attention, linear-attention, shared expert; split as
     +affine-attn / +affine-mlp), +affine-experts (affine expert stacks),
-    +norms, vq-offsets (a probe: a per-group offset the VQ format does not
-    carry, so its run exports MATERIALIZED, plain weights, and does not
-    load under the base's runtime); affine groups skip 8-bit linears, as DWQ does. E27/E28 collapsed OOD tuning attention at
-    2 bits; the paired 3-corpus `vqlab kl-ladder` is the only verdict, on
-    the exported snapshots (`vqlab score kl-snapshots` scores them all).
+    +norms; two probes the VQ format does not carry, so their runs export
+    MATERIALIZED (plain weights) and do not load under the base's runtime:
+    vq-offsets (a per-group offset) and codebooks-per-expert (each switch
+    module's codebook untied into private per-expert copies, its own
+    --codebook-lr). Affine groups skip 8-bit linears, as DWQ does.
+    E27/E28 collapsed OOD tuning attention at 2 bits; the paired 3-corpus
+    `vqlab kl-ladder` is the only verdict, on the exported snapshots
+    (`vqlab score kl-snapshots` scores them all).
     The canary (valid split + any --canary-cache) is opt-in (--eval-every
     N): it is the training distribution and does not track the gate.
   * training runs the differentiable decode graph, never a fused kernel;
@@ -292,14 +295,17 @@ def cmd_train(a) -> int:
     _use_device(a.device)
     cfg = distill_train.TrainConfig(
         groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
+        codebook_lr=a.codebook_lr,
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
         cpu_stream_load=a.cpu_stream_load, device=a.device)
-    if cfg.stream and vq_train.Group.VQ_OFFSETS in cfg.groups:
-        raise DistillError("vq-offsets are no artifact tensor, so a streamed run has no "
-                           "page to keep them in; train them in memory")
+    if cfg.stream and cfg.groups & vq_train.PROBE_GROUPS:
+        raise DistillError("a probe group's parameters (vq-offsets, "
+                           "codebooks-per-expert) are no artifact tensors, so a "
+                           "streamed run has no page to keep them in; train them "
+                           "in memory")
     if a.canary_cache and not cfg.eval_every:
         raise DistillError("--canary-cache needs --eval-every N (the canary is off by "
                            "default)")
@@ -441,14 +447,18 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
-                        "affine-mlp; never lm_head),affine-experts,norms,vq-offsets (a "
-                        "probe: exports materialized only); +name adds to the default "
+                        "affine-mlp; never lm_head),affine-experts,norms; probes that "
+                        "export materialized only: vq-offsets, "
+                        "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,
                    help="the affine group's own lr (0: --lr); its scales are sharp "
                         "along Adam's step, so give it ~1e-7 to 3e-7 beside a 1e-5 --lr")
+    r.add_argument("--codebook-lr", type=float, default=0.0,
+                   help="the codebook groups' own lr (0: --lr); codebook entries are "
+                        "O(0.3), so a scales lr can be tiny for them")
     r.add_argument("--batch-size", type=int, default=1)
     r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")
@@ -516,7 +526,7 @@ def parser() -> argparse.ArgumentParser:
                    help="export the params kept at this step (a snapshot or a retained "
                         "checkpoint) instead of the final params")
     e.add_argument("--init", action="store_true",
-                   help="a materialized (vq-offsets) run only: export its step-0 params, "
+                   help="a materialized (probe) run only: export its step-0 params, "
                         "the plain-weight reference its steps pair against")
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap

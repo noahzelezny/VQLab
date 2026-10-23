@@ -6,10 +6,11 @@ the base's other files (core.artifacts.write_with_tensors), with a build
 record naming the calibration and the groups. Codes, geometry and runtime
 are the base's.
 
-MATERIALIZED. A run that trained `vq-offsets` (a probe the VQ format and
-its kernels do not carry) is written as plain weights instead: every VQ
-module becomes `<module>.weight`, the training graph's own decode
-(`vq_train.decode_weight`, scales*codebook[codes] + offset) cast to the
+MATERIALIZED. A run that trained a probe group (`vq-offsets`,
+`codebooks-per-expert`: parameters the VQ format and its kernels do not
+carry) is written as plain weights instead: every VQ module becomes
+`<module>.weight`, the training graph's own decode (`vq_train.decode_weight`,
+scales*codebook[codes] + offset, each expert's own codebook) cast to the
 model's dtype, one `model-materialized-LNNN.safetensors` per layer, its config
 entry dropped, so the arch's own (Switch)Linear runs it and scoring needs
 no kernel. `--init` writes the run's step-0 params the same way: the
@@ -74,7 +75,7 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "calibration_seeds": tmeta.get("seeds"),
             "calibration_gen_seed": tmeta.get("gen_seed"),
             "exported_step": 0 if at_init else step or state.step,
-            "materialized": "VQ modules decoded to plain weights (vq-offsets probe)"
+            "materialized": "VQ modules decoded to plain weights (probe groups)"
                             if plain else None,
             "calibration_temp": tmeta.get("temp"),
             "targets_meta_sha256": rec["targets_meta_sha256"],
@@ -93,7 +94,8 @@ def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: m
                 log: Callable[[str], None]) -> None:
     """Write the NEW dir `out`: `base` with every VQ module as a plain
     `<module>.weight` in `dtype`, decoded from `params` where they name its
-    tensor (codebook, vq_scales, vq_offsets) and the base's otherwise."""
+    tensor (codebook, vq_scales, vq_offsets, expert_codebooks: the last
+    replacing the shared codebook) and the base's otherwise."""
     if base.config.get("vq_skipzero") or any(
             base.config.get(k) for k in ("vq_linear", "vq_embed", "vq_ple")):
         raise DistillError("materialize covers vq_modules only (no skip-zero, dense VQ "
@@ -110,7 +112,10 @@ def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: m
         tensors = {}
         for m in names:
             e = mods[m]
-            src = {t: params.get(f"{m}.{t}") for t in (*VQ_TENSORS, vq_train.OFFSETS)}
+            src = {t: params.get(f"{m}.{t}")
+                   for t in (*VQ_TENSORS, *vq_train.PROBE_PARAMS)}
+            if src[vq_train.EXPERT_CODEBOOKS] is not None:
+                src["codebook"] = src[vq_train.EXPERT_CODEBOOKS]
             for t in VQ_TENSORS:
                 if src[t] is None:
                     with mx.stream(mx.cpu):
@@ -146,16 +151,17 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
            args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False) -> Path:
     """Write the run's params at `step` (0: final; `at_init`: its step-0
     params, materialized runs only) into the NEW dir `out`; `ap`/`args` are
-    the command line the build record keeps. A run that trained vq-offsets
-    is materialized (module docstring). Raises DistillError when the run,
+    the command line the build record keeps. A run that trained a probe
+    group is materialized (module docstring). Raises DistillError when the run,
     the base or `out` forbids it."""
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
-    plain = vq_train.Group.VQ_OFFSETS.value in rec.get("config", {}).get("groups", [])
+    plain = bool({g.value for g in vq_train.PROBE_GROUPS}
+                 & set(rec.get("config", {}).get("groups", [])))
     if at_init and not plain:
         raise DistillError("--init exports the step-0 params, which are the base itself "
-                           "unless the run is materialized (vq-offsets)")
+                           "unless the run is materialized (a probe group)")
     final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(rec["artifact"])

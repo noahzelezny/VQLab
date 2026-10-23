@@ -163,9 +163,11 @@ def _vq_module(switch: bool, packed: bool):
 
 def _graph_grads(m, call, args, r, plain: bool):
     """Forward and (dX, d codebook, d scales[, d vq_offsets]) of
-    `sum(call(...) * r)`; with `plain`, mlx's own autodiff through the
+    `sum(call(...) * r)`, the codebook being the module's per-expert stack
+    when it has one; with `plain`, mlx's own autodiff through the
     undecorated forward instead of the tiled vjp."""
     off = vq_train.OFFSETS in m
+    cb_key = vq_train.EXPERT_CODEBOOKS if vq_train.EXPERT_CODEBOOKS in m else "codebook"
     if plain:
         def dense(_self, x):
             spec = vq_train._vq_spec(m, m.group_size)
@@ -177,7 +179,7 @@ def _graph_grads(m, call, args, r, plain: bool):
             remap = np.zeros(int(m.codes.shape[0]), np.uint32)
             remap[used] = np.arange(len(used))
             spec = vq_train._vq_spec(m, m.input_dims // int(m.vq_scales.shape[-1]))
-            return vq_train._switch_forward(x, m.codebook, m.vq_scales, m.codes,
+            return vq_train._switch_forward(x, m[cb_key], m.vq_scales, m.codes,
                                             mx.array(used.astype(np.uint32)),
                                             mx.array(remap[np.array(idx)]), spec,
                                             False, *vq_train._offsets(m)
@@ -185,14 +187,14 @@ def _graph_grads(m, call, args, r, plain: bool):
         call = switch if call is vq_train.switch_graph_call else dense
 
     def loss(x, cbk, scl, *ofs):
-        m.codebook, m.vq_scales = cbk, scl
+        m[cb_key], m.vq_scales = cbk, scl
         if ofs:
             m.vq_offsets = ofs[0]
         return mx.sum(call(m, x, *args[1:]) * r)
-    params = (m.codebook, m.vq_scales, *vq_train._offsets(m))
+    params = (m[cb_key], m.vq_scales, *vq_train._offsets(m))
     fwd = call(m, *args)
     _, grads = mx.value_and_grad(loss, argnums=tuple(range(3 + off)))(args[0], *params)
-    m.codebook, m.vq_scales = params[:2]
+    m[cb_key], m.vq_scales = params[:2]
     if off:
         m.vq_offsets = params[2]
     return fwd, [np.array(g.astype(mx.float32)) for g in grads]
@@ -561,3 +563,63 @@ def test_traced_forward_runs_plainly_without_primals():
     assert mx.array_equal(vq_train.traced_forward(lambda v, y: y * 2, [], x), x * 2).item()
     out = vq_train.traced_forward(lambda v, y: v[0] * y, [mx.array(3.0)], x)
     assert mx.array_equal(out, x * 3).item()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_expert_codebooks_backward_matches_autodiff(monkeypatch, packed):
+    """With private per-expert codebooks that differ (so a wrong expert's
+    block would show), the chunked vjp gives autodiff's gradients for X,
+    every expert's codebook and the scales, forms the identical forward,
+    and leaves an unrouted expert's codebook gradient exactly zero."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
+    m = _vq_module(True, packed)
+    rng = np.random.default_rng(9)
+    m.expert_codebooks = mx.array(
+        (rng.standard_normal((4, *m.codebook.shape)) * 0.5).astype(np.float32))
+    x = mx.array(rng.standard_normal((6, 1, 1, 128)).astype(np.float32))
+    idx = mx.array(np.array([[0, 2]] * 3 + [[2, 3]] * 3, dtype=np.uint32))
+    r = mx.array(rng.standard_normal((6, 2, 1, 8)).astype(np.float32))
+    fwd, got = _graph_grads(m, vq_train.switch_graph_call, (x, idx), r, plain=False)
+    fwd_ref, want = _graph_grads(m, vq_train.switch_graph_call, (x, idx), r, plain=True)
+    assert mx.array_equal(fwd, fwd_ref)
+    for name, g, w, tol in zip(("x", "codebooks", "scales"), got, want,
+                               (1e-5, 4e-3, 2e-3), strict=True):
+        err = np.abs(g - w).max() / np.abs(w).max()
+        assert err < tol, f"d{name} off autodiff by {err:.3g}"
+    assert not got[1][1].any() and got[1][0].any()
+
+
+def test_expert_codebooks_decode_each_expert_with_its_own():
+    """decode_weight with a per-expert stack gives, for each expert, the
+    shared-codebook decode of that expert's own codebook."""
+    m = _vq_module(True, True)
+    spec = vq_train._vq_spec(m, 32)
+    rng = np.random.default_rng(10)
+    stack = rng.standard_normal((4, *m.codebook.shape)) * 0.5
+    stack = mx.array(stack.astype(np.float16))
+    got = vq_train.decode_weight(m.codes, stack, m.vq_scales, spec)
+    for e in range(4):
+        one = slice(e, e + 1)
+        want = vq_train.decode_weight(m.codes[one], stack[e], m.vq_scales[one], spec)
+        assert mx.array_equal(got[e:e + 1], want)
+
+
+def test_expert_codebooks_start_as_copies_and_leave_step0_bit_identical():
+    """`unfreeze` with codebooks-per-expert gives a switch module E copies
+    of its codebook, trainable in place of the shared one (a dense VQ linear
+    keeps its own codebook out of the probe), and the step-0 graph forward
+    equals the shared-codebook forward bit for bit."""
+    m = _vq_module(True, True)
+    rng = np.random.default_rng(11)
+    x = mx.array(rng.standard_normal((6, 1, 1, 128)).astype(np.float32))
+    idx = mx.array(np.array([[0, 2]] * 3 + [[1, 3]] * 3, dtype=np.uint32))
+    before = vq_train.switch_graph_call(m, x, idx)
+    wrap = nn.Module()
+    wrap.sw, wrap.lin = m, _vq_module(False, False)
+    groups = vq_train.parse_groups("codebooks-per-expert,scales")
+    paths = vq_train.unfreeze(wrap, groups)
+    assert paths == ["lin.vq_scales", "sw.expert_codebooks", "sw.vq_scales"]
+    assert vq_train.key_group("sw.expert_codebooks") is G.CODEBOOKS_PER_EXPERT
+    assert m.expert_codebooks.shape == (4, *m.codebook.shape)
+    assert all(mx.array_equal(m.expert_codebooks[e], m.codebook) for e in range(4))
+    assert mx.array_equal(vq_train.switch_graph_call(m, x, idx), before)
