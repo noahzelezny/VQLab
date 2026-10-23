@@ -295,7 +295,7 @@ def cmd_train(a) -> int:
     _use_device(a.device)
     cfg = distill_train.TrainConfig(
         groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
-        codebook_lr=a.codebook_lr,
+        codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
         batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
@@ -459,6 +459,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--codebook-lr", type=float, default=0.0,
                    help="the codebook groups' own lr (0: --lr); codebook entries are "
                         "O(0.3), so a scales lr can be tiny for them")
+    r.add_argument("--attn-lr", type=float, default=0.0,
+                   help="the attention scales' own lr (0: --affine-lr, else --lr); they "
+                        "carry most of a skeleton's gain and code's swing")
     r.add_argument("--batch-size", type=int, default=1)
     r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")

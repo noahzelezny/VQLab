@@ -88,7 +88,8 @@ FP16_MAX = 65504.0
 # (bias_correction's default here is what a run recorded before it existed
 # did: plain Adam, whose first steps are ~3.2x-5.4x lr)
 LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
-               "affine_lr": 0.0, "codebook_lr": 0.0, "bias_correction": False}
+               "affine_lr": 0.0, "codebook_lr": 0.0, "attn_lr": 0.0,
+               "bias_correction": False}
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class TrainConfig:
     device: str = "gpu"          # "cpu": everything on the CPU (different kernels)
     affine_lr: float = 0.0       # the affine group's own lr (0: lr)
     codebook_lr: float = 0.0     # the codebook groups' own lr (0: lr)
+    attn_lr: float = 0.0         # affine-attn's own lr, over affine_lr (0: affine_lr / lr)
     bias_correction: bool = True     # Adam's, as mlx-lm's DWQ: a first step of lr, not ~3.2x lr
 
     def as_json(self) -> dict:
@@ -132,9 +134,13 @@ class TrainConfig:
         sharp along Adam's sign-like step (Qwen3.5-2B: a step of 1e-6 per
         element cuts the batch KL 38%, 1e-5 multiplies it by 4.8), so it
         wants an lr a decade or two under the VQ codebooks'. A codebook's
-        entries are O(0.3), so it may want one above the scales'."""
+        entries are O(0.3), so it may want one above the scales'. The
+        attention scales carry most of a skeleton's gain and most of code's
+        swing (F214), so they can take a smaller lr than the MLP's; the last
+        matching entry wins, so attn_lr overrides affine_lr for them."""
         own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
-               (self.codebook_lr, vq_train.CODEBOOK_GROUPS))
+               (self.codebook_lr, vq_train.CODEBOOK_GROUPS),
+               (self.attn_lr, frozenset({vq_train.Group.AFFINE_ATTN})))
         return {k: lr / self.lr for k in keys for lr, groups in own
                 if lr and vq_train.key_group(k) in groups}
 

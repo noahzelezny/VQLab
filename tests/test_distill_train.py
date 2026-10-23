@@ -106,6 +106,17 @@ def test_codebook_lr_scales_only_the_codebook_groups():
     assert cfg.lr_scale(keys) == {keys[0]: ten, keys[1]: ten}
     assert "codebook_lr" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
 
+def test_attn_lr_overrides_affine_lr_for_attention_only():
+    """--attn-lr sets the attention scales' lr under --affine-lr; the MLP's
+    keep --affine-lr, and an unset attn lr is not recorded."""
+    groups = frozenset({vq_train.Group.AFFINE_ATTN, vq_train.Group.AFFINE_MLP})
+    cfg = T.TrainConfig(groups=groups, lr=1e-5, affine_lr=1e-6, attn_lr=2e-7)
+    attn, mlp = "m.layers.3.self_attn.q_proj.scales", "m.layers.3.mlp.shared_expert.up_proj.scales"
+    got = cfg.lr_scale([attn, mlp])
+    assert got == {attn: pytest.approx(0.02), mlp: pytest.approx(0.1)}
+    assert "attn_lr" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
+
+
 def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
     assert cfg.as_json()["bias_correction"] is True
