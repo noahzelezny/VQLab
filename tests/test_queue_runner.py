@@ -80,3 +80,65 @@ def test_pauses_past_the_cap_end_the_step_paused(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.alerts, "alert", lambda step, why: None)
     v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 5)
     assert v["verdict"] == "paused" and rec["pauses"] == 3
+
+
+FOREGROUND = "python -m vqlab.cli queue run night.json --preflight"   # names no dir
+
+
+def test_strict_runner_pid_takes_the_recorded_command_line(tmp_path, monkeypatch):
+    d = _died_queue(tmp_path)
+    s = {**json.loads((d / "state.json").read_text()), "pid": os.getpid()}
+    monkeypatch.setattr(rq, "pid_cmdline", lambda pid: FOREGROUND)
+    assert rq.runner_pid(d, s, strict=True) is None                  # nothing recorded
+    assert rq.runner_pid(d, {**s, "runner_cmd": FOREGROUND}, strict=True) == os.getpid()
+    reused = {**s, "runner_cmd": "python -m vqlab.cli queue run other.json"}
+    assert rq.runner_pid(d, reused, strict=True) is None
+
+
+def test_queue_stop_ends_a_foreground_preflight(tmp_path, monkeypatch, capsys):
+    """A foreground `queue run FILE --preflight` records its own command line,
+    so `queue stop DIR` signals it: the running step ends, reads `stopped`,
+    and the runner exits as a detached one does (4, resumable), its pid and
+    command line cleared."""
+    d = tmp_path / "q"
+    d.mkdir()
+    (d / "queue.json").write_text(json.dumps({"steps": [{"name": "s"}, {"name": "t"}]}))
+    (d / "state.json").write_text(json.dumps({
+        "name": "q", "commit": "0" * 40, "tree": str(tmp_path), "preflight": True,
+        "status": "created", "steps": [{"name": "s", "status": "pending"},
+                                       {"name": "t", "status": "pending"}]}))
+    monkeypatch.setitem(runner._stop, "flag", False)
+    monkeypatch.setitem(runner._stop, "proc", None)
+    monkeypatch.setattr(runner, "_check_pin", lambda state: None)
+    monkeypatch.setattr(runner, "_tidy", lambda *a: None)
+    monkeypatch.setattr(runner._steps, "needs_gpu", lambda st: False)
+    monkeypatch.setattr(runner.gpu_lease, "pid_cmdline", lambda pid: FOREGROUND)
+    monkeypatch.setattr(rq, "pid_cmdline", lambda pid: FOREGROUND)
+    monkeypatch.setattr(runner.signal, "signal", lambda *_: None)   # keep pytest's
+    sent, real_kill = [], os.kill
+
+    def kill(pid, sig):                     # the runner's SIGTERM goes to its handler
+        if pid == os.getpid() and sig == runner.signal.SIGTERM:
+            sent.append(pid)
+            runner._term(sig, None)
+        else:
+            real_kill(pid, sig)
+    monkeypatch.setattr(runner.os, "kill", kill)
+    ran = []
+
+    def fake_step(_q, st, *_rest):
+        ran.append(st["name"])
+        sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+        p = runner.subprocess.Popen(sleep)
+        runner._stop["proc"] = p
+        assert runner.main(["stop", str(d)]) == 0       # from "another terminal"
+        rc = p.wait(10)
+        return {"verdict": "stopped" if runner._stop["flag"] else "pass", "rc": rc}
+    monkeypatch.setattr(runner, "run_step", fake_step)
+    assert runner.run(d) == 4                  # a stopped step, as when detached
+    assert sent == [os.getpid()] and ran == ["s"]
+    state = json.loads((d / "state.json").read_text())
+    assert state["status"] == "stopped" and state["steps"][0]["status"] == "stopped"
+    assert state["steps"][1]["status"] == "pending"
+    assert not {"pid", "runner_cmd"} & state.keys()
+    assert "--resume" in capsys.readouterr().out

@@ -339,6 +339,7 @@ def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) 
             return 3
     state.update(status="running", started=state.get("started") or now_iso(),
                  queue_run_id=os.environ.get("VQLAB_RUN_ID"), pid=os.getpid(),
+                 runner_cmd=gpu_lease.pid_cmdline(os.getpid()),
                  host=_config.short_host())
     save_state(qdir, state)
     print(f"queue {state['name']} @ {state['commit'][:10]}  ({qdir})"
@@ -352,6 +353,7 @@ def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) 
     state.update(status="stopped" if _stop["flag"] else ("passed" if done else "failed"),
                  finished=now_iso())
     state.pop("pid", None)
+    state.pop("runner_cmd", None)
     save_state(qdir, state)
     _tidy(qdir, state, done, preflight, keep_preflight)
     print(f"queue {state['status']}: "
@@ -451,12 +453,12 @@ def stop(qdir: pathlib.Path) -> int:
     """SIGTERM this queue's runner on this machine and return its pid. The
     runner ends the running step and records `stopped`; `queue run --resume`
     (or the Jobs page) picks up from the step that did not pass. Only a
-    runner whose command line names this queue is signalled
+    runner whose command line names this queue, or is the one it recorded
+    for itself (a foreground run), is signalled
     (report.runner_pid). Raises ValueError when there is none to stop."""
     pid = report.runner_pid(qdir, load_state(qdir), strict=True)
     if pid is None:
-        raise ValueError(f"{qdir} has no runner started from here or by `--detach` on this "
-                         "machine; stop a foreground run in its terminal")
+        raise ValueError(f"{qdir} has no live runner on this machine")
     try:
         os.kill(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError) as e:

@@ -38,8 +38,10 @@ def runner_pid(qdir, state: dict, *, strict: bool) -> int | None:
     """The pid of a live runner of this queue on this machine, else None (a
     dead runner's pid can be reused by anything, so a live pid alone is not
     enough). strict: its command line runs this queue dir, as a `--detach`
-    or `--resume` runner's does -- the only kind safe to signal; a command
-    line `ps` could not read is not. Loose: any `queue run` process, which
+    or `--resume` runner's does, or is exactly the one the runner recorded
+    for itself (`runner_cmd`, so a foreground `queue run FILE --preflight`
+    is stoppable too) -- the only kinds safe to signal; a command line `ps`
+    could not read is not. Loose: any `queue run` process, which
     includes a foreground `queue run FILE` (its command line names the file,
     not the dir), and a live pid whose command line `ps` could not read --
     loose is the safe side for "may it still be running"."""
@@ -49,7 +51,9 @@ def runner_pid(qdir, state: dict, *, strict: bool) -> int | None:
     cmd = pid_cmdline(pid)
     if cmd is None:
         return None if strict else int(pid)
-    if "queue run" not in cmd or (strict and not _names_qdir(cmd, qdir, state)):
+    if "queue run" not in cmd:
+        return None
+    if strict and not (_names_qdir(cmd, qdir, state) or cmd == state.get("runner_cmd")):
         return None
     return int(pid)
 
