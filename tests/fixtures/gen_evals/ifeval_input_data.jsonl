@@ -1,0 +1,4 @@
+{"key": 1000, "prompt": "Write a short poem about rain without using any commas.", "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]}
+{"key": 1001, "prompt": "Describe a cat in all lowercase letters, with a title wrapped in double angular brackets.", "instruction_id_list": ["change_case:english_lowercase", "detectable_format:title"], "kwargs": [{}, {}]}
+{"key": 1002, "prompt": "Answer in fewer than 10 words and end with 'Is there anything else I can help with?'", "instruction_id_list": ["length_constraints:number_words", "startend:end_checker"], "kwargs": [{"relation": "less than", "num_words": 20}, {"end_phrase": "Is there anything else I can help with?"}]}
+{"key": 1003, "prompt": "Respond in French.", "instruction_id_list": ["language:response_language"], "kwargs": [{"language": "fr"}]}

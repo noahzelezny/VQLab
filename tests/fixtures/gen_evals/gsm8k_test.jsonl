@@ -1,0 +1,4 @@
+{"question": "Tom has 3 apples and buys 4 more. How many apples does he have?", "answer": "He has 3 + 4 = <<3+4=7>>7 apples.\n#### 7"}
+{"question": "A book costs $12. How much do 5 books cost?", "answer": "5 * 12 = <<5*12=60>>60\n#### 60"}
+{"question": "There are 1,200 seats and 450 are taken. How many are free?", "answer": "1200 - 450 = 750\n#### 750"}
+{"question": "Half of 9 is?", "answer": "9/2 = 4.5\n#### 4.5"}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import os
 import pathlib
@@ -87,11 +88,15 @@ def write_json(path, obj, indent: int | None = None) -> pathlib.Path:
 
 
 def read_jsonl(path, limit: int | None = None, strict: bool = False) -> list:
-    """The JSON lines of `path` ([] when it does not exist), only the last
-    `limit` when given. A line that is not JSON is skipped, so one torn line
-    does not hide the rest; strict=True raises ValueError instead."""
+    """The JSON lines of `path` (gzipped when it ends in .gz; [] when it does
+    not exist), only the last `limit` when given. A line that is not JSON is
+    skipped, so one torn line does not hide the rest; strict=True raises
+    ValueError instead."""
+    path = pathlib.Path(path)
     try:
-        lines = [ln for ln in pathlib.Path(path).read_text().splitlines() if ln.strip()]
+        text = (gzip.decompress(path.read_bytes()).decode() if path.suffix == ".gz"
+                else path.read_text())
+        lines = [ln for ln in text.splitlines() if ln.strip()]
     except FileNotFoundError:
         return []
     if limit:

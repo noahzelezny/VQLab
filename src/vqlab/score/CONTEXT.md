@@ -4,7 +4,7 @@
 An artifact, per-corpus teacher caches, and the house corpora in `referee/`.
 
 ## Process
-`vqlab kl-ladder` (THE release gate: paired, three corpora at 12288, |t|>2), `kl-snapshots` (a distill run's snapshots on the gate: export, kl-ladder, kl-pair against the base, one step x corpus table), `kl-pair` (pairs two already-scored runs, zero GPU; `--split copy` reports positions whose (token, next token) bigram already occurred in the sequence apart from first occurrences, the ids read from the cache the sidecar names), `kl`, `score` (ppl: printed, not gated), `tasks` (lm-eval task benchmarks, layer-streamed), `route-probe` (a top-k MoE student scored with the teacher's recorded expert choices forced at every layer and position, own or teacher weights, beside its normal routing and a must-be-exact replay of its own; per-layer set disagreement; `stream-score --route-record/--route-replay`, `routing.py`), `kernel-truth` (which rounding is closer to an exact float64 reference), `act-stats` (how often each clamp in a family's parity checklist fires on the house corpora; GPU, the family plugin's hook), `runtime-equiv` (one slice through two interpreters: bitwise equal or max |logit diff|; run whenever either env moves).
+`vqlab kl-ladder` (THE release gate: paired, three corpora at 12288, |t|>2), `kl-snapshots` (a distill run's snapshots on the gate: export, kl-ladder, kl-pair against the base, one step x corpus table), `kl-pair` (pairs two already-scored runs, zero GPU; `--split copy` reports positions whose (token, next token) bigram already occurred in the sequence apart from first occurrences, the ids read from the cache the sidecar names), `kl`, `score` (ppl: printed, not gated), `tasks` (lm-eval task benchmarks, layer-streamed), `gen-evals` (greedy thinking-on generation over local GSM8K / HumanEval+ / IFEval files and the house tool-call prompts: per-family score, thinking length, refusal rate), `route-probe` (a top-k MoE student scored with the teacher's recorded expert choices forced at every layer and position, own or teacher weights, beside its normal routing and a must-be-exact replay of its own; per-layer set disagreement; `stream-score --route-record/--route-replay`, `routing.py`), `kernel-truth` (which rounding is closer to an exact float64 reference), `act-stats` (how often each clamp in a family's parity checklist fires on the house corpora; GPU, the family plugin's hook), `runtime-equiv` (one slice through two interpreters: bitwise equal or max |logit diff|; run whenever either env moves).
 
 ## Outputs
 Per-position arrays and JSON records. kl-ladder resumes from them.
@@ -19,13 +19,18 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 
 ## Files
 - `act_stats.py`: `score act-stats`: how often each clamp in a family's parity list fires
+- `code_sandbox.py`: runs model-written Python in a limited `python -I` subprocess (gen-evals' HumanEval+)
+- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators
+- `ifeval_checks.py`: IFEval's verifiable-instruction checkers, strict
+- `json_schema.py`: strict validation against the JSON-schema subset tool definitions use (gen-evals' tool calls; stdlib only)
 - `kernel_truth.py`: `score kernel-truth`: which dense VQ path is closer to exact float64
 - `kernel_truth_moe.py`: `score kernel-truth-moe`: the MoE twin of kernel-truth
-- `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output (`score --per-position` keeps each position's KL and top-1 match)
+- `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output (`score --per-position` keeps each position's KL and top-1 match; a cache with loss weights is scored over its weighted positions only; `--tuned RUN[:STEP]` scores a distill run's snapshot on its base without exporting it)
 - `kl_ladder.py`: `score kl-ladder`: rank rungs by KL against per-corpus teacher caches (the release gate)
 - `kl_pair.py`: `score kl-pair`: paired KL between two arms scored in separate runs
 - `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots exported, kl-laddered and paired against the base's saved arrays, one table
 - `ppl_resident.py`: resident referee ppl through the runtime the artifact ships (`python -m vqlab.score.ppl_resident`; alloc-sweep scores with it; `scripts/score_ppl_resident.py` is a wrapper)
+- `referee/tool_calls.json`: the 30 house tool-call prompts gen-evals scores (ours)
 - `referee/score_streaming.py`: `score ppl`: the single-box streaming ppl referee over the house corpora
 - `route_probe.py`: `score route-probe`: KL with the teacher's routing forced vs normal, paired, plus per-layer routing disagreement
 - `routing.py`: the opt-in routing record/replay hook stream_score installs on top-k sparse-MoE blocks

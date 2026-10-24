@@ -145,3 +145,12 @@ def test_doctor_flags_registered_caches_that_are_missing_or_in_scratch(tmp_path)
     assert len(probs) == 2
     assert "prose" in probs[0] and "scratch" in probs[0]
     assert "lit" in probs[1] and "missing" in probs[1]
+
+
+def test_read_jsonl_reads_a_gzipped_file(tmp_path):
+    import gzip
+
+    from vqlab.util.fs import read_jsonl
+    f = tmp_path / "rows.jsonl.gz"
+    f.write_bytes(gzip.compress(b'{"a": 1}\n\n{"a": 2}\n'))
+    assert read_jsonl(f, strict=True) == [{"a": 1}, {"a": 2}]

@@ -190,6 +190,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        'streaming referee perplexity (models may exceed RAM)'),
     _C('stream-score', 'vqlab.score.stream_score', 'stream_score.py', 'score', True, True,
        "layer-streamed ppl / teacher top-k cache / KL-to-teacher: the KL gate's instrument (kl-ladder runs it per rung)"),
+    _C('gen-evals', 'vqlab.score.gen_evals', 'gen_evals.py', 'score', True, True,
+       'generation evals: GSM8K exact match, HumanEval+ pass@1 (sandboxed), IFEval '
+       'strict, tool-call schema validity; thinking length + refusal rate'),
     _C('kl', 'vqlab.score.kl_damage', 'kl_damage.py', 'score', True, True,
        'KL-to-bf16 damage vs a cached teacher (cache/score)'),
     _C('kernel-truth', 'vqlab.score.kernel_truth', 'kernel_truth.py', 'score', False, True,
@@ -372,6 +375,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'ppl': 'score',
         'stream-score': 'stream-score',
         'tasks': 'tasks',
+        'gen-evals': 'gen-evals',
         'kernel-truth': 'kernel-truth',
         'kernel-truth-moe': 'kernel-truth-moe',
         'act-stats': 'act-stats',
