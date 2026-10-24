@@ -1,12 +1,13 @@
 """`vqlab fit pipeline-check`: a two-stage pipeline step of the tiny VQ llama
 equals the same step run whole, bit for bit.
 
-    mlx.launch -n 2 -- python -m vqlab.selftest.pipeline_check [--cut N] [--micro N]
+    mlx.launch -n 2 -- python -m vqlab.selftest.pipeline_check [--cut N] [--micro N] [--lora]
 
 The pipeline library (fit/pipeline_train.py) cannot import the tiny synthetic
 model (selftest sits above every stage), so the check lives here and the
 command's module in vqlab.commands points at this file. CPU, no download;
-each rank builds the same seeded teacher and student.
+each rank builds the same seeded teacher and student. `--lora` trains LoRA
+adapters on the attention instead (stream_check.with_lora, B moved off zero).
 """
 from __future__ import annotations
 
@@ -27,10 +28,12 @@ from vqlab.fit.pipeline_train import (
     whole_step,
 )
 from vqlab.selftest import synthetic_model as sm
+from vqlab.selftest.stream_check import LORA_CHECK, LORA_RANK, with_lora
 
 
 def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
-          temperature: float = 2.0, log: Callable[..., None] = print) -> float:
+          temperature: float = 2.0, lora: bool = False,
+          log: Callable[..., None] = print) -> float:
     """Run one pipelined step of the tiny VQ llama on this rank (two ranks,
     started by `mlx.launch`), and compare its loss, gradients and post-Adam
     params against the same step run whole in this process -> the max
@@ -42,6 +45,8 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
                                     f"{group.size()}")
     # seeded, so both ranks build the same student and targets
     student, micro = sm.tiny_distill_batch(rows, seq, n_micro, layers=2)
+    if lora:
+        with_lora(student, LORA_CHECK, LORA_RANK, moved=True)
     tokens = mx.concatenate([m[0] for m in micro])
     plan = stages([cut], len(vq_train.decoder_stack(student).layers),
                   vq_train.decoder_path(student))
@@ -77,10 +82,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "whole; run under `mlx.launch -n 2` (CPU, no model)")
     ap.add_argument("--cut", type=int, default=1, help="first layer of stage 2")
     ap.add_argument("--micro", type=int, default=2, help="microbatches per step")
+    ap.add_argument("--lora", action="store_true",
+                    help="train LoRA adapters on the attention instead of the VQ groups")
     a = ap.parse_args(argv)
     mx.set_default_device(mx.cpu)
     try:
-        check(cut=a.cut, n_micro=a.micro)
+        check(cut=a.cut, n_micro=a.micro, lora=a.lora)
     except vq_train.DistillError as e:
         sys.exit(f"FAIL: {e}")
     return 0

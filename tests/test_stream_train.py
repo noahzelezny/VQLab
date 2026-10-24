@@ -27,7 +27,8 @@ pytestmark = pytest.mark.usefixtures("cpu")
 
 def test_streamed_step_equals_whole_step_in_both_stores(tmp_path):
     res = stream_check.check_tiny(tmp_path, log=lambda *_: None)
-    assert set(res) == {"resident", "disk"} and all(r.exact for r in res.values())
+    assert set(res) == {"resident", "disk", "lora-resident", "lora-disk"}
+    assert all(r.exact for r in res.values())
 
 
 def test_disk_pages_read_the_shards_and_release(tmp_path):
