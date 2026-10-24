@@ -93,6 +93,6 @@ def latest() -> list[dict]:
         fp = r.get("fingerprint")
         if not fp or str(fp).startswith("unreadable"):
             continue
-        r = {**r, "fingerprint": alias.get(fp, fp)}
-        keep[(r["fingerprint"], r.get("runtime"), r.get("cache"))] = r
+        line = {**r, "fingerprint": alias.get(fp, fp)}
+        keep[(line["fingerprint"], line.get("runtime"), line.get("cache"))] = line
     return list(keep.values())

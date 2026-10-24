@@ -33,11 +33,10 @@ import pathlib
 import re
 import sys
 
+from vqlab import config as _config
 from vqlab.core.artifacts.hub import git_blob_sha1, remote_files
 from vqlab.records import provenance
 from vqlab.runtime import runtime_profile
-
-from vqlab import config as _config
 from vqlab.util.fs import GIB, read_jsonl
 from vqlab.util.geo import geo_key
 from vqlab.util.hashing import sha256_file

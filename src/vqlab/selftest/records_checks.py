@@ -119,7 +119,8 @@ def _check_geo_build_pool(ctx):
 def _check_lineage_and_verify(ctx):
     g = ctx.geo
     prov = _find("provenance.py")
-    from vqlab.records.provenance import FINGERPRINT_V2, measured as _meas
+    from vqlab.records.provenance import FINGERPRINT_V2
+    from vqlab.records.provenance import measured as _meas
     mo = _meas(g["out"])
     check("scores stamp what they measured: build record id + byte fingerprint",
           mo["build_record"] == read_json(g["out"] / "vqlab_provenance.json")["id"]

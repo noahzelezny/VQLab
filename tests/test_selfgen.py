@@ -455,7 +455,7 @@ def test_continuous_answers_refuses_an_untested_mlx_lm(monkeypatch):
             selfgen.check_batch_internals(v)
     selfgen.check_batch_internals("0.32.4")
     monkeypatch.setattr(version_stamp, "versions", lambda: {"mlx_lm": "9.0.0"})
-    with pytest.raises(DistillError, match="mlx-lm 9.0.0"):
+    with pytest.raises(DistillError, match=r"mlx-lm 9\.0\.0"):
         next(selfgen.continuous_answers(None, None, [[1]], None, 4, 1))
 
 

@@ -11,10 +11,10 @@ from __future__ import annotations
 import pathlib
 import sys
 
+from vqlab.core.artifacts.artifact import Artifact
 from vqlab.records import provenance
 from vqlab.ship import card_tables
 from vqlab.util.fs import read_json
-from vqlab.core.artifacts.artifact import Artifact
 
 
 class Refuse(SystemExit):
@@ -71,6 +71,7 @@ def text_match(artifact: pathlib.Path, want: str):
     return those file names. Else None. A file holding any text tensor is
     never dropped, so a changed weight still refuses."""
     from itertools import combinations
+
     from vqlab.core.artifacts.artifact import read_header, tensor_class
     files = sorted(artifact.glob("*.safetensors"))
     try:

@@ -52,6 +52,7 @@ import platform
 import re
 import subprocess
 import sys
+
 from vqlab import _layout, config
 from vqlab.core.artifacts.hub import is_backup  # local backups (.bak, .pre-*) are not outputs
 from vqlab.util.fs import GIB, read_jsonl, write_text_atomic
@@ -179,7 +180,7 @@ def _sampled_sha256(path: str, size: int) -> str:
     offsets = sorted({0, last, *(last * i // (FINGERPRINT_STRIPES + 1)
                                  for i in range(1, FINGERPRINT_STRIPES + 1))})
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with pathlib.Path(path).open("rb") as f:
         for off in offsets:
             f.seek(off)
             h.update(f.read(HEAD))

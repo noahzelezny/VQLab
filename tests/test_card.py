@@ -6,9 +6,9 @@ import struct
 import pytest
 
 from vqlab.core.artifacts.artifact import sizes
+from vqlab.records import provenance
 from vqlab.ship import card as C
 from vqlab.ship import card_tables as CT
-from vqlab.records import provenance
 from vqlab.util.fs import GIB
 
 CORP = ("prose", "code", "lit")
@@ -191,7 +191,9 @@ def test_mtp_sidecar_with_unprefixed_keys_is_not_text(tmp_path):
     """A packed MTP head stores block.* / fc.* keys (no mtp. prefix);
     outside the index and named mtp-head*, it is a sidecar, not text."""
     import json
+
     import mlx.core as mx
+
     from vqlab.ship import card
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {"model.norm.weight": mx.ones((4,))})
     (tmp_path / "model.safetensors.index.json").write_text(
