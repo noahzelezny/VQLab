@@ -430,3 +430,35 @@ def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(on_cpu,
     monkeypatch.setattr(selfgen, "_moved", counted)
     assert dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3)) == want
     assert sum(moved) >= 3                  # sequences really changed generators
+
+
+def test_chat_prompt_unwraps_a_batch_encoding_and_can_omit_the_generation_prompt():
+    class Tok:
+        def __init__(self, wrap):
+            self.wrap = wrap
+
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+            ids = [1, 2] + ([9] if add_generation_prompt else [])
+            return {"input_ids": ids} if self.wrap else ids
+    msgs = [{"role": "user", "content": "hi"}]
+    for wrap in (False, True):
+        assert selfgen.chat_prompt(Tok(wrap), msgs) == [1, 2, 9]
+        assert selfgen.chat_prompt(Tok(wrap), msgs, generation_prompt=False) == [1, 2]
+
+
+def test_continuous_answers_refuses_an_untested_mlx_lm(monkeypatch):
+    """The BatchGenerator internals are pinned to tested mlx-lm releases: any
+    other (or none) is refused before a generator is built."""
+    from vqlab.family import version_stamp
+    for v in ("0.33.0", "0.31.9", None):
+        with pytest.raises(DistillError, match="untested"):
+            selfgen.check_batch_internals(v)
+    selfgen.check_batch_internals("0.32.4")
+    monkeypatch.setattr(version_stamp, "versions", lambda: {"mlx_lm": "9.0.0"})
+    with pytest.raises(DistillError, match=r"mlx-lm 9\.0\.0"):
+        next(selfgen.continuous_answers(None, None, [[1]], None, 4, 1))
+
+
+def test_the_installed_mlx_lm_is_a_tested_one():
+    from vqlab.family import version_stamp
+    selfgen.check_batch_internals(version_stamp.versions()["mlx_lm"])

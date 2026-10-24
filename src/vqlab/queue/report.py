@@ -41,7 +41,12 @@ def runner_pid(qdir, state: dict, *, strict: bool) -> int | None:
     or `--resume` runner's does, or is exactly the one the runner recorded
     for itself (`runner_cmd`, so a foreground `queue run FILE --preflight`
     is stoppable too) -- the only kinds safe to signal; a command line `ps`
-    could not read is not. Loose: any `queue run` process, which
+    could not read is not. The `runner_cmd` match is string equality: both
+    sides are `pid_cmdline` (`ps -o command=`, stripped) of the pid, the
+    recorded one read by the runner at its start, so arguments as typed
+    (a relative FILE stays relative) and no normalisation. Its one blind
+    spot: a reused pid running the very same command line (the same
+    foreground `queue run FILE` relaunched by hand) matches. Loose: any `queue run` process, which
     includes a foreground `queue run FILE` (its command line names the file,
     not the dir), and a live pid whose command line `ps` could not read --
     loose is the safe side for "may it still be running"."""

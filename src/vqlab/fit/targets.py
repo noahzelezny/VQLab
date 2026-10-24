@@ -39,6 +39,10 @@ SELFGEN = "teacher_selfgen"
 SCORED_TEXT = "teacher_scored_text"
 PARTIAL = ".partial"     # a split being written: <split>.partial, renamed when whole
 PARTIAL_IDENTITY = "identity.json"
+# a partial's resume source, the teacher's rows under their own name: a
+# cross-template split rewrites TOKENS with the student's rows before it is
+# renamed in, and a resume reading TOKENS would re-score the student's rows
+PARTIAL_ROWS = "teacher_rows.safetensors"
 # what a split dir may hold before its cache lands: the valid split, and the
 # self-generated text (and its record) the split is scored from
 KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SELFGEN_TEXT)).name}
@@ -182,15 +186,18 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
         return None
     part = d.with_name(d.name + PARTIAL)
     want = {**identity, "num_samples": n_rows}
+    # discarded too: a partial without PARTIAL_ROWS (an older layout, whose
+    # TOKENS may already hold the student's rows)
     if part.exists() and (_unseeded(identity) or not (part / PARTIAL_IDENTITY).exists()
+                          or not (part / PARTIAL_ROWS).exists()
                           or read_json(part / PARTIAL_IDENTITY) != want):
         shutil.rmtree(part)
     if (part / PARTIAL_IDENTITY).exists():
-        toks = np.array(mx.load(str(part / topk_cache.TOKENS))["tokens"])
+        toks = np.array(mx.load(str(part / PARTIAL_ROWS))["tokens"])
     else:
         toks = rows()
         part.mkdir(parents=True, exist_ok=True)
-        mx.save_safetensors(str(part / topk_cache.TOKENS), {"tokens": mx.array(toks)})
+        mx.save_safetensors(str(part / PARTIAL_ROWS), {"tokens": mx.array(toks)})
         # last: a partial without its identity (killed before here) is discarded
         write_json_atomic(part / PARTIAL_IDENTITY, want)
     flat = toks.reshape(-1).tolist()
@@ -205,6 +212,7 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
         topk_cache.write_weights(part, student.weights)
         student.accept(meta)
     (part / PARTIAL_IDENTITY).unlink()
+    (part / PARTIAL_ROWS).unlink()
     if d.exists():       # split_done allowed only KEPT files here
         for f in part.iterdir():
             f.rename(d / f.name)

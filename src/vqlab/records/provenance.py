@@ -52,6 +52,7 @@ import platform
 import re
 import subprocess
 import sys
+
 from vqlab import _layout, config
 from vqlab.core.artifacts.hub import is_backup  # local backups (.bak, .pre-*) are not outputs
 from vqlab.util.fs import GIB, read_jsonl, write_text_atomic
@@ -158,15 +159,58 @@ def args_state(ap: argparse.ArgumentParser, args: argparse.Namespace) -> dict:
     return {"resolved": vals, "at_default": at_default}
 
 
-def shard_fingerprint(d) -> str:
-    """16-hex identity of an artifact's weight bytes: per shard (resolved
-    through symlinks, so a pin and its source agree) size + first-MiB
-    sha256. The registry and every scorer use this ONE definition."""
-    d = pathlib.Path(d)
-    shards = sorted(d.glob("*.safetensors"))
-    return hashlib.sha256(json.dumps(
-        {f.name: [os.path.getsize(os.path.realpath(f)), sha256_file(os.path.realpath(f), HEAD)]
-         for f in shards}, sort_keys=True).encode()).hexdigest()[:16]
+# Shard fingerprint formats. v1 (a bare 16-hex value): size + head MiB, blind
+# to a same-size rewrite past the head (a refit tensor, a requantized
+# layer). v2 ("v2-" + 16 hex): size + head, tail and FINGERPRINT_STRIPES
+# evenly spaced interior MiB. New stamps are v2; v1 values in older KL JSONs
+# and score lines stay checkable (fingerprint_version picks the format).
+FINGERPRINT_V2 = "v2-"
+FINGERPRINT_STRIPES = 8      # interior 1 MiB reads per shard: ~10 MiB of reads a shard
+
+
+def fingerprint_version(fp: str) -> int:
+    """The format a stamped fingerprint was computed in."""
+    return 2 if str(fp).startswith(FINGERPRINT_V2) else 1
+
+
+def _sampled_sha256(path: str, size: int) -> str:
+    """sha256 over a shard's head, interior stripes and tail MiB, at
+    positions fixed by its size alone (so two hosts agree)."""
+    last = max(0, size - HEAD)
+    offsets = sorted({0, last, *(last * i // (FINGERPRINT_STRIPES + 1)
+                                 for i in range(1, FINGERPRINT_STRIPES + 1))})
+    h = hashlib.sha256()
+    with pathlib.Path(path).open("rb") as f:
+        for off in offsets:
+            f.seek(off)
+            h.update(f.read(HEAD))
+    return h.hexdigest()
+
+
+def files_fingerprint(files, version: int = 2) -> str:
+    """The fingerprint of these weight files (resolved through symlinks, so a
+    pin and its source agree) in format `version`."""
+    ids = {}
+    for f in files:
+        r = os.path.realpath(f)
+        size = os.path.getsize(r)
+        ids[pathlib.Path(f).name] = [size, sha256_file(r, HEAD) if version == 1
+                                     else _sampled_sha256(r, size)]
+    hexd = hashlib.sha256(json.dumps(ids, sort_keys=True).encode()).hexdigest()[:16]
+    return hexd if version == 1 else FINGERPRINT_V2 + hexd
+
+
+def shard_fingerprint(d, version: int = 2) -> str:
+    """Identity of an artifact's weight bytes (every *.safetensors), in
+    format `version` (see FINGERPRINT_V2). The registry and every scorer
+    use this ONE definition."""
+    return files_fingerprint(sorted(pathlib.Path(d).glob("*.safetensors")), version)
+
+
+def fingerprint_matches(d, stamped: str) -> bool:
+    """Whether artifact `d`'s bytes are the ones `stamped` names, computed in
+    the stamp's own format (an old v1 stamp is not a silent mismatch)."""
+    return shard_fingerprint(d, fingerprint_version(stamped)) == stamped
 
 
 def measured(d) -> dict:

@@ -19,7 +19,9 @@ Nothing here scores text: the teacher's top-k over it is fit/targets.py's.
 An answer file carries a sidecar record (`<out>.json`, `answer_record`):
 how it was sampled, by which model or endpoint, from which prompt file (by
 sha256). A resume must match it, so one file never mixes two writers; and
-`targets --text` reads it to warn about prompts left unanswered.
+`targets --text` reads it to warn about prompts left unanswered. A local
+run that resumes notes under `runs` whether its text is the one an
+unkilled run would have written (`resume_facts`: not when sampled).
 """
 from __future__ import annotations
 
@@ -211,6 +213,20 @@ CHECK_EVERY_STEPS = 32
 # (F217's first fix) left the M3 at ~64 answer tok/s against a ~150 ceiling.
 RECYCLE_AFTER_STEPS = 4096
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
+# mlx-lm releases whose BatchGenerator internals `_prefilling` and `_moved`
+# read were tested (test_selfgen.py's recycle tests); any other is refused
+BATCH_INTERNALS_MLX_LM = ("0.32.",)
+
+
+def check_batch_internals(version: str | None) -> None:
+    """Refuse an mlx-lm (`version`; None: not installed) whose BatchGenerator
+    internals continuous_answers reads were never tested: a moved private
+    attribute would otherwise fail mid-run, or recycle sequences wrongly."""
+    if not (version and version.startswith(BATCH_INTERNALS_MLX_LM)):
+        raise DistillError(f"mlx-lm {version} is untested with continuous_answers' "
+                           f"BatchGenerator internals (tested: "
+                           f"{', '.join(v + 'x' for v in BATCH_INTERNALS_MLX_LM)}); "
+                           f"run the recycle tests in test_selfgen.py on it, then add it")
 KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
@@ -295,6 +311,17 @@ def note_answer_run(out: Path, run: dict) -> None:
     f = answer_record_path(out)
     rec = read_json(f)
     write_json_atomic(f, {**rec, "runs": [*rec.get("runs", []), run]})
+
+
+def resume_facts(how: Sampling, answered: int) -> dict:
+    """What a local `generate` run notes about resuming (its `runs` entry):
+    with `answered` answers already on disk, a sampled run (temp > 0)
+    draws the rest from an RNG state, and beside batch neighbours, an
+    unkilled run would not have, so its text differs from an unkilled
+    run's (still a valid sample of the same recipe); greedy text does not."""
+    if not answered:
+        return {}
+    return {"resumed_after": answered, "same_text_as_unkilled": how.temp == 0}
 
 
 def check_answer_record(out: Path, record: dict) -> None:
@@ -395,8 +422,12 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     live sequences move to a fresh generator (its buffer count grows with
     its lifetime). An EOS ends a sequence and is not kept, as batch_generate
     does. `check()` runs every CHECK_EVERY_STEPS decode steps
-    (memory.watchdog: it raises, and the answers already yielded stand)."""
+    (memory.watchdog: it raises, and the answers already yielded stand).
+    An mlx-lm outside BATCH_INTERNALS_MLX_LM is refused first."""
     import mlx.core as mx
+
+    from vqlab.family import version_stamp
+    check_batch_internals(version_stamp.versions()["mlx_lm"])
     todo = collections.deque(range(len(prompts)))
     moving: list[_Live] = []
     while todo or moving:
@@ -461,7 +492,8 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
 def _prefilling(gen) -> bool:
     """A prompt is queued or mid-prefill (it cannot move yet). This and
     `_moved` read mlx-lm BatchGenerator internals (no public API exposes a
-    live sequence's unfed next id); the venv pins mlx-lm, and the recycle
+    live sequence's unfed next id); BATCH_INTERNALS_MLX_LM names the tested
+    mlx-lm releases (continuous_answers refuses any other), and the recycle
     tests in test_selfgen.py fail if those internals move."""
     return bool(gen._unprocessed_sequences) or len(gen._prompt_batch) > 0
 
@@ -507,10 +539,13 @@ def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch
             put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
 
 
-def chat_prompt(tok, messages: list[dict]) -> list[int]:
-    """A conversation chat-framed with the generation prompt, as ids."""
-    return [int(t) for t in tok.apply_chat_template(messages, add_generation_prompt=True,
-                                                    tokenize=True)]
+def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:
+    """A conversation through `tok`'s chat template (with the generation
+    prompt unless told not to), as ids; a tokenizer that returns a
+    BatchEncoding is unwrapped."""
+    got = tok.apply_chat_template(messages, add_generation_prompt=generation_prompt,
+                                  tokenize=True)
+    return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
 
 
 def full_attention_layers(cfg: dict) -> int:

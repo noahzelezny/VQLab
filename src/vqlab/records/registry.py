@@ -33,11 +33,10 @@ import pathlib
 import re
 import sys
 
+from vqlab import config as _config
 from vqlab.core.artifacts.hub import git_blob_sha1, remote_files
 from vqlab.records import provenance
 from vqlab.runtime import runtime_profile
-
-from vqlab import config as _config
 from vqlab.util.fs import GIB, read_jsonl
 from vqlab.util.geo import geo_key
 from vqlab.util.hashing import sha256_file
@@ -103,6 +102,8 @@ def entry(d: pathlib.Path) -> dict:
         "skipzero": bool(cfg.get("vq_skipzero")),
         "text_gib": round(text_bytes / GIB, 3), "shards": len(shards),
         "fingerprint": fp,
+        # the pre-v2 format, so score lines stamped before v2 still join (scores.latest)
+        "fingerprint_v1": provenance.shard_fingerprint(d, version=1),
         "runtime": ({"md5": rt["model_py_md5"][:8], "profile": rt["profile"],
                      "flags": rt["flags"]} if rt else None),
         "build_record": rec["id"] if rec else None,

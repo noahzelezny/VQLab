@@ -328,7 +328,7 @@ def _moe_setup(root, pack_bits=0):
 
 
 def _train_latent(fresh, base, tg, run, stream, steps, reassign_every=1, snapshot_every=0,
-                  latent_dtype="fp32", latent_opt="adam"):
+                  latent_dtype="fp32", latent_opt="adam", watchdog=None):
     cfg = T.TrainConfig(groups=LATENT_GROUPS, steps=steps, lr=1e-3,
                         latent_lr=3e-2 if latent_opt == "adam" else 3e-3,
                         ckpt_every=2, stream=stream, reassign_every=reassign_every,
@@ -337,7 +337,7 @@ def _train_latent(fresh, base, tg, run, stream, steps, reassign_every=1, snapsho
     run.mkdir(exist_ok=True)
     model, start = fresh(stream, vq_train.LATENT_DTYPES[latent_dtype])
     build = S.streamed(model, cfg, run, base, start) if stream else None
-    return T.train(model, tg, run, cfg, [], lambda *_: None, build)
+    return T.train(model, tg, run, cfg, [], lambda *_: None, build, watchdog)
 
 
 def _codes_log(run):
@@ -452,6 +452,38 @@ def test_moe_latent_resume_between_reassignments_equals_uninterrupted(tmp_path, 
              for r in (run, whole)]
     assert strip[0] == strip[1] and [r["step"] for r in strip[0]] == [1, 4]
     assert _equal(_final(run), _final(whole))
+
+
+class _Killed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("stream", ["", "resident", "disk"])
+def test_moe_latent_killed_after_a_commit_keeps_its_code_log(tmp_path, stream):
+    """Killed after step 2 commits (before step 3): the resumed run logs
+    each re-assignment step once, as an unkilled run does, record for
+    record. Streamed step 2 (disk pages or a resident checkpoint) keeps the
+    codes re-chosen for step 3, logged under 3, which the resume must keep
+    (it never re-chooses them); in memory step 3 chooses them itself."""
+    fresh, base, tg = _moe_setup(tmp_path)
+    whole = tmp_path / "whole"
+    _train_latent(fresh, base, tg, whole, stream, steps=4, reassign_every=2)
+    calls = {"n": 0}
+
+    def kill_before_step_3():
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _Killed
+    run = tmp_path / "killed"
+    with pytest.raises(_Killed):
+        _train_latent(fresh, base, tg, run, stream, steps=4, reassign_every=2,
+                      watchdog=kill_before_step_3)
+    _train_latent(fresh, base, tg, run, stream, steps=4, reassign_every=2)
+    got, want = _codes_log(run), _codes_log(whole)
+    strip = [[{k: v for k, v in rec.items() if k != "reassign_s"} for rec in log]
+             for log in (got, want)]
+    assert strip[0] == strip[1] and [r["step"] for r in strip[0]] == [1, 3]
+    assert T.losses(run) == T.losses(whole)
 
 
 @pytest.mark.parametrize("stream", ["", "disk"])

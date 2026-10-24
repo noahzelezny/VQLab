@@ -8,7 +8,9 @@ registry's own identity (provenance.shard_fingerprint: the weight bytes;
 runtime: the model.py it ran) and its INSTRUMENT by the teacher cache
 (corpus, tokens, chunk, and the cache folder), so a comparison row can say
 what produced it (AGENTS.md rule III). The GUI's Library reads it through
-`latest()`: the newest line per (artifact fingerprint, runtime, cache).
+`latest()`: the newest line per (artifact fingerprint, runtime, cache), a
+line stamped in the older v1 format (provenance.FINGERPRINT_V2) shown
+under the current fingerprint of the registered artifact it names.
 """
 from __future__ import annotations
 
@@ -70,14 +72,27 @@ def read() -> list[dict]:
     return [r for r in rows if isinstance(r, dict)]
 
 
+def v1_aliases() -> dict[str, str]:
+    """v1 fingerprint -> current fingerprint, for every registered artifact
+    whose entry carries both (records.registry.entry)."""
+    try:
+        arts = read_jsonl(config.registry_dir() / "artifacts.jsonl")
+    except OSError:
+        return {}
+    return {e["fingerprint_v1"]: e["fingerprint"] for e in arts
+            if isinstance(e, dict) and e.get("fingerprint_v1") and e.get("fingerprint")}
+
+
 def latest() -> list[dict]:
     """The newest line per (fingerprint, runtime, cache): a rescore of the
-    same bytes on the same instrument replaces the older number. A line
-    whose bytes were never identified names no artifact, so it is skipped."""
-    keep = {}
+    same bytes on the same instrument replaces the older number, whichever
+    fingerprint format each line was stamped in (v1_aliases). A line whose
+    bytes were never identified names no artifact, so it is skipped."""
+    alias, keep = v1_aliases(), {}
     for r in read():
         fp = r.get("fingerprint")
         if not fp or str(fp).startswith("unreadable"):
             continue
-        keep[(r.get("fingerprint"), r.get("runtime"), r.get("cache"))] = r
+        line = {**r, "fingerprint": alias.get(fp, fp)}
+        keep[(line["fingerprint"], line.get("runtime"), line.get("cache"))] = line
     return list(keep.values())

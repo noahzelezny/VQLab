@@ -6,9 +6,9 @@ import struct
 import pytest
 
 from vqlab.core.artifacts.artifact import sizes
+from vqlab.records import provenance
 from vqlab.ship import card as C
 from vqlab.ship import card_tables as CT
-from vqlab.records import provenance
 from vqlab.util.fs import GIB
 
 CORP = ("prose", "code", "lit")
@@ -162,6 +162,23 @@ def test_fingerprint_before_text_free_sidecar_accepted(tmp_path, capsys):
     assert "`mtp-head-q6.safetensors`" in capsys.readouterr().out
 
 
+def test_a_v1_fingerprint_stamp_is_checked_in_its_own_format(tmp_path, capsys):
+    """KL JSONs stamped before the v2 fingerprint still match their artifact
+    (with and without a later text-free sidecar); a changed weight refuses."""
+    art = _artifact(tmp_path)
+    side = art / "mtp-head-q6.safetensors"
+    side.rename(tmp_path / "held")
+    before_side = provenance.shard_fingerprint(art, version=1)
+    (tmp_path / "held").rename(side)
+    for fp in (provenance.shard_fingerprint(art, version=1), before_side):
+        j = _kl(tmp_path, art, fp=fp)
+        assert C.main(["--artifact", str(art), "--kl", str(j), "--this", "cand", "--draft"]) == 0
+    j = _kl(tmp_path, art, fp="0123456789abcdef")
+    with pytest.raises(SystemExit) as e:
+        C.main(["--artifact", str(art), "--kl", str(j), "--this", "cand", "--draft"])
+    assert e.value.code == 2
+
+
 def test_mixed_builds_refuse(tmp_path):
     art = _artifact(tmp_path)
     j = _kl(tmp_path, art, numerics=("0.31", "0.32"))
@@ -174,11 +191,13 @@ def test_mtp_sidecar_with_unprefixed_keys_is_not_text(tmp_path):
     """A packed MTP head stores block.* / fc.* keys (no mtp. prefix);
     outside the index and named mtp-head*, it is a sidecar, not text."""
     import json
+
     import mlx.core as mx
+
     from vqlab.ship import card
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {"model.norm.weight": mx.ones((4,))})
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"model.norm.weight": "model.safetensors"}}))
-    want = card._fp([tmp_path / "model.safetensors"])
+    want = provenance.files_fingerprint([tmp_path / "model.safetensors"])
     mx.save_safetensors(str(tmp_path / "mtp-head-q6.safetensors"), {"block.mlp.down_proj.weight": mx.ones((4,))})
     assert card.text_match(tmp_path, want) == ["mtp-head-q6.safetensors"]

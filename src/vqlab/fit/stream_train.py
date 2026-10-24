@@ -535,6 +535,8 @@ class Streamed:
     also Resumable (the per-layer Adam states merge into one whole-model
     state: Adam is elementwise and every layer has taken the same steps)."""
 
+    code_log_ahead = 1      # a page-out chooses (and logs) the next step's codes
+
     def __init__(self, model: nn.Module, cfg: TrainConfig, pages: Pages,
                  init: dict[str, mx.array], dtypes: dict, run: Path | None = None,
                  latent_start: Callable[[str], mx.array] | None = None) -> None:
@@ -632,6 +634,7 @@ class PageCheckpointer:
     step's pages are dropped only then). Opened without a strategy it only
     reads (`params_at`, for export)."""
     every_step = True
+    code_log_ahead = 1
 
     def __init__(self, run: Path, strategy: Streamed | None = None) -> None:
         self.run, self.strategy = Path(run), strategy

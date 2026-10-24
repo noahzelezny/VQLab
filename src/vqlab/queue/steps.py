@@ -122,7 +122,10 @@ def expect(st, tree: pathlib.Path, preflight) -> dict:
 _NAMED = re.compile(r"^[\w.+-]+=(?=[/.~]|src/|scripts/)")
 
 
-# a trailing `:NAME` on a path (kl-snapshots --ref-per-pos DIR:NAME)
+# flags whose value is PATH:NAME (kl-snapshots --ref-per-pos DIR:NAME, score kl
+# --tuned RUN[:STEP]): only there is a trailing `:NAME` not part of the path,
+# which elsewhere may hold a colon of its own
+SUFFIX_NAMED_FLAGS = frozenset({"--ref-per-pos", "--tuned"})
 _SUFFIX_NAMED = re.compile(r"(?<=[^/:]):[\w.+-]+$")
 
 
@@ -131,11 +134,11 @@ def strip_name(v):
     return _NAMED.sub("", v, count=1)
 
 
-def bare_path(v):
-    """A path argument without its name: `strip_name`, then a trailing
-    `/path:name` -> `/path` (kl-snapshots --ref-per-pos DIR:NAME)."""
+def bare_path(v: str, flag: str | None = None) -> str:
+    """A path argument without its name: `strip_name`, then, for the value
+    of a flag in SUFFIX_NAMED_FLAGS, a trailing `/path:name` -> `/path`."""
     v = strip_name(v)
-    return _SUFFIX_NAMED.sub("", v, count=1) if "/" in v else v
+    return _SUFFIX_NAMED.sub("", v, count=1) if flag in SUFFIX_NAMED_FLAGS else v
 
 
 def path_args(args, cmd: str | None = None):
@@ -145,11 +148,11 @@ def path_args(args, cmd: str | None = None):
     prev = None
     for a in args:
         if not a.startswith("-"):
-            a = bare_path(a)
+            a = bare_path(a, prev)
         if a.startswith("-"):
             prev = a.split("=", 1)[0]
             if "=" in a:
-                v = a.split("=", 1)[1]
+                v = bare_path(a.split("=", 1)[1], prev)
                 (outs if prev in outf else ins).append(v) if "/" in v else None
             continue
         if "/" in a and not a.startswith(("http:", "https:")):

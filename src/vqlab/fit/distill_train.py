@@ -598,6 +598,11 @@ class Resumable(Protocol):
     tree and the vq-latent codes its next step runs (what
     `WholeCheckpointer` saves)."""
 
+    # steps past its own the CODE_LOG holds records for once a step commits:
+    # 1 when the codes kept for the next step were chosen (and logged under
+    # it) inside this one, 0 when the next step chooses them itself
+    code_log_ahead: int
+
     def params(self) -> dict[str, mx.array]: ...
 
     def opt_state(self) -> dict: ...
@@ -612,6 +617,10 @@ class Checkpointer(Protocol):
     """How a run's strategy state is persisted and read back."""
 
     every_step: bool    # it must save after every step (the strategy's state is paged)
+    # steps past a committed one its CODE_LOG holds records for: a resume
+    # runs the kept codes and never re-chooses them, so a record of codes
+    # chosen ahead (logged under the next step) must survive the trim
+    code_log_ahead: int
 
     def resume(self) -> State: ...
 
@@ -623,6 +632,8 @@ class Checkpointer(Protocol):
 class InMemory:
     """The whole model's step in one graph: value_and_grad of the loss (with
     the optional anchor) and one whole-model Adam."""
+
+    code_log_ahead = 0      # it re-assigns at the start of the step that runs the codes
 
     def __init__(self, model: nn.Module, cfg: TrainConfig, init: dict[str, mx.array],
                  dtypes: dict, run: Path | None = None) -> None:
@@ -722,6 +733,12 @@ class WholeCheckpointer:
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
         self.run, self.strategy, self.keep = Path(run), strategy, keep
 
+    @property
+    def code_log_ahead(self) -> int:
+        """The strategy's: a resident streamed run chooses the next step's
+        codes at page-out, as disk mode does; the in-memory run does not."""
+        return self.strategy.code_log_ahead if self.strategy else 0
+
     def _file(self, step: int) -> Path:
         return self.run / CKPT_DIR / f"step_{step:06d}.safetensors"
 
@@ -812,7 +829,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
     _trim_log(run, state.step)
-    _trim_log(run, state.step, CODE_LOG)
+    _trim_log(run, state.step + ckpt.code_log_ahead, CODE_LOG)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")

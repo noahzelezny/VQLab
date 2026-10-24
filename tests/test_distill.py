@@ -81,14 +81,25 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
                            device="cpu")
     todo = [{"id": "x", "messages": [{}] * 3}, {"id": "y", "messages": [{}]}]
     with pytest.raises(memory.MemoryPressure):
-        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234))
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234), 0)
     # two live sequences (fewer prompts than --batch-size), each 3 + 100 tokens
     assert asked["need"] == selfgen.memory_estimate(1000, Art.config, 2, 3, 100)
     a.force_memory = True                     # forced: no guard, and the record says so
     with pytest.raises(AssertionError, match="past the memory guard"):
-        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234))
-    run = json.loads(selfgen.answer_record_path(out).read_text())["runs"][-1]
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234), 5)
+    runs = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
+    assert len(runs) == 1                          # the guarded run paused before its note
+    run = runs[-1]
     assert run["memory"]["forced"] is True and run["longest_prompt"] == 3
+    # resumed after 5 answers, sampled: its text is not an unkilled run's
+    assert (run["resumed_after"], run["same_text_as_unkilled"]) == (5, False)
+
+
+def test_a_greedy_resume_is_noted_as_the_same_text():
+    from vqlab.fit import selfgen
+    assert selfgen.resume_facts(selfgen.Sampling(10, 0.0, 1), 3) == {
+        "resumed_after": 3, "same_text_as_unkilled": True}
+    assert selfgen.resume_facts(selfgen.Sampling(10, 0.7, 1), 0) == {}
 
 
 def test_targets_dry_run_loads_nothing(capsys, monkeypatch):
