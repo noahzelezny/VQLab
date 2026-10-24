@@ -79,6 +79,25 @@ def test_topk_kl_rest_is_the_kl_of_the_lumped_distributions():
     assert float(mx.max(mx.abs(same))) < 1e-5          # a student equal to its teacher: 0
 
 
+def test_topk_kl_rest_bills_a_zero_mass_id_in_the_rest_bucket():
+    """A top-k id the teacher gives p_t = 0 is in its rest, so the student's
+    mass on it goes in the rest bucket (not masked out of both)."""
+    rng = np.random.default_rng(5)
+    t = rng.normal(size=(1, 2, 30)) * 2
+    t[..., 7] = -np.inf                                    # p_t = 0 at id 7
+    t_lp = t - np.log(np.exp(t).sum(-1, keepdims=True))
+    s = rng.normal(size=(1, 2, 30)) * 2
+    s[..., 7] = 4.0                                        # the student puts mass there
+    idx = np.argsort(-t_lp, -1)[..., :5].astype(np.int32)
+    idx[..., -1] = 7
+    top = np.take_along_axis(t_lp, idx, -1)
+    got = topk_cache.topk_kl_rest(mx.array(s, mx.float32), mx.array(idx),
+                                  mx.array(top, mx.float32))
+    keep = idx[..., :-1]                                   # id 7 lumps into the rest
+    assert np.all(np.isfinite(np.array(got)))
+    assert np.allclose(np.array(got), _lumped_kl(t_lp, s, keep), atol=1e-4)
+
+
 def test_masked_mean_ignores_weight_zero_positions_and_is_the_mean_without_weights():
     x = mx.array([[1.0, 2.0, 30.0]])
     assert float(topk_cache.masked_mean(x, mx.array([[1.0, 1.0, 0.0]]))) == 1.5

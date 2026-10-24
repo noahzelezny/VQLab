@@ -290,23 +290,30 @@ def topk_kl_tempered(student_logits: mx.array, t_idx: mx.array, t_lp: mx.array,
 def topk_kl_rest(student_logits: mx.array, t_idx: mx.array, t_lp: mx.array) -> mx.array:
     """KL over the teacher's top-k PLUS one "rest of the vocabulary" bucket,
     per position, at temperature 1: the teacher's rest is 1 - sum(top-k),
-    the student's is its true probability outside those indices (one
-    logsumexp over the full vocab). Unlike `topk_kl_tempered` it bills the
-    student for mass it puts where the teacher put little, and unlike
-    `topk_kl` it is a true KL between two distributions, so it is >= 0.
+    the student's is its true probability outside the indices the teacher
+    gives mass (p_t > 0; one logsumexp over the full vocab). Unlike
+    `topk_kl_tempered` it bills the student for mass it puts where the
+    teacher put little, and unlike `topk_kl` it is a true KL between two
+    distributions, so it is >= 0.
     A training objective; `topk_kl` stays the gate's number."""
     z = student_logits.astype(mx.float32)
     lse = mx.logsumexp(z, axis=-1, keepdims=True)
-    s = mx.take_along_axis(z, t_idx, axis=-1) - lse
-    # masked with a finite fill, not -inf: a top-k that is the whole
-    # vocabulary leaves nothing outside, and a logsumexp over -inf has a NaN
-    # gradient even where the bucket weighs 0
-    outside = mx.put_along_axis(z, t_idx, mx.array(MASKED_LOGIT, dtype=z.dtype), axis=-1)
-    log_rest_s = mx.logsumexp(outside, axis=-1) - lse[..., 0]
+    picked = mx.take_along_axis(z, t_idx, axis=-1)
+    s = picked - lse
     t = t_lp.astype(mx.float32)
     pt = mx.exp(t)
+    held = pt > 0
+    # only an id the teacher gives mass leaves the student's rest: one at
+    # p_t = 0 (an underflowed or -inf entry) is in the teacher's rest, so the
+    # student's mass there belongs in the bucket too, or it is billed nowhere.
+    # Masked with a finite fill, not -inf: a top-k that is the whole
+    # vocabulary leaves nothing outside, and a logsumexp over -inf has a NaN
+    # gradient even where the bucket weighs 0
+    fill = mx.where(held, mx.array(MASKED_LOGIT, dtype=z.dtype), picked)
+    outside = mx.put_along_axis(z, t_idx, fill, axis=-1)
+    log_rest_s = mx.logsumexp(outside, axis=-1) - lse[..., 0]
     rest_t = 1.0 - mx.sum(pt, axis=-1)
-    head = mx.sum(pt * (t - s), axis=-1)
+    head = mx.sum(mx.where(held, pt * (t - s), 0.0), axis=-1)
     has_rest = rest_t > REST_FLOOR
     safe_t = mx.where(has_rest, rest_t, 1.0)
     tail = mx.where(has_rest, safe_t * (mx.log(safe_t) - log_rest_s), 0.0)
