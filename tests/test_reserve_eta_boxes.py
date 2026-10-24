@@ -210,6 +210,43 @@ def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):
     assert "no [boxes.NAME]" in capsys.readouterr().out
 
 
+def _readable_ssh(argv, **kw):
+    paths = json.loads(shlex.split(argv[-1])[-1])
+    return subprocess.CompletedProcess(argv, 0, json.dumps(
+        [{"path": p, "exists": True, "readable": True} for p in paths]), "")
+
+
+def test_resume_on_another_box(cfg, monkeypatch, capsys):
+    d = cfg / "q-m4" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({
+        "status": "stopped", "host": "m4", "qdir": "/shared/q-m4/night", "steps": []}))
+    probed, sent = [], []
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: probed.append(argv)
+                        or _readable_ssh(argv))
+    monkeypatch.setattr(rq, "_fast_forward", lambda clone: "abc1234567")
+    monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
+    monkeypatch.setattr(runner, "run", lambda *a, **k: pytest.fail("resumed here"))
+    assert runner.main(["run", "--on", "m4", "--resume", str(d), "--force"]) == 0
+    assert "/shared/q-m4/night" in json.loads(shlex.split(probed[0][-1])[-1])
+    (argv,) = sent
+    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@m4"]
+    assert "VQLAB_BOX=m4 " in argv[-1] and f"VQLAB_CONFIG={cfg}/m4.toml" in argv[-1]
+    assert argv[-1].endswith("queue run --resume /shared/q-m4/night --force "
+                             "--lease-wait 1800 --detach")
+
+
+def test_resume_on_refuses_a_reserved_box(cfg, monkeypatch):
+    d = cfg / "q-m4" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"status": "stopped", "host": "m4",
+                                              "steps": []}))
+    monkeypatch.setattr(rq.resv, "refusal", lambda name, _override: f"{name} is reserved")
+    monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(SystemExit, match="m4 is reserved"):
+        runner.main(["run", "--on", "m4", "--resume", str(d)])
+
+
 def test_box_for_host_matches_name_or_hostname(cfg):
     assert C.box_for_host("M4") == "m4" and C.box_for_host("elsewhere") is None
     assert C.box_for_host(None) is None
