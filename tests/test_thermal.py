@@ -119,3 +119,23 @@ def test_the_step_watchdog_runs_the_thermal_pause_even_under_force_memory(monkey
     memory.step_watchdog("scoring", True, rec, logged.append)()
     assert [p["end_c"] for p in rec["thermal_pauses"]] == [60]
     assert logged[0].startswith("THERMAL: die 90.0 C")
+
+
+def test_a_pause_in_progress_is_visible_before_it_is_logged(monkeypatch):
+    monkeypatch.setattr(T, "_process_stopped", lambda pid: pid == 99)
+    held_during = []
+
+    def read():
+        if not held_during:
+            held_during.append(None)
+            return 81.0                                # hot: the watch pauses
+        held_during.append(T.held_now(os.getpid()))    # read inside the pause
+        return 65.0
+    box = FakeBox([])
+    T.ThermalWatch("x", T.Limits(poll_s=5), None, read, box.sleep, box.clock,
+                   lambda _m: None)()
+    assert held_during[1:] == [True] and not T.held_now(os.getpid())
+    T.guard_paused_path().parent.mkdir(parents=True, exist_ok=True)
+    T.guard_paused_path().write_text(json.dumps([{"pid": 7, "command": "kl",
+                                                  "cmdline": "c"}]))
+    assert T.held_now(7) and T.held_now(99) and not T.held_now(8)

@@ -164,6 +164,26 @@ def test_a_step_timeout_counts_active_time_not_thermal_pauses(monkeypatch):
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner.thermal, "paused_seconds",
                         lambda pid, since: 100.0 if pid == 4242 else 0.0)
+    monkeypatch.setattr(runner.thermal, "held_now", lambda pid: False)
     with pytest.raises(subprocess.TimeoutExpired):
         runner._wait_active(Proc(), 50, 0.0)
     assert now[0] == pytest.approx(150.0)          # 50 s active + the 100 s paused
+
+
+def test_a_step_held_by_a_pause_in_progress_does_not_time_out(monkeypatch):
+    import subprocess
+    now, checks = [0.0], []
+
+    class Proc:
+        pid, args = 4242, ["x"]
+
+        def wait(self, timeout=None):
+            now[0] += timeout
+            if now[0] >= 200:
+                return 0                    # it finishes once the pause ends
+            raise subprocess.TimeoutExpired(self.args, timeout)
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner.thermal, "paused_seconds", lambda pid, since: 0.0)
+    monkeypatch.setattr(runner.thermal, "held_now", lambda pid: checks.append(pid) or True)
+    assert runner._wait_active(Proc(), 50, 0.0) == 0
+    assert checks and set(checks) == {4242}

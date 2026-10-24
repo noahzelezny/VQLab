@@ -151,15 +151,20 @@ TIMEOUT_POLL_S = 30      # how often a step's timeout re-reads the thermal pause
 def _wait_active(p: subprocess.Popen, timeout_s: float | None, t0: float) -> int:
     """Wait for `p`; past `timeout_s` of ACTIVE time (wall time less the
     thermal pauses it was held for, thermal.paused_seconds) raise
-    TimeoutExpired. A step does not time out for being paused while hot."""
+    TimeoutExpired. A step does not time out for being paused while hot:
+    at the deadline, a pause still in progress (thermal.held_now) keeps it
+    waiting. The credit is by pid, so it holds for `cmd` steps (the tool
+    runs in the pid the runner started); a `script` step whose vqlab runs
+    in a child gets none and times out on wall time, as before."""
     if not timeout_s:
         return p.wait()
     while True:
         left = timeout_s + thermal.paused_seconds(p.pid, t0) - (time.time() - t0)
-        if left <= 0:
+        if left <= 0 and not thermal.held_now(p.pid):
             raise subprocess.TimeoutExpired(p.args, timeout_s)
-        try:
-            return p.wait(timeout=min(left, TIMEOUT_POLL_S))
+        try:      # held past the deadline: look again in a poll
+            return p.wait(timeout=min(left, TIMEOUT_POLL_S) if left > 0
+                          else TIMEOUT_POLL_S)
         except subprocess.TimeoutExpired:
             continue
 

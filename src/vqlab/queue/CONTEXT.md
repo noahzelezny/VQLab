@@ -17,7 +17,7 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   with retries. A step's `timeout_s` counts ACTIVE time: the thermal pauses
   that held its pid (in-process or by `lab thermal-guard`, both in
   `core/box/thermal`'s pause log) are left out, logged, and recorded as the
-  step's `thermal_pause_s`.
+  step's `thermal_pause_s`; a pause still in progress at the deadline (`thermal.held_now`) keeps it waiting. The credit is by pid: `cmd` steps get it, a `script` step whose vqlab runs in a child times out on wall time.
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:

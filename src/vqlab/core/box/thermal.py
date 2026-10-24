@@ -26,15 +26,17 @@ preflight (memory.guard / exit_codes), never a traceback after the load.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.util
 import functools
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -53,6 +55,8 @@ POLL_S = 15.0                    # between sensor reads while paused, and the
 _SENSOR_RANGE_C = (0.0, 130.0)   # readings outside it are idle / bogus sensors
 _DIE_NAMES = ("tdie", "pmu", "soc")  # a sensor name holding one is a die sensor
 PAUSES_FILE = "thermal-pauses.jsonl"  # under config.records(): every pause on this box
+PAUSING_DIR = "thermal-pausing"       # under config.records(): <pid> while one pauses
+GUARD_PAUSED_FILE = "thermal-guard.paused.json"   # what thermal-guard holds stopped
 _USAGE_PAGE, _USAGE, _EVENT_TEMPERATURE = 0xFF00, 5, 15
 _UTF8 = 0x08000100
 _CF_SINT32 = 3
@@ -222,6 +226,51 @@ def pauses_path() -> Path:
     return config.records() / PAUSES_FILE
 
 
+def guard_paused_path() -> Path:
+    """The list of processes `lab thermal-guard` holds stopped right now."""
+    return config.records() / GUARD_PAUSED_FILE
+
+
+def _pausing_marker(pid: int) -> Path:
+    return config.records() / PAUSING_DIR / str(pid)
+
+
+@contextlib.contextmanager
+def pausing(pid: int) -> Iterator[None]:
+    """Mark process `pid` as in an in-process pause for the block (a pause
+    is logged only when it ends; the marker shows one in progress)."""
+    marker = _pausing_marker(pid)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(time.time()))
+    try:
+        yield
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+def _process_stopped(pid: int) -> bool:
+    """Whether `pid` is in state T (stopped by a signal) now."""
+    try:
+        stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                              text=True, check=False, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return stat.startswith("T")
+
+
+def held_now(pid: int) -> bool:
+    """Whether process `pid` is in a thermal pause that has not ended yet:
+    an in-process one (`pausing`'s marker), listed by thermal-guard, or
+    stopped (state T)."""
+    if _pausing_marker(pid).exists():
+        return True
+    try:
+        listed = json.loads(guard_paused_path().read_text())
+    except (OSError, ValueError):
+        listed = []
+    return any(t.get("pid") == pid for t in listed) or _process_stopped(pid)
+
+
 def log_pause(rec: dict, pids: list[int]) -> None:
     """Append one pause, and the pids it held still, to the pause log."""
     p = pauses_path()
@@ -301,8 +350,9 @@ class ThermalWatch:
         hot(f"THERMAL: die {t:.1f} C >= {self.limits.hot_c:g} C during {self.what}; "
             f"pausing until {self.limits.cool_c:g} C (at most "
             f"{self.limits.max_pause_s:g} s)")
-        p = wait_until_cool(t, self.limits, read, self.sleep or time.sleep, clock,
-                            self.what)
+        with pausing(os.getpid()):
+            p = wait_until_cool(t, self.limits, read, self.sleep or time.sleep, clock,
+                                self.what)
         cool(f"THERMAL: resumed {self.what} after {p.seconds:.0f} s at "
             f"{p.end_c if p.end_c is not None else '?'} C"
             f"{'' if p.cooled else ' (max pause reached, still hot)'}")

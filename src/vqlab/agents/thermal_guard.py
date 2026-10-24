@@ -49,7 +49,6 @@ from vqlab import config
 from vqlab.commands import COMMANDS, resolve
 from vqlab.core.box import gpu_lease, thermal
 
-PAUSED_FILE = "thermal-guard.paused.json"   # under config.records()
 LOCK_FILE = "thermal-guard.lock"
 NEVER_PAUSED_STAGES = frozenset({"bench"})  # a timing across a pause is wrong
 NEVER_PAUSED = frozenset({"serve"})         # clients of a server time out
@@ -331,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"REFUSED: {e}") from e
     records = config.records()
     with single_guard(records / LOCK_FILE):
-        guard = Guard(limits, records / PAUSED_FILE,
+        guard = Guard(limits, thermal.guard_paused_path(),
                       lambda: list_targets(a.pid, a.test_runners), dry_run=a.dry_run)
         guard.recover()
         t = thermal.die_temp()
