@@ -1,4 +1,4 @@
-"""score/code_sandbox.py: pass, fail, timeout, and the deny-by-default sandbox.
+"""score/code_sandbox.py: pass, fail, timeout, and the allow-listed sandbox.
 
 Every escape is aimed at a harmless target inside pytest's tmp_path, which
 is outside the run's own temp dir (so the sandbox must refuse it)."""
@@ -58,6 +58,23 @@ def test_reading_a_private_root_is_blocked(tmp_path, monkeypatch):
     monkeypatch.setattr(S.config, "roots", lambda: [root])
     assert _blocked(S.run_program(f"open({str(root / 'secret.txt')!r}).read()\n"))
     assert _blocked(S.run_program(f"import os\nos.listdir({str(root)!r})\n"))
+
+
+@needs_sandbox
+def test_reading_outside_the_allow_list_is_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(S.config, "roots", list)   # not a private root either
+    (tmp_path / "other.txt").write_text("s")
+    assert _blocked(S.run_program(f"open({str(tmp_path / 'other.txt')!r}).read()\n"))
+    assert _blocked(S.run_program(f"import os\nos.listdir({str(tmp_path)!r})\n"))
+
+
+@needs_sandbox
+def test_a_real_program_still_runs():
+    src = ("import json, math, re, datetime, collections, numpy\n"
+           "print(json.dumps([math.pi, re.sub('a', 'b', 'aa'), str(datetime.date(2020, 1, 1)),"
+           " int(numpy.arange(4).sum())]))\n")
+    r = S.run_program(src)
+    assert r.passed, r.stderr_tail
 
 
 @needs_sandbox

@@ -1,4 +1,4 @@
-"""Run model-written Python in a throwaway, deny-by-default subprocess.
+"""Run model-written Python in a throwaway, allow-listed subprocess.
 
 `score gen-evals` executes each HumanEval+ completion with its tests here.
 The program runs as `python -I` (isolated mode: no user site, no PYTHON*
@@ -7,10 +7,12 @@ own process group (killed whole on timeout), with an emptied environment,
 and under a macOS `sandbox-exec` profile that denies everything except:
 
   * exec of the interpreter itself (no shell, no other binary) and no fork;
-  * reading files, EXCEPT under the user's home and the configured storage
-    roots (vqlab.config.roots), with the interpreter's own prefix,
-    base prefix and sysconfig install paths read back in (a venv may live
-    under home), plus the metadata of their parent directories;
+  * reading only the interpreter's own prefix, base prefix and sysconfig
+    install paths, the per-run temp dir, and the system's read-only
+    libraries and data (SYSTEM_READS), plus the metadata of their parent
+    directories; the user's home and the configured storage roots
+    (vqlab.config.roots) are denied again on top, except the interpreter's
+    own paths (a venv may live under home);
   * writing only inside the per-run temp dir (and /dev/null);
   * sysctl reads (the interpreter asks for the CPU count and page size).
 
@@ -48,6 +50,10 @@ MEMORY_POLL_S = 0.1           # between RSS polls: a 2 GiB list takes ~1 s to bu
 FILE_LIMIT_BYTES = 16 << 20   # RLIMIT_FSIZE, 16 MiB
 OPEN_FILES = 64               # RLIMIT_NOFILE
 PROCESSES = 1                 # RLIMIT_NPROC: per user, so 1 = no new process at all
+# What the interpreter, its dylibs and the C library read at start-up.
+SYSTEM_READS = ("/usr/lib", "/usr/share", "/System", "/private/etc", "/dev",
+                "/private/var/db/timezone")
+ROOT_LINKS = ("/etc", "/var", "/tmp")   # libc opens /etc/localtime etc. through these
 OUTPUT_TAIL = 500             # stderr characters kept on a RunResult
 SANDBOX_ENV = {"PYTHONHASHSEED": "0"}
 
@@ -99,6 +105,24 @@ def _real(paths: Iterable[str | Path]) -> list[str]:
     return out
 
 
+def symlinks(paths: Iterable[str | Path]) -> list[str]:
+    """Every symlink crossed resolving each path (a venv's python -> the
+    base interpreter -> its Cellar copy): the sandbox checks each hop."""
+    found: list[str] = []
+    todo = [Path(p) for p in paths]
+    while todo:
+        cur = Path("/")
+        for part in todo.pop().parts[1:]:
+            nxt = cur / part
+            if nxt.is_symlink():
+                if str(nxt) not in found:
+                    found.append(str(nxt))
+                    todo.append(cur / nxt.readlink())
+                nxt = nxt.resolve()
+            cur = nxt
+    return found
+
+
 def interpreter_paths() -> list[str]:
     """What the interpreter reads to start: its prefixes and install paths."""
     return _real([sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix,
@@ -128,14 +152,16 @@ def _ancestors(paths: Iterable[str]) -> list[str]:
 def profile(tmp: Path) -> str:
     """The sandbox-exec profile for one run whose temp dir is `tmp`."""
     tmp_real = str(tmp.resolve())
-    readable = [*interpreter_paths(), tmp_real]
+    readable = [*interpreter_paths(), *interpreter_executables(), tmp_real]
+    links = symlinks([*interpreter_executables(), *ROOT_LINKS])
     return "\n".join([
         "(version 1)",
         "(deny default)",
         f"(allow process-exec {_quoted(interpreter_executables(), 'literal')})",
-        "(allow file-read*)",
+        f"(allow file-read* {_quoted(_real(SYSTEM_READS), 'subpath')})",
         f"(deny file-read* {_quoted(private_roots(), 'subpath')})",
         f"(allow file-read* {_quoted(readable, 'subpath')})",
+        f'(allow file-read* {_quoted(links, "literal")} (literal "/"))',
         f"(allow file-read-metadata {_quoted(_ancestors(readable), 'literal')})",
         f'(allow file-write* (subpath "{tmp_real}") (literal "/dev/null"))',
         "(allow sysctl-read)",
