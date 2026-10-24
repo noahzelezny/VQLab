@@ -59,7 +59,6 @@ import math
 import shutil
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import NamedTuple
 
 import mlx.core as mx
 from mlx.utils import tree_unflatten
@@ -67,6 +66,7 @@ from mlx.utils import tree_unflatten
 from vqlab import config
 from vqlab.core.artifacts.artifact import (
     Artifact,
+    StoredLinear,
     layer_of,
     read_header,
     text_config,
@@ -152,7 +152,7 @@ def export_write_bytes(run: Path, base: Path | None = None) -> int:
         # written whole (at most the model dtype's size)
         mods = lora_modules(rec["dtypes"])
         keys = {k for m in mods for k in base.modules.get(m, [])} | set(rec["dtypes"])
-        shapes = [base.linear_shape(m) or (0, 0, 0) for m in mods]
+        shapes = [lin.shape if (lin := base.linear(m)) else (0, 0, 0) for m in mods]
         dense = sum(max(e, 1) * o * i for e, o, i in shapes) * _model_dtype(base).size
     else:
         # a vq-latent's export writes its module's codes
@@ -367,30 +367,18 @@ def lora_modules(params: Iterable[str]) -> list[str]:
                    if k.rsplit(".", 1)[-1] in vq_train.LORA_PARAMS})
 
 
-class Linear(NamedTuple):
-    """How the base stores one linear: its kind and the tensors a merged
-    weight replaces."""
-    kind: str            # "plain", "affine" or "vq"
-    stored: list[str]
+def _stored_linear(base: Artifact, m: str) -> StoredLinear:
+    """`base.linear(m)`, refused when the base stores no linear under that
+    path (a loader that renames or fuses it, e.g. a fused HF expert stack):
+    an adapter on it could not be merged."""
+    lin = base.linear(m)
+    if lin is None:
+        raise DistillError(f"{m}: the base stores no linear under this path (its loader "
+                           f"renames or fuses it); the adapter cannot be merged")
+    return lin
 
 
-def stored_linear(base: Artifact, m: str) -> Linear:
-    """How `base` stores linear `m`. Raises DistillError when it stores none
-    under that path (a loader that renames or fuses it, e.g. a fused HF
-    expert stack): an adapter on it could not be merged."""
-    keys = set(base.modules.get(m, []))
-    if m in {**base.map("vq_linear"), **base.map("vq_modules")}:
-        return Linear("vq", [f"{m}.{t}" for t in VQ_TENSORS])
-    if f"{m}.scales" in keys:
-        return Linear("affine", [k for k in (f"{m}.weight", f"{m}.scales", f"{m}.biases")
-                                 if k in keys])
-    if f"{m}.weight" in keys:
-        return Linear("plain", [f"{m}.weight"])
-    raise DistillError(f"{m}: the base stores no linear under this path (its loader renames "
-                       f"or fuses it); the adapter cannot be merged")
-
-
-def dense_weight(base: Artifact, m: str, lin: Linear) -> mx.array:
+def dense_weight(base: Artifact, m: str, lin: StoredLinear) -> mx.array:
     """Linear `m`'s weight as the base computes with it ([out, in], or
     [E, out, in]): a plain one as stored, an affine one dequantized (its
     quantization-map entry, else the map's top level), a VQ one decoded."""
@@ -421,7 +409,7 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
     carries W's own rounding), warned below RETAINED_WARN, and an export in
     which every merged module stores its base's bits exactly is refused
     (nothing was merged) -> module: {kind, retained}."""
-    lins = {m: stored_linear(base, m) for m in lora_modules(params)}
+    lins = {m: _stored_linear(base, m) for m in lora_modules(params)}
     rest = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] not in vq_train.LORA_PARAMS}
     dropped = {k for lin in lins.values() for k in lin.stored}
 

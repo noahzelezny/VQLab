@@ -545,7 +545,7 @@ def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.Run
 def _trained_sizes(art, cfg: distill_train.TrainConfig) -> distill_train.TrainedSizes:
     """The LoRA adapter parameters and full-linear weights run `cfg` trains
     on `art`, from its config and shard headers before anything loads
-    (vq_train.linear_group names the modules, Artifact.linear_shape sizes
+    (vq_train.linear_group names the modules, Artifact.linear sizes
     them; LoRA: r x (in + out) per linear and expert; the adapters' fp32
     input upcasts by in, x top-k for the routed experts) -> TrainedSizes,
     per layer for disk streaming. Text modules only (an MTP head
@@ -553,7 +553,7 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig) -> distill_train.Trained
     matches is refused here: the artifact keeps that block under another
     layout than the model's (a fused HF expert stack, `mlp.experts.
     gate_up_proj`), so its adapters could be trained but never merged."""
-    from vqlab.core.artifacts.artifact import layer_of, text_config, tensor_class
+    from vqlab.core.artifacts.artifact import layer_of, tensor_class, text_config
     top_k = text_config(art.config).get("num_experts_per_tok", 1)
     lora: dict[int, int] = {}
     full: dict[int, int] = {}
@@ -561,18 +561,17 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig) -> distill_train.Trained
     seen = set()
     for m in art.modules:
         group = vq_train.linear_group(m)
-        shape = art.linear_shape(m) if group and tensor_class(m) == "text" else None
-        if shape is None:
+        lin = art.linear(m) if group and tensor_class(m) == "text" else None
+        if lin is None:
             continue
-        experts, out_d, in_d = shape
+        experts, out_d, in_d = lin.shape
         if group in cfg.groups:
             seen.add(group)
             width[layer_of(m)] = width.get(layer_of(m), 0) + in_d * (top_k if experts else 1)
             lora[layer_of(m)] = lora.get(layer_of(m), 0) \
                 + max(experts, 1) * vq_train.group_rank(group, cfg.lora_rank,
                                                         cfg.lora_rank_experts) * (in_d + out_d)
-        plain = not {f"{m}.scales", f"{m}.codes"} & set(art.modules[m])
-        if vq_train.Group.FULL_LINEAR in cfg.groups and plain and not experts:
+        if vq_train.Group.FULL_LINEAR in cfg.groups and lin.kind == "plain" and not experts:
             full[layer_of(m)] = full.get(layer_of(m), 0) + out_d * in_d
     missing = sorted(g.value for g in cfg.groups & vq_train.LORA_GROUPS - seen)
     if missing:
