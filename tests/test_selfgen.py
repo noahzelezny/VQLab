@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from vqlab.core.source import mem_estimate
 from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
 
@@ -135,19 +136,19 @@ QWEN_27B = {"num_hidden_layers": 64, "full_attention_interval": 4,
 
 
 def test_kv_bytes_count_only_full_attention_layers():
-    assert selfgen.full_attention_layers(QWEN_27B) == 16
-    assert selfgen.kv_bytes_per_token(QWEN_27B) == 2 * 16 * 4 * 256 * 2     # 64 KiB
+    assert mem_estimate.full_attention_layers(QWEN_27B) == 16
+    assert mem_estimate.kv_bytes_per_token(QWEN_27B) == 2 * 16 * 4 * 256 * 2     # 64 KiB
     typed = {**QWEN_27B, "layer_types": ["linear_attention"] * 60 + ["full_attention"] * 4}
-    assert selfgen.full_attention_layers(typed) == 4
+    assert mem_estimate.full_attention_layers(typed) == 4
     dense = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32,
              "vocab_size": 40}
-    assert selfgen.kv_bytes_per_token(dense) == 2 * 2 * 4 * 8 * 2
-    assert selfgen.recurrent_bytes_per_sequence(dense) == 0
+    assert mem_estimate.kv_bytes_per_token(dense) == 2 * 2 * 4 * 8 * 2
+    assert mem_estimate.recurrent_bytes_per_sequence(dense) == 0
 
 
 def test_memory_estimate_adds_weights_kv_state_and_logits():
     state = 48 * (3 * (2 * 16 * 128 + 48 * 128) * 2 + 48 * 128 * 128 * 4)
-    assert selfgen.recurrent_bytes_per_sequence(QWEN_27B) == state
+    assert mem_estimate.recurrent_bytes_per_sequence(QWEN_27B) == state
     got = selfgen.memory_estimate(10, {"text_config": QWEN_27B}, 32, 192, 8000)
     assert got == 10 + 32 * 8192 * 65536 + 32 * state + 32 * 248320 * 8
 

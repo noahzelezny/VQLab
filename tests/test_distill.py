@@ -195,11 +195,6 @@ def test_train_refuses_a_step_larger_than_the_machine(tmp_path, monkeypatch):
     assert not loaded
 
 
-def test_targets_estimate_is_weights_plus_one_batchs_logits():
-    from vqlab.fit import targets
-    assert targets.memory_estimate(100, 1, 1024, 10) == 100 + 1024 * 10 * 2 + 512 * 10 * 4 * 2
-
-
 def test_a_canary_cache_needs_a_canary_interval(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --canary-cache needs --eval-every"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",

@@ -75,7 +75,7 @@ import numpy as np
 
 from vqlab import config
 from vqlab.core.box import memory
-from vqlab.core.source import topk_cache
+from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.fit import (
     cross_template,
     distill_export,
@@ -206,8 +206,8 @@ def cmd_targets(a) -> int:
     from vqlab.family import version_stamp
     from vqlab.family.model_loader import load_artifact, vocab_size
     teacher = Artifact.open(a.teacher)
-    mem = memory.guard(targets.memory_estimate(teacher.size(), a.batch_size, a.seq_len,
-                                               vocab_size(teacher.config)),
+    mem = memory.guard(mem_estimate.topk_forward_bytes(teacher.size(), a.batch_size, a.seq_len,
+                                                       vocab_size(teacher.config)),
                        "the targets pass", a.force_memory, _log)
     _use_device(a.device)
     import mlx.core as mx

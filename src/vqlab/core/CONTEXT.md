@@ -7,7 +7,7 @@ Source checkpoints and their family entries (passed in by the caller).
 Three concept groups, each a sub-package with its own CONTEXT.md:
 
 - `artifacts/` — an artifact on disk: its layout (`artifacts/artifact.py`), size check (`artifacts/artifact_size.py`; the `vqlab size` command is `ship/size.py`, and this half sits below gate so `check-release` reads the same number), MoE code packing (`artifacts/codepack.py`, shared by `vqlab pack` and `fit-moe --pack`), the pin record every scorer reads (`artifacts/pin_record.py`), the numerics stamp fields (`artifacts/stamp_fields.py`) and Hub comparisons (`artifacts/hub.py`).
-- `source/` — reading teachers and fits: MoE source weights (`source/expert_src.py`), the fit store (`source/fit_store.py`; `vqlab fits` is its CLI), the streamed-probe eval budget (`source/mem_budget.py`), qwen4_exp's streamed PLE (`source/ple_stream.py`) and act-stats clamp counting (`source/clamps.py`).
+- `source/` — reading teachers and fits: MoE source weights (`source/expert_src.py`), the fit store (`source/fit_store.py`; `vqlab fits` is its CLI), the streamed-probe eval budget (`source/mem_budget.py`) and the memory pricing primitives (`source/mem_estimate.py`), qwen4_exp's streamed PLE (`source/ple_stream.py`) and act-stats clamp counting (`source/clamps.py`).
 - `box/` — this machine and its services: the GPU lease (`box/gpu_lease.py`), the exo API (`box/exo.py`), the Knurlogic client (`box/knurlogic_client.py`) and the Knurlogic arch finder behind `vqlab.use_knurlogic_arch()` (`box/arch_finder.py`).
 
 These are the pieces several stages share, so none imports a peer or a higher stage.

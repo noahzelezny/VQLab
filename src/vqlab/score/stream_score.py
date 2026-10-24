@@ -38,12 +38,13 @@ import mlx.core as mx
 from vqlab.core.artifacts.artifact import text_layer_bytes
 from vqlab.core.box import memory
 from vqlab.family import model_loader as runtime_load
+from vqlab.core.source import mem_estimate
 from vqlab.core.source.mem_budget import stream_layers
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
 
 
-LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
+STREAM_LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
 FULL_CACHE = "teacher_full.safetensors"
 
 
@@ -51,7 +52,7 @@ def memory_need(model_dir, tokens: int, lazy_over_gb: float, kl_cache=None,
                 save_full: bool = False) -> int:
     """Bytes one streamed score peaks at: the top-level weights plus one
     layer (capped at the --lazy-over-gb eager budget: the rest of a block
-    stays lazy, F115), the whole sequence's fp32 logits LOGIT_COPIES times
+    stays lazy, F115), the whole sequence's fp32 logits STREAM_LOGIT_COPIES times
     (a third with --save-full), and a full-vocabulary --kl-cache's teacher
     array, which loads whole."""
     layers = text_layer_bytes(model_dir)
@@ -59,7 +60,7 @@ def memory_need(model_dir, tokens: int, lazy_over_gb: float, kl_cache=None,
     vocab = runtime_load.vocab_size(read_json(pathlib.Path(model_dir) / "config.json"))
     full = pathlib.Path(kl_cache) / FULL_CACHE if kl_cache else None
     return (layers.get(-1, 0) + min(layer, int(lazy_over_gb * GIB))
-            + (LOGIT_COPIES + save_full) * tokens * vocab * 4
+            + mem_estimate.logits_bytes(tokens, vocab, copies=STREAM_LOGIT_COPIES + save_full)
             + (full.stat().st_size if full is not None and full.exists() else 0))
 
 

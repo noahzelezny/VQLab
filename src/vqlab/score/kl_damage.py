@@ -231,12 +231,13 @@ def _weighted_only(kl: mx.array, ag: mx.array, weights: np.ndarray | None
 def memory_need(model_dir, batch_size: int, seq_len: int) -> int:
     """Bytes `cmd_score` peaks at: the student's weights plus one batch's
     full-vocab logits, priced as the targets pass prices its teacher
-    (fit/targets.memory_estimate: the same forward over the same rows)."""
+    (mem_estimate.topk_forward_bytes: the same forward over the same rows)."""
     from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.core.source import mem_estimate
     from vqlab.family.model_loader import vocab_size
-    from vqlab.fit import targets
     art = Artifact.open(model_dir)
-    return targets.memory_estimate(art.size(), batch_size, seq_len, vocab_size(art.config))
+    return mem_estimate.topk_forward_bytes(art.size(), batch_size, seq_len,
+                                           vocab_size(art.config))
 
 
 def _memory_preflight(args, batch_size: int, seq_len: int):

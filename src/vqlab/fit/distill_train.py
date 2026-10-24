@@ -73,7 +73,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import Artifact, text_config
 from vqlab.core.box import memory
-from vqlab.core.source import topk_cache
+from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Targets
@@ -972,7 +972,7 @@ def boundary_bytes(cfg: dict, batch_size: int, seq: int) -> int:
 def rest_loss_bytes(tokens: int, vocab: int) -> int:
     """`--loss rest`'s full-vocabulary fp32 arrays over `tokens` positions
     alive in one forward (REST_LOGIT_COPIES)."""
-    return REST_LOGIT_COPIES * tokens * vocab * 4
+    return mem_estimate.logits_bytes(tokens, vocab, copies=REST_LOGIT_COPIES)
 
 
 def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:

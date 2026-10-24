@@ -29,7 +29,7 @@ def _artifact(d, vocab=10):
 
 def test_memory_need_is_top_level_plus_one_layer_plus_the_logits(tmp_path):
     d = _artifact(tmp_path / "m")
-    logits = stream_score.LOGIT_COPIES * 6 * 10 * 4
+    logits = stream_score.STREAM_LOGIT_COPIES * 6 * 10 * 4
     assert stream_score.memory_need(d, 6, 8.0) == 100 + 32 + logits
     assert stream_score.memory_need(d, 6, 8.0, save_full=True) == 132 + logits + 6 * 10 * 4
     cache = tmp_path / "cache"
