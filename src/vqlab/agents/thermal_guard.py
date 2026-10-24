@@ -187,6 +187,55 @@ def recovery_hint(pids: Iterable[int]) -> str:
     return "kill -CONT " + " ".join(str(p) for p in pids)
 
 
+def read_listed(paused_path: Path) -> list[Target]:
+    """The processes a guard listed as stopped ([] when none or unreadable)."""
+    try:
+        return [Target(**t) for t in json.loads(paused_path.read_text())]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def still_ours(listed: list[Target],
+               cmdline: Callable[[int], str | None] = gpu_lease.pid_cmdline
+               ) -> list[Target]:
+    """Those of `listed` whose pid still runs the same command line (a
+    reused pid is not ours to resume)."""
+    return [t for t in listed if cmdline(t.pid) == t.cmdline]
+
+
+def guard_running(lock: Path) -> bool:
+    """Whether a thermal-guard holds this machine's lock now."""
+    if not lock.exists():
+        return False
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return True
+        raise
+    finally:
+        os.close(fd)
+
+
+def left_stopped(paused_path: Path, lock: Path,
+                 cmdline: Callable[[int], str | None] = gpu_lease.pid_cmdline,
+                 stopped: Callable[[int], bool] = thermal.process_stopped
+                 ) -> list[Target]:
+    """Processes a guard listed and left stopped with no guard running to
+    resume them (lab doctor's warning; the next guard start resumes them)."""
+    if guard_running(lock):
+        return []
+    return [t for t in still_ours(read_listed(paused_path), cmdline) if stopped(t.pid)]
+
+
+def lock_path() -> Path:
+    """This machine's guard lock."""
+    return config.records() / LOCK_FILE
+
+
 @contextlib.contextmanager
 def single_guard(lock: Path) -> Iterator[None]:
     """Hold this machine's guard lock, or SystemExit with a REFUSED line."""
@@ -261,11 +310,7 @@ class Guard:
     def recover(self) -> list[Target]:
         """Resume what a guard that died mid-pause left listed, when the
         pid still runs the same command line (a reused pid is not ours)."""
-        try:
-            listed = [Target(**t) for t in json.loads(self.paused_path.read_text())]
-        except (OSError, ValueError, TypeError):
-            return []
-        self.paused = [t for t in listed if self.cmdline(t.pid) == t.cmdline]
+        self.paused = still_ours(read_listed(self.paused_path), self.cmdline)
         if self.paused:
             _log.info("resuming what a stopped guard left paused: %s",
                       ", ".join(f"{t.command} (pid {t.pid})" for t in self.paused))
@@ -346,8 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         limits = thermal.Limits.from_config()
     except thermal.BadLimits as e:
         raise SystemExit(f"REFUSED: {e}") from e
-    records = config.records()
-    with single_guard(records / LOCK_FILE):
+    with single_guard(lock_path()):
         guard = Guard(limits, thermal.guard_paused_path(),
                       lambda: list_targets(a.pid, a.test_runners), dry_run=a.dry_run)
         guard.recover()

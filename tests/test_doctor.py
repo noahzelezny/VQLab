@@ -40,3 +40,10 @@ def test_doctor_reports_available_memory():
     m = doctor.memory_info()
     assert 0 < m["available_gib"] <= m["ram_gib"]
     assert m["pressure"] in ("normal", "warn", "critical")
+
+
+def test_doctor_names_processes_a_dead_guard_left_stopped(monkeypatch):
+    t = doctor.thermal_guard.Target(7, "kl", "vqlab score kl")
+    monkeypatch.setattr(doctor.thermal_guard, "left_stopped", lambda path, lock: [t])
+    problems = doctor.report()["problems"]
+    assert any("kl (pid 7)" in p and "kill -CONT 7" in p for p in problems)

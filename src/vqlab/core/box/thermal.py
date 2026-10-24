@@ -248,7 +248,7 @@ def pausing(pid: int) -> Iterator[None]:
         marker.unlink(missing_ok=True)
 
 
-def _process_stopped(pid: int) -> bool:
+def process_stopped(pid: int) -> bool:
     """Whether `pid` is in state T (stopped by a signal) now."""
     try:
         stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
@@ -268,7 +268,7 @@ def held_now(pid: int) -> bool:
         listed = json.loads(guard_paused_path().read_text())
     except (OSError, ValueError):
         listed = []
-    return any(t.get("pid") == pid for t in listed) or _process_stopped(pid)
+    return any(t.get("pid") == pid for t in listed) or process_stopped(pid)
 
 
 def log_pause(rec: dict, pids: list[int]) -> None:

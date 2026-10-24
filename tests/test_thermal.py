@@ -122,7 +122,7 @@ def test_the_step_watchdog_runs_the_thermal_pause_even_under_force_memory(monkey
 
 
 def test_a_pause_in_progress_is_visible_before_it_is_logged(monkeypatch):
-    monkeypatch.setattr(T, "_process_stopped", lambda pid: pid == 99)
+    monkeypatch.setattr(T, "process_stopped", lambda pid: pid == 99)
     held_during = []
 
     def read():

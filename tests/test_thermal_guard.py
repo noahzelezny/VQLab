@@ -143,3 +143,14 @@ def test_one_guard_per_machine(tmp_path):
     with G.single_guard(tmp_path / "lock"), pytest.raises(SystemExit, match="another"), \
             G.single_guard(tmp_path / "lock"):
         pass
+
+
+def test_left_stopped_names_listed_stopped_pids_only_when_no_guard_runs(tmp_path):
+    paused, lock = tmp_path / "paused.json", tmp_path / "lock"
+    reused = G.Target(8, "kl", "vqlab score kl")
+    paused.write_text(json.dumps([T7._asdict(), reused._asdict()]))
+    cmdlines = {7: T7.cmdline, 8: "another program"}
+    assert G.left_stopped(paused, lock, cmdlines.get, lambda pid: True) == [T7]
+    assert G.left_stopped(paused, lock, cmdlines.get, lambda pid: False) == []
+    with G.single_guard(lock):              # a running guard will resume them
+        assert G.left_stopped(paused, lock, cmdlines.get, lambda pid: True) == []

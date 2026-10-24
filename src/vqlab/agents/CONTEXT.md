@@ -30,7 +30,7 @@ Detached runs under the MCP runs dir, FINDINGS-LOG entries; queues under `<recor
 
 ## Files
 - `config_cmd.py`: `vqlab lab config`: show, set or initialise storage locations (over settings.py)
-- `doctor.py`: `vqlab lab doctor`: which interpreter, packages, storage and credentials a run would use, and whether a newer vqlab is out
+- `doctor.py`: `vqlab lab doctor`: which interpreter, packages, storage and credentials a run would use, and whether a newer vqlab is out; a problem when a dead thermal-guard left processes stopped (`thermal_guard.left_stopped`), with the `kill -CONT` line
 - `updates.py`: is a newer vqlab on PyPI (one request a day at most, cached in records; VQLAB_OFFLINE skips it); doctor and the GUI read it
 - `thermal_guard.py`: `vqlab lab thermal-guard`: SIGSTOPs this user's GPU vqlab processes (pipeline stages; never `bench` or `ship serve`, logged as running hot) and this checkout's pytest runs (`--no-test-runners`) while the die is hot (core/box/thermal limits); SIGCONTs only what it stopped, when cool, after the max pause, on SIGTERM / SIGHUP / Ctrl-C, or on the next start (<records>/thermal-guard.paused.json, written before the SIGSTOP, pid + command line checked); a lock keeps one guard per machine; pauses go to thermal.log_pause; `--once`, `--dry-run`, `--pid`
 - `bug_report.py`: `vqlab lab report-bug`: a prefilled GitHub issue (versions, chip, last failed command; portable paths, no argv); prints the link, never sends

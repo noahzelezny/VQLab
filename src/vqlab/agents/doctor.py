@@ -21,6 +21,8 @@ import shutil
 import sys
 
 from vqlab import config as _config
+from vqlab.agents import thermal_guard
+from vqlab.core.box import thermal
 from vqlab.util.hashing import sha256_file
 from vqlab.util.fs import GIB
 
@@ -165,13 +167,26 @@ def exports_note(exports: list[dict]) -> list[str]:
             f"{n_re} rebuildable from their run): `vqlab lab scratch reclaimable` lists them"]
 
 
+def thermal_problems() -> list[str]:
+    """Processes a thermal-guard left stopped with no guard running, and
+    the line that resumes them."""
+    left = thermal_guard.left_stopped(thermal.guard_paused_path(), thermal_guard.lock_path())
+    if not left:
+        return []
+    return ["thermal-guard left processes stopped and no guard is running: "
+            + ", ".join(f"{t.command} (pid {t.pid})" for t in left)
+            + f"; resume them with `{thermal_guard.recovery_hint(t.pid for t in left)}` "
+            "(or start `vqlab lab thermal-guard`, which resumes them)"]
+
+
 def report():
     import vqlab
     from vqlab import config as C
     r = {"python": sys.executable, "vqlab": {"version": getattr(vqlab, "__version__", None),
                                               "path": str(pathlib.Path(vqlab.__file__).parent)},
          "vqlab_on_path": shutil.which("vqlab"), "packages": {}, "arch_files": {}, "storage": {},
-         "hf_home": os.environ.get("HF_HOME"), "hf_token": _hf_token(), "problems": [], "notes": []}
+         "hf_home": os.environ.get("HF_HOME"), "hf_token": _hf_token(),
+         "problems": thermal_problems(), "notes": []}
     src = pathlib.Path(vqlab.__file__).parent.parent
     installed = _pkg("vqlab")["version"] is not None
     if (src.parent / "pyproject.toml").exists() and "site-packages" not in str(src):
