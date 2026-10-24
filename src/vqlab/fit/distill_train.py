@@ -1148,11 +1148,14 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
             "code": provenance.code_state(), "versions": version_stamp.versions()}
 
 
-# run.json keys a resume does not compare as values: the fingerprint is
-# checked in its stamp's own format (a v1 stamp still names the same bytes);
-# code and versions say what last ran the run (an upgrade mid-run is kept in
-# `restamped`, not refused).
-RESTAMPED = ("artifact_fingerprint", "code", "versions")
+# run.json keys a resume does not compare as values. The fingerprint is
+# checked in its stamp's own format and NEVER restamped: a v1 stamp names the
+# bytes only as v1 saw them, and restamping it v2 from today's bytes would
+# certify, at v2 strength, bytes the run never trained on. So a v1 run stays
+# a v1 run for its lifetime (export / apply_tuned say so). Code and versions
+# say what last ran the run (an upgrade mid-run is kept in `restamped`, not
+# refused).
+RESTAMPED = ("code", "versions")
 
 
 def check_run_record(run: Path, rec: dict) -> bool:
@@ -1162,7 +1165,8 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not f.exists():
         return False
     old = read_json(f)
-    diff = sorted(k for k in rec if k not in RESTAMPED and old.get(k) != rec[k])
+    diff = sorted(k for k in rec if k not in (*RESTAMPED, "artifact_fingerprint")
+                  and old.get(k) != rec[k])
     stamp = old.get("artifact_fingerprint", "")
     if not provenance.fingerprint_matches(rec["artifact"], stamp):
         diff.append("artifact_fingerprint")
@@ -1171,8 +1175,8 @@ def check_run_record(run: Path, rec: dict) -> bool:
                            f"a new --out, or re-run with the settings it records")
     restamp = {k: rec[k] for k in RESTAMPED if k in rec and old.get(k) != rec[k]}
     if restamp:
-        # an older stamp whose bytes still match, or another commit / mlx
-        # resuming: brought to the current stamp, the old values kept
+        # another commit / mlx resuming: brought to the current stamp, the
+        # old values kept
         write_json_atomic(f, {**old, **restamp, "restamped": [
             *old.get("restamped", []), {k: old.get(k) for k in restamp}]})
     return True

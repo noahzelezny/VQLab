@@ -169,3 +169,14 @@ def test_apply_tuned_spec_parses_run_and_step(monkeypatch):
     assert distill_export.apply_tuned_spec("model", "base", "/runs/a:40") == {"step": 40}
     distill_export.apply_tuned_spec("model", "base", "/runs/a")
     assert seen == [(Path("base"), Path("/runs/a"), 40), (Path("base"), Path("/runs/a"), 0)]
+
+
+def test_a_v1_identity_is_checked_in_v1_and_says_it_is_weaker(tmp_path, caplog):
+    from vqlab.records import provenance
+    base = _vq_artifact(tmp_path / "base").dir
+    v1, v2 = (provenance.shard_fingerprint(base, version=v) for v in (1, 2))
+    with caplog.at_level("WARNING", logger=distill_export.__name__):
+        assert distill_export.trained_on(base, {"artifact_fingerprint": v2}, tmp_path)
+        assert not caplog.records
+        assert distill_export.trained_on(base, {"artifact_fingerprint": v1}, tmp_path)
+    assert "v1 shard fingerprint" in caplog.text

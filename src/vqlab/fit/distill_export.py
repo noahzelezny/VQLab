@@ -37,6 +37,7 @@ starts over (an export is minutes of CPU, not worth resuming).
 from __future__ import annotations
 
 import argparse
+import logging
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -59,6 +60,8 @@ from vqlab.fit import distill_train, stream_train, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json
+
+log = logging.getLogger(__name__)
 
 PARTIAL = ".partial"
 # a VQ module's stored tensors, which a materialized artifact drops
@@ -124,6 +127,19 @@ def check_export_writes(run: Path, n: int, max_gb: float, allow: bool, advice: s
         detail=f"{n} export(s) of {each / 1e9:,.1f} GB", advice=advice)
 
 
+def trained_on(model_dir: Path, rec: dict, run: Path) -> bool:
+    """Whether `model_dir` holds the bytes run `run` (its run.json `rec`)
+    trained on, checked in the run's own stamp format. A run stamped v1
+    keeps that format for life (distill_train.check_run_record never
+    restamps it), and v1 is blind past each shard's head, so the weaker
+    check is logged."""
+    stamp = rec["artifact_fingerprint"]
+    if provenance.fingerprint_version(stamp) == 1:
+        log.warning("%s: identity is a v1 shard fingerprint (size + head MiB only): a "
+                    "same-size rewrite past the head would pass this check", run)
+    return provenance.fingerprint_matches(model_dir, stamp)
+
+
 def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly
@@ -138,7 +154,7 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     if not scores_in_place(rec):
         raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
                            f"base's own tensors re-valued; export it and score the export")
-    if not provenance.fingerprint_matches(model_dir, rec["artifact_fingerprint"]):
+    if not trained_on(model_dir, rec, run):
         raise DistillError(f"{model_dir} does not hold the bytes {run} trained on "
                            f"({rec['artifact']}, as it was)")
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
@@ -326,7 +342,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(rec["artifact"])
-    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
+    if not trained_on(base, rec, run):
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
                            f"tuned params describe the artifact as it was")
     if out.exists() or out.resolve() == base.resolve():
