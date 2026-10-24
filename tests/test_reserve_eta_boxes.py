@@ -252,6 +252,21 @@ def test_box_for_host_matches_name_or_hostname(cfg):
     assert C.box_for_host(None) is None
 
 
+def test_two_boxes_answering_one_name_are_refused(cfg):
+    """A role NAME equal to another box's host is ambiguous: refused, naming
+    both, never the first; and an IP's first octet is not a short name."""
+    with (cfg / "config.toml").open("a") as f:
+        f.write('[boxes.alpha]\nssh = "u@host-a"\n[boxes.beta]\nssh = "u@alpha.lan"\n'
+                '[boxes.ipa]\nssh = "u@192.0.2.2"\n[boxes.ipb]\nssh = "u@192.0.2.3"\n')
+    C._file_table.cache_clear()
+    with pytest.raises(SystemExit, match="alpha, beta"):
+        C.box_for_host("alpha")
+    with pytest.raises(SystemExit, match="more than one box"):
+        C.box_models("u@alpha")
+    assert C.box_for_host("192") is None
+    assert C.box_for_host("192.0.2.3") == "ipb" and C.box_models("u@192.0.2.2") is None
+
+
 def test_stop_by_the_hostname_the_remote_runner_recorded(cfg, monkeypatch):
     """A remote runner records its own short hostname, which need not be the
     box NAME; with no `hostname` key the box's `ssh` host still names it."""
