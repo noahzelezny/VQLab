@@ -742,8 +742,132 @@ def test_latent_from_the_teacher_reads_the_fitter_spelling(tmp_path):
         vq_train.teacher_key(name, {})
 
 
-def test_latent_refuses_switch_modules():
+def _switch_latent(packed: bool, commit=0.0):
+    """A switch VQ module wrapped as `lin`, latent from its reconstruction,
+    vq-latent + scales unfrozen."""
     wrap = nn.Module()
-    wrap.lin = _vq_module(True, False)
-    with pytest.raises(vq_train.DistillError, match="dense VQ linears only"):
-        vq_train.unfreeze(wrap, vq_train.parse_groups("vq-latent"))
+    wrap.lin = _vq_module(True, packed)
+    vq_train.init_latents(wrap, vq_train.LatentInit.RECON, commit=commit)
+    vq_train.unfreeze(wrap, vq_train.parse_groups("vq-latent,scales"))
+    return wrap, wrap.lin
+
+
+_ROUTE = np.array([[0, 2]] * 3 + [[2, 3]] * 3, dtype=np.uint32)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_switch_latent_from_the_reconstruction_changes_no_code(packed):
+    """Zero-step identity on an expert stack: a reconstruction latent
+    [E, out, in] re-assigns to exactly the artifact's codes, and the latent
+    forward equals the plain switch graph's bit for bit."""
+    m = _vq_module(True, packed)
+    x = mx.array(np.random.default_rng(4).standard_normal((6, 1, 1, 128)).astype(np.float32))
+    idx = mx.array(_ROUTE)
+    before = vq_train.switch_graph_call(m, x, idx)
+    wrap, m = _switch_latent(packed)
+    m.codes = _vq_module(True, packed).codes
+    assert m.vq_latent.shape == (4, 8, 128)
+    assert vq_train.reassign_codes(wrap)["changed_vs_base"] == 0
+    assert mx.array_equal(vq_train.switch_graph_call(m, x, idx), before)
+
+
+@pytest.mark.parametrize("commit", [0.0, 0.5])
+def test_switch_latent_gradient_is_straight_through(monkeypatch, commit):
+    """dL/d latent of an expert stack is each routed expert's own dW (the sum
+    over its (token, expert) pairs of dy^T x; chunks forced small), plus the
+    commitment pull on the routed experts; an unrouted expert's latent gets
+    exactly zero."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 8 * 128)
+    wrap, m = _switch_latent(True, commit)
+    rng = np.random.default_rng(5)
+    m.vq_latent = m.vq_latent + mx.array(rng.standard_normal(m.vq_latent.shape)
+                                         .astype(np.float32)) * 0.01
+    vq_train.reassign_codes(wrap)
+    x = mx.array(rng.standard_normal((6, 1, 1, 128)).astype(np.float32))
+    idx = mx.array(_ROUTE)
+    r = mx.array(rng.standard_normal((6, 2, 1, 8)).astype(np.float32))
+
+    def loss(lat):
+        m.vq_latent = lat
+        return mx.sum(vq_train.switch_graph_call(m, x, idx) * r)
+    lat0 = m.vq_latent
+    d_lat = np.array(mx.grad(loss)(lat0))
+    m.vq_latent = lat0
+    xs, rs = np.array(x).reshape(6, 128), np.array(r).reshape(6, 2, 8)
+    want = np.zeros(lat0.shape, np.float32)
+    for t in range(6):
+        for j, e in enumerate(_ROUTE[t]):
+            want[e] += np.outer(rs[t, j], xs[t])
+    spec = vq_train.module_spec(m)._replace(pack_bits=0)
+    w_q = np.array(vq_train.decode_weight(m._ste_codes, m.codebook, m.vq_scales, spec)
+                   .astype(mx.float32))
+    routed = [0, 2, 3]
+    want[routed] += (2 * commit / lat0.size) * (np.array(lat0)[routed] - w_q[routed])
+    assert not d_lat[1].any()
+    assert np.abs(d_lat - want).max() < 1e-5 * np.abs(want).max()
+
+
+def test_switch_latent_codes_switch_per_expert():
+    """Moving one subvector of one expert's latent onto another codeword
+    switches exactly that expert's code."""
+    wrap, m = _switch_latent(False)
+    codes0 = np.array(m._ste_codes)
+    new = (int(codes0[3, 2, 5]) + 1) % m.codebook.shape[0]
+    lat = np.array(m.vq_latent)
+    lat[3, 2, 20:24] = (np.array(m.codebook[new].astype(mx.float32))
+                        * float(m.vq_scales[3, 2, 0].item()))
+    m.vq_latent = mx.array(lat)
+    vq_train.reassign_codes(wrap)
+    got = np.array(m._ste_codes)
+    assert got[3, 2, 5] == new and (got != codes0).sum() == 1
+
+
+def _teacher_dir(tmp_path, tensors):
+    from vqlab.core.artifacts.artifact import write_index
+    from vqlab.util.fs import write_json
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    write_index(tmp_path, dict.fromkeys(tensors, "model.safetensors"))
+    write_json(tmp_path / "config.json", {})
+    return tmp_path
+
+
+@pytest.mark.parametrize("layout", ["mlx", "hf-fused"])
+def test_switch_latent_from_the_teacher_reads_the_expert_stack(tmp_path, layout):
+    """`--latent-init teacher` on an expert stack reads the module's own
+    [E, out, in] tensor (an MLX-format teacher) or the HF layout the fitters
+    read (`registry.FAMILY`: qwen3_5's fused gate_up halves), and refuses a
+    teacher with neither."""
+    name = "language_model.model.layers.0.mlp.switch_mlp.up_proj"
+    m = _vq_module(True, False)
+    sw, mlp, layer, stack, lm, wrap = (nn.Module() for _ in range(6))
+    mlp.switch_mlp, layer.mlp, stack.layers, lm.model, wrap.language_model = (
+        sw, mlp, [layer], stack, lm)
+    sw.up_proj = m
+    w = np.random.default_rng(6).standard_normal((4, 8, 128)).astype(np.float32)
+    if layout == "mlx":
+        tensors = {f"{name}.weight": mx.array(w).astype(mx.bfloat16)}
+    else:
+        gate_up = np.concatenate([np.zeros_like(w), w], axis=1)    # up is the 2nd half
+        tensors = {"model.language_model.layers.0.mlp.experts.gate_up_proj":
+                   mx.array(gate_up).astype(mx.bfloat16)}
+    teacher = _teacher_dir(tmp_path, tensors)
+    assert vq_train.init_latents(wrap, vq_train.LatentInit.TEACHER, teacher) == 1
+    assert np.array_equal(np.array(m.vq_latent),
+                          np.array(mx.array(w).astype(mx.bfloat16).astype(mx.float32)))
+    with pytest.raises(vq_train.DistillError, match="latent-init recon"):
+        vq_train.teacher_experts(name, {})
+
+
+def test_deferred_latents_hold_nothing_until_bound():
+    """init_latents(defer=True) gives every VQ module an empty latent and no
+    codes; release_latents returns a bound one to that state."""
+    wrap = nn.Module()
+    wrap.a, wrap.b = _vq_module(True, False), _vq_module(False, True)
+    assert vq_train.init_latents(wrap, vq_train.LatentInit.RECON, defer=True) == 2
+    assert all(m.vq_latent.size == 0 and vq_train.bound_codes(m) is None
+               for _, m in vq_train.latent_modules(wrap))
+    start = vq_train.latent_source(wrap, vq_train.LatentInit.RECON)
+    wrap.a.vq_latent = start("a")
+    vq_train.bind_codes(wrap.a, mx.zeros((1,)), None)
+    vq_train.release_latents(wrap)
+    assert wrap.a.vq_latent.size == 0 and vq_train.bound_codes(wrap.a) is None

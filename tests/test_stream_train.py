@@ -4,6 +4,8 @@ the disk store pages the artifact's own shards and refuses a transformed
 tensor, and the streamed training loop (resident and disk) equals the
 in-memory loop, survives a crash between a page write and its commit,
 resumes exactly and exports in every mode."""
+import json
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -268,3 +270,157 @@ def test_export_writes_whole_or_nothing(tmp_path, monkeypatch, stream):
 
 class _Killed(Exception):
     pass
+
+
+# ------------------------------------------- vq-latent on MoE expert stacks
+LATENT_GROUPS = vq_train.parse_groups("vq-latent,scales")
+
+
+def _moe_setup(root, pack_bits=0):
+    """A saved tiny MoE VQ student (expert stacks only), its bf16-free fp
+    teacher saved as the latent teacher (`<module>.weight` [E, out, in]), the
+    targets, and a fresh-copy factory taking the stream mode (disk defers
+    the latents) -> (fresh, base, targets, latent_start factory)."""
+    teacher = sm.tiny_moe_lm(layers=3)
+    student, entries = sm.tiny_vq_moe_student(teacher, pack_bits=pack_bits)
+    base = sm.save_tiny_moe_artifact(student, entries, root / "base")
+    tdir = sm.save_tiny_moe_artifact(teacher, {}, root / "teacher")
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (6, 16)).astype(np.int32)
+    cache = sm.tiny_targets(teacher, rows, root / "targets")
+
+    def fresh(stream=""):
+        m, _ = sm.tiny_vq_moe_student(teacher, pack_bits=pack_bits)
+        m.load_weights(str(base / "model.safetensors"))
+        vq_train.init_latents(m, vq_train.LatentInit.TEACHER, tdir, defer=stream == "disk")
+        vq_train.unfreeze(m, LATENT_GROUPS)
+        start = vq_train.latent_source(m, vq_train.LatentInit.TEACHER, tdir)
+        return m, (start if stream == "disk" else None)
+    return fresh, base, Targets.load(cache)
+
+
+def _train_latent(fresh, base, tg, run, stream, steps, reassign_every=1, snapshot_every=0):
+    cfg = T.TrainConfig(groups=LATENT_GROUPS, steps=steps, lr=1e-3, latent_lr=3e-2,
+                        ckpt_every=2, stream=stream, reassign_every=reassign_every,
+                        snapshot_every=snapshot_every, grad_checkpoint=False)
+    run.mkdir(exist_ok=True)
+    model, start = fresh(stream)
+    build = S.streamed(model, cfg, run, base, start) if stream else None
+    return T.train(model, tg, run, cfg, [], lambda *_: None, build)
+
+
+def _codes_log(run):
+    return [json.loads(ln) for ln in (run / T.CODE_LOG).read_text().splitlines()]
+
+
+def _final_codes(run, base):
+    """A run's final params in their storage dtypes with every latent turned
+    into codes, as export does."""
+    from vqlab.core.artifacts.artifact import Artifact
+    params = _final(run)
+    coded = {k: params.pop(k) for k in list(params) if k.endswith(".codes")}
+    stored = mx.load(str(base / "model.safetensors"))
+    dtypes = {k: stored[k].dtype if k in stored else mx.float32 for k in params}
+    return distill_export.latent_codes(Artifact.open(base), T.storage_cast(params, dtypes),
+                                       coded)[0]
+
+
+@pytest.mark.parametrize("reassign_every", [1, 2])
+def test_moe_latent_streamed_equals_in_memory(tmp_path, reassign_every):
+    """vq-latent on expert stacks: the in-memory, resident and disk loops take
+    the same steps (losses equal, the same codes switched at the same steps)
+    and end at the same artifact (scales bit-equal, codes equal); disk keeps
+    its latents as codes in final.safetensors."""
+    fresh, base, tg = _moe_setup(tmp_path, pack_bits=4)
+    runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
+    for m, r in runs.items():
+        _train_latent(fresh, base, tg, r, m, steps=4, reassign_every=reassign_every)
+    assert T.losses(runs["resident"]) == T.losses(runs[""]) == T.losses(runs["disk"])
+    logs = {m: _codes_log(r) for m, r in runs.items()}
+    strip = [{k: v for k, v in rec.items() if k != "reassign_s"} for rec in logs[""]]
+    assert logs["resident"] == strip == logs["disk"]
+    assert logs[""][-1]["changed_vs_base"] > 0
+    assert not any(k.endswith(".vq_latent") for k in _final(runs["disk"]))
+    ref = _final_codes(runs[""], base)
+    assert _equal(_final_codes(runs["resident"], base), ref)
+    assert _equal(_final_codes(runs["disk"], base), ref)
+
+
+def test_moe_latent_zero_step_is_the_base(tmp_path):
+    """A latent from the reconstruction runs exactly the base: the first
+    re-assignment switches nothing and the step-1 loss equals a frozen-codes
+    run's (scales only), on disk too."""
+    teacher = sm.tiny_moe_lm(layers=3)
+    student, entries = sm.tiny_vq_moe_student(teacher)
+    base = sm.save_tiny_moe_artifact(student, entries, tmp_path / "base")
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (2, 16)).astype(np.int32)
+    tg = Targets.load(sm.tiny_targets(teacher, rows, tmp_path / "targets"))
+
+    def fresh(groups, defer):
+        m, _ = sm.tiny_vq_moe_student(teacher)
+        m.load_weights(str(base / "model.safetensors"))
+        if vq_train.Group.VQ_LATENT in groups:
+            vq_train.init_latents(m, vq_train.LatentInit.RECON, defer=defer)
+        vq_train.unfreeze(m, groups)
+        return m
+    losses = {}
+    for name, groups in (("frozen", vq_train.parse_groups("scales")), ("latent", LATENT_GROUPS)):
+        cfg = T.TrainConfig(groups=groups, steps=1, lr=1e-3, stream="disk",
+                            grad_checkpoint=False)
+        run = tmp_path / name
+        run.mkdir()
+        m = fresh(groups, True)
+        start = vq_train.latent_source(m, vq_train.LatentInit.RECON)
+        T.train(m, tg, run, cfg, [], lambda *_: None, S.streamed(m, cfg, run, base, start))
+        losses[name] = T.losses(run)
+    assert losses["latent"] == losses["frozen"]
+    assert _codes_log(tmp_path / "latent")[0]["changed_vs_base"] == 0
+
+
+def test_moe_latent_disk_resume_from_a_torn_step_equals_uninterrupted(tmp_path):
+    """Killed mid-step (some layers' step-3 pages written, codes included,
+    state.json at 2): the resume drops the torn pages and ends where the
+    uninterrupted run does, codes and all."""
+    fresh, base, tg = _moe_setup(tmp_path)
+    _train_latent(fresh, base, tg, tmp_path / "whole", "disk", steps=4, reassign_every=2)
+    run = tmp_path / "torn"
+    _train_latent(fresh, base, tg, run, "disk", steps=2, reassign_every=2)
+    pages = run / S.PAGE_DIR
+    assert any(k.startswith(S.CODES_PREFIX) for k in mx.load(str(S.page_file(pages, 0, 2))))
+    for i in (1, 2):
+        S.page_file(pages, i, 3).write_bytes(S.page_file(pages, i, 2).read_bytes())
+    (pages / "page_0000_s000003.partial.safetensors").write_bytes(b"torn")
+    st = _train_latent(fresh, base, tg, run, "disk", steps=4, reassign_every=2)
+    assert st.step == 4
+    assert T.losses(run) == T.losses(tmp_path / "whole")
+    assert _equal(_final(run), _final(tmp_path / "whole"))
+
+
+@pytest.mark.parametrize("stream", ["", "disk"])
+def test_moe_latent_export_round_trips(tmp_path, monkeypatch, stream):
+    """Export of a switch vq-latent run writes per-expert codes packed as the
+    base packs them (same shape and dtype), which load back through the
+    runtime's VQSwitchLinear; in-memory and disk exports are byte-equal."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    from vqlab.core.artifacts.artifact import Artifact
+    fresh, base, tg = _moe_setup(tmp_path, pack_bits=4)
+    run = tmp_path / f"run{stream}"
+    _train_latent(fresh, base, tg, run, stream, steps=2)
+    model, _ = fresh(stream)
+    cfg = T.TrainConfig(groups=LATENT_GROUPS, stream=stream)
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(model)[1],
+                       len(decoder_stack(model).layers))
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+    out = tmp_path / f"export{stream}"
+    assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    got, was = Artifact.open(out), Artifact.open(base)
+    mod = "model.layers.1.mlp.switch_mlp.up_proj"
+    new = mx.load(str(got.dir / got.index[f"{mod}.codes"]))[f"{mod}.codes"]
+    old = mx.load(str(was.dir / was.index[f"{mod}.codes"]))[f"{mod}.codes"]
+    assert (new.shape, new.dtype) == (old.shape, old.dtype)
+    student, _ = sm.tiny_vq_moe_student(sm.tiny_moe_lm(layers=3), pack_bits=4)
+    student.load_weights(str(got.dir / "model.safetensors"))
+    x = mx.array(np.zeros((1, 4), np.int32))
+    assert student(x).shape == (1, 4, sm.DISTILL_VOCAB)
+    modules = provenance.load(out)["modules"]
+    assert any(v.get("changed_vs_base", 0) > 0 for k, v in modules.items()
+               if k.endswith(".codes"))

@@ -47,7 +47,9 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
   * `--stream` (fit/stream_train.py) runs the same loop over the
     layer-streamed step: `resident` keeps the weights loaded and holds one
     layer's activations (full-length rows of the 35B fit), `disk` also pages
-    each layer from the artifact's shards (models larger than RAM).
+    each layer from the artifact's shards (models larger than RAM), and
+    with vq-latent keeps each layer's latents, Adam and codes in its page,
+    one layer's in memory at a time (give it --parity-tokens 0).
 
 This module is the command surface only: argparse and one thin cmd_* per
 subcommand. The run is fit/distill_train.py, the text fit/selfgen.py, the
@@ -326,9 +328,11 @@ def cmd_train(a) -> int:
         latent_teacher=a.latent_teacher or "", commit=a.commit,
         reassign_every=a.reassign_every, latent_lr=a.latent_lr)
     latent = vq_train.Group.VQ_LATENT in cfg.groups
-    if cfg.stream and latent:
-        raise DistillError("vq-latent trains in memory only (a streamed step has no "
-                           "page for the latent or the re-assigned codes yet)")
+    deferred = latent and cfg.stream == "disk"
+    if deferred and a.parity_tokens > 0:
+        raise DistillError("--stream disk with vq-latent pages the latents a layer at a "
+                           "time, so the whole-model parity forward cannot run; give "
+                           "--parity-tokens 0")
     if latent and cfg.groups & vq_train.PROBE_GROUPS:
         raise DistillError("vq-latent exports codes, a probe group exports plain "
                            "weights; train them in separate runs")
@@ -348,20 +352,14 @@ def cmd_train(a) -> int:
     tokens = seq * (1 if cfg.stream else cfg.batch_size)
     prior = distill_train.State.read(run) if run.exists() else None
     art = Artifact.open(artifact)
-    latents = sum(e["out"] * e["in"] for e in art.map("vq_linear").values()) if latent else 0
+    latents = _latent_weights(art, per_layer=cfg.stream == "disk") if latent else 0
     mem = _memory_guard(distill_train.memory_estimate(
         art.size(), tokens, cfg.stream,
         prior.memory.get("step_peak_bytes") if prior else None, latents),
         "this training step", a.force_memory)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
-    if latent:
-        teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
-        n = vq_train.init_latents(model, vq_train.LatentInit(cfg.latent_init),
-                                  Path(teacher) if teacher else None, cfg.commit)
-        _log(f"vq-latent: {n} latents from the {cfg.latent_init}"
-             + (f" ({teacher})" if cfg.latent_init == "teacher" else "")
-             + f", commit {cfg.commit:g}, re-assigned every {cfg.reassign_every} steps")
+    latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     dtypes = {k: v.dtype for k, v in flat.items()}
@@ -383,7 +381,8 @@ def cmd_train(a) -> int:
                 ] if cfg.eval_every else []
     _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
          f"teacher {tg.meta.get('teacher')}")
-    build = stream_train.streamed(model, cfg, run, artifact) if cfg.stream else None
+    build = (stream_train.streamed(model, cfg, run, artifact, latent_start)
+             if cfg.stream else None)
     try:
         distill_train.train(model, tg, run, cfg, canaries, _log, build,
                             _watchdog(a, "training"), mem)
@@ -394,6 +393,32 @@ def cmd_train(a) -> int:
         raise
     return 0
 
+
+
+def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
+    """vq-latent's latents on `model` (vq_train.init_latents; `deferred`: left
+    empty for the disk pager) -> the pager's latent source when deferred."""
+    teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
+    how = vq_train.LatentInit(cfg.latent_init)
+    teacher = Path(teacher) if teacher else None
+    n = vq_train.init_latents(model, how, teacher, cfg.commit, defer=deferred)
+    _log(f"vq-latent: {n} latents from the {cfg.latent_init}"
+         + (f" ({teacher})" if cfg.latent_init == "teacher" else "")
+         + f", commit {cfg.commit:g}, re-assigned every {cfg.reassign_every} steps"
+         + (", paged a layer at a time" if deferred else ""))
+    return vq_train.latent_source(model, how, teacher) if deferred else None
+
+
+def _latent_weights(art, per_layer: bool) -> int:
+    """The vq-latent weights a run holds at once: every VQ linear's (dense
+    out x in, a switch module's experts x out x in), or with `per_layer`
+    (disk streaming) the largest decoder layer's."""
+    from vqlab.core.artifacts.artifact import layer_of
+    by_layer: dict = {}
+    for name, e in {**art.map("vq_linear"), **art.map("vq_modules")}.items():
+        li = layer_of(name)
+        by_layer[li] = by_layer.get(li, 0) + e.get("experts", 1) * e["out"] * e["in"]
+    return max(by_layer.values(), default=0) if per_layer else sum(by_layer.values())
 
 
 # ================================================================= export
@@ -491,7 +516,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
                         "affine-mlp; never lm_head),affine-experts,norms,vq-latent "
-                        "(straight-through code switching, dense VQ); affine-8bit "
+                        "(straight-through code switching, dense and expert VQ); affine-8bit "
                         "lets the affine groups take 8-bit linears; probes that "
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "

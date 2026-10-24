@@ -22,7 +22,11 @@ module's codes are the nearest-codebook assignment of its final latent
 under its final scales and codebook (`vq_train.nearest_codes`, the
 training graph's own re-assignment), stored as the base stores codes
 (packed by `runtime/vq_pack` at the base's pack_bits, else its dtype), so
-the result is an ordinary VQ artifact on the base's runtime.
+the result is an ordinary VQ artifact on the base's runtime. A dense
+module's latent is [out, in], a switch module's [E, out, in] (its codes
+packed per expert, `vq_pack` over [E, out, nsub], as fit-moe packs them).
+A disk-streamed run already keeps each latent as those codes
+(`<module>.codes`, stream_train.Pager.params); they pass through.
 
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
@@ -157,24 +161,31 @@ def _base_tensor(base: Artifact, key: str) -> mx.array:
     return t
 
 
-def latent_codes(base: Artifact, params: dict[str, mx.array]) -> tuple[dict, dict]:
+def latent_codes(base: Artifact, params: dict[str, mx.array],
+                 coded: dict[str, mx.array] | None = None) -> tuple[dict, dict]:
     """`params` with every `<module>.vq_latent` replaced by `<module>.codes`
-    (module docstring, CODE SWITCHING), and per module the fraction of its
-    codes that differ from the base's."""
+    (module docstring, CODE SWITCHING), plus `coded`'s already re-coded
+    `<module>.codes` as they are, and per module the fraction of its codes
+    that differ from the base's."""
     out, changed = dict(params), {}
     entries = {**base.map("vq_linear"), **base.map("vq_modules")}
-    for key in sorted(k for k in params if k.rsplit(".", 1)[-1] == vq_train.LATENT):
-        m = key.rsplit(".", 1)[0]
+    latents = {k.rsplit(".", 1)[0]: k for k in params
+               if k.rsplit(".", 1)[-1] == vq_train.LATENT}
+    for m in sorted({*latents, *(k.rsplit(".", 1)[0] for k in coded or {})}):
         e = entries[m]
         spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"],
                                int(e.get("pack_bits", 0)))
-        cb, sc = (params.get(f"{m}.{t}") for t in ("codebook", "vq_scales"))
-        cb = _base_tensor(base, f"{m}.codebook") if cb is None else cb
-        sc = _base_tensor(base, f"{m}.vq_scales") if sc is None else sc
         stored = _base_tensor(base, f"{m}.codes")
         old = vq_train.unpacked_codes(stored, spec)
-        new = vq_train.nearest_codes(out.pop(key), cb, sc, spec, old)
-        out[f"{m}.codes"] = vq_train.stored_codes(new, spec, stored)
+        if m in latents:
+            cb, sc = (params.get(f"{m}.{t}") for t in ("codebook", "vq_scales"))
+            cb = _base_tensor(base, f"{m}.codebook") if cb is None else cb
+            sc = _base_tensor(base, f"{m}.vq_scales") if sc is None else sc
+            new = vq_train.nearest_codes(out.pop(latents[m]), cb, sc, spec, old)
+            out[f"{m}.codes"] = vq_train.stored_codes(new, spec, stored)
+        else:
+            out[f"{m}.codes"] = coded[f"{m}.codes"]
+            new = vq_train.unpacked_codes(out[f"{m}.codes"], spec)
         changed[m] = float(mx.mean(new != old).item())
     return out, changed
 
@@ -214,17 +225,21 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     config.require_storage(out.parent)
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     init = dict(mx.load(str(run / distill_train.INIT)))
+    # a disk-streamed vq-latent run's latents, already codes (stream_train)
+    coded = {k: final.pop(k) for k in list(final) if k not in dtypes}
     new = distill_train.storage_cast(final, dtypes)
-    drift = distill_train.rel_delta(final, init)
+    # a deferred latent has no initial value on record (init holds it empty)
+    kept = {k: v for k, v in final.items() if init[k].shape == v.shape}
+    drift = distill_train.rel_delta(kept, init)
     modules = {k: {"rel_delta": drift[k], "dtype": rec["dtypes"][k],
                    "max_abs_init": float(mx.max(mx.abs(init[k])).item()),
                    "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32))).item())}
-               for k in sorted(new)}
-    unchanged = [k for k in new if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
-    if len(unchanged) == len(new) and not plain:
+               for k in sorted(kept)}
+    unchanged = [k for k in kept if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
+    if len(unchanged) == len(new) and not plain and not coded:
         raise DistillError("after rounding to the storage dtype no tuned tensor differs "
                            "from the base; nothing to write")
-    new, switched = latent_codes(Artifact.open(base), new)
+    new, switched = latent_codes(Artifact.open(base), new, coded)
     if switched:
         log(f"vq-latent: {len(switched)} modules re-coded, "
             f"{sum(switched.values()) / len(switched):.4%} of codes switched on average")
@@ -248,7 +263,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
         shutil.rmtree(part, ignore_errors=True)
         raise
     part.rename(out)
-    worst = max(drift, key=drift.get)
-    log(f"EXPORT-DONE: {len(new)} tensors ({len(unchanged)} unchanged after rounding), "
-        f"max rel delta {drift[worst]:.2e} ({worst}) -> {out}")
+    worst = max(drift, key=drift.get, default=None)
+    log(f"EXPORT-DONE: {len(new)} tensors ({len(unchanged)} unchanged after rounding)"
+        + (f", max rel delta {drift[worst]:.2e} ({worst})" if worst else "") + f" -> {out}")
     return out

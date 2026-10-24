@@ -227,3 +227,69 @@ def tiny_vq_switch(seed: int = 1, n_exp: int = 4, out_d: int = 8, in_d: int = 64
     codes, sc = codes.reshape(n_exp, out_d, -1), sc.reshape(n_exp, out_d, -1)
     m = VQSwitchLinear(mx.array(codes), mx.array(cb), mx.array(sc), group_size=group)
     return m, codes, cb, sc
+
+
+# ------------------------------------------------------- distill, MoE
+MOE_EXPERTS = 4
+
+
+def tiny_moe_lm(seed: int = 0, layers: int = 3):
+    """A small mlx-lm qwen3_moe (4 experts, top-2, every layer sparse) that
+    trains on the CPU in seconds."""
+    from mlx_lm.models import qwen3_moe
+    mx.random.seed(seed)
+    model = qwen3_moe.Model(qwen3_moe.ModelArgs(
+        model_type="qwen3_moe", hidden_size=64, num_hidden_layers=layers,
+        intermediate_size=128, num_attention_heads=4, num_experts=MOE_EXPERTS,
+        num_experts_per_tok=2, decoder_sparse_step=1, mlp_only_layers=[],
+        moe_intermediate_size=64, rms_norm_eps=1e-5, vocab_size=DISTILL_VOCAB,
+        num_key_value_heads=4, head_dim=16, rope_theta=10000.0, tie_word_embeddings=False,
+        max_position_embeddings=512, norm_topk_prob=True))
+    mx.eval(model.parameters())
+    return model
+
+
+def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
+                        pack_bits: int = 0):
+    """A copy of the MoE `teacher` whose expert stacks are VQSwitchLinear fits
+    of its weights (one shared codebook per stack, fit_dense_vq.fit_tensor
+    over the experts' rows; codes packed at `pack_bits` when given) ->
+    (student, its config's vq_modules entries)."""
+    from vqlab.fit.fit_dense_vq import fit_tensor
+    from vqlab.runtime import vq_pack
+    from vqlab.runtime.vq_switch import VQSwitchLinear
+    student = tiny_moe_lm(layers=len(teacher.model.layers))
+    student.update(teacher.parameters())
+    entries = {}
+    for li, layer in enumerate(student.model.layers):
+        for proj in PROJS:
+            w = getattr(layer.mlp.switch_mlp, proj).weight
+            e, out_d, in_d = w.shape
+            codes, cb, scales, _ = fit_tensor(w.reshape(e * out_d, in_d), k, dim, group,
+                                              iters=4, init_cap=4096)
+            codes = codes.reshape(e, out_d, -1)
+            stored = mx.array(vq_pack.pack(np.array(codes), pack_bits)) if pack_bits else codes
+            setattr(layer.mlp.switch_mlp, proj, VQSwitchLinear(
+                stored, cb, scales.reshape(e, out_d, -1), group_size=group,
+                pack_bits=pack_bits, in_features=in_d if pack_bits else None))
+            entries[f"model.layers.{li}.mlp.switch_mlp.{proj}"] = {
+                "experts": e, "out": out_d, "in": in_d, "k": k, "dim": dim, "group": group,
+                "pack_bits": pack_bits}
+    mx.eval(student.parameters())
+    return student, entries
+
+
+def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Path:
+    """`model`'s parameters as a one-shard indexed MoE artifact whose config
+    lists its VQ expert stacks (`entries`)."""
+    from mlx.utils import tree_flatten
+
+    from vqlab.core.artifacts.artifact import write_index
+    d.mkdir(parents=True)
+    tensors = dict(tree_flatten(model.parameters()))
+    mx.save_safetensors(str(d / "model.safetensors"), tensors)
+    write_index(d, dict.fromkeys(tensors, "model.safetensors"))
+    write_json(d / "config.json", {"model_type": "qwen3_moe", "vocab_size": DISTILL_VOCAB,
+                                   "vq_modules": entries})
+    (d / "tokenizer.json").write_text("{}")
+    return d
