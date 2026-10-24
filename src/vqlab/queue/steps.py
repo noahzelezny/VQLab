@@ -142,19 +142,21 @@ def bare_path(v: str, flag: str | None = None) -> str:
 
 
 def path_args(args, cmd: str | None = None):
-    """(inputs, outputs) among a step's args: values that look like paths."""
+    """(inputs, outputs) among a step's args: values that look like paths.
+    A flag owns only the one value after it: `--flag=value` owns none, and
+    the next non-flag value is positional, never the flag's."""
     outf = out_flags(cmd)
     ins, outs = [], []
     prev = None
     for a in args:
-        if not a.startswith("-"):
-            a = bare_path(a, prev)
         if a.startswith("-"):
-            prev = a.split("=", 1)[0]
-            if "=" in a:
-                v = bare_path(a.split("=", 1)[1], prev)
-                (outs if prev in outf else ins).append(v) if "/" in v else None
+            flag, eq, v = a.partition("=")
+            prev = None if eq else flag
+            if eq and "/" in v:
+                v = bare_path(v, flag)
+                (outs if flag in outf else ins).append(v)
             continue
+        a = bare_path(a, prev)
         if "/" in a and not a.startswith(("http:", "https:")):
             (outs if prev in outf else ins).append(a)
         prev = None

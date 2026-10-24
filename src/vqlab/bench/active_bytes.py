@@ -24,7 +24,13 @@ import math
 import sys
 from pathlib import Path
 
-from vqlab.core.artifacts.artifact import INDEX, Artifact, read_header, tensor_class
+from vqlab.core.artifacts.artifact import (
+    INDEX,
+    Artifact,
+    read_header,
+    tensor_class,
+    text_config,
+)
 
 # dtype -> bytes/element, as safetensors spells them
 _ITEMSIZE = {
@@ -117,7 +123,7 @@ def _routing(cfg: dict) -> tuple[int | None, int | None]:
     `num_local_experts` (Mixtral-style), `n_routed_experts` (GLM/DeepSeek).
     Missing the last one billed every GLM expert dense (108-254 GB/token).
     """
-    text = cfg.get("text_config", cfg)
+    text = text_config(cfg)
     n_exp = (text.get("num_experts") or text.get("num_local_experts")
              or text.get("n_routed_experts"))
     return n_exp, text.get("num_experts_per_tok")

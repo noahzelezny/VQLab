@@ -68,6 +68,10 @@ bandwidth stated.
       "Releasing?").
 - [ ] Card written from the artifact's own `config.json`, never from a
       narrative source; it carries the speed card (D) with its machine.
+- [ ] `vqlab registry scan <models root>` after the bundle is final, so the
+      registry entry carries both fingerprints (`fingerprint`,
+      `fingerprint_v1`) and the scores index joins this artifact's older
+      v1-stamped cells to it.
 - [ ] Publish (a human's action).
 
 ## F. Close the campaign

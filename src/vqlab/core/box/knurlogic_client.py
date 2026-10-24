@@ -27,13 +27,23 @@ def models_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("KNURLOGIC_MODELS", "~/.exo/models")).expanduser()
 
 
+def _v1(url: str) -> str:
+    """`url` as its OpenAI-style /v1 root (Knurlogic's load() url already
+    ends in /v1)."""
+    base = url.rstrip("/")
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def models(url: str, timeout: float = 10) -> list[dict]:
+    """The served models' entries (GET /v1/models `data`)."""
+    with urllib.request.urlopen(_v1(url) + "/models", timeout=timeout) as r:
+        return json.loads(r.read()).get("data", [])
+
+
 def post(url, doc, timeout=1800, headers: dict[str, str] | None = None):
     """POST a chat completion to a served model; `headers` adds request
     headers (Knurlogic's X-Cache-Keep, for one)."""
-    base = url.rstrip("/")
-    if not base.endswith("/v1"):          # Knurlogic's load() url already ends in /v1
-        base += "/v1"
-    req = urllib.request.Request(base + "/chat/completions",
+    req = urllib.request.Request(_v1(url) + "/chat/completions",
                                  data=json.dumps(doc).encode(),
                                  headers={"Content-Type": "application/json",
                                           **(headers or {})})

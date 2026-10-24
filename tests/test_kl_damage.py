@@ -91,14 +91,14 @@ def test_score_on_a_weighted_cache_counts_only_weighted_positions(monkeypatch, t
 def test_score_memory_need_is_the_targets_pass_price(tmp_path):
     import json
 
-    from vqlab.fit import targets
+    from vqlab.core.source import mem_estimate
     from vqlab.score import kl_damage
 
     (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 10}))
     (tmp_path / "model.safetensors").write_bytes(b"\0" * 100)
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"w": "model.safetensors"}}))
-    assert kl_damage.memory_need(tmp_path, 2, 64) == targets.memory_estimate(100, 2, 64, 10)
+    assert kl_damage.memory_need(tmp_path, 2, 64) == mem_estimate.topk_forward_bytes(100, 2, 64, 10)
 
 
 def test_score_pauses_before_loading_when_memory_is_busy(monkeypatch, tmp_path):

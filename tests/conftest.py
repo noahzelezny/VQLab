@@ -27,11 +27,10 @@ for _var, _sub in (("VQLAB_FIT_STORE", "fits"), ("VQLAB_RECORDS", "records"),
     os.environ[_var] = str(_SANDBOX / _sub)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
-from vqlab import _layout  # noqa: E402,F401
-
 # `import vqlab` no longer installs Knurlogic's architectures; the suite
 # loads models the way the CLI does, so it opts in (VQLAB_VENDORED_ARCH=0: stock).
 import vqlab  # noqa: E402
+from vqlab import _layout  # noqa: E402,F401
 
 vqlab.use_knurlogic_arch()
 
@@ -48,6 +47,33 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("checkout"):
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _isolated():
+    """Every test leaves the process as it found it: MLX's default device
+    (a test, or library code such as `fit distill --device cpu`, may set
+    it), every VQLAB_* variable, and vqlab.config's cached file reads."""
+    import mlx.core as mx
+
+    from vqlab import config
+    device = mx.default_device()
+    env = {k: v for k, v in os.environ.items() if k.startswith("VQLAB_")}
+    yield
+    mx.set_default_device(device)
+    for k in [k for k in os.environ if k.startswith("VQLAB_") and k not in env]:
+        del os.environ[k]
+    os.environ.update(env)
+    config._file_paths.cache_clear()
+    config._file_table.cache_clear()
+
+
+@pytest.fixture
+def cpu():
+    """Run the test on the CPU device (tiny models; deterministic scatter-
+    adds); `_isolated` restores the device after it."""
+    import mlx.core as mx
+    mx.set_default_device(mx.cpu)
 
 
 @pytest.fixture

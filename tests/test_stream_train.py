@@ -21,13 +21,7 @@ from vqlab.selftest import stream_check
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import write_json_atomic
 
-
-@pytest.fixture(autouse=True)
-def _cpu():
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def test_streamed_step_equals_whole_step_in_both_stores(tmp_path):
@@ -454,6 +448,32 @@ def test_moe_latent_resume_between_reassignments_equals_uninterrupted(tmp_path, 
     assert _equal(_final(run), _final(whole))
 
 
+def test_resident_resume_from_a_checkpoint_without_codes_logs_each_step_once(tmp_path):
+    """A resident checkpoint written before codes were kept (no c: tensors):
+    the resume re-chooses step 3's codes and logs them once, the record the
+    checkpointed step logged ahead trimmed, and ends where an unbroken run
+    does (the codes re-chosen from the same masters)."""
+    fresh, base, tg = _moe_setup(tmp_path)
+    whole, run = tmp_path / "whole", tmp_path / "legacy"
+    _train_latent(fresh, base, tg, whole, "resident", steps=4)
+    calls = {"n": 0}
+
+    def kill_before_step_3():
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _Killed
+    with pytest.raises(_Killed):
+        _train_latent(fresh, base, tg, run, "resident", steps=4,
+                      watchdog=kill_before_step_3)
+    ckpt = run / T.CKPT_DIR / "step_000002.safetensors"
+    kept = {k: v for k, v in mx.load(str(ckpt)).items() if not k.startswith(T.CODES_PREFIX)}
+    mx.save_safetensors(str(ckpt), kept)
+    _train_latent(fresh, base, tg, run, "resident", steps=4)
+    steps = [r["step"] for r in _codes_log(run)]
+    assert steps == sorted(set(steps)) == [r["step"] for r in _codes_log(whole)]
+    assert T.losses(run) == T.losses(whole)
+
+
 class _Killed(Exception):
     pass
 
@@ -537,13 +557,17 @@ def test_disk_pages_go_to_the_page_dir_and_export_finds_them(tmp_path, monkeypat
 
 def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     """Scoring a snapshot without exporting it: its params on the base equal
-    the export's tensors, and another base is refused."""
+    the export's tensors, a pin of the base is the base, other bytes are refused."""
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     fresh, base, tg, canary = _loop_setup(tmp_path)
     run = tmp_path / "run"
     _train(fresh, base, tg, canary, run, "", steps=4, snapshot_every=2)
     _record(fresh, base, tmp_path, run, "")
     out = tmp_path / "export2"
+    with pytest.raises(SystemExit, match="REFUSED: this would write"):
+        distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2",
+                      "--max-write-gb", "0"])
+    assert not out.exists()
     assert distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2"]) == 0
     exported = dict(mx.load(str(out / "model.safetensors")))
     model = fresh()
@@ -552,5 +576,10 @@ def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     tuned = T.tuned_params(run, 2)
     assert got["tensors"] == len(tuned)
     assert all(mx.array_equal(params[k], exported[k]).item() for k in tuned)
-    with pytest.raises(DistillError, match="was trained on"):
+    pin = tmp_path / "pin"            # a `vqlab pin`: links to the same bytes
+    pin.mkdir()
+    for f in base.iterdir():
+        (pin / f.name).symlink_to(f.resolve())
+    assert distill_export.apply_tuned(fresh(), pin, run, 2)["tensors"] == len(tuned)
+    with pytest.raises(DistillError, match="does not hold the bytes"):
         distill_export.apply_tuned(fresh(), tmp_path / "targets", run, 2)

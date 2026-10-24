@@ -3,7 +3,6 @@ reused), handed to ONE kl-ladder call (faked: it is the GPU step), and
 paired against the base's arrays into one step x corpus table."""
 import json
 
-import mlx.core as mx
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
@@ -18,12 +17,7 @@ BUILD = {"mlx": "0.31.2", "mlx_lm": "0.31.3", "arch_sha256": "aa", "scorer_varia
 CORPORA = ["code", "prose"]
 
 
-@pytest.fixture(autouse=True)
-def _cpu():
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def _run(tmp_path):
@@ -97,6 +91,11 @@ def test_snapshots_score_in_place_in_one_ladder_and_pair_against_the_base(
     out = capsys.readouterr().out
     assert "-16.67%" in out and "-50.00%" in out and "-10.00%" in out   # whole, copy, first
     assert (run / KS.PER_POS / "base__code.safetensors").is_symlink()
+    kept = json.loads((run / KS.PAIRS_JSON).read_text())
+    assert kept["rows"]["2"]["code"]["pct"] == pytest.approx(-16.67, abs=0.01)
+    assert kept["reference"]["name"] == "base" and kept["writes"]["exports"] == 0
+    assert kept["ladder_out"] == str(run / KS.LADDER_JSON)
+    assert {"measured", "numerics", "code"} <= set(kept)
 
 
 def test_export_is_opt_in_reused_and_scored_from_the_export(tmp_path, monkeypatch):
@@ -111,6 +110,21 @@ def test_export_is_opt_in_reused_and_scored_from_the_export(tmp_path, monkeypatc
     stamp = exported.stat().st_mtime_ns
     assert KS.main(_argv(run, cache, tmp_path, "--export", "2")) == 0   # reused
     assert exported.stat().st_mtime_ns == stamp
+
+
+def test_a_v1_stamped_run_still_exports(tmp_path, monkeypatch):
+    """A run.json written before the v2 fingerprint names the same bytes."""
+    from vqlab.records import provenance
+    from vqlab.util.fs import read_json
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    rec = read_json(run / distill_train.RUN_JSON)
+    rec["artifact_fingerprint"] = provenance.shard_fingerprint(tmp_path / "base", version=1)
+    write_json(run / distill_train.RUN_JSON, rec)
+    cache = _caches(tmp_path)
+    _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--export", "2")) == 0
+    assert (KS.export_dir(run, 2) / "model.safetensors").exists()
 
 
 def test_exports_over_the_write_budget_are_refused(tmp_path, monkeypatch):
@@ -130,7 +144,7 @@ def test_a_run_that_cannot_score_in_place_exports_every_step_under_the_guard(tmp
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     rec["config"]["groups"] = [*rec["config"]["groups"], vq_train.Group.VQ_LATENT.value]
     write_json(run / distill_train.RUN_JSON, rec)
-    assert KS.exports_needed(run, [2, 4], set()) == [2, 4]
+    assert KS.exports_needed(rec, [2, 4], set()) == [2, 4]
     each = KS.distill_export.export_write_bytes(run)
     assert each == (tmp_path / "base" / "model.safetensors").stat().st_size   # the one shard
     got = KS.check_export_writes(run, [2, 4], 1e6, False)
@@ -140,3 +154,49 @@ def test_a_run_that_cannot_score_in_place_exports_every_step_under_the_guard(tmp
 def test_a_run_without_snapshots_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="kept no snapshots"):
         KS.main(["--run", str(tmp_path), "--cache", "code=c", "--ref-per-pos", "d:base"])
+
+
+def test_a_paused_ladder_exits_paused_and_a_failed_one_fails(monkeypatch, tmp_path):
+    import subprocess
+    for rc, want in ((KS.memory.PAUSED_EXIT, KS.memory.PAUSED_EXIT),
+                     (1, "FAIL: kl-ladder exited 1")):
+        monkeypatch.setattr(subprocess, "run",
+                            lambda cmd, check, rc=rc: subprocess.CompletedProcess(cmd, rc))
+        with pytest.raises(SystemExit) as e:
+            KS.run_ladder(["c=d"], {"step2": tmp_path}, tmp_path, tmp_path / "o.json", {})
+        assert e.value.code == want
+
+
+def test_base_scores_the_in_place_steps_on_a_pin(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    pin = tmp_path / "pin"
+    pin.mkdir()
+    for f in (tmp_path / "base").iterdir():
+        (pin / f.name).symlink_to(f.resolve())
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--base", str(pin))) == 0
+    assert set(calls[0][0].values()) == {pin}
+
+
+def test_an_export_step_that_is_not_scored_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    cache = _caches(tmp_path)
+    _fake_ladder(monkeypatch, cache)
+    with pytest.raises(SystemExit, match="--export 3 not among the steps scored"):
+        KS.main(_argv(run, cache, tmp_path, "--steps", "2", "--export", "3"))
+
+
+def test_a_changed_base_is_refused_before_the_ladder(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    save_file({"w": np.zeros(4, np.float32)}, str(other / "model.safetensors"))
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    with pytest.raises(SystemExit, match=r"REFUSED: .* does not hold the bytes"):
+        KS.main(_argv(run, cache, tmp_path, "--base", str(other)))
+    assert calls == []

@@ -1,0 +1,83 @@
+"""The memory pricing primitives every stage's estimate is built from.
+
+WHY. Five estimators (targets, selfgen, distill_train, stream_score, score
+kl) each priced weights, logits and KV caches with their own constants, and
+two `LOGIT_COPIES` meant different things. The shared pieces live here; each
+stage composes its own peak from them (its formula, its measured seeds) and
+`core/box/memory.guard` refuses what does not fit. `mem_budget.py` beside it
+is the other half: how much of a layer a streamed pass may evaluate eagerly.
+"""
+from __future__ import annotations
+
+from vqlab.core.artifacts.artifact import text_config
+from vqlab.core.source import topk_cache
+
+FP32_BYTES = 4
+BF16_BYTES = 2
+KV_DTYPE_BYTES = BF16_BYTES          # KV cache and conv state in the bf16 activations' dtype
+RECURRENT_STATE_BYTES = FP32_BYTES   # mlx-lm keeps the gated-delta state in fp32
+# a top-k forward's fp32 position-slice work (topk_cache.teacher_topk): the
+# slice's logprobs and their partition, beside the batch's bf16 logits
+TOPK_SLICE_COPIES = 2
+
+
+def logits_bytes(positions: int, vocab: int, dtype_bytes: int = FP32_BYTES,
+                 copies: int = 1) -> int:
+    """`copies` full-vocabulary arrays over `positions` positions."""
+    return copies * positions * vocab * dtype_bytes
+
+
+def topk_forward_bytes(weights_bytes: int, batch_size: int, seq_len: int, vocab: int) -> int:
+    """A batched top-k forward's peak (the targets pass over its teacher,
+    score kl over its student: the same forward over the same rows): the
+    weights, one batch's bf16 logits and topk_cache's fp32 position slices
+    (POSITION_SLICE x vocab, TOPK_SLICE_COPIES)."""
+    return (weights_bytes + logits_bytes(batch_size * seq_len, vocab, BF16_BYTES)
+            + logits_bytes(batch_size * min(seq_len, topk_cache.POSITION_SLICE), vocab,
+                           copies=TOPK_SLICE_COPIES))
+
+
+def full_attention_layers(cfg: dict) -> int:
+    """Decoder layers holding a KV cache that grows with the sequence: all of
+    them, except a hybrid's linear-attention layers (`layer_types`, or every
+    `full_attention_interval`-th layer full as qwen3_5 builds it). A
+    sliding-window layer counts as full (its cache is bounded, so this
+    overstates it). `cfg` is a config.json dict (a VLM's text_config is used)."""
+    t = text_config(cfg)
+    n = t["num_hidden_layers"]
+    if t.get("layer_types"):
+        return sum(k != "linear_attention" for k in t["layer_types"][:n])
+    if t.get("full_attention_interval"):
+        return n // t["full_attention_interval"]
+    return n
+
+
+def kv_bytes_per_token(cfg: dict) -> int:
+    """KV-cache bytes one token of one sequence adds: keys and values over
+    the full-attention layers, in the activations' dtype."""
+    t = text_config(cfg)
+    heads = t["num_attention_heads"]
+    head_dim = t.get("head_dim") or t["hidden_size"] // heads
+    kv_heads = t.get("num_key_value_heads") or heads
+    return 2 * full_attention_layers(t) * kv_heads * head_dim * KV_DTYPE_BYTES
+
+
+def recurrent_bytes_per_sequence(cfg: dict) -> int:
+    """A hybrid's fixed per-sequence state over its linear-attention layers:
+    the conv window (activations' dtype) and the gated-delta state, fp32
+    [value heads, key dim, value dim] (mlx-lm's ArraysCache). 0 otherwise."""
+    t = text_config(cfg)
+    linear = t["num_hidden_layers"] - full_attention_layers(t)
+    if not linear or "linear_num_value_heads" not in t:
+        return 0
+    kd, vd = t["linear_key_head_dim"], t["linear_value_head_dim"]
+    vh = t["linear_num_value_heads"]
+    conv_dim = 2 * t["linear_num_key_heads"] * kd + vh * vd
+    conv = (t.get("linear_conv_kernel_dim", 4) - 1) * conv_dim * KV_DTYPE_BYTES
+    return linear * (conv + vh * kd * vd * RECURRENT_STATE_BYTES)
+
+
+def cache_bytes(cfg: dict, sequences: int, tokens: int) -> int:
+    """The KV cache of `sequences` sequences of `tokens` tokens each, plus
+    their recurrent state."""
+    return sequences * (tokens * kv_bytes_per_token(cfg) + recurrent_bytes_per_sequence(cfg))

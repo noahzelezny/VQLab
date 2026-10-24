@@ -14,6 +14,7 @@ import time
 import numpy as np
 
 from vqlab import config
+from vqlab.core.box.device import default_device
 from vqlab.fit import reselect as R
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack
@@ -26,9 +27,14 @@ def run(root=None):
     with a planted anisotropic structure. Checks (1) re-selection never
     raises and on the whole lowers the training block-diagonal error vs
     nearest-neighbour (k-means) codes; (2) `apply` writes a NEW dir with a
-    build record and leaves the base untouched. Returns the out dir."""
+    build record and leaves the base untouched. Returns the out dir. The
+    caller's MLX device is restored after it."""
+    with default_device("cpu"):
+        return _run(root)
+
+
+def _run(root):
     import mlx.core as mx
-    mx.set_default_device(mx.cpu)
     rng = np.random.default_rng(1234)
     root = root or os.path.join(config.scratch(), "reselect_selftest",
                                 time.strftime("%Y%m%d-%H%M%S"))

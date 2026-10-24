@@ -51,6 +51,7 @@ from vqlab.core.box import memory
 from vqlab.fit import selfgen
 from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema
 from vqlab.util.fs import read_jsonl, write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 log = logging.getLogger(__name__)
 
@@ -361,14 +362,12 @@ def local_generator(model, tok, how: selfgen.Sampling, batch_size: int,
         model, tok, rows, out, how, batch_size, log.info, check))
 
 
-def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]]) -> dict:
+def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]], tok) -> dict:
     """Refuse a local run before the build loads when its generation peak
-    (selfgen.memory_estimate at the longest templated prompt) does not fit,
-    as `fit distill generate` does (memory.guard) -> the guard's record."""
-    from mlx_lm.utils import load_tokenizer
-
+    (selfgen.memory_estimate at the longest prompt templated by `tok`, the
+    run's one tokenizer) does not fit, as `fit distill generate` does
+    (memory.guard) -> the guard's record."""
     from vqlab.core.artifacts.artifact import Artifact
-    tok = load_tokenizer(Path(a.model))
     convs = [it.messages for fam in items.values() for it in fam]
     longest = max((len(selfgen.chat_prompt(tok, m)) for m in convs), default=0)
     art = Artifact.open(a.model)
@@ -382,6 +381,30 @@ def served_generator(endpoint: str, served: str, tok, how: selfgen.Sampling,
     """A served Knurlogic model answering through selfgen.generate_served."""
     return answering(tok, lambda rows, out: selfgen.generate_served(
         endpoint, served, tok, rows, out, how, concurrency, log.info))
+
+
+def served_identity(endpoint: str, served: str) -> dict:
+    """What the server says it is serving under `served` (its /v1/models
+    entry; None when it lists no such model)."""
+    from vqlab.core.box import knurlogic_client
+    return {"endpoint": endpoint, "name": served,
+            "entry": next((m for m in knurlogic_client.models(endpoint)
+                           if m.get("id") == served), None)}
+
+
+def reproduction(a: argparse.Namespace, paths: dict[str, Path], model) -> dict:
+    """The results' provenance: the scorer record of --model (for a served
+    run, the build whose tokenizer was read), each dataset file's sha256, and
+    for --endpoint the served model's identity."""
+    from vqlab.family import version_stamp
+    from vqlab.records import provenance
+    out = {**provenance.scorer_record(a.model, version_stamp.build(model_dir=a.model,
+                                                                   model=model)),
+           "datasets": {fam: {"path": str(p), "sha256": sha256_file(p)}
+                        for fam, p in paths.items()}}
+    if a.endpoint:
+        out["served"] = served_identity(a.endpoint, a.served_name or Path(a.model).name)
+    return out
 
 
 # ------------------------------------------------------------------ cli
@@ -444,6 +467,13 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """`evaluate`, with a build too large for this machine REFUSED and a
+    memory pause exiting PAUSED_EXIT (a queue reruns it), as score kl does."""
+    with memory.exit_codes():
+        return evaluate(argv)
+
+
+def evaluate(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     a = parser().parse_args(argv)
     if bad := set(a.families.split(",")) - set(FAMILIES):
@@ -456,23 +486,24 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"FAIL: humaneval: {e}") from e
     items = load_items(paths, a.limit)
     how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
+    from mlx_lm.utils import load_tokenizer
+    tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts
     if a.endpoint:
-        from mlx_lm.utils import load_tokenizer
-        tok = load_tokenizer(Path(a.model))
         generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
                                     how, a.concurrency)
-        mem = None
+        mem, model = None, None
     else:
         from vqlab.family.model_loader import load_artifact
-        mem = guard_memory(a, items)
-        model, tok = load_artifact(a.model)
+        mem = guard_memory(a, items, tok)
+        model, _ = load_artifact(a.model)
         generate = local_generator(model, tok, how, a.batch_size,
                                    memory.step_watchdog("gen-evals generation",
                                                         a.force_memory))
     results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
-        "batch_size": a.batch_size, "memory": mem, "families": results})
+        "batch_size": a.batch_size, "memory": mem, **reproduction(a, paths, model),
+        "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
     return 0

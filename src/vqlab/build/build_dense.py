@@ -40,6 +40,7 @@ from vqlab.core.artifacts.artifact import (
     Artifact,
     copy_config_files,
     copy_tokenizer_files,
+    text_config,
     write_index,
 )
 
@@ -73,7 +74,7 @@ def drop_replaced_quantization(cfg: dict) -> None:
 def dead_kv(base_idx, cfg: dict) -> list[str]:
     """The base's tensors for modules of KV-shared layers (DEAD_KV); empty
     when the family shares no KV or the base no longer carries them."""
-    t = cfg.get("text_config", cfg)
+    t = text_config(cfg)
     shared = t.get("num_kv_shared_layers") or 0
     if not shared:
         return []

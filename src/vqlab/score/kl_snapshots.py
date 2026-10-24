@@ -12,7 +12,9 @@ arrays kept under `<run>/kl_per_position` (kl-ladder resumes cell by cell),
 then each step is paired against the base's saved arrays
 (`DIR/NAME__<corpus>.safetensors`, linked in beside them) with `kl-pair`'s
 `pair_one`. It prints one table, step x corpus: delta % and t (and the
-copy / first-occurrence subsets with `--split copy`).
+copy / first-occurrence subsets with `--split copy`), and keeps it in
+`<run>/kl_snapshots_pairs.json` with what made it: the reference, caches,
+arguments, the export write record and the base's scorer record.
 
 EXPORTS ARE OPT-IN. `--export STEPS` keeps a real artifact for the steps
 that may ship (`distill_export.export`, into `<run>/exports/step_NNNNNN`,
@@ -43,16 +45,20 @@ import subprocess
 import sys
 from pathlib import Path
 
+from vqlab.core.box import memory
+from vqlab.family import version_stamp
 from vqlab.fit import distill_export, distill_train
 from vqlab.fit.vq_train import DistillError
+from vqlab.records import provenance
 from vqlab.score import kl_pair
-from vqlab.util.fs import read_json
+from vqlab.util.fs import read_json, write_json_atomic
 
 log = logging.getLogger(__name__)
 
 EXPORTS = "exports"                 # <run>/exports/step_NNNNNN
 PER_POS = "kl_per_position"         # <run>/kl_per_position/<rung>__<corpus>.safetensors
 LADDER_JSON = "kl_snapshots.json"   # kl-ladder's --out
+PAIRS_JSON = "kl_snapshots_pairs.json"   # the step x corpus table and how it was made
 _SNAPSHOT = re.compile(r"step_(\d+)\.safetensors")   # distill_train.snapshot's name
 _EXPORT = re.compile(r"step_(\d+)")                  # export_dir's name
 
@@ -123,25 +129,28 @@ def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Pa
         cmd += ["--tuned", f"{name}={spec}"]
     if force_memory:
         cmd.append("--force-memory")
-    subprocess.run(cmd, check=True)
+    rc = subprocess.run(cmd, check=False).returncode
+    if rc == memory.PAUSED_EXIT:
+        # a memory pause, not a failure: a queue reruns kl-snapshots and the
+        # ladder resumes from the cells already saved (kl_ladder.score_one)
+        raise SystemExit(memory.PAUSED_EXIT)
+    if rc:
+        raise SystemExit(f"FAIL: kl-ladder exited {rc}")
 
 
-def exports_needed(run: Path, steps: list[int], keep: set[int]) -> list[int]:
+def exports_needed(rec: dict, steps: list[int], keep: set[int]) -> list[int]:
     """The steps that must be exported: the ones asked for with --export,
-    or every step when the run cannot score in place."""
-    in_place = distill_export.scores_in_place(read_json(run / distill_train.RUN_JSON))
+    or every step when the run (its run.json `rec`) cannot score in place."""
+    in_place = distill_export.scores_in_place(rec)
     return [s for s in steps if s in keep or not in_place]
 
 
 def check_export_writes(run: Path, steps: list[int], max_gb: float, allow: bool) -> dict:
-    """The write guard on the exports not already on disk: each rewrites
-    `export_write_bytes(run)` -> its record."""
+    """distill_export's write guard on the exports not already on disk ->
+    its record."""
     new = [s for s in steps if not export_dir(run, s).exists()]
-    each = distill_export.export_write_bytes(run) if new else 0
-    est = {"exports": len(new), "export_bytes": each, "total_bytes": len(new) * each}
-    return distill_train.check_writes(
-        est, max_gb, allow,
-        detail=f"{len(new)} export(s) of {each / 1e9:,.1f} GB",
+    return distill_export.check_export_writes(
+        run, len(new), max_gb, allow,
         advice="Score in place (drop --export, or export fewer --steps)")
 
 
@@ -193,6 +202,10 @@ def parser() -> argparse.ArgumentParser:
                     help="export past --max-write-gb anyway")
     ap.add_argument("--force-memory", action="store_true",
                     help="kl-ladder's cells skip their memory preflight (recorded)")
+    ap.add_argument("--base", metavar="DIR",
+                    help="score the in-place steps on this copy of the run's base (a "
+                         "`vqlab pin`; default: the artifact run.json names); it must "
+                         "hold the bytes the run trained on")
     return ap
 
 
@@ -214,7 +227,12 @@ def main(argv: list[str] | None = None) -> int:
     per_pos = run / PER_POS
     per_pos.mkdir(parents=True, exist_ok=True)
     link_reference(Path(ref_dir), ref, corpora, per_pos)
-    exported = exports_needed(run, steps, {int(x) for x in a.export.split(",") if x})
+    rec = read_json(run / distill_train.RUN_JSON)
+    keep = {int(x) for x in a.export.split(",") if x}
+    if stray := sorted(keep - set(steps)):
+        raise SystemExit(f"FAIL: --export {','.join(map(str, stray))} not among the steps "
+                         f"scored ({','.join(map(str, steps))})")
+    exported = exports_needed(rec, steps, keep)
     try:
         writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes)
     except DistillError as e:
@@ -222,11 +240,23 @@ def main(argv: list[str] | None = None) -> int:
     if writes["total_bytes"]:
         log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
                  writes["total_bytes"] / 1e9, a.max_write_gb)
-    base = Path(read_json(run / distill_train.RUN_JSON)["artifact"])
+    base = Path(a.base or rec["artifact"])
+    # before any export or GPU minute: every in-place cell would refuse it
+    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
+        raise SystemExit(f"REFUSED: {base} does not hold the bytes {run} trained on "
+                         f"(shard fingerprint)")
     rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
     run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
-    print(format_table(table(steps, ref, corpora, per_pos, a.split), ref, corpora))
+    rows = table(steps, ref, corpora, per_pos, a.split)
+    write_json_atomic(run / PAIRS_JSON, {
+        "rows": rows, "reference": {"name": ref, "dir": str(Path(ref_dir).resolve())},
+        "caches": a.cache, "args": vars(a), "writes": writes,
+        "rungs": {k: str(v) for k, v in rungs.items()}, "tuned": tuned,
+        "ladder_out": str(run / LADDER_JSON),
+        **provenance.scorer_record(base, version_stamp.build(model_dir=base))})
+    print(format_table(rows, ref, corpora))
+    log.info("-> %s", run / PAIRS_JSON)
     return 0
 
 

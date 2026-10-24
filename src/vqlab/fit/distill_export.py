@@ -48,6 +48,7 @@ from vqlab import config
 from vqlab.core.artifacts.artifact import (
     Artifact,
     layer_of,
+    text_config,
     write_config,
     write_index,
     write_rewritten,
@@ -113,36 +114,72 @@ def export_write_bytes(run: Path) -> int:
     return sum(Path(base.shard_path(f)).stat().st_size for f in shards) + dense
 
 
+def check_export_writes(run: Path, n: int, max_gb: float, allow: bool, advice: str) -> dict:
+    """The write guard (distill_train.check_writes) on `n` exports of
+    `run`, each priced by export_write_bytes -> its record. `advice` says
+    how the caller writes fewer."""
+    each = export_write_bytes(run) if n else 0
+    return distill_train.check_writes(
+        {"exports": n, "export_bytes": each, "total_bytes": n * each}, max_gb, allow,
+        detail=f"{n} export(s) of {each / 1e9:,.1f} GB", advice=advice)
+
+
 def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly
     as `export` writes them: scoring a snapshot this way scores what its
-    export would hold without writing the artifact. Refuses another base,
-    a changed one, and runs whose export is not the base's own tensors
-    (probe groups, vq-latent codes) -> what was applied, for the record."""
+    export would hold without writing the artifact. The base is known by
+    its bytes (provenance.fingerprint_matches), not its path, so a `vqlab
+    pin` of it is measured too. Refuses other bytes, and runs whose export
+    is not the base's own tensors (probe groups, vq-latent codes) -> what
+    was applied, for the record."""
     run = Path(run)
     rec = read_json(run / distill_train.RUN_JSON)
     if not scores_in_place(rec):
         raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
                            f"base's own tensors re-valued; export it and score the export")
-    if Path(model_dir).resolve() != Path(rec["artifact"]).resolve():
-        raise DistillError(f"{run} was trained on {rec['artifact']}, not {model_dir}")
-    if provenance.shard_fingerprint(Path(model_dir)) != rec["artifact_fingerprint"]:
-        raise DistillError(f"{model_dir} changed since {run} trained on it")
+    if not provenance.fingerprint_matches(model_dir, rec["artifact_fingerprint"]):
+        raise DistillError(f"{model_dir} does not hold the bytes {run} trained on "
+                           f"({rec['artifact']}, as it was)")
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     params = distill_train.tuned_params(run, step, checkpointer(run))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
     return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
 
 
+def parse_tuned_spec(spec: str) -> tuple[Path, int]:
+    """A scorer's `--tuned RUN[:STEP]` -> (run, step; 0: final). The one
+    parser for every scorer that takes it (score kl, stream_score, so
+    kl-ladder)."""
+    run, _, step = spec.partition(":")
+    return Path(run), int(step or 0)
+
+
 def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
-    """A scorer's `--tuned RUN[:STEP]` (no STEP or 0: final) applied with
-    `apply_tuned` -> what was applied, or None without a spec. One parser
-    for every scorer that takes it (score kl, stream_score, so kl-ladder)."""
+    """`--tuned RUN[:STEP]` applied with `apply_tuned` -> what was applied,
+    or None without a spec."""
     if not spec:
         return None
-    run, _, step = spec.partition(":")
-    return apply_tuned(model, Path(model_dir), Path(run), int(step or 0))
+    run, step = parse_tuned_spec(spec)
+    return apply_tuned(model, Path(model_dir), run, step)
+
+
+def tuned_bytes(model_dir: Path, spec: str | None) -> int:
+    """What `apply_tuned_spec` holds beside the model while it applies: the
+    run's tuned tensors as fp32 masters (as tuned_params loads them) and
+    their storage-dtype cast, priced from `model_dir`'s headers; 0 without a
+    spec."""
+    if not spec:
+        return 0
+    run, _ = parse_tuned_spec(spec)
+    rec = read_json(run / distill_train.RUN_JSON)
+    base = Artifact.open(model_dir)
+    total = 0
+    for k, name in rec["dtypes"].items():
+        if k in base.index:
+            stored = base.stored_bytes([k])
+            total += stored + stored * 4 // getattr(mx, name).size
+    return total
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
@@ -265,18 +302,20 @@ def latent_codes(base: Artifact, params: dict[str, mx.array],
 def _model_dtype(base: Artifact) -> mx.Dtype:
     """The dtype the base's activations run in (its text config's), which a
     materialized weight is cast to."""
-    name = (base.config.get("text_config") or base.config).get("dtype") \
+    name = text_config(base.config).get("dtype") \
         or base.config.get("torch_dtype", "bfloat16")
     return getattr(mx, name)
 
 
 def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
-           args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False) -> Path:
+           args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False,
+           before_write: Callable[[], None] | None = None) -> Path:
     """Write the run's params at `step` (0: final; `at_init`: its step-0
     params, materialized runs only) into the NEW dir `out`; `ap`/`args` are
     the command line the build record keeps. A run that trained a probe
     group is materialized (module docstring). Raises DistillError when the run,
-    the base or `out` forbids it."""
+    the base or `out` forbids it; `before_write` (a write guard) runs once
+    they all pass, before the first byte."""
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
@@ -287,13 +326,15 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(rec["artifact"])
-    if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
+    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
                            f"tuned params describe the artifact as it was")
     if out.exists() or out.resolve() == base.resolve():
         raise DistillError(f"{out} exists; export always writes a NEW dir (give another "
                            f"--out)")
     config.require_storage(out.parent)
+    if before_write is not None:
+        before_write()
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     init = dict(mx.load(str(run / distill_train.INIT)))
     # a disk-streamed vq-latent run's latents, already codes (stream_train)

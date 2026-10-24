@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from vqlab.core.source import mem_estimate
 from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
 
@@ -135,19 +136,19 @@ QWEN_27B = {"num_hidden_layers": 64, "full_attention_interval": 4,
 
 
 def test_kv_bytes_count_only_full_attention_layers():
-    assert selfgen.full_attention_layers(QWEN_27B) == 16
-    assert selfgen.kv_bytes_per_token(QWEN_27B) == 2 * 16 * 4 * 256 * 2     # 64 KiB
+    assert mem_estimate.full_attention_layers(QWEN_27B) == 16
+    assert mem_estimate.kv_bytes_per_token(QWEN_27B) == 2 * 16 * 4 * 256 * 2     # 64 KiB
     typed = {**QWEN_27B, "layer_types": ["linear_attention"] * 60 + ["full_attention"] * 4}
-    assert selfgen.full_attention_layers(typed) == 4
+    assert mem_estimate.full_attention_layers(typed) == 4
     dense = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32,
              "vocab_size": 40}
-    assert selfgen.kv_bytes_per_token(dense) == 2 * 2 * 4 * 8 * 2
-    assert selfgen.recurrent_bytes_per_sequence(dense) == 0
+    assert mem_estimate.kv_bytes_per_token(dense) == 2 * 2 * 4 * 8 * 2
+    assert mem_estimate.recurrent_bytes_per_sequence(dense) == 0
 
 
 def test_memory_estimate_adds_weights_kv_state_and_logits():
     state = 48 * (3 * (2 * 16 * 128 + 48 * 128) * 2 + 48 * 128 * 128 * 4)
-    assert selfgen.recurrent_bytes_per_sequence(QWEN_27B) == state
+    assert mem_estimate.recurrent_bytes_per_sequence(QWEN_27B) == state
     got = selfgen.memory_estimate(10, {"text_config": QWEN_27B}, 32, 192, 8000)
     assert got == 10 + 32 * 8192 * 65536 + 32 * state + 32 * 248320 * 8
 
@@ -184,16 +185,7 @@ def tiny():
     return m
 
 
-@pytest.fixture
-def on_cpu():
-    import mlx.core as mx
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
-
-
-def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, on_cpu):
+def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, cpu):
     from mlx_lm import batch_generate
     from mlx_lm.sample_utils import make_sampler
     greedy = make_sampler(temp=0.0)
@@ -207,7 +199,7 @@ def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, on_cpu):
     assert selfgen.batch_continue(tiny, _Tiny, PROMPTS, greedy, 12, 3) == fixed
 
 
-def test_a_finished_sequence_admits_the_next_prompt(tiny, on_cpu):
+def test_a_finished_sequence_admits_the_next_prompt(tiny, cpu):
     from mlx_lm.sample_utils import make_sampler
     order = [i for i, _ in selfgen.continuous_answers(tiny, _Tiny, PROMPTS,
                                                       make_sampler(temp=0.0), 12, 3)]
@@ -217,7 +209,7 @@ def test_a_finished_sequence_admits_the_next_prompt(tiny, on_cpu):
 
 
 def test_a_memory_pause_keeps_finished_answers_and_the_rerun_resumes(
-        tiny, on_cpu, tmp_path, monkeypatch):
+        tiny, cpu, tmp_path, monkeypatch):
     from vqlab.core.box import memory
     todo = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
             for i, p in enumerate(PROMPTS)]
@@ -373,7 +365,7 @@ def test_chat_framing_sends_each_seed_as_a_user_turn(tmp_path):
     assert names == selfgen.SEEDS and prompts[0] == [7, 3, 8]
 
 
-def test_generators_are_recycled_without_changing_greedy_answers(tiny, on_cpu, monkeypatch):
+def test_generators_are_recycled_without_changing_greedy_answers(tiny, cpu, monkeypatch):
     """F217: a generator's Metal buffer count grows with its lifetime, so one
     admits for RECYCLE_AFTER_STEPS steps, drains and is replaced; greedy
     answers are the same whatever the recycling."""
@@ -416,7 +408,7 @@ def _tiny_hybrid():
     return m
 
 
-def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(on_cpu, monkeypatch):
+def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(cpu, monkeypatch):
     from mlx_lm.sample_utils import make_sampler
     model, greedy = _tiny_hybrid(), make_sampler(temp=0.0)
     want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
@@ -462,3 +454,21 @@ def test_continuous_answers_refuses_an_untested_mlx_lm(monkeypatch):
 def test_the_installed_mlx_lm_is_a_tested_one():
     from vqlab.family import version_stamp
     selfgen.check_batch_internals(version_stamp.versions()["mlx_lm"])
+
+
+def test_the_declared_mlx_lm_range_is_inside_the_tested_internals():
+    """Every mlx-lm pyproject admits starts with a BATCH_INTERNALS_MLX_LM
+    prefix: the range's floor is one, and its cap is that minor's next."""
+    from pathlib import Path
+
+    import tomllib
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+    deps = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    req = next(Requirement(d) for d in deps["project"]["dependencies"]
+               if Requirement(d).name == "mlx-lm")
+    floor = next(Version(s.version) for s in req.specifier if s.operator == ">=")
+    cap = next(Version(s.version) for s in req.specifier if s.operator == "<")
+    prefix = next(p for p in selfgen.BATCH_INTERNALS_MLX_LM if str(floor).startswith(p))
+    major, minor = (int(x) for x in prefix.rstrip(".").split("."))
+    assert cap <= Version(f"{major}.{minor + 1}")

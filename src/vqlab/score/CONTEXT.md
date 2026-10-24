@@ -13,6 +13,8 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - One harness: never compare numbers across scoring paths or batchings.
 - One numerics build: every cache, record and per-position sidecar carries `numerics` (mlx, mlx-lm, arch sha, scorer variant; `family/version_stamp.py`). Scoring REFUSES a cache from another build (`--allow-build-mismatch` records the override); `kl-pair` refuses arrays whose sidecars do not prove the same cache and build (`--allow-unverified-pair`).
 - Perplexity is deterministic. A noise floor needs a second INDEPENDENT fit.
+- The MLX memory limit `memory.guard` sets on every stream_score cell is an INSTRUMENT CHANGE until an A/B says otherwise (AGENTS.md: a memory fix is an instrument change). Each cell's `memory` record says whether a limit was applied (`limit_applied`), and kl-ladder never resumes a cell scored the other way (`kl_ladder.resumable`), so one ladder never pairs limited with unlimited cells. OWED, one cell twice, on an idle box (`<rung>`, `<cache>`, `<dir>` placeholders):
+  `vqlab score stream-score --model <rung> --corpus prose --tokens 12288 --kl-cache <cache> --kl-per-position <dir>/limited__prose.safetensors` then the same with `--force-memory` and `<dir>/unlimited__prose.safetensors`, then `vqlab score kl-pair --per-pos-dir <dir> --arm unlimited --ref limited --corpus prose`. Exactly zero difference closes it; anything else is recorded as a finding before limited and unlimited numbers are compared.
 - The KL gate does not exercise the decode kernels (F137, F164). Say which path a number describes.
 - Corpora moved here from `src/vqlab/referee/`. Paths recorded before the move resolve through `_layout.legacy_path`.
 - `check_pin` lives in `core/artifacts/pin_record.py` (still importable from `gate.pin`); ClampCounter/corpus_ids live in `core/source/clamps.py` (re-exported from `act_stats`). score imports neither gate nor bench.
@@ -21,7 +23,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `act_stats.py`: `score act-stats`: how often each clamp in a family's parity list fires
 - `code_sandbox.py`: runs model-written Python under a deny-by-default sandbox-exec profile (gen-evals' HumanEval+; refused off macOS)
 - `humaneval_plus.py`: HumanEval+ test programs (base + plus inputs, cached canonical outputs, EvalPlus's comparison)
-- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators; a local run is refused before it loads when its generation peak does not fit (core/box/memory.guard, `--force-memory`)
+- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators; a local run is refused before it loads when its generation peak does not fit (core/box/memory.guard, `--force-memory`); REFUSED / exit 75 like score kl; the results JSON carries `provenance.scorer_record` (measured, numerics, code), each dataset file's sha256 and, with `--endpoint`, the server's /v1/models entry
 - `ifeval_checks.py`: IFEval's verifiable-instruction checkers, strict
 - `json_schema.py`: strict validation against the JSON-schema subset tool definitions use (gen-evals' tool calls; stdlib only)
 - `kernel_truth.py`: `score kernel-truth`: which dense VQ path is closer to exact float64
@@ -29,7 +31,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output (`score --per-position` keeps each position's KL and top-1 match; a cache with loss weights is scored over its weighted positions only; `--tuned RUN[:STEP]` scores a distill run's snapshot on its base without exporting it)
 - `kl_ladder.py`: `score kl-ladder`: rank rungs by KL against per-corpus teacher caches (the release gate)
 - `kl_pair.py`: `score kl-pair`: paired KL between two arms scored in separate runs
-- `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots scored in place (or exported, opt-in and write-guarded), kl-laddered and paired against the base's saved arrays, one table
+- `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots scored in place (or exported, opt-in and write-guarded), kl-laddered and paired against the base's saved arrays, one table, kept with its provenance in `<run>/kl_snapshots_pairs.json`; the base is checked against the run's fingerprint stamp before any cell, `--base` scores the in-place steps on a pin of it, a kl-ladder pause exits 75
 - `ppl_resident.py`: resident referee ppl through the runtime the artifact ships (`python -m vqlab.score.ppl_resident`; alloc-sweep scores with it; `scripts/score_ppl_resident.py` is a wrapper)
 - `referee/tool_calls.json`: the 30 house tool-call prompts gen-evals scores (ours)
 - `referee/score_streaming.py`: `score ppl`: the single-box streaming ppl referee over the house corpora
@@ -37,4 +39,4 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `routing.py`: the opt-in routing record/replay hook stream_score installs on top-k sparse-MoE blocks
 - `runtime_equiv.py`: `score runtime-equiv`: one model slice through two interpreters, bitwise or not
 - `score_tasks_streaming.py`: `score tasks`: layer-streamed task benchmarks for models larger than RAM
-- `stream_score.py`: `score stream-score`: the layer-streamed scorer kl-ladder and route-probe run; builds teacher caches. Each cell is memory-guarded (`memory_need`: top level + one layer + the fp32 logits; `core/box/memory.guard`, pressure checked after every layer, a pause exits 75 and kl-ladder passes it on); `--tuned RUN[:STEP]` loads a distill run's params onto the model
+- `stream_score.py`: `score stream-score`: the layer-streamed scorer kl-ladder and route-probe run; builds teacher caches. Each cell is memory-guarded (`memory_need`: top level + the largest layer WHOLE (a lazy tensor is still materialised by the forward) + the KV/recurrent cache of the sequence + the fp32 logits + a `--tuned` snapshot's tensors; `core/box/memory.guard`, pressure checked after every layer, a pause exits 75 and kl-ladder passes it on); `--tuned RUN[:STEP]` loads a distill run's params onto the model

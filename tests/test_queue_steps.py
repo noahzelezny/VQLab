@@ -30,3 +30,14 @@ def test_a_colon_in_any_other_path_is_part_of_the_path():
     assert steps.path_args(["--model", "/V/a:b", "/V/c:d"], "score") == (["/V/a:b", "/V/c:d"], [])
     assert steps.bare_path("/V/run:40") == "/V/run:40"
     assert steps.bare_path("/V/run:40", "--tuned") == "/V/run"
+
+
+def test_a_flag_owns_only_its_own_value():
+    """`--flag=value` owns no next arg, and a flag's value is followed by
+    positionals: neither is taken for the flag's (stripped of a :name, or
+    counted as its output)."""
+    got = steps.path_args(["--tuned=/V/run:4", "/V/a:b"], "score")
+    assert got == (["/V/run", "/V/a:b"], [])
+    got = steps.path_args(["--per-pos-dir=/V/pp", "/V/x"], "kl-ladder")
+    assert got == (["/V/x"], ["/V/pp"])
+    assert steps.path_args(["--tuned", "/V/r:2", "/V/a:b"], "score") == (["/V/r", "/V/a:b"], [])

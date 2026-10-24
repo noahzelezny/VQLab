@@ -44,14 +44,14 @@ import pathlib
 import re
 import sys
 
-from vqlab import config as _config
 from vqlab import config
-from vqlab.core.artifacts.artifact import read_header, tensor_class
-from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
+from vqlab import config as _config
+from vqlab.core.artifacts.artifact import read_header, tensor_class, text_config
 from vqlab.core.source import fit_store as fitstore
+from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
 from vqlab.util import hashing
-from vqlab.util.geo import geo_key
 from vqlab.util.fs import GIB
+from vqlab.util.geo import geo_key
 
 GSZ = 64                       # scale group, every shipped geometry
 TG_BYTES = 32768               # threadgroup codebook cache ceiling
@@ -253,7 +253,7 @@ def main(argv=None) -> int:
 
     T = pathlib.Path(a.teacher)
     cfg = json.loads((T / "config.json").read_text())
-    tc = cfg.get("text_config") or cfg
+    tc = text_config(cfg)
     shapes, dtypes, by_class = {}, {}, {}
     for shard in sorted(T.glob("*.safetensors")):
         for k, v in read_header(os.path.realpath(shard)).items():
@@ -314,8 +314,8 @@ def main(argv=None) -> int:
                      "hf_revision": fp.get("hf_revision"),
                      "config_sha256": hashlib.sha256((T / "config.json").read_bytes()).hexdigest(),
                      "shards": len(fp.get("shards", {})),
-                     "shard_fingerprint": hashlib.sha256(json.dumps(
-                         fp.get("shards", {}), sort_keys=True).encode()).hexdigest()},
+                     fitstore.PROFILE_HASH_KEY: fitstore.profile_shard_hash(
+                         fp.get("shards", {}))},
         "arch": {"model_type": cfg.get("model_type"),
                  "text_model_type": (cfg.get("text_config") or {}).get("model_type"),
                  "layers": L,

@@ -112,18 +112,6 @@ def distinct_ngrams(ids: list[int], n: int) -> float:
     return len(set(grams)) / max(1, len(grams))
 
 
-LOGIT_COPIES = 2       # a batch's bf16 logits, and topk_cache's fp32 slice work (~2x)
-
-
-def memory_estimate(teacher_bytes: int, batch_size: int, seq_len: int, vocab: int) -> int:
-    """Bytes the targets pass peaks at: the teacher's weights plus one
-    batch's full-vocab logits (bf16) and topk_cache's fp32 position slices
-    (POSITION_SLICE x vocab, logprobs and their partition)."""
-    logits = batch_size * seq_len * vocab * 2
-    slices = batch_size * min(seq_len, topk_cache.POSITION_SLICE) * vocab * 4 * LOGIT_COPIES
-    return teacher_bytes + logits + slices
-
-
 def split_identity(source_fields: dict, split: str, seq_len: int, top_k: int,
                    batch_size: int) -> dict:
     """Everything that decides a split's numbers: the source's fields

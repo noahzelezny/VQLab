@@ -54,7 +54,9 @@ import subprocess
 import sys
 
 from vqlab import _layout, config
-from vqlab.core.artifacts.hub import is_backup  # local backups (.bak, .pre-*) are not outputs
+from vqlab.core.artifacts.hub import (
+    is_backup,  # local backups (.bak, .pre-*) are not outputs
+)
 from vqlab.util.fs import GIB, read_jsonl, write_text_atomic
 from vqlab.util.geo import geo_key
 from vqlab.util.hashing import HEAD, RECORD, fingerprint, sha256_file
@@ -247,6 +249,15 @@ def measured(d) -> dict:
     except OSError as e:
         out["fingerprint"] = f"unreadable: {e}"
     return out
+
+
+def scorer_record(model_dir, build: dict) -> dict:
+    """Everything a score needs to be reproduced, in one block every scorer
+    merges into its result: `measured` (the artifact's bytes and runtime),
+    `numerics` (`build`: the numerics build the scorer resolved with
+    family.version_stamp.build, which carries the mlx / mlx-lm / knurlogic
+    versions) and `code` (vqlab's commit, dirty flag and version)."""
+    return {"measured": measured(model_dir), "numerics": build, "code": code_state()}
 
 
 def runtime_state(art: pathlib.Path):

@@ -38,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 
+from vqlab.core.artifacts.artifact import text_config
+from vqlab.core.source import mem_estimate
 from vqlab.fit.vq_train import DistillError
 from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
@@ -227,8 +229,8 @@ def check_batch_internals(version: str | None) -> None:
                            f"BatchGenerator internals (tested: "
                            f"{', '.join(v + 'x' for v in BATCH_INTERNALS_MLX_LM)}); "
                            f"run the recycle tests in test_selfgen.py on it, then add it")
-KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
-RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
+
+
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
 
 
@@ -548,55 +550,17 @@ def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> li
     return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
 
 
-def full_attention_layers(cfg: dict) -> int:
-    """Decoder layers holding a KV cache that grows with the sequence: all of
-    them, except a hybrid's linear-attention layers (`layer_types`, or every
-    `full_attention_interval`-th layer full as qwen3_5 builds it). A
-    sliding-window layer counts as full (its cache is bounded, so this
-    overstates it)."""
-    n = cfg["num_hidden_layers"]
-    if cfg.get("layer_types"):
-        return sum(t != "linear_attention" for t in cfg["layer_types"][:n])
-    if cfg.get("full_attention_interval"):
-        return n // cfg["full_attention_interval"]
-    return n
-
-
-def kv_bytes_per_token(cfg: dict) -> int:
-    """KV-cache bytes one token of one sequence adds: keys and values over
-    the full-attention layers, in the activations' dtype."""
-    heads = cfg["num_attention_heads"]
-    head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
-    kv_heads = cfg.get("num_key_value_heads") or heads
-    return 2 * full_attention_layers(cfg) * kv_heads * head_dim * KV_DTYPE_BYTES
-
-
-def recurrent_bytes_per_sequence(cfg: dict) -> int:
-    """A hybrid's fixed per-sequence state over its linear-attention layers:
-    the conv window (activations' dtype) and the gated-delta state, fp32
-    [value heads, key dim, value dim] (mlx-lm's ArraysCache). 0 otherwise."""
-    linear = cfg["num_hidden_layers"] - full_attention_layers(cfg)
-    if not linear or "linear_num_value_heads" not in cfg:
-        return 0
-    kd, vd = cfg["linear_key_head_dim"], cfg["linear_value_head_dim"]
-    vh = cfg["linear_num_value_heads"]
-    conv_dim = 2 * cfg["linear_num_key_heads"] * kd + vh * vd
-    conv = (cfg.get("linear_conv_kernel_dim", 4) - 1) * conv_dim * KV_DTYPE_BYTES
-    return linear * (conv + vh * kd * vd * RECURRENT_STATE_BYTES)
-
-
 def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_tokens: int,
                     max_tokens: int) -> int:
     """Bytes `generate` peaks at: the weights, plus `batch_size` live
     sequences each as long as the longest prompt plus every answer token
-    (the batch's KV cache is padded to its longest live row), their
-    recurrent state, and one decode step's fp32 logits and logprobs. `cfg`
-    is a config.json dict (a VLM's text_config is used)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
-    kv = batch_size * (prompt_tokens + max_tokens) * kv_bytes_per_token(t)
-    state = batch_size * recurrent_bytes_per_sequence(t)
-    logits = batch_size * t["vocab_size"] * 4 * 2
-    return weights_bytes + kv + state + logits
+    (the batch's KV cache is padded to its longest live row) with their
+    recurrent state (mem_estimate.cache_bytes), and one decode step's fp32
+    logits and logprobs. `cfg` is a config.json dict (a VLM's text_config is
+    used)."""
+    t = text_config(cfg)
+    return (weights_bytes + mem_estimate.cache_bytes(t, batch_size, prompt_tokens + max_tokens)
+            + mem_estimate.logits_bytes(batch_size, t["vocab_size"], copies=2))
 
 
 def read_answers(path: Path) -> list[dict]:

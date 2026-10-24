@@ -71,9 +71,10 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.core.artifacts.artifact import Artifact
+from vqlab.core.artifacts.artifact import Artifact, text_config
 from vqlab.core.box import memory
-from vqlab.core.source import topk_cache
+from vqlab.core.source import mem_estimate, topk_cache
+from vqlab.family import version_stamp
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Targets
 from vqlab.fit.vq_train import DistillError
@@ -621,6 +622,10 @@ class Checkpointer(Protocol):
     # runs the kept codes and never re-chooses them, so a record of codes
     # chosen ahead (logged under the next step) must survive the trim
     code_log_ahead: int
+    # whether the checkpoint `resume` read held the codes its next step runs;
+    # False for a latent run's checkpoint written before codes were kept
+    # (pre-eda896c): its next step re-chooses and re-logs them
+    kept_codes: bool
 
     def resume(self) -> State: ...
 
@@ -732,6 +737,7 @@ class WholeCheckpointer:
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
         self.run, self.strategy, self.keep = Path(run), strategy, keep
+        self.kept_codes = True
 
     @property
     def code_log_ahead(self) -> int:
@@ -763,7 +769,10 @@ class WholeCheckpointer:
                                f"checkpoint {f.name} is gone; the run cannot resume, "
                                f"give a new --out")
         tensors = dict(mx.load(str(f)))
-        self.strategy.restore(*unpack_page(tensors), state.step, unpack_codes(tensors))
+        params, opt_state = unpack_page(tensors)
+        codes = unpack_codes(tensors)
+        self.kept_codes = bool(codes) or not any(map(is_latent, params))
+        self.strategy.restore(params, opt_state, state.step, codes)
         return state
 
     def save(self, state: State) -> None:
@@ -810,6 +819,18 @@ def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
 
 
 # ------------------------------------------------------------------ loop
+def _trim_logs(run: Path, state: State, ckpt: Checkpointer, log: Callable[..., None]) -> None:
+    """The logs cut back to the committed step `state.step`: the loss log at
+    it, the code log past it by the records the checkpoint's codes were
+    chosen (and logged) ahead for; a checkpoint that kept no codes (pre-
+    eda896c) has its next step re-choose and re-log them, so none survive."""
+    _trim_log(run, state.step)
+    if not ckpt.kept_codes:
+        log(f"legacy checkpoint at step {state.step}: it kept no vq-latent codes, so step "
+            f"{state.step + 1} re-chooses them and its code log record is rewritten")
+    _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
+
+
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
@@ -828,8 +849,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     init, dtypes = initial(model, run)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
-    _trim_log(run, state.step)
-    _trim_log(run, state.step + ckpt.code_log_ahead, CODE_LOG)
+    _trim_logs(run, state, ckpt, log)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
@@ -949,7 +969,7 @@ def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str 
 def _text_shape(cfg: dict) -> tuple[int, int]:
     """(hidden size, decoder layers) of a config.json dict (a VLM's
     text_config)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    t = text_config(cfg)
     return t["hidden_size"], t["num_hidden_layers"]
 
 
@@ -971,7 +991,7 @@ def boundary_bytes(cfg: dict, batch_size: int, seq: int) -> int:
 def rest_loss_bytes(tokens: int, vocab: int) -> int:
     """`--loss rest`'s full-vocabulary fp32 arrays over `tokens` positions
     alive in one forward (REST_LOGIT_COPIES)."""
-    return REST_LOGIT_COPIES * tokens * vocab * 4
+    return mem_estimate.logits_bytes(tokens, vocab, copies=REST_LOGIT_COPIES)
 
 
 def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:
@@ -1112,7 +1132,8 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
                dtypes: dict, n_layers: int | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
-    inputs by identity, the settings, and each trainable tensor's storage
+    inputs by identity, the settings, the vqlab commit and mlx / mlx-lm
+    versions that ran it (restamped on resume), and each trainable tensor's storage
     dtype (`dtypes`: the unfrozen model's, from `masters`). Disk mode also
     records the decoder's `n_layers`: a step's page set is whole only with
     one page per layer."""
@@ -1123,7 +1144,15 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
             "targets_meta_sha256": sha256_file(targets / topk_cache.META),
             "canary_caches": [str(c.resolve()) for c in canary_caches],
             "config": cfg.as_json(), "trainable": sorted(dtypes),
-            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
+            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()},
+            "code": provenance.code_state(), "versions": version_stamp.versions()}
+
+
+# run.json keys a resume does not compare as values: the fingerprint is
+# checked in its stamp's own format (a v1 stamp still names the same bytes);
+# code and versions say what last ran the run (an upgrade mid-run is kept in
+# `restamped`, not refused).
+RESTAMPED = ("artifact_fingerprint", "code", "versions")
 
 
 def check_run_record(run: Path, rec: dict) -> bool:
@@ -1133,10 +1162,19 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not f.exists():
         return False
     old = read_json(f)
-    diff = sorted(k for k in rec if old.get(k) != rec[k])
+    diff = sorted(k for k in rec if k not in RESTAMPED and old.get(k) != rec[k])
+    stamp = old.get("artifact_fingerprint", "")
+    if not provenance.fingerprint_matches(rec["artifact"], stamp):
+        diff.append("artifact_fingerprint")
     if diff:
         raise DistillError(f"{run} holds a different run ({', '.join(diff)} differ); give "
                            f"a new --out, or re-run with the settings it records")
+    restamp = {k: rec[k] for k in RESTAMPED if k in rec and old.get(k) != rec[k]}
+    if restamp:
+        # an older stamp whose bytes still match, or another commit / mlx
+        # resuming: brought to the current stamp, the old values kept
+        write_json_atomic(f, {**old, **restamp, "restamped": [
+            *old.get("restamped", []), {k: old.get(k) for k in restamp}]})
     return True
 
 

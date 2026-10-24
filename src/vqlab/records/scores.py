@@ -15,11 +15,14 @@ under the current fingerprint of the registered artifact it names.
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import time
 
 from vqlab import config
 from vqlab.util.fs import read_jsonl
+
+log = logging.getLogger(__name__)
 
 
 def path() -> pathlib.Path:
@@ -74,13 +77,25 @@ def read() -> list[dict]:
 
 def v1_aliases() -> dict[str, str]:
     """v1 fingerprint -> current fingerprint, for every registered artifact
-    whose entry carries both (records.registry.entry)."""
+    whose entry carries both (records.registry.entry). Without a registry,
+    or with entries written before `fingerprint_v1` existed, a v1-stamped
+    line keeps its own fingerprint (it stays a row of its own, never
+    merged into the wrong artifact) and the refresh is named once:
+    `vqlab registry scan` over the models root."""
     try:
-        arts = read_jsonl(config.registry_dir() / "artifacts.jsonl")
-    except OSError:
+        arts = [e for e in read_jsonl(config.registry_dir() / "artifacts.jsonl")
+                if isinstance(e, dict)]
+    except (OSError, ValueError) as e:
+        log.warning("scores: no readable registry (%s); v1-stamped lines are not "
+                    "joined to their artifacts", e)
         return {}
+    stale = sum(1 for e in arts if e.get("fingerprint") and not e.get("fingerprint_v1"))
+    if stale:
+        log.warning("scores: %d registry entries predate fingerprint_v1; their v1-stamped "
+                    "lines stay separate rows until `vqlab registry scan` refreshes them",
+                    stale)
     return {e["fingerprint_v1"]: e["fingerprint"] for e in arts
-            if isinstance(e, dict) and e.get("fingerprint_v1") and e.get("fingerprint")}
+            if e.get("fingerprint_v1") and e.get("fingerprint")}
 
 
 def latest() -> list[dict]:

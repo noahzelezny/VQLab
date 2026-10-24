@@ -195,11 +195,6 @@ def test_train_refuses_a_step_larger_than_the_machine(tmp_path, monkeypatch):
     assert not loaded
 
 
-def test_targets_estimate_is_weights_plus_one_batchs_logits():
-    from vqlab.fit import targets
-    assert targets.memory_estimate(100, 1, 1024, 10) == 100 + 1024 * 10 * 2 + 512 * 10 * 4 * 2
-
-
 def test_a_canary_cache_needs_a_canary_interval(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --canary-cache needs --eval-every"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
@@ -238,16 +233,7 @@ def test_rest_loss_refuses_a_temperature(tmp_path):
                       "--out", str(tmp_path / "r"), "--loss", "rest", "--device", "cpu"])
 
 
-@pytest.fixture
-def _cpu():
-    import mlx.core as mx
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
-
-
-@pytest.mark.usefixtures("_cpu")
+@pytest.mark.usefixtures("cpu")
 def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeypatch):
     """`targets --text --student-template`: the teacher scores its own rows,
     the cache holds the student's rows with weights on the answer only,

@@ -30,37 +30,46 @@ import gc
 import json
 import math
 import pathlib
-import sys
 import time
 
 import mlx.core as mx
 
 from vqlab.core.artifacts.artifact import text_layer_bytes
 from vqlab.core.box import memory
-from vqlab.family import model_loader as runtime_load
+from vqlab.core.source import mem_estimate
 from vqlab.core.source.mem_budget import stream_layers
+from vqlab.family import model_loader as runtime_load
+from vqlab.fit import distill_export
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
 
-
-LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
+STREAM_LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
 FULL_CACHE = "teacher_full.safetensors"
 
 
-def memory_need(model_dir, tokens: int, lazy_over_gb: float, kl_cache=None,
-                save_full: bool = False) -> int:
-    """Bytes one streamed score peaks at: the top-level weights plus one
-    layer (capped at the --lazy-over-gb eager budget: the rest of a block
-    stays lazy, F115), the whole sequence's fp32 logits LOGIT_COPIES times
-    (a third with --save-full), and a full-vocabulary --kl-cache's teacher
-    array, which loads whole."""
+def memory_need(model_dir, tokens: int, kl_cache=None, save_full: bool = False,
+                tuned: str | None = None) -> int:
+    """Bytes one streamed score peaks at: the top-level weights plus the
+    LARGEST layer whole, the KV cache and recurrent state of `tokens`
+    positions (mem_estimate.cache_bytes), the whole sequence's fp32 logits
+    STREAM_LOGIT_COPIES times (a third with --save-full), a full-vocabulary
+    --kl-cache's teacher array (it loads whole) and a --tuned snapshot's
+    tensors (distill_export.tuned_bytes).
+
+    The layer is priced whole, not at the --lazy-over-gb eager budget: a
+    tensor left lazy is still materialised by the forward that reads it, so
+    the budget bounds the eval, not the peak. F120's lesson is the same one
+    seen from the other side: where a read is bound decides what it costs,
+    and a lazy read is not a free one."""
     layers = text_layer_bytes(model_dir)
     layer = max((n for li, n in layers.items() if li >= 0), default=0)
-    vocab = runtime_load.vocab_size(read_json(pathlib.Path(model_dir) / "config.json"))
+    cfg = read_json(pathlib.Path(model_dir) / "config.json")
+    vocab = runtime_load.vocab_size(cfg)
     full = pathlib.Path(kl_cache) / FULL_CACHE if kl_cache else None
-    return (layers.get(-1, 0) + min(layer, int(lazy_over_gb * GIB))
-            + (LOGIT_COPIES + save_full) * tokens * vocab * 4
-            + (full.stat().st_size if full is not None and full.exists() else 0))
+    return (layers.get(-1, 0) + layer + mem_estimate.cache_bytes(cfg, 1, tokens)
+            + mem_estimate.logits_bytes(tokens, vocab, copies=STREAM_LOGIT_COPIES + save_full)
+            + (full.stat().st_size if full is not None and full.exists() else 0)
+            + distill_export.tuned_bytes(model_dir, tuned))
 
 
 def _chunk(args) -> int:
@@ -413,19 +422,15 @@ SCORERS = {
 
 # Families that live as plugins (vqlab/family/) add their scorers here.
 from vqlab.family import scorers as _plugin_scorers
+
 SCORERS.update(_plugin_scorers())
 
 
 def main():
     """`score`, with a memory pause exiting PAUSED_EXIT (kl-ladder and a
     queue rerun it; kl-ladder resumes the cells it finished)."""
-    try:
+    with memory.exit_codes():
         score()
-    except memory.TooLargeForMachine as e:
-        raise SystemExit(f"REFUSED: {e}") from e
-    except memory.MemoryPressure as e:
-        print(e.report(), file=sys.stderr)
-        raise SystemExit(memory.PAUSED_EXIT) from e
 
 
 def score():
@@ -524,15 +529,13 @@ def score():
     # finish inside a GPU command buffer (see runtime_load). It is NOT
     # arithmetic-neutral, so it stays off for families whose published
     # numbers were measured without it.
-    mem = memory.guard(memory_need(mp, a.tokens, a.lazy_over_gb, a.kl_cache,
-                                   a.save_full),
+    mem = memory.guard(memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned),
                        "this streamed score", a.force_memory, lambda m: print(m, flush=True))
     a.memory_check = memory.step_watchdog("this streamed score", a.force_memory)
     model, config = runtime_load.load_for_family(
         entry["family"], mp, lazy=True,
         cpu_stream=entry.get("cpu_stream_load", False))
     print(runtime_load.resolved_runtime_note(model), flush=True)
-    from vqlab.fit import distill_export
     tuned = distill_export.apply_tuned_spec(model, mp, a.tuned)
     if tuned:
         print(f"tuned params applied: {tuned}", flush=True)
@@ -587,7 +590,6 @@ def score():
     if probe is not None:
         rec["route_probe"] = {"record": a.route_record, "replay": a.route_replay,
                               "weights": a.route_weights if a.route_replay else None}
-    rec["numerics"] = build
     rec["memory"] = mem
     if tuned:
         rec["tuned"] = tuned
@@ -702,8 +704,8 @@ def score():
         st = _ps.STATS
         print(f"[ple_stream] {st['calls']} calls, {st['rows']} rows, "
               f"{st['secs']:.1f}s in the gather", flush=True)
-    from vqlab.records.provenance import measured as _measured
-    rec["measured"] = _measured(mp)          # what this number is a number OF
+    from vqlab.records import provenance
+    rec.update(provenance.scorer_record(mp, build))   # what this number is a number OF
     print(json.dumps(rec), flush=True)
     if a.kl_cache and getattr(a, "kl_per_position", None):
         # The array's MANIFEST: rung, artifact fingerprint, cache identity and

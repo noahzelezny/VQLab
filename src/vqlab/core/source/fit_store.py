@@ -67,14 +67,31 @@ def _profile_dirs(families_dir=None) -> list[pathlib.Path]:
     return [pathlib.Path(families_dir)] if families_dir else config.family_dirs()
 
 
+# A family profile's teacher-weights hash, under its `identity`. It is NOT
+# records/provenance.shard_fingerprint (the artifact identity every scorer
+# stamps): a sha256 over util.hashing.fingerprint's per-shard records. Profiles
+# written before the rename carry it as "shard_fingerprint".
+PROFILE_HASH_KEY = "profile_shard_hash"
+_LEGACY_PROFILE_HASH_KEY = "shard_fingerprint"
+
+
+def profile_shard_hash(shards: dict) -> str:
+    """The profile hash of util.hashing.fingerprint(...)["shards"]."""
+    return hashlib.sha256(json.dumps(shards, sort_keys=True).encode()).hexdigest()
+
+
+def profile_hash_of(identity: dict) -> str | None:
+    """A profile identity's teacher-weights hash, either spelling."""
+    return identity.get(PROFILE_HASH_KEY) or identity.get(_LEGACY_PROFILE_HASH_KEY)
+
+
 def teacher_identity(teacher_dir):
-    """(config_sha256, shard_fingerprint) -- the same two hashes a family
+    """(config_sha256, profile_shard_hash) -- the same two hashes a family
     profile records under `identity` (per-shard bytes + first-MiB sha256)."""
     from vqlab.util.hashing import fingerprint
     rp = pathlib.Path(os.path.realpath(teacher_dir))
-    fp = fingerprint(rp)
     return (hashlib.sha256((rp / "config.json").read_bytes()).hexdigest(),
-            hashlib.sha256(json.dumps(fp.get("shards", {}), sort_keys=True).encode()).hexdigest())
+            profile_shard_hash(fingerprint(rp).get("shards", {})))
 
 
 _SLUGS = {}
@@ -105,8 +122,8 @@ def teacher_slug(teacher_dir, families_dir=None) -> str:
         cands = []
         for (_, teacher), prof in sorted(profiles_in(dirs).items()):
             ident = prof.get("identity") or {}
-            if ident.get("config_sha256") == csha and ident.get("shard_fingerprint"):
-                cands.append((teacher, ident["shard_fingerprint"]))
+            if ident.get("config_sha256") == csha and profile_hash_of(ident):
+                cands.append((teacher, profile_hash_of(ident)))
         if cands:                                   # config matches: prove the weights
             shard_fp = teacher_identity(rp)[1]
             hits = sorted({t for t, f in cands if f == shard_fp})

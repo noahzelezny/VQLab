@@ -16,6 +16,7 @@ import tempfile
 
 import numpy as np
 
+from vqlab.core.box.device import default_device
 from vqlab.skipzero import sz_check as C
 from vqlab.skipzero import sz_pack
 
@@ -67,14 +68,14 @@ def run(root=None):
     assert os.path.islink(out / "tokenizer.json")
     # the loader hook, through the generated model.py, on the mlx CPU path
     import mlx.core as mx
-    mx.set_default_device(mx.cpu)
-    spec = importlib.util.spec_from_file_location("sz_model", out / "model.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    m = mod.Model()
-    w = mx.load(str(out / "model-00001-of-00001.safetensors"))
-    m.load_weights(list(w.items()))
-    got_c, got_s = np.array(m.w[p + ".codes"]), np.array(m.w[p + ".vq_scales"])
+    with default_device("cpu"):
+        spec = importlib.util.spec_from_file_location("sz_model", out / "model.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        m = mod.Model()
+        w = mx.load(str(out / "model-00001-of-00001.safetensors"))
+        m.load_weights(list(w.items()))
+        got_c, got_s = np.array(m.w[p + ".codes"]), np.array(m.w[p + ".vq_scales"])
     dead = (scales < 6.2e-5).all(-1)
     assert got_c.dtype == codes.dtype and got_c.shape == codes.shape
     assert np.array_equal(got_c[~dead], codes[~dead]) and not got_c[dead].any()

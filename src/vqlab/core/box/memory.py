@@ -16,13 +16,14 @@ keeps the artifact-size check on top of it.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -171,9 +172,11 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     """A job's memory preflight: refuse `what` before it loads when `need`
     bytes do not fit (require_bytes: TooLargeForMachine, or MemoryPressure
     when they would fit an idle machine), then cap MLX at what is available
-    (apply_limit), so a missed estimate raises instead of swapping. `force`
-    (a job's --force-memory) skips both, logged. -> the record a job keeps."""
-    rec = {"estimate_gib": round(need / GIB, 2), "forced": force}
+    (apply_limit) as a last stop for an estimate that missed. The swap
+    protection is the pressure watchdog (step_watchdog) a job checks between
+    steps; the limit only bounds MLX's own allocations. `force` (a job's
+    --force-memory) skips both, logged. -> the record a job keeps."""
+    rec = {"estimate_gib": round(need / GIB, 2), "forced": force, "limit_applied": False}
     if force:
         log(f"--force-memory: {what} needs ~{need / GIB:.1f} GiB; the memory "
             f"preflight and limit are OFF for this run")
@@ -182,7 +185,21 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     limit = available_bytes() - HEADROOM_BYTES
     apply_limit(limit)
     log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
-    return {**rec, "limit_gib": round(limit / GIB, 2)}
+    return {**rec, "limit_applied": True, "limit_gib": round(limit / GIB, 2)}
+
+
+@contextlib.contextmanager
+def exit_codes() -> Iterator[None]:
+    """A job's memory outcomes as its exit: TooLargeForMachine a REFUSED
+    line (it can never run here), MemoryPressure its report and
+    PAUSED_EXIT (a pause, not a failure: a queue reruns it and it resumes)."""
+    try:
+        yield
+    except TooLargeForMachine as e:
+        raise SystemExit(f"REFUSED: {e}") from e
+    except MemoryPressure as e:
+        print(e.report(), file=sys.stderr)
+        raise SystemExit(PAUSED_EXIT) from e
 
 
 def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:
@@ -192,9 +209,10 @@ def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:
 
 
 def apply_limit(limit: int) -> None:
-    """Cap MLX's allocations at `limit` bytes and wire none (the memory of a
-    job that outgrows its estimate then raises inside MLX instead of growing
-    without bound; MLX enforces it once RAM and swap are short)."""
+    """Cap MLX's allocations at `limit` bytes and wire none: a last stop for
+    a job that outgrows its estimate. It does not keep the machine out of
+    swap (MLX enforces it only once RAM and swap are short, and memory
+    outside MLX is not counted); the pressure watchdog does that."""
     import mlx.core as mx
     mx.set_wired_limit(0)
     mx.set_memory_limit(int(limit))

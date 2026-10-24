@@ -15,7 +15,7 @@ from __future__ import annotations
 import pathlib
 import re
 
-from vqlab.core.artifacts.artifact import Artifact, read_header
+from vqlab.core.artifacts.artifact import Artifact, read_header, text_config
 from vqlab.family import FamilyPlugin, Parity
 from vqlab.util.fs import read_json
 
@@ -50,10 +50,11 @@ def rebuilt(model_dir: pathlib.Path) -> dict:
     """{layer: [int, ...]} as the LOADED architecture rebuilds them from this
     config (its own TextArgs default fills a missing `seed`)."""
     import importlib
+
     import vqlab  # noqa: F401  serves knurlogic's architecture as mlx_lm.models.qwen4_exp
     A = importlib.import_module("mlx_lm.models.qwen4_exp")
     cfg = read_json(model_dir / "config.json")
-    t = cfg.get("text_config", cfg)
+    t = text_config(cfg)
     seed = t.get("seed", _default(A.TextArgs, "seed"))
     ids = t.get("ple_layer_ids", _default(A.TextArgs, "ple_layer_ids"))
     v, n = t["vocab_size"], t["ngram_size"]
@@ -75,7 +76,9 @@ def used(model_dir: pathlib.Path) -> dict:
     sanitize (knurlogic edit 4 adopts them there), and each PLE module's
     `_mults` is read back. This tests the path that runs, not a formula."""
     import importlib
+
     import mlx.core as mx
+
     import vqlab  # noqa: F401
     A = importlib.import_module("mlx_lm.models.qwen4_exp")
     cfg = read_json(model_dir / "config.json")

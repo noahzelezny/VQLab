@@ -354,6 +354,12 @@ def _tensor_sizes(a: Artifact):
             yield k, e - s
 
 
+def text_config(cfg: dict) -> dict:
+    """A config.json dict's language-model block: a VLM's `text_config`,
+    else the config itself (a text-only model keeps its fields top level)."""
+    return cfg.get("text_config") or cfg
+
+
 def text_layer_bytes(path) -> dict[int, int]:
     """Text-weight bytes per decoder layer (-1: the top-level tensors, the
     embedding, final norm and head): what a layer-streamed pass holds is

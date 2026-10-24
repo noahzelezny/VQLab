@@ -158,15 +158,25 @@ def rung_args(tuned: str | None, force_memory: bool) -> list[str]:
             *(["--force-memory"] if force_memory else [])]
 
 
+def limit_applied(rec: dict) -> bool:
+    """Whether a cell was scored under memory.guard's MLX limit (its
+    `memory` record names one; a cell from before the guard has none)."""
+    return (rec.get("memory") or {}).get("limit_gib") is not None
+
+
 def resumable(old_rec: dict, rdir: str, cache_dir: str, tuned: str | None,
-              run_build: dict | None) -> bool:
+              run_build: dict | None, limited: bool) -> bool:
     """Whether a saved cell record is this rung's (same dir, cache, tuned
-    snapshot and numerics build), so a rerun keeps it."""
+    snapshot and numerics build, and scored under an MLX limit exactly when
+    this run applies one: `limited`), so a rerun keeps it. The limit is an
+    instrument change until its A/B is measured (score/CONTEXT.md), so a
+    ladder never pairs a limited cell with an unlimited one."""
     ob = old_rec.get("numerics")
     same_build = not (ob and run_build) or all(
         ob.get(k) == run_build.get(k) for k in PREFLIGHT_FIELDS)
     return (old_rec.get("model") == rdir and old_rec.get("_cache_dir") == cache_dir
-            and old_rec.get("_tuned") == tuned and same_build)
+            and old_rec.get("_tuned") == tuned and same_build
+            and limit_applied(old_rec) == limited)
 
 
 def index_cells(table, before, changed, meta) -> None:
@@ -272,7 +282,8 @@ def main(argv=None):
             rj = pp + ".json"
             rec = None
             old_rec = read_json(rj) if os.path.exists(pp) and os.path.exists(rj) else None
-            if old_rec and resumable(old_rec, rdir, cm["dir"], tuned.get(rname), run_build):
+            if old_rec and resumable(old_rec, rdir, cm["dir"], tuned.get(rname), run_build,
+                                     not a.force_memory):
                 rec = old_rec
                 print("    (resumed from saved record)", flush=True)
             if rec is None:

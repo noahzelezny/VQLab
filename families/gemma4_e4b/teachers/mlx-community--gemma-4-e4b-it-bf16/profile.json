@@ -9,7 +9,7 @@
   "hf_revision": "eec12d0899edea9b738ab1009af9159cdfd70d71",
   "config_sha256": "7c324932d7f920ae82b071f6f02d57acc56c2e0903a562671e71b2de4d763b18",
   "shards": 4,
-  "shard_fingerprint": "95d8997e9bd888af79d2bbacfb89350f1a181b4ce42cc62c9954dfb0481a9c80"
+  "profile_shard_hash": "95d8997e9bd888af79d2bbacfb89350f1a181b4ce42cc62c9954dfb0481a9c80"
  },
  "arch": {
   "model_type": "gemma4",
