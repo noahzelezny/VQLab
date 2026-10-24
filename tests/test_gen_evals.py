@@ -112,7 +112,7 @@ def test_main_writes_json(data_dir, monkeypatch):
     assert doc["families"]["tools"]["summary"]["n"] == 2
     assert doc["sampling"] == {"max_tokens": 4096, "temp": 0.0, "seed": 1234, "effort": "auto"}
     assert doc["args"]["model"] == "m" and doc["args"]["max_tokens"] == 4096
-    assert doc["memory"] == {"estimate_gib": 1.0}
+    assert doc["memory"] == {"estimate_gib": 1.0, "thermal_pauses": []}
     assert doc["numerics"] == {"mlx": "x"} and "commit" in doc["code"]
     assert doc["measured"]["path"] == "m" and "served" not in doc
     gsm = doc["datasets"]["gsm8k"]

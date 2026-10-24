@@ -17,7 +17,6 @@ keeps the artifact-size check on top of it.
 from __future__ import annotations
 
 import contextlib
-import functools
 import os
 import re
 import subprocess
@@ -27,6 +26,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+from vqlab.core.box import thermal
 from vqlab.util.fs import GIB
 
 PAUSED_EXIT = os.EX_TEMPFAIL      # 75: "try again later": paused for memory, not failed
@@ -202,10 +202,21 @@ def exit_codes() -> Iterator[None]:
         raise SystemExit(PAUSED_EXIT) from e
 
 
-def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:
-    """`watchdog` for `what` as a no-argument check a job calls between its
-    steps (layers, batches); None under `force` (--force-memory)."""
-    return None if force else functools.partial(watchdog, what)
+def step_watchdog(what: str, force: bool, record: dict | None = None,
+                  log: Callable[[str], None] | None = None) -> Callable[[], None]:
+    """The no-argument check a job calls between its steps (layers,
+    batches): `watchdog` for `what` (off under `force`, --force-memory),
+    then the thermal pause (core/box/thermal.ThermalWatch: sleeps in-process
+    while the die is hot; heat is not memory, so --force-memory leaves it
+    on). Each thermal pause is logged through `log` and appended to
+    `record["thermal_pauses"]`: pass the record the job writes out."""
+    heat = thermal.ThermalWatch(what, record=record, log=log)
+
+    def check() -> None:
+        if not force:
+            watchdog(what)
+        heat()
+    return check
 
 
 def apply_limit(limit: int) -> None:

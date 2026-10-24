@@ -306,13 +306,16 @@ def answer_record(how: Sampling, model: Path, endpoint: str | None, served: str 
             "shard": shard, "shards": shards, "batching": BATCHING}
 
 
-def note_answer_run(out: Path, run: dict) -> None:
+def note_answer_run(out: Path, run: dict, replace_last: bool = False) -> None:
     """Append one run's own facts (its memory guard: estimate, limit,
-    `--force-memory`) to `out`'s record under `runs`; never compared on a
-    resume, since each attempt sees different free memory."""
+    `--force-memory`, thermal pauses) to `out`'s record under `runs`, or
+    with `replace_last` rewrite the entry this run appended (its facts as
+    they stand once the run ends); never compared on a resume, since each
+    attempt sees different free memory."""
     f = answer_record_path(out)
     rec = read_json(f)
-    write_json_atomic(f, {**rec, "runs": [*rec.get("runs", []), run]})
+    runs = rec.get("runs", [])
+    write_json_atomic(f, {**rec, "runs": [*(runs[:-1] if replace_last else runs), run]})
 
 
 def resume_facts(how: Sampling, answered: int) -> dict:

@@ -108,7 +108,7 @@ def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
 def test_step_watchdog_trips_at_critical_and_is_off_when_forced(monkeypatch):
     monkeypatch.setattr(M, "pressure", lambda: "critical")
     _machine(monkeypatch, 96, 1)
-    assert M.step_watchdog("x", True) is None
+    M.step_watchdog("x", True)()          # --force-memory: the pressure check is off
     with pytest.raises(M.MemoryPressure, match="during x"):
         M.step_watchdog("x", False)()
 

@@ -838,6 +838,15 @@ def _trim_logs(run: Path, state: State, ckpt: Checkpointer, log: Callable[..., N
     _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
 
 
+def _join_memory_record(state: State, record: dict) -> None:
+    """`record` into state.memory. Its `thermal_pauses` list is the one the
+    step watchdog appends to as the run goes, so the earlier runs' pauses go
+    at its head and state.memory shares it."""
+    if "thermal_pauses" in record:
+        record["thermal_pauses"][:0] = state.memory.get("thermal_pauses", [])
+    state.memory.update(record)
+
+
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
@@ -848,7 +857,8 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     final.safetensors (fp32, the params export reads) and return the final
     state. `watchdog()` runs before every step and raises
     memory.MemoryPressure to pause the run (checkpointed first);
-    `memory_record` (the preflight's estimate) joins state.memory and
+    `memory_record` (the preflight's estimate, and the watchdog's
+    `thermal_pauses` list, kept across resumes) joins state.memory and
     `write_record` (check_writes') state.writes."""
     run = Path(run)
     for f in prune_partials(run):
@@ -860,9 +870,10 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
-    state.memory.update(memory_record or {})
+    _join_memory_record(state, memory_record or {})
     state.writes.update(write_record or {})
-    log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
+    n_params = sum(v.size for v in init.values())
+    log(f"{len(init)} trainable tensors, {n_params / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[Logged] = []
     canaries = canaries if cfg.eval_every else []

@@ -102,6 +102,62 @@ def test_a_greedy_resume_is_noted_as_the_same_text():
     assert selfgen.resume_facts(selfgen.Sampling(10, 0.7, 1), 0) == {}
 
 
+def _hot_then_cool(monkeypatch):
+    from vqlab.core.box import thermal
+    temps = iter([95.0, 60.0])
+    monkeypatch.setattr(thermal, "die_temp", lambda: next(temps, 60.0))
+    monkeypatch.setattr(thermal.time, "sleep", lambda s: None)
+
+
+def test_generate_records_its_thermal_pauses_in_its_run(tmp_path, monkeypatch):
+    import argparse
+
+    import mlx_lm.utils
+
+    import vqlab.family.model_loader as loader
+    from vqlab.core.artifacts import artifact
+    from vqlab.fit import selfgen
+
+    class Art:
+        config: ClassVar[dict] = {"num_hidden_layers": 2, "num_attention_heads": 4,
+                                  "hidden_size": 32, "vocab_size": 40}
+
+        @staticmethod
+        def size():
+            return 1000
+
+    class Tok:
+        @staticmethod
+        def apply_chat_template(messages, add_generation_prompt, tokenize):
+            return [1] * len(messages)
+    _hot_then_cool(monkeypatch)
+    monkeypatch.setattr(artifact.Artifact, "open", staticmethod(lambda _p: Art))
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
+    monkeypatch.setattr(loader, "load_artifact", lambda _p: (None, None))
+    monkeypatch.setattr(selfgen, "generate_local",
+                        lambda *a: a[-1]())          # one step: hot, then cool
+    out = tmp_path / "a.jsonl"
+    selfgen.answer_record_path(out).write_text("{}")
+    a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=True,
+                           device="cpu")
+    distill._generate_here(a, [{"id": "x", "messages": [{}]}], out,
+                           selfgen.Sampling(100, 0.0, 1234), 0)
+    (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
+    assert [p["start_c"] for p in run["memory"]["thermal_pauses"]] == [95.0]
+
+
+def test_each_targets_split_records_its_own_pauses_in_its_meta_record(monkeypatch):
+    import argparse
+    _hot_then_cool(monkeypatch)
+    mem = {"estimate_gib": 1.0}
+    a = argparse.Namespace(force_memory=True)
+    (check, record), (_, other) = distill._split_watch(a, mem), distill._split_watch(a, mem)
+    check()
+    assert record["memory"]["estimate_gib"] == 1.0
+    assert record["memory"]["thermal_pauses"][0]["what"] == "the targets pass"
+    assert other["memory"]["thermal_pauses"] == [] and "thermal_pauses" not in mem
+
+
 def test_targets_dry_run_loads_nothing(capsys, monkeypatch):
     import vqlab.family.model_loader as loader
 

@@ -539,7 +539,8 @@ def score():
     mem = memory.guard(memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
                                    a.stream_ple),
                        "this streamed score", a.force_memory, lambda m: print(m, flush=True))
-    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory)
+    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory, mem,
+                                          lambda m: print(m, flush=True))
     model, config = runtime_load.load_for_family(
         entry["family"], mp, lazy=True,
         cpu_stream=entry.get("cpu_stream_load", False))

@@ -102,9 +102,13 @@ DEFAULT_LORA_LR = 1e-4      # the plan's LoRA lr (section 6); B starts at 0, so 
 _log = make_log(stamp=True)
 
 
-def _targets_watchdog(a) -> Callable[[], None] | None:
-    """The targets pass's pressure check between teacher batches."""
-    return memory.step_watchdog("the targets pass", a.force_memory)
+def _split_watch(a, mem: dict) -> tuple[Callable[[], None], dict]:
+    """One split's check between teacher batches and the record its meta
+    carries: the memory guard's `mem`, with this split's own thermal
+    pauses (write_split's `check` and `record`)."""
+    split_mem = {**mem, "thermal_pauses": []}
+    return (memory.step_watchdog("the targets pass", a.force_memory, split_mem, _log),
+            {"memory": split_mem})
 
 
 def _forward_progress(i: int, n: int) -> None:
@@ -164,12 +168,16 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
     mem = memory.guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
                                                a.max_tokens),
                        "generation", a.force_memory, _log)
-    selfgen.note_answer_run(out, {"memory": mem, "batch_size": a.batch_size,
-                                  "longest_prompt": longest,
-                                  **selfgen.resume_facts(how, answered)})
+    run = {"memory": mem, "batch_size": a.batch_size, "longest_prompt": longest,
+           **selfgen.resume_facts(how, answered)}
+    selfgen.note_answer_run(out, run)
     model, tok = load_artifact(a.model)
-    selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
-                           memory.step_watchdog("generation", a.force_memory))
+    try:
+        selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
+                               memory.step_watchdog("generation", a.force_memory, mem,
+                                                    _log))
+    finally:        # a pause or a kill keeps the thermal pauses taken so far
+        selfgen.note_answer_run(out, run, replace_last=True)
 
 
 # ================================================================ targets
@@ -249,8 +257,7 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
                                           a.seq_len, a.top_k, a.batch_size)
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
-                                       _forward_progress, _targets_watchdog(a),
-                                       {"memory": mem}))
+                                       _forward_progress, *_split_watch(a, mem)))
 
 
 def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
@@ -294,8 +301,7 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
             lambda m, w=what: cross_template.check_dropped(m["batch_sums"], w))
         _report(d, targets.write_split(model, d, identity, len(rows.spans),
                                        lambda r=rows.teacher: r, _forward_progress,
-                                       _targets_watchdog(a), {"memory": mem},
-                                       student))
+                                       *_split_watch(a, mem), student))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -327,8 +333,7 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
                                  a.temp, a.max_per_seed, a.gen_batch_size, _log)
             return selfgen.text_rows(text, a.seq_len, False, n_rows)[0]
         _report(d, targets.write_split(model, d, identity, n_rows, rows,
-                                       _forward_progress, _targets_watchdog(a),
-                                       {"memory": mem}))
+                                       _forward_progress, *_split_watch(a, mem)))
 
 
 def _report(d: Path, meta: dict | None) -> None:
@@ -422,7 +427,8 @@ def cmd_train(a) -> int:
              if cfg.stream else None)
     try:
         distill_train.train(model, tg, run, cfg, canaries, _log, build,
-                            memory.step_watchdog("training", a.force_memory), mem, writes)
+                            memory.step_watchdog("training", a.force_memory, mem, _log),
+                            mem, writes)
     except RuntimeError as e:
         # the MLX limit set above: the run resumes from its last checkpoint
         if memory.is_allocation_failure(e):

@@ -509,11 +509,12 @@ def evaluate(argv: list[str] | None = None) -> int:
         model, _ = load_artifact(a.model)
         generate = local_generator(model, tok, how, a.batch_size,
                                    memory.step_watchdog("gen-evals generation",
-                                                        a.force_memory))
+                                                        a.force_memory, mem, log.info))
     # provenance BEFORE the generation: a server gone or a dataset moved by
     # the time it finishes must not cost the results
     made = reproduction(a, paths, model)
-    results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
+    results = run(items, generate,
+                  lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
         "batch_size": a.batch_size, "memory": mem, "args": vars(a), **made,

@@ -245,7 +245,7 @@ def _memory_preflight(args, batch_size: int, seq_len: int):
     what = "this KL score"
     mem = memory.guard(memory_need(args.model, batch_size, seq_len), what,
                        args.force_memory, print)
-    return mem, memory.step_watchdog(what, args.force_memory)
+    return mem, memory.step_watchdog(what, args.force_memory, mem, print)
 
 
 # --------------------------------------------------------------------------

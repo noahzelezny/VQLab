@@ -337,6 +337,30 @@ def test_a_watchdog_trip_checkpoints_and_the_rerun_resumes_whole(tmp_path):
     assert T.losses(run) == T.losses(whole)
 
 
+def test_thermal_pauses_reach_the_state_and_survive_a_resume(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    run = tmp_path / "run"
+    run.mkdir()
+    first = {"estimate_gib": 1.0, "thermal_pauses": []}
+    calls = []
+
+    def pause_then_trip():
+        calls.append(1)
+        if len(calls) == 2:
+            first["thermal_pauses"].append({"what": "training", "seconds": 5.0})
+        if len(calls) == 3:
+            raise memory.MemoryPressure("test", holders=[])
+    with pytest.raises(memory.MemoryPressure):
+        T.train(student, tg, run, _cfg(4, ckpt_every=50), [], lambda *_a: None,
+                watchdog=pause_then_trip, memory_record=first)
+    pauses = T.State.read(run).memory["thermal_pauses"]
+    assert pauses == [{"what": "training", "seconds": 5.0}]
+    again = {"estimate_gib": 1.0, "thermal_pauses": []}
+    T.train(student, tg, run, _cfg(4, ckpt_every=50), [], lambda *_a: None,
+            memory_record=again)
+    assert len(T.State.read(run).memory["thermal_pauses"]) == 1
+
+
 def test_memory_estimate_reproduces_its_seeds_and_prefers_a_measurement():
     ref = int(17.9 * GIB)       # the 35B VQ the seeds were measured on
     assert T.memory_estimate(ref, 1024) / GIB == pytest.approx(29.0, abs=0.3)

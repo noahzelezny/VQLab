@@ -74,3 +74,14 @@ def test_watch_does_nothing_when_cool_or_unsupported():
         assert watch() is None
         assert rec == {"thermal_pauses": []} and box.slept == []
 
+
+def test_the_step_watchdog_runs_the_thermal_pause_even_under_force_memory(monkeypatch):
+    from vqlab.core.box import memory
+    temps = iter([90, 60])
+    monkeypatch.setattr(T, "die_temp", lambda: next(temps))
+    monkeypatch.setattr(T.time, "sleep", lambda s: None)
+    monkeypatch.setattr(memory, "pressure", lambda: "critical")
+    rec, logged = {}, []
+    memory.step_watchdog("scoring", True, rec, logged.append)()
+    assert [p["end_c"] for p in rec["thermal_pauses"]] == [60]
+    assert logged[0].startswith("THERMAL: die 90.0 C")
