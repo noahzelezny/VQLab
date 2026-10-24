@@ -342,6 +342,23 @@ def test_trained_sizes_price_lora_and_full_linear(tmp_path):
     assert (full, full_layer) == (2 * (4 * 64 * 64 + 3 * 64 * 128), 4 * 64 * 64 + 3 * 64 * 128)
     assert distill_train.trained_bytes(lora, 0) == lora * 24
     assert distill_train.memory_estimate(0, 0, trained=100) == 100
+    experts = distill_train.TrainConfig(groups=frozenset({G.LORA_EXPERTS}), lora_rank=4)
+    with pytest.raises(DistillError, match="lora-experts: no linear this artifact stores"):
+        distill._trained_sizes(Artifact.open(d), experts)
+
+
+def test_adapters_the_artifact_does_not_store_are_refused():
+    """A loader that renames a linear (an HF prefix): its adapter could be
+    trained but never merged, so the run is refused before training."""
+    from vqlab.fit import distill_train, vq_train
+    from vqlab.selftest import synthetic_model as sm
+
+    class Renamed:
+        modules: ClassVar[dict] = {}
+    cfg = distill_train.TrainConfig(groups=frozenset({vq_train.Group.LORA_ATTN}),
+                                    lora_rank=2, lora_alpha=4.0)
+    with pytest.raises(DistillError, match="8 adapted linears are not stored"):
+        distill._add_lora(sm.tiny_lm(), cfg, Renamed(), 0)
 
 
 def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):

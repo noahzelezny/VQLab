@@ -390,9 +390,7 @@ def cmd_train(a) -> int:
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
     if cfg.lora_rank:
-        wrapped = vq_train.add_lora(model, cfg.groups, cfg.lora_rank, cfg.lora_alpha, cfg.seed)
-        _log(f"LoRA: {len(wrapped)} linears, rank {cfg.lora_rank}, alpha {cfg.lora_alpha:g} "
-             f"({trained[0] / 1e6:,.1f}M adapter params held)")
+        _add_lora(model, cfg, art, trained[0])
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
@@ -466,6 +464,21 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
                            "materialized ones; train them in separate runs")
 
 
+def _add_lora(model, cfg: distill_train.TrainConfig, art, held: int) -> None:
+    """The run's adapters on `model` (vq_train.add_lora), refused when an
+    adapted linear is not stored under the model's own path (a loader
+    rename): export could not merge it. `held`: the adapter params priced."""
+    wrapped = vq_train.add_lora(model, cfg.groups, cfg.lora_rank, cfg.lora_alpha, cfg.seed)
+    unstored = [m for m in wrapped if m not in art.modules]
+    if unstored:
+        raise DistillError(f"{len(unstored)} adapted linears are not stored under the "
+                           f"model's paths (e.g. {unstored[0]}; the loader renames them), "
+                           f"so export could not merge them; train on an artifact in the "
+                           f"runtime's layout")
+    _log(f"LoRA: {len(wrapped)} linears, rank {cfg.lora_rank}, alpha {cfg.lora_alpha:g} "
+         f"({held / 1e6:,.1f}M adapter params held)")
+
+
 def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
     """vq-latent's latents on `model` (vq_train.init_latents; `deferred`: left
     empty for the disk pager), their lr checked against their magnitude
@@ -528,22 +541,33 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig
     (vq_train.linear_group names the modules, Artifact.linear_shape sizes
     them; LoRA: r x (in + out) per linear and expert) -> ((LoRA total, the
     largest decoder layer's), (full-linear total, largest layer's)): disk
-    streaming holds one layer's at a time."""
-    from vqlab.core.artifacts.artifact import layer_of
+    streaming holds one layer's at a time. Text modules only (an MTP head
+    or a tower is never adapted). A selected LoRA group no stored linear
+    matches is refused here: the artifact keeps that block under another
+    layout than the model's (a fused HF expert stack, `mlp.experts.
+    gate_up_proj`), so its adapters could be trained but never merged."""
+    from vqlab.core.artifacts.artifact import layer_of, tensor_class
     lora: dict[int, int] = {}
     full: dict[int, int] = {}
+    seen = set()
     for m in art.modules:
         group = vq_train.linear_group(m)
-        shape = art.linear_shape(m) if group is not None else None
+        shape = art.linear_shape(m) if group and tensor_class(m) == "text" else None
         if shape is None:
             continue
         experts, out_d, in_d = shape
         if group in cfg.groups:
+            seen.add(group)
             lora[layer_of(m)] = lora.get(layer_of(m), 0) \
                 + max(experts, 1) * cfg.lora_rank * (in_d + out_d)
         plain = not {f"{m}.scales", f"{m}.codes"} & set(art.modules[m])
         if vq_train.Group.FULL_LINEAR in cfg.groups and plain and not experts:
             full[layer_of(m)] = full.get(layer_of(m), 0) + out_d * in_d
+    missing = sorted(g.value for g in cfg.groups & vq_train.LORA_GROUPS - seen)
+    if missing:
+        raise DistillError(f"{', '.join(missing)}: no linear this artifact stores under the "
+                           f"model's own paths (a fused expert stack?); its adapters could "
+                           f"not be merged. Train on an artifact in the runtime's layout")
     return ((sum(lora.values()), max(lora.values(), default=0)),
             (sum(full.values()), max(full.values(), default=0)))
 
