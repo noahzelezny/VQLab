@@ -72,6 +72,7 @@ from vqlab.util.hashing import sha256_file
 
 STATE = "state.json"
 LOSS_LOG = "loss.jsonl"
+CODE_LOG = "codes.jsonl"       # vq-latent: per step, the codes switched (vq_train.reassign_codes)
 CKPT_DIR = "ckpt"
 INIT = "init.safetensors"
 BEST = "best.safetensors"
@@ -89,7 +90,8 @@ FP16_MAX = 65504.0
 # did: plain Adam, whose first steps are ~3.2x-5.4x lr)
 LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "affine_lr": 0.0, "codebook_lr": 0.0, "attn_lr": 0.0,
-               "bias_correction": False}
+               "bias_correction": False, "latent_init": "teacher", "latent_teacher": "",
+               "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0}
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,11 @@ class TrainConfig:
     codebook_lr: float = 0.0     # the codebook groups' own lr (0: lr)
     attn_lr: float = 0.0         # affine-attn's own lr, over affine_lr (0: affine_lr / lr)
     bias_correction: bool = True     # Adam's, as mlx-lm's DWQ: a first step of lr, not ~3.2x lr
+    latent_init: str = "teacher"     # vq-latent's start (vq_train.LatentInit)
+    latent_teacher: str = ""         # its bf16 teacher dir (default: the targets' teacher)
+    commit: float = 0.0              # vq-latent commitment beta (0: pure straight-through)
+    reassign_every: int = 1          # vq-latent: re-choose the codes every N steps
+    latent_lr: float = 0.0           # vq-latent's own lr (0: lr)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -137,8 +144,12 @@ class TrainConfig:
         entries are O(0.3), so it may want one above the scales'. The
         attention scales carry most of a skeleton's gain and most of code's
         swing (F214), so they can take a smaller lr than the MLP's; the last
-        matching entry wins, so attn_lr overrides affine_lr for them."""
+        matching entry wins, so attn_lr overrides affine_lr for them. A
+        vq-latent weight flips a code only once it crosses a Voronoi
+        boundary (~scale x half a codeword gap away), so it may want its
+        own lr too."""
         own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
+               (self.latent_lr, frozenset({vq_train.Group.VQ_LATENT})),
                (self.codebook_lr, vq_train.CODEBOOK_GROUPS),
                (self.attn_lr, frozenset({vq_train.Group.AFFINE_ATTN})))
         return {k: lr / self.lr for k in keys for lr, groups in own
@@ -181,10 +192,10 @@ def _append_losses(run: Path, losses: Iterable[tuple[int, float]]) -> None:
             f.write(json.dumps({"step": step, "loss": loss}) + "\n")
 
 
-def _trim_losses(run: Path, step: int) -> None:
-    """Drop logged losses past `step` (written before a crash that lost
-    their checkpoint; the resumed run logs them again)."""
-    f = run / LOSS_LOG
+def _trim_log(run: Path, step: int, name: str = LOSS_LOG) -> None:
+    """Drop the per-step log `name`'s records past `step` (written before a
+    crash that lost their checkpoint; the resumed run logs them again)."""
+    f = run / name
     if f.exists():
         keep = [ln for ln in f.read_text().splitlines() if json.loads(ln)["step"] <= step]
         write_text_atomic(f, "".join(ln + "\n" for ln in keep))
@@ -404,9 +415,11 @@ class InMemory:
     the optional anchor) and one whole-model Adam."""
 
     def __init__(self, model: nn.Module, cfg: TrainConfig, init: dict[str, mx.array],
-                 dtypes: dict) -> None:
+                 dtypes: dict, run: Path | None = None) -> None:
         self.model, self.cfg, self.dtypes = model, cfg, dtypes
-        self.p = dict(init)
+        self.run, self.assigned = run, False
+        self.latent = vq_train.Group.VQ_LATENT in cfg.groups
+        self.p, self.step_no = dict(init), 0
         self.opt = cfg.adam(self.p)
         self.lr_scale = cfg.lr_scale(self.p)
 
@@ -420,7 +433,27 @@ class InMemory:
     def graph(self) -> contextlib.AbstractContextManager[None]:
         return vq_train.train_graph(self.model, self.cfg.grad_checkpoint)
 
+    def _reassign(self) -> None:
+        """vq-latent: the codes re-chosen from the params about to step (on
+        a process's first step, a resume's included, then every
+        reassign_every steps), logged to CODE_LOG when the strategy has a
+        run."""
+        if self.assigned and self.step_no % max(1, self.cfg.reassign_every):
+            return
+        self.assigned = True
+        apply_params(self.model, self.p, self.dtypes)
+        t0 = time.time()
+        rec = vq_train.reassign_codes(self.model)
+        rec["reassign_s"] = round(time.time() - t0, 3)
+        if self.run is not None:
+            rec["step"] = self.step_no + 1
+            with (self.run / CODE_LOG).open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+
     def step(self, batch: Batch) -> float:
+        if self.latent:
+            self._reassign()
+        self.step_no += 1
         loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
         self.p = adam_step(self.p, dict(tree_flatten(grads)), self.opt, self.lr_scale)
         return float(loss.item())
@@ -431,8 +464,8 @@ class InMemory:
     def opt_state(self) -> dict:
         return self.opt.state
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, _step: int) -> None:
-        self.p, self.opt.state = dict(params), opt_state
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None:
+        self.p, self.opt.state, self.step_no = dict(params), opt_state, step
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
         apply_params(self.model, self.p, self.dtypes)
@@ -507,7 +540,7 @@ Build = Callable[[dict[str, mx.array], dict], tuple[Strategy, Checkpointer]]
 def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
     """The default Build: InMemory saved by a WholeCheckpointer."""
     def build(init: dict[str, mx.array], dtypes: dict) -> tuple[Strategy, Checkpointer]:
-        s = InMemory(model, cfg, init, dtypes)
+        s = InMemory(model, cfg, init, dtypes, run)
         return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
     return build
 
@@ -530,7 +563,8 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     init, dtypes = initial(model, run)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
-    _trim_losses(run, state.step)
+    _trim_log(run, state.step)
+    _trim_log(run, state.step, CODE_LOG)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
@@ -608,18 +642,24 @@ ESTIMATE_COEFFS = {           # mode: (fixed, per 1024 tokens), fractions of the
     "disk": (0.1, 0.38),       # a layer's weights at a time, the resident slope
 }
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
+# a vq-latent weight's resident bytes: the fp32 latent in the model, its fp32
+# master, Adam's two moments, its gradient and dW (Qwen3.5-2B d4-K256, 0.92 G
+# latent weights: 24.2 GiB peak against 5.8 GiB without them, 2026-10-23)
+LATENT_BYTES_PER_WEIGHT = 20
 
 
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
-                    measured_peak: int | None = None) -> int:
+                    measured_peak: int | None = None, latent_weights: int = 0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
-    one row), in mode `stream`; a run's measured step peak, when given,
+    one row), in mode `stream`, plus `latent_weights` vq-latent weights at
+    LATENT_BYTES_PER_WEIGHT; a run's measured step peak, when given,
     replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
-    return int(artifact_bytes * (fixed + per_1k * tokens / 1024))
+    return (int(artifact_bytes * (fixed + per_1k * tokens / 1024))
+            + latent_weights * LATENT_BYTES_PER_WEIGHT)
 
 
 def _canary_step(state: State, kls: list[float], params: dict, init: dict, run: Path,
@@ -700,8 +740,10 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
     sanitize() transformed (a norm offset, a renamed key) would export
     tuned numbers into the wrong place. A probe's parameters (vq-offsets,
     per-expert codebooks) are no artifact tensors (export materializes them
-    into plain weights) and are not checked."""
-    paths = [p for p in paths if p.rsplit(".", 1)[-1] not in vq_train.PROBE_PARAMS]
+    into plain weights), nor is a vq-latent (export turns it into the
+    module's codes, `distill_export.latent_codes`): neither is checked."""
+    paths = [p for p in paths
+             if p.rsplit(".", 1)[-1] not in (*vq_train.PROBE_PARAMS, vq_train.LATENT)]
     art = Artifact.open(artifact)
     missing = [p for p in paths if p not in art.index]
     if missing:

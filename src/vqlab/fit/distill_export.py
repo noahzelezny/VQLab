@@ -17,6 +17,13 @@ no kernel. `--init` writes the run's step-0 params the same way: the
 reference a trained arm pairs against, so both sides share one harness
 (the plain path is not the VQ kernels' numerics).
 
+CODE SWITCHING. A run that trained `vq-latent` writes no latent: each
+module's codes are the nearest-codebook assignment of its final latent
+under its final scales and codebook (`vq_train.nearest_codes`, the
+training graph's own re-assignment), stored as the base stores codes
+(packed by `runtime/vq_pack` at the base's pack_bits, else its dtype), so
+the result is an ordinary VQ artifact on the base's runtime.
+
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
 dir without one, and a rerun after a kill removes the stale partial and
@@ -67,7 +74,7 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
     """The build record's method block."""
     tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
     return {"recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
-                      "against the teacher, codes and geometry frozen",
+                      "against the teacher, geometry frozen",
             "calibration": "text scored by the teacher (fit distill targets): its own "
                            "generations or a prompt file's answers; house corpora held out",
             "calibration_source": tmeta.get("source"),
@@ -85,6 +92,9 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "kept_step": state.best_step if state.stopped else state.step,
             "parity": rec.get("parity"),
             "unchanged_after_rounding": sorted(unchanged),
+            "codes": "re-assigned from vq-latent (straight-through)" if any(
+                g == vq_train.Group.VQ_LATENT.value for g in rec["config"]["groups"])
+                else "the base's",
             "runtime_profile": "the arch's plain linears for the VQ modules" if plain
                                else "unchanged: the base's config and runtime",
             "naming": "v3 is a build/release name only, never a runtime profile value"}
@@ -139,6 +149,36 @@ def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: m
     write_index(out, weight_map)
 
 
+def _base_tensor(base: Artifact, key: str) -> mx.array:
+    """One of the base's stored tensors, read on the CPU stream."""
+    with mx.stream(mx.cpu):
+        t = mx.load(str(base.dir / base.index[key]))[key]
+        mx.eval(t)
+    return t
+
+
+def latent_codes(base: Artifact, params: dict[str, mx.array]) -> tuple[dict, dict]:
+    """`params` with every `<module>.vq_latent` replaced by `<module>.codes`
+    (module docstring, CODE SWITCHING), and per module the fraction of its
+    codes that differ from the base's."""
+    out, changed = dict(params), {}
+    entries = {**base.map("vq_linear"), **base.map("vq_modules")}
+    for key in sorted(k for k in params if k.rsplit(".", 1)[-1] == vq_train.LATENT):
+        m = key.rsplit(".", 1)[0]
+        e = entries[m]
+        spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"],
+                               int(e.get("pack_bits", 0)))
+        cb, sc = (params.get(f"{m}.{t}") for t in ("codebook", "vq_scales"))
+        cb = _base_tensor(base, f"{m}.codebook") if cb is None else cb
+        sc = _base_tensor(base, f"{m}.vq_scales") if sc is None else sc
+        stored = _base_tensor(base, f"{m}.codes")
+        old = vq_train.unpacked_codes(stored, spec)
+        new = vq_train.nearest_codes(out.pop(key), cb, sc, spec, old)
+        out[f"{m}.codes"] = vq_train.stored_codes(new, spec, stored)
+        changed[m] = float(mx.mean(new != old).item())
+    return out, changed
+
+
 def _model_dtype(base: Artifact) -> mx.Dtype:
     """The dtype the base's activations run in (its text config's), which a
     materialized weight is cast to."""
@@ -184,6 +224,12 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     if len(unchanged) == len(new) and not plain:
         raise DistillError("after rounding to the storage dtype no tuned tensor differs "
                            "from the base; nothing to write")
+    new, switched = latent_codes(Artifact.open(base), new)
+    if switched:
+        log(f"vq-latent: {len(switched)} modules re-coded, "
+            f"{sum(switched.values()) / len(switched):.4%} of codes switched on average")
+        for m, f in switched.items():
+            modules.setdefault(f"{m}.codes", {})["changed_vs_base"] = f
     part = out.with_name(out.name + PARTIAL)
     if part.exists():
         log(f"removing a stale {part.name} (an earlier export was interrupted)")

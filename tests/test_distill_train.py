@@ -310,3 +310,41 @@ def test_parity_gate_records_the_kl_beside_the_logit_diff():
     assert rep["tokens"] == 16 and rep["tol"] == 1e-2 and rep["top_k"] == 8
     assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
     assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}
+
+
+def test_latent_lr_and_memory_cover_the_latents():
+    """--latent-lr scales only the vq-latent weights; the memory estimate
+    adds LATENT_BYTES_PER_WEIGHT per latent weight."""
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    cfg = T.TrainConfig(groups=groups, lr=1e-5, latent_lr=1e-4)
+    keys = ["m.layers.0.mlp.up_proj.vq_latent", "m.layers.0.mlp.up_proj.vq_scales"]
+    assert cfg.lr_scale(keys) == {keys[0]: pytest.approx(10)}
+    assert T.memory_estimate(GIB, 1024, latent_weights=10) - T.memory_estimate(GIB, 1024) \
+        == 10 * T.LATENT_BYTES_PER_WEIGHT
+
+
+@pytest.mark.parametrize("every", [1, 2])
+def test_latent_run_logs_its_code_switches_and_exports_codes(tmp_path, every):
+    """A vq-latent run (from the reconstruction) re-assigns on its first
+    step and every `every` steps, logging the switched fraction per
+    re-assignment (0 on the first: the reconstruction names the base's
+    codes); its final params carry the latents, not codes."""
+    rng = np.random.default_rng(5)
+    teacher = sm.tiny_lm()
+    student, names = sm.tiny_vq_student(teacher)
+    vq_train.init_latents(student, vq_train.LatentInit.RECON)
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    vq_train.unfreeze(student, groups)
+    tokens = rng.integers(0, sm.DISTILL_VOCAB, (4, 64)).astype(np.int32)
+    tg = Targets.load(sm.tiny_targets(teacher, tokens, tmp_path / "targets"))
+    cfg = T.TrainConfig(groups=groups, steps=4, lr=1e-3, batch_size=2, ckpt_every=4,
+                        reassign_every=every)
+    run = tmp_path / "run"
+    run.mkdir()
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    log = [json.loads(ln) for ln in (run / T.CODE_LOG).read_text().splitlines()]
+    assert [r["step"] for r in log] == list(range(1, 5, every))
+    assert log[0]["changed_vs_base"] == 0
+    final = T.tuned_params(run, 0)
+    assert {k.rsplit(".", 1)[-1] for k in final} == {vq_train.LATENT, "vq_scales"}
+    assert len(final) == 2 * len(names)

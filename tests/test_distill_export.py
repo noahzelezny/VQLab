@@ -109,3 +109,50 @@ def test_init_export_is_for_materialized_runs_only(tmp_path):
     write_json(tmp_path / "run.json", {"config": {"groups": ["codebooks", "scales"]}})
     with pytest.raises(DistillError, match="materialized"):
         distill_export.export(tmp_path, tmp_path / "o", 0, None, None, print, at_init=True)
+
+
+def _dense_vq_artifact(d, pack: int):
+    """One dense VQ linear (`vq_linear`, codes [OUT, *], packed at `pack`
+    bits or uint8) and a plain tensor."""
+    d.mkdir()
+    codes, cb, sc = sm.random_vq(np.random.default_rng(2), OUT, IN, K, DIM, G)
+    stored = vq_pack.pack(codes[None], pack)[0] if pack else codes.astype(np.uint8)
+    m = "model.layers.0.mlp.up_proj"
+    tens = {f"{m}.codes": mx.array(stored), f"{m}.codebook": mx.array(cb),
+            f"{m}.vq_scales": mx.array(sc), "model.norm.weight": mx.ones((IN,), mx.bfloat16)}
+    mx.save_safetensors(str(d / "model-0.safetensors"), tens)
+    write_index(d, dict.fromkeys(tens, "model-0.safetensors"))
+    write_json(d / "config.json", {"vq_linear": {m: {
+        "experts": 1, "out": OUT, "in": IN, "k": K, "dim": DIM, "group": G,
+        **({"pack_bits": pack} if pack else {})}}})
+    return Artifact.open(d), m, codes
+
+
+@pytest.mark.parametrize("pack", [0, 4])
+def test_latent_export_writes_the_argmin_codes_as_the_base_stores_them(tmp_path, pack):
+    """A vq-latent run's export replaces the latent by its nearest-codebook
+    codes under the tuned scales, stored exactly as the base stores codes:
+    unpacking them gives the argmin, and an untouched latent (the
+    reconstruction) round-trips to the base's own bytes."""
+    from vqlab.fit import vq_train
+    base, m, codes = _dense_vq_artifact(tmp_path / "base", pack)
+    t = mx.load(str(base.dir / "model-0.safetensors"))
+    spec = vq_train.VQSpec(IN, OUT, DIM, G, pack)
+    recon = vq_train.reconstruction(mx.array(codes.astype(np.uint16)), t[f"{m}.codebook"],
+                                    t[f"{m}.vq_scales"], spec)
+    same, changed = distill_export.latent_codes(base, {f"{m}.vq_latent": recon})
+    assert set(same) == {f"{m}.codes"} and changed == {m: 0.0}
+    assert mx.array_equal(same[f"{m}.codes"], t[f"{m}.codes"])
+    assert same[f"{m}.codes"].dtype == t[f"{m}.codes"].dtype
+    lat = recon + mx.array(np.random.default_rng(3).standard_normal(recon.shape)
+                           .astype(np.float32)) * 0.3
+    sc = t[f"{m}.vq_scales"] * 1.5
+    got, changed = distill_export.latent_codes(base, {f"{m}.vq_latent": lat,
+                                                      f"{m}.vq_scales": sc})
+    want = vq_train.nearest_codes(lat, t[f"{m}.codebook"], sc, spec,
+                                  mx.array(codes.astype(np.uint16)))
+    unpacked = (vq_pack.unpack(np.array(got[f"{m}.codes"])[None], IN // DIM, pack)[0] if pack
+                else np.array(got[f"{m}.codes"]))
+    assert (unpacked == np.array(want)).all()
+    assert changed[m] == pytest.approx(float((np.array(want) != codes).mean()))
+    assert changed[m] > 0 and mx.array_equal(got[f"{m}.vq_scales"], sc)

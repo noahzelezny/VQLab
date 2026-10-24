@@ -636,3 +636,114 @@ def test_expert_codebooks_start_as_copies_and_leave_step0_bit_identical():
     assert m.expert_codebooks.shape == (4, *m.codebook.shape)
     assert all(mx.array_equal(m.expert_codebooks[e], m.codebook) for e in range(4))
     assert mx.array_equal(vq_train.switch_graph_call(m, x, idx), before)
+
+
+# ------------------------------------------------------ vq-latent (STE)
+def _latent_module(packed: bool, init=vq_train.LatentInit.RECON, commit=0.0):
+    """A dense VQ module wrapped as `lin`, with its latent initialised and
+    vq-latent + scales unfrozen."""
+    wrap = nn.Module()
+    wrap.lin = _vq_module(False, packed)
+    vq_train.init_latents(wrap, init, commit=commit)
+    vq_train.unfreeze(wrap, vq_train.parse_groups("vq-latent,scales"))
+    return wrap, wrap.lin
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_latent_from_the_reconstruction_changes_no_code(packed):
+    """Zero-step identity: a latent initialised from scale*codebook[codes]
+    re-assigns to exactly the artifact's codes, and the latent forward
+    equals the plain graph forward bit for bit."""
+    m = _vq_module(False, packed)
+    x = mx.array(np.random.default_rng(4).standard_normal((5, 128)).astype(np.float32))
+    before = vq_train.dense_graph_call(m, x)
+    wrap = nn.Module()
+    wrap.lin = m
+    vq_train.init_latents(wrap, vq_train.LatentInit.RECON)
+    paths = vq_train.unfreeze(wrap, vq_train.parse_groups("vq-latent"))
+    assert paths == ["lin.vq_latent"] and vq_train.key_group(paths[0]) is G.VQ_LATENT
+    rec = vq_train.reassign_codes(wrap)
+    assert rec["changed_vs_base"] == 0 and rec["changed_vs_prev"] == 0
+    assert mx.array_equal(vq_train.dense_graph_call(m, x), before)
+
+
+@pytest.mark.parametrize("commit", [0.0, 0.5])
+def test_latent_gradient_is_straight_through(monkeypatch, commit):
+    """dL/d latent is dL/dW_q, the dense layer's closed form r^T x (tiles
+    forced small), plus 2*beta*(latent - W_q)/numel with a commitment term;
+    the scales still get their own gradient."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
+    wrap, m = _latent_module(True, commit=commit)
+    rng = np.random.default_rng(5)
+    m.vq_latent = m.vq_latent + mx.array(rng.standard_normal(m.vq_latent.shape)
+                                         .astype(np.float32)) * 0.01
+    vq_train.reassign_codes(wrap)
+    x = mx.array(rng.standard_normal((5, 128)).astype(np.float32))
+    r = mx.array(rng.standard_normal((5, 8)).astype(np.float32))
+
+    def loss(lat, scl):
+        m.vq_latent, m.vq_scales = lat, scl
+        return mx.sum(vq_train.dense_graph_call(m, x) * r)
+    lat0, scl0 = m.vq_latent, m.vq_scales
+    d_lat, d_scl = mx.grad(loss, argnums=(0, 1))(lat0, scl0)
+    m.vq_latent, m.vq_scales = lat0, scl0
+    spec = vq_train._vq_spec(m, m.group_size)._replace(pack_bits=0)
+    w_q = vq_train._decode_rows(m._ste_codes, m.codebook, m.vq_scales, spec).astype(mx.float32)
+    want = r.T @ x + (2 * commit / lat0.size) * (lat0 - w_q)
+    assert np.abs(np.array(d_lat - want)).max() < 1e-5 * np.abs(np.array(want)).max()
+    assert mx.any(d_scl != 0).item()
+
+
+def test_latent_codes_switch_to_the_nearest_entry():
+    """Moving one subvector of the latent onto another codeword switches
+    exactly that code; the forward then decodes the new one; a zero-scale
+    group keeps its codes whatever its latent holds."""
+    wrap, m = _latent_module(False)
+    spec = vq_train._vq_spec(m, m.group_size)
+    codes0 = np.array(m._ste_codes)
+    new = (int(codes0[2, 3]) + 1) % m.codebook.shape[0]
+    lat = np.array(m.vq_latent)
+    sub = slice(3 * spec.dim, 4 * spec.dim)
+    lat[2, sub] = np.array(m.codebook[new].astype(mx.float32)) * float(m.vq_scales[2, 0].item())
+    sc = np.array(m.vq_scales)
+    sc[5, 1] = 0
+    lat[5, 32:64] += 3.0
+    m.vq_latent, m.vq_scales = mx.array(lat), mx.array(sc)
+    rec = vq_train.reassign_codes(wrap)
+    got = np.array(m._ste_codes)
+    assert got[2, 3] == new
+    assert (got != codes0).sum() == 1 and rec["changed_vs_base"] == 1 / codes0.size
+    assert vq_train.reassign_codes(wrap)["changed_vs_prev"] == 0
+    w = vq_train._decode_rows(m._ste_codes, m.codebook, m.vq_scales,
+                              spec._replace(pack_bits=0))
+    want = vq_train._decode_rows(mx.array(got), m.codebook, m.vq_scales,
+                                 spec._replace(pack_bits=0))
+    assert mx.array_equal(w, want)
+
+
+def test_latent_from_the_teacher_reads_the_fitter_spelling(tmp_path):
+    """`--latent-init teacher` reads each module's bf16 tensor under the
+    fitter's name (`registry.DENSE_REMAP`) and refuses a teacher without it."""
+    from vqlab.core.artifacts.artifact import write_index
+    from vqlab.util.fs import write_json
+    m = _vq_module(False, False)
+    name = "language_model.model.layers.0.mlp.up_proj"
+    mlp, layer, stack, lm, wrap = (nn.Module() for _ in range(5))
+    mlp.up_proj, layer.mlp, stack.layers, lm.model, wrap.language_model = m, mlp, [layer], stack, lm
+    w = np.random.default_rng(6).standard_normal((8, 128)).astype(np.float32)
+    key = "model.language_model.layers.0.mlp.up_proj.weight"
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {key: mx.array(w).astype(mx.bfloat16)})
+    write_index(tmp_path, {key: "model.safetensors"})
+    write_json(tmp_path / "config.json", {})
+    assert vq_train.init_latents(wrap, vq_train.LatentInit.TEACHER, tmp_path) == 1
+    assert np.allclose(np.array(m.vq_latent), np.array(mx.array(w).astype(mx.bfloat16)
+                                                       .astype(mx.float32)))
+    with pytest.raises(vq_train.DistillError, match="latent-init recon"):
+        vq_train.teacher_key(name, {})
+
+
+def test_latent_refuses_switch_modules():
+    wrap = nn.Module()
+    wrap.lin = _vq_module(True, False)
+    with pytest.raises(vq_train.DistillError, match="dense VQ linears only"):
+        vq_train.unfreeze(wrap, vq_train.parse_groups("vq-latent"))

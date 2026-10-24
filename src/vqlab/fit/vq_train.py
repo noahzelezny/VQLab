@@ -7,7 +7,8 @@ swaps the runtime classes' __call__ for a graph-only decode while a
 `train_graph` block is open and restores it on exit.
 
 THE TRAINING GRAPH. A VQ weight is `codebook[codes] * scales` (the
-runtime's own `vq_dense._decode`, pure mx ops); codes are frozen. Each VQ
+runtime's own `vq_dense._decode`, pure mx ops); codes are frozen (under
+`vq-latent` they are re-chosen between steps, never differentiated). Each VQ
 linear is one custom function: its forward is the decode-then-GEMM arm
 (dense: the whole weight, the runtime's large-N arm; switch: only the
 experts the batch routes to, then `gather_mm`, so an unrouted expert's
@@ -50,6 +51,20 @@ TRAINABLE GROUPS (`--train`, Group):
              base), each expert decoding through its own; it replaces
              `codebooks` on switch modules (dense VQ linears keep theirs).
              Materialized export only, no `--stream`; its own `--codebook-lr`.
+  vq-latent  QUANTIZATION-AWARE CODE SWITCHING (straight-through): each
+             dense VQLinear gets a trainable full-precision latent weight
+             `vq_latent` [out, in] (from the bf16 teacher by default,
+             `init_latents`), and its CODES follow the latent: every
+             `--reassign-every` steps each d-subvector of latent / scale
+             takes its nearest codebook entry (`nearest_codes`, the
+             fitters' `kmeans.assign_mx`), the forward runs that
+             W_q = scale * codebook[codes], and the backward passes dL/dW_q
+             to the latent unchanged (STE), optionally plus a commitment
+             pull 2*beta*(latent - W_q)/numel (`--commit`). Scales (and the
+             codebook, if selected) train through W_q as usual. Export
+             writes argmin codes of the final latent, packed as a fitter
+             packs them, so the artifact needs no materialization. Dense
+             only for now (a switch module is refused); in memory only.
   affine     scales/biases of affine-quantized NON-expert linears below
              8 bits: affine-attn + affine-mlp, what mlx-lm's DWQ tunes
              minus the lm_head and the expert stacks. Embeddings, the
@@ -69,7 +84,8 @@ TRAINABLE GROUPS (`--train`, Group):
              whole of what DWQ tunes except the lm_head.
   norms      RMSNorm/LayerNorm weights, and linear attention's gated
              output norm (RMSNormGated, qwen3_5)
-VQEmbedding, codes, routers and bf16 weights are always frozen.
+VQEmbedding, routers and bf16 weights are always frozen; codes too, except
+through vq-latent's re-assignment.
 
 NUMERICS. The graph computes in fp16 where the runtime does (its decode is
 `vq_dense._decode`'s fp16 gather times fp16 scales; the routed arm's
@@ -92,6 +108,7 @@ import importlib
 import re
 import sys
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -99,8 +116,12 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.source.topk_cache import topk_kl
+from vqlab.family.registry import DENSE_REMAP
+from vqlab.fit.kmeans import assign_mx
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
+from vqlab.runtime import vq_pack
 from vqlab.runtime.vq_dense import _unpack_rows
 
 
@@ -110,6 +131,7 @@ class Group(enum.Enum):
     SCALES = "scales"
     VQ_OFFSETS = "vq-offsets"
     CODEBOOKS_PER_EXPERT = "codebooks-per-expert"
+    VQ_LATENT = "vq-latent"
     AFFINE = "affine"              # both of the two below
     AFFINE_ATTN = "affine-attn"
     AFFINE_MLP = "affine-mlp"
@@ -135,6 +157,12 @@ AFFINE_MAX_BITS = 8
 OFFSETS = "vq_offsets"
 # the training-graph-only per-expert codebook stack `codebooks-per-expert` adds
 EXPERT_CODEBOOKS = "expert_codebooks"
+# the straight-through latent weight `vq-latent` adds to a dense VQ module;
+# export turns it into codes, so it is no artifact tensor either
+LATENT = "vq_latent"
+# a latent module's training-graph state (instance attributes, never
+# parameters): the codes the forward runs, the artifact's own codes, beta
+_CODES, _CODES0, _COMMIT = "_ste_codes", "_ste_codes0", "_ste_commit"
 # parameters no artifact carries: a run training one exports materialized
 PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
 PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
@@ -222,6 +250,11 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
     cls = type(module).__name__
     keys = []
     if cls in ("VQLinear", "VQSwitchLinear"):
+        if Group.VQ_LATENT in groups:
+            if cls == "VQSwitchLinear":
+                raise DistillError("vq-latent covers dense VQ linears only (a switch "
+                                   "module's latent is not built yet)")
+            keys.append(LATENT)
         per_expert = cls == "VQSwitchLinear" and Group.CODEBOOKS_PER_EXPERT in groups
         if per_expert:
             keys.append(EXPERT_CODEBOOKS)
@@ -244,6 +277,7 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
 # unfreezes; an affine scale/bias is resolved by its module path)
 _KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
                OFFSETS: Group.VQ_OFFSETS, EXPERT_CODEBOOKS: Group.CODEBOOKS_PER_EXPERT,
+               LATENT: Group.VQ_LATENT,
                "weight": Group.NORMS}
 
 
@@ -270,6 +304,8 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         keys = module_keys(name, m, groups)
         if OFFSETS in keys and OFFSETS not in m:
             setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
+        if LATENT in keys and LATENT not in m:
+            raise DistillError(f"{name} has no latent: call init_latents before unfreeze")
         if EXPERT_CODEBOOKS in keys and EXPERT_CODEBOOKS not in m:
             setattr(m, EXPERT_CODEBOOKS,
                     mx.repeat(m.codebook[None], int(m.codes.shape[0]), axis=0))
@@ -432,33 +468,38 @@ def _dense_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.
 
 
 def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
-                    spec: VQSpec) -> tuple[mx.array, ...]:
+                    spec: VQSpec, want_dw: bool = False) -> tuple[mx.array, ...]:
     """dX, d codebook, d scales of `_dense_forward`, in tiles of output rows:
     each tile decodes its rows of W for dX = dY W and forms its rows of dW
     = dY^T X, reduced at once by `_row_grads`; neither W nor dW exists
     whole. A fifth primal is the vq-offsets, whose gradient is returned
-    last."""
+    last. `want_dw` (the vq-latent straight-through) also returns dW
+    itself, float32 [out, in], after everything else."""
     x, codebook, scales, codes, *offsets = primals
     off = offsets[0] if offsets else None
     xf = x.reshape(-1, spec.in_d).astype(mx.float32)
     dy = cotangent.reshape(-1, spec.out_d).astype(mx.float32)
     d_x = mx.zeros(xf.shape, mx.float32)
     d_cb = mx.zeros(codebook.shape, mx.float32)
-    d_s, d_b = [], []
+    d_s, d_b, d_w = [], [], []
     step = max(1, TILE_ELEMS // spec.in_d)
     for o0 in range(0, spec.out_d, step):
         rows = slice(o0, min(o0 + step, spec.out_d))
         c = _codes_rows(codes[rows], spec)
         w = _decode_rows(c, codebook, scales[rows], spec, None if off is None else off[rows])
         d_x = d_x + dy[:, rows] @ w.astype(mx.float32)
-        ds_t, db_t, d_cb = _row_grads(dy[:, rows].T @ xf, c, codebook, scales[rows], spec,
-                                      d_cb)
+        dw = dy[:, rows].T @ xf
+        ds_t, db_t, d_cb = _row_grads(dw, c, codebook, scales[rows], spec, d_cb)
         d_x, d_cb, ds_t, db_t = map(_detached, (d_x, d_cb, ds_t, db_t))
         d_s.append(ds_t)
         d_b.append(db_t)
+        if want_dw:
+            d_w.append(_detached(dw))
     grads = (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
              mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
-    return grads if off is None else (*grads, mx.concatenate(d_b).astype(off.dtype))
+    if off is not None:
+        grads = (*grads, mx.concatenate(d_b).astype(off.dtype))
+    return (*grads, mx.concatenate(d_w)) if want_dw else grads
 
 
 def _vq_spec(module: nn.Module, group_size: int) -> VQSpec:
@@ -472,8 +513,32 @@ def _offsets(module: nn.Module) -> tuple[mx.array, ...]:
     return (module[OFFSETS],) if OFFSETS in module else ()
 
 
+def _latent_call(self, x: mx.array) -> mx.array:
+    """A vq-latent VQLinear in train mode: the forward runs the codes the
+    latent last chose (`reassign_codes`; unpacked, so pack_bits 0), and the
+    latent, a primal the forward does not read, receives dW whole: the
+    straight-through estimator, dL/d latent = dL/d W_q, plus the
+    commitment pull when beta > 0 (its loss is not in the reported one)."""
+    spec = _vq_spec(self, self.group_size)._replace(pack_bits=0)
+    beta = getattr(self, _COMMIT, 0.0)
+
+    def backward(primals, cot, _out):
+        x, codebook, scales, codes, latent = primals
+        *grads, d_w = _dense_backward((x, codebook, scales, codes), cot, spec, want_dw=True)
+        if beta:
+            w_q = _decode_rows(codes, codebook, scales, spec).astype(mx.float32)
+            d_w = d_w + (2.0 * beta / latent.size) * (latent.astype(mx.float32) - w_q)
+        return (*grads, d_w.astype(latent.dtype))
+    fn = mx.custom_function(lambda x, cb, s, c, _lat: _detached(
+        _dense_forward(x, cb, s, c, spec)))
+    fn.vjp(backward)
+    return fn(x, self.codebook, self.vq_scales, getattr(self, _CODES), self[LATENT])
+
+
 def dense_graph_call(self, x: mx.array) -> mx.array:
     """VQLinear in train mode: `_dense_forward` with the tiled backward."""
+    if LATENT in self:
+        return _latent_call(self, x)
     spec = _vq_spec(self, self.group_size)
     fn = mx.custom_function(lambda *a: _detached(_dense_forward(*a[:4], spec, *a[4:])))
     fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec))
@@ -583,6 +648,139 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     y = fn(x, codebook, self.vq_scales, self.codes,
            mx.array(used.astype(np.uint32)), mx.array(pairs), *_offsets(self))
     return y.reshape(*indices.shape, 1, spec.out_d)
+
+
+# ------------------------------------------------------ vq-latent (STE)
+class LatentInit(enum.Enum):
+    """Where a vq-latent weight starts."""
+    TEACHER = "teacher"    # the bf16 weight the artifact was fit from
+    RECON = "recon"        # the artifact's own scale * codebook[codes]
+
+
+def unpacked_codes(codes: mx.array, spec: VQSpec) -> mx.array:
+    """A dense VQ module's stored codes as one code per subvector
+    [out, in/dim], uint16 (the re-assignment's form)."""
+    return _codes_rows(codes, spec).astype(mx.uint16)
+
+
+def reconstruction(codes: mx.array, codebook: mx.array, scales: mx.array,
+                   spec: VQSpec) -> mx.array:
+    """scale * codebook[codes] in float32 [out, in] from unpacked codes: the
+    weight the codes name, exactly (no fp16 product), so its nearest codes
+    are the codes themselves."""
+    w = codebook.astype(mx.float32)[codes.reshape(-1)].reshape(codes.shape[0], -1,
+                                                                spec.group_size)
+    return (w * scales.astype(mx.float32)[..., None]).reshape(-1, spec.in_d)
+
+
+def nearest_codes(latent: mx.array, codebook: mx.array, scales: mx.array, spec: VQSpec,
+                  keep: mx.array) -> mx.array:
+    """The re-assignment: each d-subvector of latent / scale -> its nearest
+    codebook entry (squared distance, `kmeans.assign_mx`, the fitters' own),
+    uint16 [out, in/dim]. A zero-scale group decodes to zero whatever it
+    holds, so it keeps its codes from `keep` (otherwise its latent's noise
+    would count as switches)."""
+    s = scales.astype(mx.float32)
+    zero = s == 0
+    v = latent.astype(mx.float32).reshape(spec.out_d, -1, spec.group_size) \
+        / mx.where(zero, 1.0, s)[..., None]
+    codes = assign_mx(v.reshape(-1, spec.dim), codebook.astype(mx.float32))
+    codes = codes.reshape(spec.out_d, -1).astype(mx.uint16)
+    per_group = spec.group_size // spec.dim
+    return mx.where(mx.repeat(zero, per_group, axis=-1), keep, codes)
+
+
+def stored_codes(codes: mx.array, spec: VQSpec, like: mx.array) -> mx.array:
+    """Unpacked codes [out, in/dim] in the artifact's own stored form (`like`,
+    the base's codes tensor): packed as the fitters pack them
+    (`runtime/vq_pack.pack`) when spec.pack_bits, else `like`'s dtype."""
+    if spec.pack_bits:
+        packed = vq_pack.pack(np.array(codes)[None], spec.pack_bits)[0]
+        out = mx.array(packed)
+    else:
+        out = codes.astype(like.dtype)
+    if out.shape != like.shape or out.dtype != like.dtype:
+        raise DistillError(f"re-assigned codes {out.shape} {out.dtype} do not match the "
+                           f"artifact's {like.shape} {like.dtype}")
+    return out
+
+
+def teacher_key(module: str, index: dict) -> str:
+    """The teacher tensor a VQ module was fit from: `<module>.weight`, or a
+    dense family's fitter spelling of it (`registry.DENSE_REMAP`), whichever
+    the teacher holds; DistillError unless exactly one does."""
+    names = {f"{module}.weight"}
+    for src, base in DENSE_REMAP.values():
+        m = re.fullmatch(re.escape(base).replace(r"\{li\}", r"(?P<li>\d+)")
+                         .replace(r"\{key\}", r"(?P<key>\w+)"), module)
+        if m:
+            names.add(src.format(**m.groupdict()) + ".weight")
+    found = sorted(n for n in names if n in index)
+    if len(found) != 1:
+        raise DistillError(f"{module}: the teacher holds {found or 'none'} of {sorted(names)}; "
+                           f"give --latent-init recon")
+    return found[0]
+
+
+def teacher_weight(teacher: Path, index: dict, module: str, spec: VQSpec) -> mx.array:
+    """The teacher's float32 [out, in] weight for `module` (`teacher_key`),
+    read on the CPU stream with the eval inside (FINDINGS IV.1); it must
+    have the module's shape."""
+    key = teacher_key(module, index)
+    with mx.stream(mx.cpu):
+        w = mx.load(str(Path(teacher) / index[key]))[key].astype(mx.float32)
+        mx.eval(w)
+    if tuple(w.shape) != (spec.out_d, spec.in_d):
+        raise DistillError(f"{key} is {tuple(w.shape)}, {module} is "
+                           f"{(spec.out_d, spec.in_d)}")
+    return w
+
+
+def init_latents(model: nn.Module, init: LatentInit, teacher: Path | None = None,
+                 commit: float = 0.0) -> int:
+    """Give every dense VQLinear its `vq_latent` (float32 [out, in], from
+    `teacher_weight` or the `reconstruction`) and its straight-through
+    state: the codes its forward runs (the artifact's, until the first
+    `reassign_codes`), those codes again as the changed-vs-base reference,
+    and the commitment beta. Returns the module count."""
+    index = Artifact.open(teacher).index if init is LatentInit.TEACHER else {}
+    n = 0
+    for name, m in model.named_modules():
+        if type(m).__name__ != "VQLinear":
+            continue
+        spec = _vq_spec(m, m.group_size)
+        codes = unpacked_codes(m.codes, spec)
+        w = (teacher_weight(teacher, index, name, spec) if init is LatentInit.TEACHER
+             else reconstruction(codes, m.codebook, m.vq_scales, spec))
+        mx.eval(w)
+        setattr(m, LATENT, w)
+        for attr, val in ((_CODES, codes), (_CODES0, codes), (_COMMIT, float(commit))):
+            object.__setattr__(m, attr, val)
+        n += 1
+    if not n:
+        raise DistillError("vq-latent found no dense VQ linear in this model")
+    return n
+
+
+def reassign_codes(model: nn.Module) -> dict:
+    """Every latent module's codes re-chosen from its current latent, scales
+    and codebook (`nearest_codes`); returns the fraction of all codes that
+    differ from the artifact's and from the previous assignment."""
+    total = vs_base = vs_prev = 0
+    for _, m in model.named_modules():
+        if LATENT not in m:
+            continue
+        prev = getattr(m, _CODES)
+        new = nearest_codes(m[LATENT], m.codebook, m.vq_scales,
+                            _vq_spec(m, m.group_size), prev)
+        a, b = mx.sum(new != getattr(m, _CODES0)), mx.sum(new != prev)
+        mx.eval(new, a, b)
+        object.__setattr__(m, _CODES, new)
+        total += new.size
+        vs_base += int(a.item())
+        vs_prev += int(b.item())
+    return {"codes": total, "changed_vs_base": vs_base / max(total, 1),
+            "changed_vs_prev": vs_prev / max(total, 1)}
 
 
 GRAPH_CALLS = {"VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call}

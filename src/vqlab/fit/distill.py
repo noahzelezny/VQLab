@@ -322,7 +322,16 @@ def cmd_train(a) -> int:
         ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
-        cpu_stream_load=a.cpu_stream_load, device=a.device)
+        cpu_stream_load=a.cpu_stream_load, device=a.device, latent_init=a.latent_init,
+        latent_teacher=a.latent_teacher or "", commit=a.commit,
+        reassign_every=a.reassign_every, latent_lr=a.latent_lr)
+    latent = vq_train.Group.VQ_LATENT in cfg.groups
+    if cfg.stream and latent:
+        raise DistillError("vq-latent trains in memory only (a streamed step has no "
+                           "page for the latent or the re-assigned codes yet)")
+    if latent and cfg.groups & vq_train.PROBE_GROUPS:
+        raise DistillError("vq-latent exports codes, a probe group exports plain "
+                           "weights; train them in separate runs")
     if cfg.stream and cfg.groups & vq_train.PROBE_GROUPS:
         raise DistillError("a probe group's parameters (vq-offsets, "
                            "codebooks-per-expert) are no artifact tensors, so a "
@@ -338,12 +347,21 @@ def cmd_train(a) -> int:
     seq = cfg.prefix or read_json(cache / topk_cache.META)["shape"][1]
     tokens = seq * (1 if cfg.stream else cfg.batch_size)
     prior = distill_train.State.read(run) if run.exists() else None
+    art = Artifact.open(artifact)
+    latents = sum(e["out"] * e["in"] for e in art.map("vq_linear").values()) if latent else 0
     mem = _memory_guard(distill_train.memory_estimate(
-        Artifact.open(artifact).size(), tokens, cfg.stream,
-        prior.memory.get("step_peak_bytes") if prior else None),
+        art.size(), tokens, cfg.stream,
+        prior.memory.get("step_peak_bytes") if prior else None, latents),
         "this training step", a.force_memory)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
+    if latent:
+        teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
+        n = vq_train.init_latents(model, vq_train.LatentInit(cfg.latent_init),
+                                  Path(teacher) if teacher else None, cfg.commit)
+        _log(f"vq-latent: {n} latents from the {cfg.latent_init}"
+             + (f" ({teacher})" if cfg.latent_init == "teacher" else "")
+             + f", commit {cfg.commit:g}, re-assigned every {cfg.reassign_every} steps")
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     dtypes = {k: v.dtype for k, v in flat.items()}
@@ -472,7 +490,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="run dir (checkpoints, state); re-running resumes it")
     r.add_argument("--train", default="codebooks,scales",
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
-                        "affine-mlp; never lm_head),affine-experts,norms; affine-8bit "
+                        "affine-mlp; never lm_head),affine-experts,norms,vq-latent "
+                        "(straight-through code switching, dense VQ); affine-8bit "
                         "lets the affine groups take 8-bit linears; probes that "
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
@@ -488,6 +507,20 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--attn-lr", type=float, default=0.0,
                    help="the attention scales' own lr (0: --affine-lr, else --lr); they "
                         "carry most of a skeleton's gain and code's swing")
+    r.add_argument("--latent-init", choices=[i.value for i in vq_train.LatentInit],
+                   default="teacher",
+                   help="vq-latent: where each latent weight starts (teacher: the bf16 "
+                        "weight the artifact was fit from; recon: scale*codebook[codes])")
+    r.add_argument("--latent-teacher",
+                   help="vq-latent: the bf16 teacher dir (default: the targets' teacher)")
+    r.add_argument("--commit", type=float, default=0.0,
+                   help="vq-latent: commitment beta, a pull of each latent toward its "
+                        "quantized weight (mean square per module; 0: pure STE)")
+    r.add_argument("--latent-lr", type=float, default=0.0,
+                   help="vq-latent's own lr (0: --lr); a code flips only once its "
+                        "latent crosses a codeword boundary")
+    r.add_argument("--reassign-every", type=int, default=1,
+                   help="vq-latent: re-choose the codes from the latents every N steps")
     r.add_argument("--batch-size", type=int, default=1)
     r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")
