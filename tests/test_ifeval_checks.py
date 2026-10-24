@@ -8,7 +8,7 @@ CASES = [
     ("length_constraints:number_words", {"relation": "less than", "num_words": 4},
      "one two", "one two three four"),
     ("length_constraints:number_sentences", {"relation": "at least", "num_sentences": 2},
-     "A. B.", "Just one."),
+     "It rained. We left.", "Just one."),
     ("length_constraints:number_paragraphs", {"num_paragraphs": 2}, "p1\n***\np2", "p1"),
     ("length_constraints:nth_paragraph_first_word",
      {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "then"}, "a\n\nThen b", "a\n\nNow b"),
@@ -50,3 +50,42 @@ def test_checker(iid, kw, good, bad):
 def test_unknown_id_and_null_kwargs():
     assert C.check("language:response_language", "hola", {"language": "es"}) is None
     assert C.check("punctuation:no_comma", "fine", {"num_words": None}) is True
+
+
+@pytest.mark.parametrize("iid,kw,text,want", [
+    # empty middle paragraph fails; empty edges are dropped
+    ("length_constraints:number_paragraphs", {"num_paragraphs": 2}, "p1\n***\n\n***\np2", False),
+    ("length_constraints:number_paragraphs", {"num_paragraphs": 2}, "***\np1\n***\np2\n***", True),
+    # the nth paragraph is indexed in the raw blank-line split
+    ("length_constraints:nth_paragraph_first_word",
+     {"num_paragraphs": 2, "nth_paragraph": 2, "first_word": "then"}, "a\n\n\n\nThen b", False),
+    ("length_constraints:nth_paragraph_first_word",
+     {"num_paragraphs": 1, "nth_paragraph": 1, "first_word": "it's"}, "\"It's, fine", False),
+    ("length_constraints:nth_paragraph_first_word",
+     {"num_paragraphs": 1, "nth_paragraph": 1, "first_word": "it"}, "\"It's, fine", True),
+    # bullets: `*` not followed by `*`, and any `-` line
+    ("detectable_format:number_bullet_lists", {"num_bullets": 2}, "*a\n- b\n**bold**", True),
+    ("detectable_format:number_highlighted_sections", {"num_highlights": 1}, "** **", False),
+    ("combination:two_responses", {}, "****** one ****** two", True),
+    ("combination:two_responses", {}, "one ****** two ******", True),
+    ("combination:two_responses", {}, "one ************ two", False),
+    ("startend:end_checker", {"end_phrase": "The end."}, '"Story. The end."', True),
+    ("change_case:english_lowercase", {}, "123 !", False),
+    ("length_constraints:number_sentences", {"relation": "less than", "num_sentences": 2},
+     "Dr. Smith paid $3.50 at example.com today.", True),
+])
+def test_official_edge_cases(iid, kw, text, want):
+    assert C.check(iid, text, kw) is want
+
+
+def test_sentence_splitter():
+    assert C.split_into_sentences("Mr. Lee left. He said hi! Then? ok") == [
+        "Mr. Lee left.", "He said hi!", "Then?", "ok"]
+
+
+def test_official_equivalence_label():
+    assert C.official_equivalent(["punctuation:no_comma"]) == {
+        "official_equivalent": True, "differences": {}}
+    lab = C.official_equivalent(["change_case:english_capital", "punctuation:no_comma"])
+    assert not lab["official_equivalent"] and list(lab["differences"]) == [
+        "change_case:english_capital"]
