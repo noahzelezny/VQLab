@@ -12,3 +12,13 @@ def test_kl_pair_reads_the_per_position_dir_kl_ladder_writes(tmp_path):
     assert steps.redirect_outs(["--per-pos-dir", "/V/pp", "--arm", "a"],
                                tmp_path / "pair", om, "kl-pair") == \
         ["--per-pos-dir", str(tmp_path / "score" / "pp"), "--arm", "a"]
+
+
+def test_a_dir_name_argument_is_checked_as_its_dir():
+    # 2026-10-23 F216: kl-snapshots --ref-per-pos DIR:NAME was checked as the
+    # literal path DIR:NAME and the step failed before it ran
+    assert steps.path_args(["--ref-per-pos", "/V/perpos:base"], "score") == (["/V/perpos"], [])
+    assert steps.bare_path("prose=/V/c") == "/V/c"
+    assert steps.bare_path("http://x") == "http://x"
+    # preflight's redirect keeps the name: strip_name still strips a prefix only
+    assert steps.strip_name("/V/perpos:base") == "/V/perpos:base"

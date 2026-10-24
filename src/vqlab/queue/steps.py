@@ -122,9 +122,20 @@ def expect(st, tree: pathlib.Path, preflight) -> dict:
 _NAMED = re.compile(r"^[\w.+-]+=(?=[/.~]|src/|scripts/)")
 
 
+# a trailing `:NAME` on a path (kl-snapshots --ref-per-pos DIR:NAME)
+_SUFFIX_NAMED = re.compile(r"(?<=[^/:]):[\w.+-]+$")
+
+
 def strip_name(v):
     """`prose=/path` -> `/path` (kl-ladder --cache, --rung; kl-pair)."""
     return _NAMED.sub("", v, count=1)
+
+
+def bare_path(v):
+    """A path argument without its name: `strip_name`, then a trailing
+    `/path:name` -> `/path` (kl-snapshots --ref-per-pos DIR:NAME)."""
+    v = strip_name(v)
+    return _SUFFIX_NAMED.sub("", v, count=1) if "/" in v else v
 
 
 def path_args(args, cmd: str | None = None):
@@ -134,7 +145,7 @@ def path_args(args, cmd: str | None = None):
     prev = None
     for a in args:
         if not a.startswith("-"):
-            a = strip_name(a)
+            a = bare_path(a)
         if a.startswith("-"):
             prev = a.split("=", 1)[0]
             if "=" in a:
