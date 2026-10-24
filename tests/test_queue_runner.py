@@ -93,6 +93,11 @@ def test_strict_runner_pid_takes_the_recorded_command_line(tmp_path, monkeypatch
     assert rq.runner_pid(d, {**s, "runner_cmd": FOREGROUND}, strict=True) == os.getpid()
     reused = {**s, "runner_cmd": "python -m vqlab.cli queue run other.json"}
     assert rq.runner_pid(d, reused, strict=True) is None
+    # exact string equality, as documented: the same file spelled another way
+    # (absolute vs relative, extra space) is not the recorded runner
+    for other in (FOREGROUND.replace("night.json", "/q/night.json"),
+                  FOREGROUND.replace(" --", "  --")):
+        assert rq.runner_pid(d, {**s, "runner_cmd": other}, strict=True) is None
 
 
 def test_queue_stop_ends_a_foreground_preflight(tmp_path, monkeypatch, capsys):
