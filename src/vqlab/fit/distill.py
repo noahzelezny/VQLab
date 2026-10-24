@@ -165,16 +165,18 @@ def cmd_generate(a) -> int:
                                 load_tokenizer(Path(a.model)), todo, out, how,
                                 a.concurrency, _log)
     else:
-        _generate_here(a, todo, out, how)
+        _generate_here(a, todo, out, how, len(done))
     _log(f"GENERATE-DONE -> {out}")
     return 0
 
 
-def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling) -> None:
+def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
+                   answered: int) -> None:
     """`generate` with the model loaded here: its peak estimated before it
     loads (selfgen.memory_estimate over the longest prompt) and guarded as
     targets/train are, pressure checked while it decodes; the guard's record
-    joins the answer file's `runs`."""
+    and, after `answered` answers already on disk, the resume's facts
+    (selfgen.resume_facts) join the answer file's `runs`."""
     from mlx_lm.utils import load_tokenizer
 
     from vqlab.core.artifacts.artifact import Artifact
@@ -187,7 +189,8 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling) -> Non
                                                 a.max_tokens),
                         "generation", a.force_memory)
     selfgen.note_answer_run(out, {"memory": mem, "batch_size": a.batch_size,
-                                  "longest_prompt": longest})
+                                  "longest_prompt": longest,
+                                  **selfgen.resume_facts(how, answered)})
     _use_device(a.device)
     model, tok = load_artifact(a.model)
     selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,

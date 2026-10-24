@@ -19,7 +19,9 @@ Nothing here scores text: the teacher's top-k over it is fit/targets.py's.
 An answer file carries a sidecar record (`<out>.json`, `answer_record`):
 how it was sampled, by which model or endpoint, from which prompt file (by
 sha256). A resume must match it, so one file never mixes two writers; and
-`targets --text` reads it to warn about prompts left unanswered.
+`targets --text` reads it to warn about prompts left unanswered. A local
+run that resumes notes under `runs` whether its text is the one an
+unkilled run would have written (`resume_facts`: not when sampled).
 """
 from __future__ import annotations
 
@@ -295,6 +297,17 @@ def note_answer_run(out: Path, run: dict) -> None:
     f = answer_record_path(out)
     rec = read_json(f)
     write_json_atomic(f, {**rec, "runs": [*rec.get("runs", []), run]})
+
+
+def resume_facts(how: Sampling, answered: int) -> dict:
+    """What a local `generate` run notes about resuming (its `runs` entry):
+    with `answered` answers already on disk, a sampled run (temp > 0)
+    draws the rest from an RNG state, and beside batch neighbours, an
+    unkilled run would not have, so its text differs from an unkilled
+    run's (still a valid sample of the same recipe); greedy text does not."""
+    if not answered:
+        return {}
+    return {"resumed_after": answered, "same_text_as_unkilled": how.temp == 0}
 
 
 def check_answer_record(out: Path, record: dict) -> None:
