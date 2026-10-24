@@ -16,10 +16,14 @@ from vqlab.score import route_probe, stream_score
 from vqlab.util.fs import GIB
 
 
+CFG = {"model_type": "qwen3_5_moe", "num_hidden_layers": 2, "num_attention_heads": 2,
+       "num_key_value_heads": 1, "hidden_size": 8}
+KV_PER_TOKEN = 2 * 2 * 1 * 4 * 2          # K and V x 2 layers x 1 head x dim 4, bf16
+
+
 def _artifact(d, vocab=10):
     d.mkdir()
-    (d / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe",
-                                               "vocab_size": vocab}))
+    (d / "config.json").write_text(json.dumps({**CFG, "vocab_size": vocab}))
     save_file({"model.embed_tokens.weight": np.zeros(25, np.float32),
                "model.layers.0.w": np.zeros(4, np.float32),
                "model.layers.1.w": np.zeros(8, np.float32)},
@@ -27,17 +31,26 @@ def _artifact(d, vocab=10):
     return d
 
 
-def test_memory_need_is_top_level_plus_one_layer_plus_the_logits(tmp_path):
+def test_memory_need_is_top_level_plus_the_largest_layer_the_kv_and_the_logits(tmp_path):
     d = _artifact(tmp_path / "m")
     logits = stream_score.STREAM_LOGIT_COPIES * 6 * 10 * 4
-    assert stream_score.memory_need(d, 6, 8.0) == 100 + 32 + logits
-    assert stream_score.memory_need(d, 6, 8.0, save_full=True) == 132 + logits + 6 * 10 * 4
+    held = 100 + 32 + 6 * KV_PER_TOKEN + logits   # the layer whole: lazy is not free
+    assert stream_score.memory_need(d, 6) == held
+    assert stream_score.memory_need(d, 6, save_full=True) == held + 6 * 10 * 4
     cache = tmp_path / "cache"
     cache.mkdir()
     (cache / stream_score.FULL_CACHE).write_bytes(b"\0" * 7)
-    assert stream_score.memory_need(d, 6, 8.0, cache) == 132 + logits + 7
-    # a block larger than the eager budget is held only to the budget (F115)
-    assert stream_score.memory_need(d, 6, 16 / GIB) == 100 + 16 + logits
+    assert stream_score.memory_need(d, 6, cache) == held + 7
+
+
+def test_memory_need_prices_a_tuned_snapshot(tmp_path):
+    d = _artifact(tmp_path / "m")
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "run.json").write_text(json.dumps({"dtypes": {"model.layers.1.w": "float32",
+                                                         "not.in.base": "bfloat16"}}))
+    base = stream_score.memory_need(d, 6)
+    assert stream_score.memory_need(d, 6, tuned=f"{run}:4") == base + 32 + 32
 
 
 def test_a_busy_machine_pauses_the_cell_before_it_loads(tmp_path, monkeypatch, capsys):

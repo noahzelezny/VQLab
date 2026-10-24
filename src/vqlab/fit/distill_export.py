@@ -147,14 +147,39 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
 
 
+def parse_tuned_spec(spec: str) -> tuple[Path, int]:
+    """A scorer's `--tuned RUN[:STEP]` -> (run, step; 0: final). The one
+    parser for every scorer that takes it (score kl, stream_score, so
+    kl-ladder)."""
+    run, _, step = spec.partition(":")
+    return Path(run), int(step or 0)
+
+
 def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
-    """A scorer's `--tuned RUN[:STEP]` (no STEP or 0: final) applied with
-    `apply_tuned` -> what was applied, or None without a spec. One parser
-    for every scorer that takes it (score kl, stream_score, so kl-ladder)."""
+    """`--tuned RUN[:STEP]` applied with `apply_tuned` -> what was applied,
+    or None without a spec."""
     if not spec:
         return None
-    run, _, step = spec.partition(":")
-    return apply_tuned(model, Path(model_dir), Path(run), int(step or 0))
+    run, step = parse_tuned_spec(spec)
+    return apply_tuned(model, Path(model_dir), run, step)
+
+
+def tuned_bytes(model_dir: Path, spec: str | None) -> int:
+    """What `apply_tuned_spec` holds beside the model while it applies: the
+    run's tuned tensors as fp32 masters (as tuned_params loads them) and
+    their storage-dtype cast, priced from `model_dir`'s headers; 0 without a
+    spec."""
+    if not spec:
+        return 0
+    run, _ = parse_tuned_spec(spec)
+    rec = read_json(run / distill_train.RUN_JSON)
+    base = Artifact.open(model_dir)
+    total = 0
+    for k, name in rec["dtypes"].items():
+        if k in base.index:
+            stored = base.stored_bytes([k])
+            total += stored + stored * 4 // getattr(mx, name).size
+    return total
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
