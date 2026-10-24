@@ -462,3 +462,21 @@ def test_continuous_answers_refuses_an_untested_mlx_lm(monkeypatch):
 def test_the_installed_mlx_lm_is_a_tested_one():
     from vqlab.family import version_stamp
     selfgen.check_batch_internals(version_stamp.versions()["mlx_lm"])
+
+
+def test_the_declared_mlx_lm_range_is_inside_the_tested_internals():
+    """Every mlx-lm pyproject admits starts with a BATCH_INTERNALS_MLX_LM
+    prefix: the range's floor is one, and its cap is that minor's next."""
+    import tomllib
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+    deps = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    req = next(Requirement(d) for d in deps["project"]["dependencies"]
+               if Requirement(d).name == "mlx-lm")
+    floor = next(Version(s.version) for s in req.specifier if s.operator == ">=")
+    cap = next(Version(s.version) for s in req.specifier if s.operator == "<")
+    prefix = next(p for p in selfgen.BATCH_INTERNALS_MLX_LM if str(floor).startswith(p))
+    major, minor = (int(x) for x in prefix.rstrip(".").split("."))
+    assert cap <= Version(f"{major}.{minor + 1}")

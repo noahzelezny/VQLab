@@ -32,7 +32,7 @@ license-files = ["LICENSE"]
 # is capped at the next minor until CI has run on it.
 dependencies = [
     "mlx>=0.32.0,<0.33",
-    "mlx-lm>=0.31.0,<0.33",
+    "mlx-lm>=0.32.0,<0.33",
     "numpy>=2.0",
     "safetensors>=0.4",
     # Hub downloads and HF-cache teachers (the GUI's Downloads, recipe sources)
