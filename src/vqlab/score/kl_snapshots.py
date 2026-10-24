@@ -12,7 +12,9 @@ arrays kept under `<run>/kl_per_position` (kl-ladder resumes cell by cell),
 then each step is paired against the base's saved arrays
 (`DIR/NAME__<corpus>.safetensors`, linked in beside them) with `kl-pair`'s
 `pair_one`. It prints one table, step x corpus: delta % and t (and the
-copy / first-occurrence subsets with `--split copy`).
+copy / first-occurrence subsets with `--split copy`), and keeps it in
+`<run>/kl_snapshots_pairs.json` with what made it: the reference, caches,
+arguments, the export write record and the base's scorer record.
 
 EXPORTS ARE OPT-IN. `--export STEPS` keeps a real artifact for the steps
 that may ship (`distill_export.export`, into `<run>/exports/step_NNNNNN`,
@@ -43,16 +45,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+from vqlab.family import version_stamp
 from vqlab.fit import distill_export, distill_train
 from vqlab.fit.vq_train import DistillError
+from vqlab.records import provenance
 from vqlab.score import kl_pair
-from vqlab.util.fs import read_json
+from vqlab.util.fs import read_json, write_json_atomic
 
 log = logging.getLogger(__name__)
 
 EXPORTS = "exports"                 # <run>/exports/step_NNNNNN
 PER_POS = "kl_per_position"         # <run>/kl_per_position/<rung>__<corpus>.safetensors
 LADDER_JSON = "kl_snapshots.json"   # kl-ladder's --out
+PAIRS_JSON = "kl_snapshots_pairs.json"   # the step x corpus table and how it was made
 _SNAPSHOT = re.compile(r"step_(\d+)\.safetensors")   # distill_train.snapshot's name
 _EXPORT = re.compile(r"step_(\d+)")                  # export_dir's name
 
@@ -126,10 +131,10 @@ def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Pa
     subprocess.run(cmd, check=True)
 
 
-def exports_needed(run: Path, steps: list[int], keep: set[int]) -> list[int]:
+def exports_needed(rec: dict, steps: list[int], keep: set[int]) -> list[int]:
     """The steps that must be exported: the ones asked for with --export,
-    or every step when the run cannot score in place."""
-    in_place = distill_export.scores_in_place(read_json(run / distill_train.RUN_JSON))
+    or every step when the run (its run.json `rec`) cannot score in place."""
+    in_place = distill_export.scores_in_place(rec)
     return [s for s in steps if s in keep or not in_place]
 
 
@@ -214,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     per_pos = run / PER_POS
     per_pos.mkdir(parents=True, exist_ok=True)
     link_reference(Path(ref_dir), ref, corpora, per_pos)
-    exported = exports_needed(run, steps, {int(x) for x in a.export.split(",") if x})
+    rec = read_json(run / distill_train.RUN_JSON)
+    exported = exports_needed(rec, steps, {int(x) for x in a.export.split(",") if x})
     try:
         writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes)
     except DistillError as e:
@@ -222,11 +228,19 @@ def main(argv: list[str] | None = None) -> int:
     if writes["total_bytes"]:
         log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
                  writes["total_bytes"] / 1e9, a.max_write_gb)
-    base = Path(read_json(run / distill_train.RUN_JSON)["artifact"])
+    base = Path(rec["artifact"])
     rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
     run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
-    print(format_table(table(steps, ref, corpora, per_pos, a.split), ref, corpora))
+    rows = table(steps, ref, corpora, per_pos, a.split)
+    write_json_atomic(run / PAIRS_JSON, {
+        "rows": rows, "reference": {"name": ref, "dir": str(Path(ref_dir).resolve())},
+        "caches": a.cache, "args": vars(a), "writes": writes,
+        "rungs": {k: str(v) for k, v in rungs.items()}, "tuned": tuned,
+        "ladder_out": str(run / LADDER_JSON),
+        **provenance.scorer_record(base, version_stamp.build(model_dir=base))})
+    print(format_table(rows, ref, corpora))
+    log.info("-> %s", run / PAIRS_JSON)
     return 0
 
 

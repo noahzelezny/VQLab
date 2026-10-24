@@ -97,6 +97,11 @@ def test_snapshots_score_in_place_in_one_ladder_and_pair_against_the_base(
     out = capsys.readouterr().out
     assert "-16.67%" in out and "-50.00%" in out and "-10.00%" in out   # whole, copy, first
     assert (run / KS.PER_POS / "base__code.safetensors").is_symlink()
+    kept = json.loads((run / KS.PAIRS_JSON).read_text())
+    assert kept["rows"]["2"]["code"]["pct"] == pytest.approx(-16.67, abs=0.01)
+    assert kept["reference"]["name"] == "base" and kept["writes"]["exports"] == 0
+    assert kept["ladder_out"] == str(run / KS.LADDER_JSON)
+    assert {"measured", "numerics", "code"} <= set(kept)
 
 
 def test_export_is_opt_in_reused_and_scored_from_the_export(tmp_path, monkeypatch):
@@ -145,7 +150,7 @@ def test_a_run_that_cannot_score_in_place_exports_every_step_under_the_guard(tmp
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     rec["config"]["groups"] = [*rec["config"]["groups"], vq_train.Group.VQ_LATENT.value]
     write_json(run / distill_train.RUN_JSON, rec)
-    assert KS.exports_needed(run, [2, 4], set()) == [2, 4]
+    assert KS.exports_needed(rec, [2, 4], set()) == [2, 4]
     each = KS.distill_export.export_write_bytes(run)
     assert each == (tmp_path / "base" / "model.safetensors").stat().st_size   # the one shard
     got = KS.check_export_writes(run, [2, 4], 1e6, False)
