@@ -205,8 +205,10 @@ CHECK_EVERY_STEPS = 32
 # buffer COUNT, at 58 GiB in use) ~40 min into one generator, twice, and
 # emptying the buffer cache every 256 steps did not stop it (F217). F215's
 # fixed batches, a fresh generator per batch, never hit it. So a generator
-# admits prompts only for its first RECYCLE_AFTER_STEPS decode steps, drains
-# its live sequences (at most max_tokens more), and is replaced.
+# lives RECYCLE_AFTER_STEPS decode steps, then its live sequences MOVE to a
+# fresh one (each one's own extracted cache, its sampled-but-unfed next
+# token as the prompt), so no slot idles through a drain. A drain instead
+# (F217's first fix) left the M3 at ~64 answer tok/s against a ~150 ceiling.
 RECYCLE_AFTER_STEPS = 4096
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
 KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
@@ -371,6 +373,16 @@ def batch_continue(model, tokenizer, prompts: Sequence[list[int]], sampler,
     return out
 
 
+@dataclass
+class _Live:
+    """A sequence moving between generators: its prompt index, its answer
+    ids (the last one sampled but not yet fed: the next generator's prompt)
+    and its cache (the prompt and every answer id but the last)."""
+    index: int
+    answer: list[int]
+    cache: list
+
+
 def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
                        max_tokens: int, batch_size: int,
                        check: Callable[[], None] | None = None
@@ -379,24 +391,26 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     finishes, `batch_size` live sequences at a time through an mlx-lm
     BatchGenerator: a finished sequence's rows leave the batch's caches and
     the next prompt is admitted, so memory follows the live sequences, not
-    the longest answer of a fixed batch. A generator admits for
-    RECYCLE_AFTER_STEPS steps, drains, and is replaced (its buffer count
-    grows with its lifetime). An EOS ends a sequence and is not kept, as
-    batch_generate does. `check()` runs every CHECK_EVERY_STEPS decode steps
+    the longest answer of a fixed batch. Every RECYCLE_AFTER_STEPS steps the
+    live sequences move to a fresh generator (its buffer count grows with
+    its lifetime). An EOS ends a sequence and is not kept, as batch_generate
+    does. `check()` runs every CHECK_EVERY_STEPS decode steps
     (memory.watchdog: it raises, and the answers already yielded stand)."""
     import mlx.core as mx
     todo = collections.deque(range(len(prompts)))
-    while todo:
-        yield from _one_generator(model, tokenizer, prompts, todo, sampler, max_tokens,
-                                  batch_size, check)
+    moving: list[_Live] = []
+    while todo or moving:
+        moving = yield from _one_generator(model, tokenizer, prompts, todo, moving, sampler,
+                                           max_tokens, batch_size, check)
         mx.clear_cache()
 
 
 def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
-                   sampler, max_tokens: int, batch_size: int,
-                   check: Callable[[], None] | None) -> Iterator[tuple[int, list[int]]]:
-    """continuous_answers' one generator: prompts taken from `todo` as
-    slots free, until RECYCLE_AFTER_STEPS, then its live sequences drained."""
+                   moving: list[_Live], sampler, max_tokens: int, batch_size: int,
+                   check: Callable[[], None] | None):
+    """continuous_answers' one generator: the `moving` sequences resumed,
+    prompts taken from `todo` as slots free; after RECYCLE_AFTER_STEPS (once
+    no prompt is mid-prefill) it stops and returns its live sequences."""
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
                          sampler=sampler, max_tokens=max_tokens,
@@ -411,7 +425,15 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
             for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
                 index[u], got[u] = i, []
     try:
-        admit(batch_size)
+        if moving:
+            uids = gen.insert([m.answer[-1:] for m in moving],
+                              max_tokens=[max_tokens - len(m.answer) for m in moving],
+                              caches=[m.cache for m in moving],
+                              all_tokens=[list(prompts[m.index]) + m.answer[:-1]
+                                          for m in moving])
+            for u, m in zip(uids, moving, strict=True):
+                index[u], got[u] = m.index, m.answer
+        admit(batch_size - len(moving))
         steps = 0
         while responses := gen.next_generated():
             freed = 0
@@ -425,10 +447,46 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
             steps += 1
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
-            if freed and steps < RECYCLE_AFTER_STEPS:
-                admit(freed)
+            admit(freed)
+            if steps >= RECYCLE_AFTER_STEPS and not _prefilling(gen):
+                done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), max_tokens)
+                for i, answer in done:
+                    yield i, [int(t) for t in prompts[i]] + answer
+                return live
+        return []
     finally:
         gen.close()
+
+
+def _prefilling(gen) -> bool:
+    """A prompt is queued or mid-prefill (it cannot move yet). This and
+    `_moved` read mlx-lm BatchGenerator internals (no public API exposes a
+    live sequence's unfed next id); the venv pins mlx-lm, and the recycle
+    tests in test_selfgen.py fail if those internals move."""
+    return bool(gen._unprocessed_sequences) or len(gen._prompt_batch) > 0
+
+
+def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
+           max_tokens: int) -> tuple[list[tuple[int, list[int]]], list[_Live]]:
+    """The generator's live sequences with their own extracted caches and the
+    next id each sampled (mlx-lm's GenerationBatch keeps it unfed) ->
+    (sequences that id finishes: EOS or the length cap, as (prompt index,
+    answer)), (the rest, to move)."""
+    batch = gen._generation_batch
+    if not len(batch):
+        return [], []
+    nxt = batch._next_tokens.tolist()
+    caches = gen.extract_cache(list(batch.uids))
+    done, live = [], []
+    for k, u in enumerate(batch.uids):
+        t, answer = int(nxt[k]), got[u]
+        if t in eos:
+            done.append((index[u], answer))
+        elif len(answer) + 1 >= max_tokens:
+            done.append((index[u], [*answer, t]))
+        else:
+            live.append(_Live(index[u], [*answer, t], caches[u][0]))
+    return done, live
 
 
 def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch_size: int,

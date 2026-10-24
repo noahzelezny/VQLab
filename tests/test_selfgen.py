@@ -393,3 +393,40 @@ def test_generators_are_recycled_without_changing_greedy_answers(tiny, on_cpu, m
     monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 2)
     got = dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3))
     assert got == want and len(got) == len(PROMPTS) and len(made) >= 3
+
+
+def _tiny_hybrid():
+    """A qwen3_5-shaped hybrid (linear-attention ArraysCache layers between
+    KVCache ones), the cache mix the 27B moves between generators."""
+    import mlx.core as mx
+    from mlx_lm.models import qwen3_5
+    tc = {"model_type": "qwen3_5", "hidden_size": 64, "intermediate_size": 128,
+          "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+          "head_dim": 16, "rms_norm_eps": 1e-6, "vocab_size": 96,
+          "linear_num_value_heads": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 16,
+          "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4,
+          "full_attention_interval": 2, "tie_word_embeddings": False,
+          "max_position_embeddings": 512,
+          "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                              "rope_type": "default"}}
+    mx.random.seed(3)
+    m = qwen3_5.Model(qwen3_5.ModelArgs.from_dict({"model_type": "qwen3_5",
+                                                   "text_config": tc}))
+    mx.eval(m.parameters())
+    return m
+
+
+def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(on_cpu, monkeypatch):
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = _tiny_hybrid(), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    moved, real = [], selfgen._moved
+
+    def counted(*a):
+        done, live = real(*a)
+        moved.append(len(live))
+        return done, live
+    monkeypatch.setattr(selfgen, "_moved", counted)
+    assert dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3)) == want
+    assert sum(moved) >= 3                  # sequences really changed generators
