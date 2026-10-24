@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -49,6 +50,7 @@ from vqlab import config
 from vqlab.core.artifacts.artifact import (
     Artifact,
     layer_of,
+    read_header,
     text_config,
     write_config,
     write_index,
@@ -183,18 +185,25 @@ def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
 def tuned_bytes(model_dir: Path, spec: str | None) -> int:
     """What `apply_tuned_spec` holds beside the model while it applies: the
     run's tuned tensors as fp32 masters (as tuned_params loads them) and
-    their storage-dtype cast, priced from `model_dir`'s headers; 0 without a
-    spec."""
+    their storage-dtype cast, priced from `model_dir`'s headers, or for a
+    param the artifact does not hold (a probe group's offsets, a vq-latent)
+    from the shape the run's INIT recorded; 0 without a spec."""
     if not spec:
         return 0
     run, _ = parse_tuned_spec(spec)
     rec = read_json(run / distill_train.RUN_JSON)
     base = Artifact.open(model_dir)
+    init = run / distill_train.INIT
+    init_head = read_header(init) if init.exists() else {}
     total = 0
     for k, name in rec["dtypes"].items():
+        size = getattr(mx, name).size
         if k in base.index:
             stored = base.stored_bytes([k])
-            total += stored + stored * 4 // getattr(mx, name).size
+            total += stored + stored * 4 // size
+        elif k in init_head:
+            n = math.prod(init_head[k]["shape"])
+            total += n * size + n * 4             # the cast, and the fp32 master
     return total
 
 

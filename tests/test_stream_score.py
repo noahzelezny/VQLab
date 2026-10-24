@@ -50,6 +50,10 @@ def test_memory_need_prices_a_tuned_snapshot(tmp_path):
                                                          "not.in.base": "bfloat16"}}))
     base = stream_score.memory_need(d, 6)
     assert stream_score.memory_need(d, 6, tuned=f"{run}:4") == base + 32 + 32
+    # a param the artifact does not hold is priced from the run's init shape:
+    # 4 elements as a bf16 cast and an fp32 master
+    save_file({"not.in.base": np.zeros(4, np.float32)}, str(run / "init.safetensors"))
+    assert stream_score.memory_need(d, 6, tuned=f"{run}:4") == base + 64 + 4 * 2 + 4 * 4
 
 
 def _header_only(d, cfg, tensors):
