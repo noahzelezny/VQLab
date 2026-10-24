@@ -1,8 +1,8 @@
 """The selftest's tiny synthetic models: a dense checkpoint, a qwen3_5-shaped
 MoE teacher + VQ base (geo-build), an affine MoE base (fit-moe), an
 unknown-family teacher (family-profile / onboard), a decoder that turns any
-VQ artifact back into dense weights, and a 2-layer llama teacher with its VQ
-student (fit distill)."""
+VQ artifact back into dense weights, a 2-layer llama teacher with its VQ
+student (fit distill), and a tiny qwen3_5_moe in the 35B's shape (LoRA)."""
 from __future__ import annotations
 
 import pathlib
@@ -279,6 +279,30 @@ def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
                 "pack_bits": pack_bits}
     mx.eval(student.parameters())
     return student, entries
+
+
+def tiny_hybrid_moe_lm(seed: int = 0):
+    """A tiny mlx-lm qwen3_5_moe (the 35B's shape: a linear-attention layer
+    then a full-attention one, 6 routed experts top-2 and a gated shared
+    expert, a VLM-style `language_model.` prefix) that runs on the CPU."""
+    from mlx_lm.models import qwen3_5_moe
+    text = {"model_type": "qwen3_5_moe_text", "hidden_size": 32, "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "full_attention_interval": 2, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 16, "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4, "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
+            "intermediate_size": 24, "vocab_size": DISTILL_VOCAB, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu", "max_position_embeddings": 512, "attn_output_gate": True,
+            "num_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 12,
+            "shared_expert_intermediate_size": 10, "tie_word_embeddings": False,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0,
+                                "partial_rotary_factor": 0.5}}
+    mx.random.seed(seed)
+    model = qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(
+        {"model_type": "qwen3_5_moe", "text_config": text}))
+    mx.eval(model.parameters())
+    return model
 
 
 def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Path:
