@@ -21,7 +21,7 @@ import re
 import shutil
 import struct
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import cached_property
 
 INDEX = "model.safetensors.index.json"
@@ -121,6 +121,21 @@ class Artifact:
 
     def header(self, shard: str) -> dict:
         return read_header(self.dir / shard)
+
+    def stored_bytes(self, keys: Iterable[str]) -> int:
+        """The data bytes `keys` occupy in the shards as stored (packed codes
+        at their pack_bits, unpacked ones at their own dtype), read from the
+        headers, each shard's once. A key the index lacks raises KeyError."""
+        by_shard = collections.defaultdict(list)
+        for k in keys:
+            by_shard[self.index[k]].append(k)
+        n = 0
+        for shard, ks in by_shard.items():
+            h = self.header(shard)
+            for k in ks:
+                a, b = h[k]["data_offsets"]
+                n += b - a
+        return n
 
     def shard_path(self, shard: str) -> str:
         return os.path.realpath(self.dir / shard)

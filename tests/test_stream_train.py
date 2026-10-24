@@ -422,7 +422,7 @@ def test_moe_latent_disk_resume_from_a_torn_step_equals_uninterrupted(tmp_path):
     run = tmp_path / "torn"
     _train_latent(fresh, base, tg, run, "disk", steps=2, reassign_every=2)
     pages = run / S.PAGE_DIR
-    assert any(k.startswith(S.CODES_PREFIX) for k in mx.load(str(S.page_file(pages, 0, 2))))
+    assert any(k.startswith(T.CODES_PREFIX) for k in mx.load(str(S.page_file(pages, 0, 2))))
     for i in (1, 2):
         S.page_file(pages, i, 3).write_bytes(S.page_file(pages, i, 2).read_bytes())
     (pages / "page_0000_s000003.partial.safetensors").write_bytes(b"torn")
@@ -430,6 +430,28 @@ def test_moe_latent_disk_resume_from_a_torn_step_equals_uninterrupted(tmp_path):
     assert st.step == 4
     assert T.losses(run) == T.losses(tmp_path / "whole")
     assert _equal(_final(run), _final(tmp_path / "whole"))
+
+
+@pytest.mark.parametrize("stream", ["", "resident"])
+def test_moe_latent_resume_between_reassignments_equals_uninterrupted(tmp_path, stream):
+    """--reassign-every 3, stopped at steps 2 and 4 (checkpoints between
+    re-assignments) and resumed: the codes the checkpoint bound are restored,
+    so the resumed run re-assigns on the same steps and ends where the
+    uninterrupted one does (losses and latent_moved, code log, final codes
+    and scales)."""
+    fresh, base, tg = _moe_setup(tmp_path)
+    whole = tmp_path / "whole"
+    _train_latent(fresh, base, tg, whole, stream, steps=6, reassign_every=3)
+    run = tmp_path / "resumed"
+    for steps in (2, 4, 6):
+        st = _train_latent(fresh, base, tg, run, stream, steps=steps, reassign_every=3)
+    assert st.step == 6
+    logged = [(r / T.LOSS_LOG).read_text().splitlines() for r in (run, whole)]
+    assert logged[0] == logged[1] and "latent_moved" in logged[0][0]
+    strip = [[{k: v for k, v in rec.items() if k != "reassign_s"} for rec in _codes_log(r)]
+             for r in (run, whole)]
+    assert strip[0] == strip[1] and [r["step"] for r in strip[0]] == [1, 4]
+    assert _equal(_final(run), _final(whole))
 
 
 @pytest.mark.parametrize("stream", ["", "disk"])

@@ -386,6 +386,9 @@ def test_latent_run_logs_its_code_switches_and_exports_codes(tmp_path, every):
     final = T.tuned_params(run, 0)
     assert {k.rsplit(".", 1)[-1] for k in final} == {"codes", "vq_scales"}
     assert len(final) == 2 * len(names)
+    moved = [json.loads(ln) for ln in (run / T.LOSS_LOG).read_text().splitlines()]
+    assert [r["step"] for r in moved] == [1, 2, 3, 4]
+    assert all(0 < r["latent_moved"] <= 1 for r in moved)     # fp32 latents all move
 
 
 def test_stochastic_rounding_keeps_sub_ulp_updates_and_is_keyed():
@@ -427,15 +430,71 @@ def test_stateless_latent_opt_keeps_no_moments(opt):
     assert new[sc].dtype == mx.float32 and mx.all(new[sc] < 1).item()
 
 
+def test_optimizer_step_tallies_the_latent_elements_that_moved():
+    """A sign step of 1e-4 on bf16 latents near 1.0 (under half an ulp):
+    nearest rounding moves none, stochastic some; the tally counts only
+    latents."""
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    lat, sc = "m.layers.0.mlp.up_proj.vq_latent", "m.layers.0.mlp.up_proj.vq_scales"
+    params = {lat: mx.ones((4096,), mx.bfloat16), sc: mx.ones((2,))}
+    grads = {lat: mx.ones((4096,), mx.bfloat16), sc: mx.ones((2,))}
+    for rounding, lo, hi in (("nearest", 0, 0), ("stochastic", 1, 4095)):
+        cfg = T.TrainConfig(groups=groups, lr=1e-4, latent_opt="sign", latent_dtype="bf16",
+                            latent_rounding=rounding)
+        moved = [0, 0]
+        T.optimizer_step(params, grads, cfg.adam(params), cfg, 1, moved)
+        assert moved[1] == 4096 and lo <= moved[0] <= hi
+    assert T.moved_fraction([0, 0]) is None and T.moved_fraction([1, 4]) == 0.25
+
+
+def test_check_latent_lr_refuses_a_vanishing_bf16_nearest_sign_update():
+    """bf16 + nearest + sign at an lr under 2^-9 x median|latent| trains
+    nothing: refused; sgd is warned; stochastic rounding, fp32, Adam or an
+    lr above the floor pass."""
+    groups = frozenset({vq_train.Group.VQ_LATENT})
+    bad = T.TrainConfig(groups=groups, lr=1e-4, latent_opt="sign", latent_dtype="bf16",
+                        latent_rounding="nearest")
+    median = T.latent_median({"a": mx.full((3000,), 0.5, mx.bfloat16),
+                              "b": -mx.full((10,), 4.0)})
+    assert median == 0.5                       # floor 2^-10 ~ 9.8e-4 > 1e-4
+    with pytest.raises(DistillError, match="rounds away"):
+        T.check_latent_lr(bad, median, lambda *_a: None)
+    said = []
+    T.check_latent_lr(dataclasses.replace(bad, latent_opt="sgd"), median, said.append)
+    assert len(said) == 1 and "WARNING" in said[0]
+    for ok in (dataclasses.replace(bad, latent_rounding="stochastic"),
+               dataclasses.replace(bad, latent_dtype="fp32"),
+               dataclasses.replace(bad, latent_opt="adam"),
+               dataclasses.replace(bad, latent_lr=1e-3)):
+        T.check_latent_lr(ok, median, said.append)
+    assert len(said) == 1
+
+
 def test_latent_bytes_per_weight_by_mode():
     """bf16 + a stateless optimizer holds a latent and its codes; Adam adds
-    two moments, in memory the gradient tree (and Adam's fp32 view of a
-    bf16 latent)."""
+    two moments, in memory the gradient tree and Adam's fp32 output tree
+    (and its fp32 view of a bf16 latent). fp32 + Adam in memory is the 2B's
+    ~20 B/weight."""
     assert T.latent_bytes_per_weight("bf16", "sign", "resident") == 2.5
     assert T.latent_bytes_per_weight("bf16", "adam", "resident") == 6.5
-    assert T.latent_bytes_per_weight("fp32", "adam", "") == 16.5
+    assert T.latent_bytes_per_weight("fp32", "adam", "") == 20.5
     assert T.latent_bytes_per_weight("bf16", "sign", "") == 4.5
-    assert T.latent_bytes_per_weight("bf16", "adam", "") == 12.5
+    assert T.latent_bytes_per_weight("bf16", "adam", "") == 16.5
+    assert T.latent_bytes_per_weight("fp32", "sgd", "") == 8.5
+
+
+def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():
+    """--loss rest adds 4 fp32 vocabulary arrays per live position (the
+    batch in memory, one row streamed); a streamed run adds every row's
+    bf16 hidden at every layer boundary; the tempered in-memory run, what
+    the seeds measured, adds nothing."""
+    model = {"text_config": {"hidden_size": 64, "num_hidden_layers": 3}}
+    rest = T.TrainConfig(groups=frozenset(), batch_size=2, loss="rest", temperature=1.0)
+    assert T.extra_bytes(rest, model, 10, 100) == 4 * 2 * 10 * 100 * 4
+    assert T.extra_bytes(dataclasses.replace(rest, loss="tempered"), model, 10, 100) == 0
+    streamed = dataclasses.replace(rest, stream="resident")
+    assert T.extra_bytes(streamed, model, 10, 100) == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2
+    assert T.memory_estimate(GIB, 1024, extra=7) - T.memory_estimate(GIB, 1024) == 7
 
 
 # the 35B's vq-latent at 2-bit d4-K256: ~32.2 G expert weights, 40 layers
@@ -459,15 +518,17 @@ def test_write_guard_refuses_disk_paged_latents_on_the_35b():
 
 def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():
     """Resident bf16 + sign on the 35B checkpointed once (at the end) and
-    snapshotted as codes every 200 steps writes one 64 GB checkpoint and six
-    8 GB code files: over 50 GB, under a 150 GB budget; checkpointing every
-    50 steps is refused at that budget too."""
+    snapshotted as codes every 200 steps writes one ~81 GB checkpoint (64 GB
+    of latents, 16 GB of the codes they run) and six 8 GB code files: over
+    50 GB, under a 150 GB budget; checkpointing every 50 steps is refused at
+    that budget too."""
     groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
     cfg = T.TrainConfig(groups=groups, steps=1000, stream="resident", latent_dtype="bf16",
                         latent_opt="sign", ckpt_every=1000, snapshot_every=200)
     est = T.write_estimate(cfg, Q35)
     assert est["checkpoints"] == 1 and est["kept_files"] == 6
-    assert 100e9 < est["total_bytes"] < 130e9
+    assert est["checkpoint_bytes"] - 2 * Q35.code_count == 0.4e9 + 64.4e9 + 0.8e9
+    assert 120e9 < est["total_bytes"] < 140e9
     T.check_writes(est, 150, False)
     often = T.write_estimate(dataclasses.replace(cfg, ckpt_every=50), Q35)
     with pytest.raises(DistillError):

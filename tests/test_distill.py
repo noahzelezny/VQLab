@@ -308,18 +308,28 @@ def test_latent_flags_need_vq_latent(tmp_path):
 
 
 def test_latent_sizes_count_the_band_and_the_stored_codes():
-    """_latent_sizes from the config alone: weights per layer, stored code
-    bytes (K256 -> one byte a subvector), the band only with --latent-layers."""
+    """_latent_sizes: weights per layer from the config, code bytes as the
+    shards store them (packed K512 at 9 bits, not a uint16 per code; a
+    uint16 K16 tensor at 2 bytes, not 4 bits), the band only with
+    --latent-layers."""
+    stored = {f"model.layers.{i}.mlp.experts.up_proj.codes": 4 * 8 * 4 * 9 // 8
+              for i in range(3)}
+    stored["model.layers.0.self_attn.q_proj.codes"] = 8 * 2 * 2
+
     class Art:
         def map(self, name):
             if name == "vq_modules":
                 return {f"model.layers.{i}.mlp.experts.up_proj":
-                        {"experts": 4, "out": 8, "in": 16, "k": 256, "dim": 4}
-                        for i in range(3)}
+                        {"experts": 4, "out": 8, "in": 16, "k": 512, "dim": 4,
+                         "pack_bits": 9} for i in range(3)}
             return {"model.layers.0.self_attn.q_proj": {"out": 8, "in": 8, "k": 16, "dim": 4}}
+
+        def stored_bytes(self, keys):
+            return sum(stored[k] for k in keys)
     sizes, largest = distill._latent_sizes(Art(), None)
     assert (sizes.latent_weights, largest) == (3 * 512 + 64, 512 + 64)
     assert sizes.code_count == (3 * 512 + 64) // 4
-    assert sizes.code_bytes == 3 * 128 + 16 * 4 // 8
-    band, _ = distill._latent_sizes(Art(), range(1, 3))
+    assert sizes.code_bytes == sum(stored.values())
+    band, _ = distill._latent_sizes(Art(), frozenset({1, 2}))
     assert band.latent_weights == 2 * 512
+    assert band.code_bytes == 2 * 4 * 8 * 4 * 9 // 8     # only the band's codes priced

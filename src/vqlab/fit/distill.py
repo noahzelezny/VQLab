@@ -380,7 +380,8 @@ def cmd_train(a) -> int:
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
-        distill_train.activation_scale(art.config)),
+        distill_train.activation_scale(art.config),
+        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config))),
         "this training step", a.force_memory, _log)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
@@ -453,7 +454,9 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
 
 def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
     """vq-latent's latents on `model` (vq_train.init_latents; `deferred`: left
-    empty for the disk pager) -> the pager's latent source when deferred."""
+    empty for the disk pager), their lr checked against their magnitude
+    (distill_train.check_latent_lr) -> the pager's latent source when
+    deferred."""
     teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
     how = vq_train.LatentInit(cfg.latent_init)
     teacher = Path(teacher) if teacher else None
@@ -468,18 +471,29 @@ def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
          + (f" ({cfg.latent_rounding} rounding)" if cfg.latent_dtype == "bf16" else "")
          + f", re-assigned every {cfg.reassign_every} steps"
          + (", paged a layer at a time" if deferred else ""))
-    return vq_train.latent_source(model, how, teacher, dtype) if deferred else None
+    source = vq_train.latent_source(model, how, teacher, dtype) if deferred else None
+    if deferred:
+        # one module's latent stands in: the rest are never held at once
+        first = next(name for name, _ in vq_train.latent_modules(model))
+        sample = {first: source(first)}
+    else:
+        sample = vq_train.latent_params(model)
+    distill_train.check_latent_lr(cfg, distill_train.latent_median(sample), _log)
+    return source
 
 
-def _latent_sizes(art, layers: range | None) -> tuple[distill_train.RunSizes, int]:
-    """The vq-latent sizes of `art` from its config (before anything loads):
-    every VQ linear's weights (dense out x in, a switch module's experts x
-    out x in; with `layers`, only that band's), their stored codes' bytes
-    and subvector count (params 0: the caller's) -> (those, the largest
-    decoder layer's weights, what disk streaming holds at once)."""
+def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.RunSizes, int]:
+    """The vq-latent sizes of `art` from its config and shard headers
+    (before anything loads): every VQ linear's weights (dense out x in, a
+    switch module's experts x out x in; with `layers`, only that band's),
+    their codes' bytes as the shards store them (Artifact.stored_bytes:
+    packed at pack_bits, else the codes' own dtype; what a kept file
+    writes) and their subvector count (params 0: the caller's) -> (those,
+    the largest decoder layer's weights, what disk streaming holds at once)."""
     from vqlab.core.artifacts.artifact import layer_of
     by_layer: dict = {}
-    code_bytes = code_count = 0
+    code_count = 0
+    coded = []
     for name, e in {**art.map("vq_linear"), **art.map("vq_modules")}.items():
         li = layer_of(name)
         if layers is not None and li not in layers:
@@ -487,8 +501,9 @@ def _latent_sizes(art, layers: range | None) -> tuple[distill_train.RunSizes, in
         w = e.get("experts", 1) * e["out"] * e["in"]
         by_layer[li] = by_layer.get(li, 0) + w
         code_count += w // e["dim"]
-        code_bytes += w // e["dim"] * max(1, (e["k"] - 1).bit_length()) // 8
-    sizes = distill_train.RunSizes(0, sum(by_layer.values()), code_bytes, code_count)
+        coded.append(f"{name}.codes")
+    sizes = distill_train.RunSizes(0, sum(by_layer.values()), art.stored_bytes(coded),
+                                   code_count)
     return sizes, max(by_layer.values(), default=0)
 
 
@@ -645,8 +660,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    default="stochastic",
                    help="vq-latent: how an update lands in a bf16 latent")
     r.add_argument("--latent-layers",
-                   help="vq-latent: only decoder layers a-b (inclusive) get latents; the "
-                        "rest keep their codes frozen")
+                   help="vq-latent: only these decoder layers (a-b inclusive, or 0-3,7) get "
+                        "latents; the rest keep their codes frozen")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
                    help="refuse a run estimated to write more than this many GB in "
                         "total (checkpoints, pages, snapshots, final)")

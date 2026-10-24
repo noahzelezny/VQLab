@@ -46,7 +46,9 @@ and final keep it as its codes (`Strategy.kept`).
 RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
 written, each whole (temp + rename). Re-running the same command resumes
 from the latest checkpoint; the data order is a pure function of (seed,
-step), so a resumed run equals an uninterrupted one bit for bit. The loss
+step) and a checkpoint keeps the vq-latent codes its next step runs (so
+`--reassign-every N` resumes between re-assignments), so a resumed run
+equals an uninterrupted one bit for bit. The loss
 of every step is appended to loss.jsonl at each checkpoint (state.json
 stays small: rewriting a growing list at every checkpoint is quadratic).
 """
@@ -217,7 +219,7 @@ class State:
         d = read_json(f)
         old = d.pop("loss", None)
         if old and not (Path(run) / LOSS_LOG).exists():
-            _append_losses(Path(run), [tuple(x) for x in old])
+            _append_losses(Path(run), [(x[0], x[1], None) for x in old])
             d["last_loss"] = old[-1][1]
         return cls(**{k: v for k, v in d.items() if k in {f.name for f in dataclasses.fields(cls)}})
 
@@ -225,10 +227,18 @@ class State:
         write_json_atomic(Path(run) / STATE, dataclasses.asdict(self))
 
 
-def _append_losses(run: Path, losses: Iterable[tuple[int, float]]) -> None:
+Logged = tuple[int, float, float | None]   # (step, loss, latent elements moved / total)
+
+
+def _append_losses(run: Path, losses: Iterable[Logged]) -> None:
+    """Append loss.jsonl records; a vq-latent step's carries `latent_moved`,
+    the fraction of latent elements its update changed."""
     with (run / LOSS_LOG).open("a") as f:
-        for step, loss in losses:
-            f.write(json.dumps({"step": step, "loss": loss}) + "\n")
+        for step, loss, moved in losses:
+            rec = {"step": step, "loss": loss}
+            if moved is not None:
+                rec["latent_moved"] = moved
+            f.write(json.dumps(rec) + "\n")
 
 
 def _trim_log(run: Path, step: int, name: str = LOSS_LOG) -> None:
@@ -337,13 +347,17 @@ def rounding_key(seed: int, step: int, key: str) -> mx.array:
 
 
 def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
-                   opt: optim.Optimizer, cfg: TrainConfig, step: int) -> dict[str, mx.array]:
+                   opt: optim.Optimizer, cfg: TrainConfig, step: int,
+                   moved: list[int] | None = None) -> dict[str, mx.array]:
     """One update of `params` at (1-based) `step`: Adam on cfg.adam_keys at
     each key's lr_scale, a stateless latent (`--latent-opt`) by
     p - lr * g (sgd) or p - lr * sign(g) (sign) at the latent lr; the
     update is taken in fp32 and lands in each param's own dtype
     (`to_storage`), one tensor at a time, so a bf16 latent never has an fp32
-    copy beside it for longer than its own update."""
+    copy beside it for longer than its own update. `moved` ([changed,
+    total], added to) tallies the latent elements whose stored value the
+    update changed: a bf16 latent under nearest rounding can drop every
+    update below half an ulp (`check_latent_lr`)."""
     adam = cfg.adam_keys(params)
     out = dict(params)
     if adam:
@@ -358,8 +372,50 @@ def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
             out[k] = to_storage(out[k], v.dtype, cfg.latent_rounding,
                                 rounding_key(cfg.seed, step, k))
             mx.eval(out[k])
+        if moved is not None and is_latent(k):
+            moved[0] += int(mx.sum(out[k] != v).item())
+            moved[1] += v.size
     mx.eval(out)
     return out
+
+
+# below this fraction of a latent's median magnitude, a bf16 update under
+# nearest rounding lands under half an ulp and is dropped (bf16 keeps 8
+# significant bits: an ulp is 2^-7..2^-8 of the value, half of it 2^-8..2^-9)
+BF16_VANISHING_LR = 2.0 ** -9
+MEDIAN_SAMPLE = 1 << 16     # latent elements sampled per tensor for the median
+
+
+def latent_median(latents: Mapping[str, mx.array]) -> float:
+    """The median |latent| over a strided sample of every latent (the 35B's
+    are ~32 G elements; a sample sets an lr floor as well as all of them)."""
+    parts = []
+    for v in latents.values():
+        flat = v.reshape(-1)
+        stride = max(1, flat.size // MEDIAN_SAMPLE)
+        parts.append(np.abs(np.array(flat[::stride].astype(mx.float32))))
+    return float(np.median(np.concatenate(parts))) if parts else 0.0
+
+
+def check_latent_lr(cfg: TrainConfig, median: float, log: Callable[..., None]) -> None:
+    """Refuse a bf16 latent under nearest rounding with `--latent-opt sign`
+    at a latent lr below BF16_VANISHING_LR x the latents' `median`
+    magnitude: every update rounds back to the value it left, so the run
+    trains nothing. sgd's update is lr x |g|, so it is warned, not refused.
+    Stochastic rounding keeps such updates alive in expectation."""
+    if (cfg.latent_dtype != "bf16" or cfg.latent_rounding != "nearest"
+            or cfg.latent_opt == "adam" or not median):
+        return
+    lr, floor = cfg.latent_lr or cfg.lr, BF16_VANISHING_LR * median
+    if lr >= floor:
+        return
+    msg = (f"latent lr {lr:g} is below 2^-9 x the median |latent| ({median:.3g}) = "
+           f"{floor:.3g}: under bf16 nearest rounding")
+    if cfg.latent_opt == "sign":
+        raise DistillError(f"{msg} every sign update rounds away; raise --latent-lr, "
+                           f"use --latent-rounding stochastic or --latent-dtype fp32")
+    log(f"WARNING: {msg} an sgd update moves a latent only where lr x |g| reaches "
+        f"half an ulp; watch latent_moved in loss.jsonl")
 
 
 # ------------------------------------------------------------------ loss
@@ -482,12 +538,19 @@ def snapshot(run: Path, step: int) -> Path:
     return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
 
 
-def pack_page(params: dict[str, mx.array], opt_state: dict) -> dict[str, mx.array]:
-    """fp32 params and an optimizer state tree as one flat tensor dict
-    (p:/o: keys): the checkpoint format, whole-run here and per layer in
-    stream_train."""
+CODES_PREFIX = "c:"     # a checkpoint's bound vq-latent codes, beside p: and o:
+
+
+def pack_page(params: dict[str, mx.array], opt_state: dict,
+              codes: Mapping[str, mx.array] | None = None) -> dict[str, mx.array]:
+    """fp32 params, an optimizer state tree and the vq-latent codes the next
+    step runs (module path -> codes) as one flat tensor dict (p:/o:/c:
+    keys): the checkpoint format, whole-run here and per layer in
+    stream_train. The codes are state: under --reassign-every N > 1 a
+    resume between re-assignments must run the codes it stopped on."""
     tensors = {f"p:{k}": v for k, v in params.items()}
     tensors.update({f"o:{k}": v for k, v in tree_flatten(opt_state)})
+    tensors.update({f"{CODES_PREFIX}{k}": v for k, v in (codes or {}).items()})
     return tensors
 
 
@@ -496,6 +559,18 @@ def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict
     params = {k[2:]: v for k, v in tensors.items() if k.startswith("p:")}
     return params, tree_unflatten([(k[2:], v) for k, v in tensors.items()
                                    if k.startswith("o:")])
+
+
+def unpack_codes(tensors: Mapping[str, mx.array]) -> dict[str, mx.array]:
+    """A packed page's codes (module path -> codes; empty when it has none:
+    no latents, or a checkpoint written before codes were kept)."""
+    return {k[len(CODES_PREFIX):]: v for k, v in tensors.items()
+            if k.startswith(CODES_PREFIX)}
+
+
+def moved_fraction(moved: Sequence[int]) -> float | None:
+    """[changed, total] latent elements -> the fraction (None: no latents)."""
+    return moved[0] / moved[1] if moved[1] else None
 
 
 # ------------------------------------------------------------ strategies
@@ -509,6 +584,8 @@ class Strategy(Protocol):
 
     def step(self, batch: Batch) -> float: ...
 
+    def latent_moved(self) -> float | None: ...
+
     def params(self) -> dict[str, mx.array]: ...
 
     def kept(self) -> dict[str, mx.array]: ...
@@ -517,14 +594,18 @@ class Strategy(Protocol):
 
 
 class Resumable(Protocol):
-    """A strategy whose whole state is one params dict and one optimizer
-    state tree (what `WholeCheckpointer` saves)."""
+    """A strategy whose whole state is one params dict, one optimizer state
+    tree and the vq-latent codes its next step runs (what
+    `WholeCheckpointer` saves)."""
 
     def params(self) -> dict[str, mx.array]: ...
 
     def opt_state(self) -> dict: ...
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None: ...
+    def codes(self) -> dict[str, mx.array]: ...
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None: ...
 
 
 class Checkpointer(Protocol):
@@ -551,6 +632,7 @@ class InMemory:
         # init never holds a latent (`initial`): it starts as the model's own
         self.p = {**init, **vq_train.latent_params(model)}
         self.step_no = 0
+        self.moved = [0, 0]     # the last step's latent elements changed / total
         self.opt = cfg.adam(self.p)
 
         objective = cfg.objective
@@ -567,9 +649,9 @@ class InMemory:
 
     def _reassign(self) -> None:
         """vq-latent: the codes re-chosen from the params about to step (on
-        a process's first step, a resume's included, then every
-        reassign_every steps), logged to CODE_LOG when the strategy has a
-        run."""
+        a run's first step, a resume's when its checkpoint kept no codes,
+        then every reassign_every steps), logged to CODE_LOG when the
+        strategy has a run."""
         if self.assigned and self.step_no % max(1, self.cfg.reassign_every):
             return
         self.assigned = True
@@ -586,10 +668,14 @@ class InMemory:
         if self.latent:
             self._reassign()
         self.step_no += 1
+        self.moved = [0, 0]
         loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
         self.p = optimizer_step(self.p, dict(tree_flatten(grads)), self.opt, self.cfg,
-                                self.step_no)
+                                self.step_no, self.moved)
         return float(loss.item())
+
+    def latent_moved(self) -> float | None:
+        return moved_fraction(self.moved)
 
     def params(self) -> dict[str, mx.array]:
         return self.p
@@ -603,8 +689,24 @@ class InMemory:
     def opt_state(self) -> dict:
         return self.opt.state
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None:
+    def codes(self) -> dict[str, mx.array]:
+        """The codes each latent module's next step runs (none before the
+        first re-assignment: the run's first step chooses them)."""
+        if not self.assigned:
+            return {}
+        return {name: vq_train.bound_codes(m)
+                for name, m in vq_train.latent_modules(self.model)}
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None:
+        """A checkpoint's state; its codes rebound, so the next re-assignment
+        comes on the step it would have uninterrupted."""
         self.p, self.opt.state, self.step_no = dict(params), opt_state, step
+        if codes:
+            modules = dict(vq_train.latent_modules(self.model))
+            for name, c in codes.items():
+                vq_train.bind_codes(modules[name], c)
+            self.assigned = True
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
         apply_params(self.model, self.p, self.dtypes)
@@ -612,9 +714,9 @@ class InMemory:
 
 
 class WholeCheckpointer:
-    """ckpt/step_NNNNNN.safetensors (fp32 params + optimizer state, the
-    newest `keep`) then state.json, which commits it. Opened without a
-    strategy it only reads (`params_at`, for export)."""
+    """ckpt/step_NNNNNN.safetensors (fp32 params, optimizer state and
+    vq-latent codes, the newest `keep`) then state.json, which commits it.
+    Opened without a strategy it only reads (`params_at`, for export)."""
     every_step = False
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
@@ -643,13 +745,15 @@ class WholeCheckpointer:
             raise DistillError(f"{self.run}: state.json commits step {state.step} but its "
                                f"checkpoint {f.name} is gone; the run cannot resume, "
                                f"give a new --out")
-        self.strategy.restore(*unpack_page(dict(mx.load(str(f)))), state.step)
+        tensors = dict(mx.load(str(f)))
+        self.strategy.restore(*unpack_page(tensors), state.step, unpack_codes(tensors))
         return state
 
     def save(self, state: State) -> None:
         self._file(state.step).parent.mkdir(exist_ok=True)
         save_tensors(self._file(state.step),
-                     pack_page(self.strategy.params(), self.strategy.opt_state()))
+                     pack_page(self.strategy.params(), self.strategy.opt_state(),
+                               self.strategy.codes()))
         state.write(self.run)
         for _, old in sorted(self._files().items())[:-self.keep]:
             old.unlink()
@@ -716,7 +820,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     state.writes.update(write_record or {})
     log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
-    pending: list[tuple[int, float]] = []
+    pending: list[Logged] = []
     canaries = canaries if cfg.eval_every else []
     with strategy.graph():
         if not state.canary and canaries:
@@ -734,11 +838,13 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                 state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
             state.step += 1
             state.last_loss = loss
-            pending.append((state.step, loss))
+            moved = strategy.latent_moved()
+            pending.append((state.step, loss, moved))
             last = state.step == cfg.steps
             if state.step % 10 == 0 or last:
                 log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
-                    f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
+                    + (f"latent moved {moved:.2%} " if moved is not None else "")
+                    + f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),
@@ -761,7 +867,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
 
 
 def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
-                 pending: list[tuple[int, float]], run: Path) -> None:
+                 pending: list[Logged], run: Path) -> None:
     """Run the watchdog between steps; on MemoryPressure checkpoint the
     step just finished (a whole step), then let it propagate."""
     try:
@@ -798,43 +904,84 @@ MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmen
 # initial values still held a copy and every module a second code array.
 LATENT_CODE_BYTES = 0.5   # the uint16 code per d4 subvector the forward runs
 LATENT_SIZES = {"fp32": 4, "bf16": 2}
+# `--loss rest`'s full-vocabulary fp32 arrays alive at once per position
+# (topk_kl_rest: the fp32 logits, the masked copy, logsumexp's exp, and the
+# gradient of the logits), none of them in the tempered loss the seeds
+# were measured with
+REST_LOGIT_COPIES = 4
 
 
 def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str = "") -> float:
     """What one vq-latent weight holds resident during a step: the latent
     (its own master), its codes, Adam's two moments (in its dtype; none for
     sgd/sign), and in memory the whole model's gradient (streamed: one
-    layer's, inside the activation term) plus, for a bf16 latent under Adam,
-    the fp32 view its update is taken in (adam_step evaluates the tree at
-    once; a stateless update goes a tensor at a time)."""
+    layer's, inside the activation term) plus, under Adam, the fp32 tree
+    adam_step evaluates at once: its fp32 output beside the latent, and for
+    a bf16 latent the fp32 view its update is taken in (a stateless update
+    goes a tensor at a time). The output term is from optimizer_step's
+    code, not a measurement: re-measuring fp32 + Adam on the 2B is owed."""
     s = LATENT_SIZES[dtype]
     held = s + LATENT_CODE_BYTES + (2 * s if opt == "adam" else 0)
     if not stream:
-        held += s + (4 if opt == "adam" and s < 4 else 0)
+        held += s                                   # the gradient
+        if opt == "adam":
+            held += 4 + (4 if s < 4 else 0)         # fp32 output (+ fp32 view)
     return held
+
+
+def _text_shape(cfg: dict) -> tuple[int, int]:
+    """(hidden size, decoder layers) of a config.json dict (a VLM's
+    text_config)."""
+    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    return t["hidden_size"], t["num_hidden_layers"]
 
 
 def activation_scale(cfg: dict) -> float:
     """A model's activation bytes per token relative to the estimate's
     reference shape: hidden size x decoder layers (a VLM's text_config)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
-    return t["hidden_size"] * t["num_hidden_layers"] / ESTIMATE_REF_SHAPE
+    hidden, layers = _text_shape(cfg)
+    return hidden * layers / ESTIMATE_REF_SHAPE
+
+
+def boundary_bytes(cfg: dict, batch_size: int, seq: int) -> int:
+    """What a streamed step keeps beside its one-row activation term: every
+    row's boundary hidden at every layer (stream_train._forward_sweep keeps
+    them for the reverse sweep), bf16."""
+    hidden, layers = _text_shape(cfg)
+    return batch_size * layers * seq * hidden * 2
+
+
+def rest_loss_bytes(tokens: int, vocab: int) -> int:
+    """`--loss rest`'s full-vocabulary fp32 arrays over `tokens` positions
+    alive in one forward (REST_LOGIT_COPIES)."""
+    return REST_LOGIT_COPIES * tokens * vocab * 4
+
+
+def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:
+    """The step bytes the seeded coefficients do not cover for run `cfg` at
+    `seq` positions a row on a model of config `model_cfg` and `vocab`:
+    --loss rest's vocabulary arrays (over one row streamed, the batch in
+    memory) and a streamed run's kept boundary hiddens."""
+    tokens = seq * (1 if cfg.stream else cfg.batch_size)
+    out = rest_loss_bytes(tokens, vocab) if Loss(cfg.loss) is Loss.REST else 0
+    return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
                     measured_peak: int | None = None, latent_bytes: int = 0,
-                    shape: float = 1.0) -> int:
+                    shape: float = 1.0, extra: int = 0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
     one row), in mode `stream`, its activations `shape` x the reference's
     (`activation_scale`), plus `latent_bytes` of vq-latent state
-    (latent_bytes_per_weight x the latent weights held at once); a run's
-    measured step peak, when given, replaces the seeded model."""
+    (latent_bytes_per_weight x the latent weights held at once) and
+    `extra` the seeds do not cover (`extra_bytes`); a run's measured step
+    peak, when given, replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
     return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
-            + latent_bytes)
+            + latent_bytes + extra)
 
 
 # ---------------------------------------------------------------- writes
@@ -850,7 +997,7 @@ class RunSizes:
     params: int          # the non-latent trainables as fp32 masters
     latent_weights: int  # every latent weight (the band's, with --latent-layers)
     code_bytes: int      # those latents' codes in the artifact's stored form
-    code_count: int      # their subvector count (a page's c: tensors, uint16)
+    code_count: int      # their subvector count (a checkpoint's c: tensors, uint16)
 
 
 def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
@@ -862,10 +1009,9 @@ def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
     command)."""
     latents = sizes.latent_weights * LATENT_SIZES[cfg.latent_dtype]
     adam = 2 * sizes.params + (2 * latents if cfg.latent_opt == "adam" else 0)
-    ckpt = sizes.params + latents + adam
+    ckpt = sizes.params + latents + adam + 2 * sizes.code_count   # c: codes, uint16
     kept = sizes.params + sizes.code_bytes
     if cfg.stream == "disk":
-        ckpt += 2 * sizes.code_count
         n_ckpt = cfg.steps
     else:
         n_ckpt = cfg.steps // cfg.ckpt_every + (1 if cfg.steps % cfg.ckpt_every else 0)
