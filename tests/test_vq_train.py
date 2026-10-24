@@ -903,6 +903,7 @@ LORA_ALL = frozenset({G.LORA_ATTN, G.LORA_LINEAR_ATTN, G.LORA_MLP, G.LORA_SHARED
     ("language_model.model.layers.0.linear_attn.in_proj_qkv", G.LORA_LINEAR_ATTN),
     ("model.layers.3.mlp.gate_proj", G.LORA_MLP),
     ("model.layers.3.mlp.shared_expert.down_proj", G.LORA_SHARED),
+    ("model.layers.3.mlp.shared_experts.down_proj", G.LORA_SHARED),     # DeepSeek
     ("model.layers.3.mlp.switch_mlp.up_proj", G.LORA_EXPERTS),
     ("model.layers.3.mlp.gate", None),                       # the router
     ("model.layers.3.mlp.shared_expert_gate", None),

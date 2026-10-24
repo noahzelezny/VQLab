@@ -387,7 +387,8 @@ _DENSE_LINEARS = ("Linear", "QuantizedLinear", "VQLinear")
 _SWITCH_LINEARS = ("SwitchLinear", "QuantizedSwitchLinear", "VQSwitchLinear")
 # module-path segments naming a block (`linear_group`), most specific first
 _PATH_GROUPS = (("self_attn", Group.LORA_ATTN), ("linear_attn", Group.LORA_LINEAR_ATTN),
-                ("shared_expert", Group.LORA_SHARED), ("switch_mlp", Group.LORA_EXPERTS),
+                ("shared_expert", Group.LORA_SHARED), ("shared_experts", Group.LORA_SHARED),
+                ("switch_mlp", Group.LORA_EXPERTS),
                 ("experts", Group.LORA_EXPERTS), ("mlp", Group.LORA_MLP),
                 ("feed_forward", Group.LORA_MLP))
 # leaf names that are never adapted: MoE routers and gates, the head
