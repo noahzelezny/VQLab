@@ -437,6 +437,9 @@ def _cmd_run(ap, a) -> int:
     if a.on:
         if a.resume:
             qdir = pathlib.Path(a.resume)
+            if not (qdir / "state.json").is_file():
+                raise SystemExit(f"REFUSED, nothing launched: {qdir} is not a queue dir "
+                                 "(no state.json)")
             return resume_on(a.on, qdir, load_state(qdir), a.force,
                              a.override_reservation, a.lease_wait)
         return run_on(a.on, a.file, a.preflight, a.force, a.override_reservation)

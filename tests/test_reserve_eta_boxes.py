@@ -236,6 +236,12 @@ def test_resume_on_another_box(cfg, monkeypatch, capsys):
                              "--lease-wait 1800 --detach")
 
 
+def test_resume_on_a_missing_qdir_is_refused(cfg, monkeypatch):
+    monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(SystemExit, match="REFUSED, nothing launched"):
+        runner.main(["run", "--on", "m4", "--resume", str(cfg / "no-such-queue")])
+
+
 def test_resume_on_refuses_a_reserved_box(cfg, monkeypatch):
     d = cfg / "q-m4" / "night"
     d.mkdir(parents=True)
