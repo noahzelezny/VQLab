@@ -55,3 +55,13 @@ carries the conclusions.
 | [model-cards/](model-cards/README.md) | The published model cards and the rules they follow. |
 | [MODEL-FAMILY-LEDGER.md](MODEL-FAMILY-LEDGER.md) | Released rungs per family, with config-verified geometry and every score on record. |
 | [CANONICAL-397B-NUMBERS.md](CANONICAL-397B-NUMBERS.md) | The single source for 397B figures quoted on cards and in the paper. |
+
+## Scoring tools without a doc of their own
+
+Each is documented by its module docstring; `src/vqlab/score/CONTEXT.md` is the stage contract.
+
+| tool | what it is |
+|---|---|
+| [kl-snapshots](../src/vqlab/score/kl_snapshots.py) | A distill run's snapshots on the KL gate in one command: scored in place, one kl-ladder, kl-pair against the base; the table and its provenance kept in `<run>/kl_snapshots_pairs.json`. |
+| [gen-evals](../src/vqlab/score/gen_evals.py) | Generation scores (GSM8K, HumanEval+, IFEval, tool calls) from a local build or a served one, with the scorer record, dataset hashes and served identity in the results JSON. |
+| [humaneval_plus](../src/vqlab/score/humaneval_plus.py) | HumanEval+ test programs for gen-evals: base and plus inputs, cached canonical outputs, EvalPlus's comparison. |
