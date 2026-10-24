@@ -97,6 +97,8 @@ from vqlab.util.ranges import parse_ranges
 
 SELFGEN_TOKENS = 65536      # training tokens `targets` self-generates by default
 DEFAULT_LORA_RANK = 16      # the plan's r16-32 range, low end (PLAN-27B-TO-35B section 2)
+DEFAULT_LORA_LR = 1e-4      # the plan's LoRA lr (section 6); B starts at 0, so --lr's 1e-5
+                            # (sized for VQ codebooks) would barely move it
 _log = make_log(stamp=True)
 
 
@@ -348,7 +350,7 @@ def cmd_train(a) -> int:
     cfg = distill_train.TrainConfig(
         groups=groups, steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         lora_rank=rank, lora_alpha=(a.lora_alpha or 2.0 * rank) if rank else 0.0,
-        lora_lr=(a.lora_lr or 0.0) if rank else 0.0,
+        lora_lr=(DEFAULT_LORA_LR if a.lora_lr is None else a.lora_lr) if rank else 0.0,
         lora_rank_experts=(a.lora_rank_experts or 0) if rank else 0,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
         batch_size=a.batch_size, temperature=a.temp, loss=a.loss, seed=a.seed,
@@ -755,7 +757,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="the LoRA update's alpha, scale alpha / --lora-rank for every "
                         "adapter (default 2 x --lora-rank)")
     r.add_argument("--lora-lr", type=float,
-                   help="the LoRA adapters' own lr (default --lr; ~1e-4 is usual)")
+                   help=f"the LoRA adapters' own lr (default {DEFAULT_LORA_LR:g}; 0: --lr)")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
                    help="refuse a run estimated to write more than this many GB in "
                         "total (checkpoints, pages, snapshots, final)")

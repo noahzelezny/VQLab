@@ -388,6 +388,7 @@ def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):
                          "--parity-tokens", "4"]) == 0
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     assert rec["config"]["lora_rank"] == 2 and rec["config"]["lora_alpha"] == 4.0
+    assert rec["config"]["lora_lr"] == 1e-4          # the LoRA default, recorded
     assert rec["parity"]["max_abs_diff"] == 0.0
     assert {k.rsplit(".", 1)[-1] for k in rec["trainable"]} == {"lora_a", "lora_b"}
 
