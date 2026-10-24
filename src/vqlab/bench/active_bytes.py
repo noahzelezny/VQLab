@@ -24,7 +24,13 @@ import math
 import sys
 from pathlib import Path
 
-from vqlab.core.artifacts.artifact import INDEX, Artifact, read_header, tensor_class, text_config
+from vqlab.core.artifacts.artifact import (
+    INDEX,
+    Artifact,
+    read_header,
+    tensor_class,
+    text_config,
+)
 
 # dtype -> bytes/element, as safetensors spells them
 _ITEMSIZE = {

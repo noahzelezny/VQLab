@@ -38,10 +38,16 @@ import pathlib
 import shutil
 import subprocess
 import sys
+
 from vqlab import config
 from vqlab.core.artifacts.artifact import text_config
 from vqlab.core.artifacts.pin_record import (  # noqa: F401  (re-exported)
-    MARKER, SCHEMA, SMOKE_LOG, _sha, check_pin)
+    MARKER,
+    SCHEMA,
+    SMOKE_LOG,
+    _sha,
+    check_pin,
+)
 
 _SKIP = {"__pycache__", MARKER, SMOKE_LOG, ".DS_Store"}
 

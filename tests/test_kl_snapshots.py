@@ -161,7 +161,7 @@ def test_a_paused_ladder_exits_paused_and_a_failed_one_fails(monkeypatch, tmp_pa
     for rc, want in ((KS.memory.PAUSED_EXIT, KS.memory.PAUSED_EXIT),
                      (1, "FAIL: kl-ladder exited 1")):
         monkeypatch.setattr(subprocess, "run",
-                            lambda cmd, rc=rc: subprocess.CompletedProcess(cmd, rc))
+                            lambda cmd, check, rc=rc: subprocess.CompletedProcess(cmd, rc))
         with pytest.raises(SystemExit) as e:
             KS.run_ladder(["c=d"], {"step2": tmp_path}, tmp_path, tmp_path / "o.json", {})
         assert e.value.code == want
@@ -197,6 +197,6 @@ def test_a_changed_base_is_refused_before_the_ladder(tmp_path, monkeypatch):
     save_file({"w": np.zeros(4, np.float32)}, str(other / "model.safetensors"))
     cache = _caches(tmp_path)
     calls = _fake_ladder(monkeypatch, cache)
-    with pytest.raises(SystemExit, match="REFUSED: .* does not hold the bytes"):
+    with pytest.raises(SystemExit, match=r"REFUSED: .* does not hold the bytes"):
         KS.main(_argv(run, cache, tmp_path, "--base", str(other)))
     assert calls == []

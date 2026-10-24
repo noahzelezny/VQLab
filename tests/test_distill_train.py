@@ -18,7 +18,6 @@ from vqlab.selftest import distill_checks
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import GIB
 
-
 pytestmark = pytest.mark.usefixtures("cpu")
 
 

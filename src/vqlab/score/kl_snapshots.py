@@ -129,7 +129,7 @@ def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Pa
         cmd += ["--tuned", f"{name}={spec}"]
     if force_memory:
         cmd.append("--force-memory")
-    rc = subprocess.run(cmd).returncode
+    rc = subprocess.run(cmd, check=False).returncode
     if rc == memory.PAUSED_EXIT:
         # a memory pause, not a failure: a queue reruns kl-snapshots and the
         # ladder resumes from the cells already saved (kl_ladder.score_one)

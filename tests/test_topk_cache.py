@@ -9,7 +9,6 @@ import pytest
 from vqlab.core.source import topk_cache
 from vqlab.selftest import synthetic_model as sm
 
-
 pytestmark = pytest.mark.usefixtures("cpu")
 
 

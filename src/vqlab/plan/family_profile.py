@@ -44,14 +44,14 @@ import pathlib
 import re
 import sys
 
-from vqlab import config as _config
 from vqlab import config
+from vqlab import config as _config
 from vqlab.core.artifacts.artifact import read_header, tensor_class, text_config
-from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
 from vqlab.core.source import fit_store as fitstore
+from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
 from vqlab.util import hashing
-from vqlab.util.geo import geo_key
 from vqlab.util.fs import GIB
+from vqlab.util.geo import geo_key
 
 GSZ = 64                       # scale group, every shipped geometry
 TG_BYTES = 32768               # threadgroup codebook cache ceiling

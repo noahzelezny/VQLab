@@ -21,7 +21,6 @@ from vqlab.selftest import stream_check
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import write_json_atomic
 
-
 pytestmark = pytest.mark.usefixtures("cpu")
 
 

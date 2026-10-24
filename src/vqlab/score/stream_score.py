@@ -37,13 +37,12 @@ import mlx.core as mx
 
 from vqlab.core.artifacts.artifact import text_layer_bytes
 from vqlab.core.box import memory
-from vqlab.family import model_loader as runtime_load
 from vqlab.core.source import mem_estimate
 from vqlab.core.source.mem_budget import stream_layers
+from vqlab.family import model_loader as runtime_load
 from vqlab.fit import distill_export
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
-
 
 STREAM_LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
 FULL_CACHE = "teacher_full.safetensors"
@@ -424,6 +423,7 @@ SCORERS = {
 
 # Families that live as plugins (vqlab/family/) add their scorers here.
 from vqlab.family import scorers as _plugin_scorers
+
 SCORERS.update(_plugin_scorers())
 
 

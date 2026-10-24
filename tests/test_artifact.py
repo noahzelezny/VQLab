@@ -89,7 +89,12 @@ def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):
     import mlx.core as mx
     import pytest
 
-    from vqlab.core.artifacts.artifact import INDEX, RECORDS, Artifact, write_with_tensors
+    from vqlab.core.artifacts.artifact import (
+        INDEX,
+        RECORDS,
+        Artifact,
+        write_with_tensors,
+    )
     src = tmp_path / "base"
     (src / "sub").mkdir(parents=True)
     mx.save_safetensors(str(src / "a.safetensors"), {"x.codebook": mx.zeros((4, 2), mx.float16)})

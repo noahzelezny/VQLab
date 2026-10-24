@@ -54,7 +54,9 @@ import subprocess
 import sys
 
 from vqlab import _layout, config
-from vqlab.core.artifacts.hub import is_backup  # local backups (.bak, .pre-*) are not outputs
+from vqlab.core.artifacts.hub import (
+    is_backup,  # local backups (.bak, .pre-*) are not outputs
+)
 from vqlab.util.fs import GIB, read_jsonl, write_text_atomic
 from vqlab.util.geo import geo_key
 from vqlab.util.hashing import HEAD, RECORD, fingerprint, sha256_file

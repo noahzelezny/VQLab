@@ -15,7 +15,6 @@ from vqlab.core.source import mem_budget
 from vqlab.score import route_probe, stream_score
 from vqlab.util.fs import GIB
 
-
 CFG = {"model_type": "qwen3_5_moe", "num_hidden_layers": 2, "num_attention_heads": 2,
        "num_key_value_heads": 1, "hidden_size": 8}
 KV_PER_TOKEN = 2 * 2 * 1 * 4 * 2          # K and V x 2 layers x 1 head x dim 4, bf16

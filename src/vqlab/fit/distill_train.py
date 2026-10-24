@@ -819,6 +819,18 @@ def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
 
 
 # ------------------------------------------------------------------ loop
+def _trim_logs(run: Path, state: State, ckpt: Checkpointer, log: Callable[..., None]) -> None:
+    """The logs cut back to the committed step `state.step`: the loss log at
+    it, the code log past it by the records the checkpoint's codes were
+    chosen (and logged) ahead for; a checkpoint that kept no codes (pre-
+    eda896c) has its next step re-choose and re-log them, so none survive."""
+    _trim_log(run, state.step)
+    if not ckpt.kept_codes:
+        log(f"legacy checkpoint at step {state.step}: it kept no vq-latent codes, so step "
+            f"{state.step + 1} re-chooses them and its code log record is rewritten")
+    _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
+
+
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
@@ -837,11 +849,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     init, dtypes = initial(model, run)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
-    _trim_log(run, state.step)
-    if not ckpt.kept_codes:
-        log(f"legacy checkpoint at step {state.step}: it kept no vq-latent codes, so step "
-            f"{state.step + 1} re-chooses them and its code log record is rewritten")
-    _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
+    _trim_logs(run, state, ckpt, log)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")

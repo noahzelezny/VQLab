@@ -14,7 +14,6 @@ from vqlab.fit import distill_train, vq_train
 from vqlab.fit import pipeline_train as P
 from vqlab.selftest import synthetic_model as sm
 
-
 pytestmark = pytest.mark.usefixtures("cpu")
 
 

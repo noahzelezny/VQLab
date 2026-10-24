@@ -459,9 +459,9 @@ def test_the_installed_mlx_lm_is_a_tested_one():
 def test_the_declared_mlx_lm_range_is_inside_the_tested_internals():
     """Every mlx-lm pyproject admits starts with a BATCH_INTERNALS_MLX_LM
     prefix: the range's floor is one, and its cap is that minor's next."""
-    import tomllib
     from pathlib import Path
 
+    import tomllib
     from packaging.requirements import Requirement
     from packaging.version import Version
     deps = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())

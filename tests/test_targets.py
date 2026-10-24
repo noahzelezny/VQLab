@@ -12,7 +12,6 @@ from vqlab.fit import targets as T
 from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import synthetic_model as sm
 
-
 pytestmark = pytest.mark.usefixtures("cpu")
 
 
