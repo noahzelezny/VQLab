@@ -19,6 +19,17 @@ def test_a_v1_stamped_line_joins_its_artifacts_current_fingerprint(lab_dirs):
     assert [(r["fingerprint"], r["kl_mnats"]) for r in scores.latest()] == [("v2-new", 4.0)]
 
 
+def test_a_registry_without_v1_stamps_keeps_v1_lines_apart_and_says_so(lab_dirs, caplog):
+    reg = config.registry_dir() / "artifacts.jsonl"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({"fingerprint": "v2-new"}) + "\n")
+    cache = {"dir": str(lab_dirs.root / "c")}
+    scores.append(_m("/a", fp="old"), "prose", cache, {"mean_kl_millinats": 5.0})
+    with caplog.at_level("WARNING"):
+        assert [r["fingerprint"] for r in scores.latest()] == ["old"]
+    assert "vqlab registry scan" in caplog.text
+
+
 def _m(path, fp="f1", md5="r1"):
     return {"path": path, "fingerprint": fp, "runtime": {"model_py_md5": md5}, "build_record": "b"}
 
