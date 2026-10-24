@@ -429,13 +429,29 @@ def test_stateless_latent_opt_keeps_no_moments(opt):
 
 def test_latent_bytes_per_weight_by_mode():
     """bf16 + a stateless optimizer holds a latent and its codes; Adam adds
-    two moments, in memory the gradient tree (and Adam's fp32 view of a
-    bf16 latent)."""
+    two moments, in memory the gradient tree and Adam's fp32 output tree
+    (and its fp32 view of a bf16 latent). fp32 + Adam in memory is the 2B's
+    ~20 B/weight."""
     assert T.latent_bytes_per_weight("bf16", "sign", "resident") == 2.5
     assert T.latent_bytes_per_weight("bf16", "adam", "resident") == 6.5
-    assert T.latent_bytes_per_weight("fp32", "adam", "") == 16.5
+    assert T.latent_bytes_per_weight("fp32", "adam", "") == 20.5
     assert T.latent_bytes_per_weight("bf16", "sign", "") == 4.5
-    assert T.latent_bytes_per_weight("bf16", "adam", "") == 12.5
+    assert T.latent_bytes_per_weight("bf16", "adam", "") == 16.5
+    assert T.latent_bytes_per_weight("fp32", "sgd", "") == 8.5
+
+
+def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():
+    """--loss rest adds 4 fp32 vocabulary arrays per live position (the
+    batch in memory, one row streamed); a streamed run adds every row's
+    bf16 hidden at every layer boundary; the tempered in-memory run, what
+    the seeds measured, adds nothing."""
+    model = {"text_config": {"hidden_size": 64, "num_hidden_layers": 3}}
+    rest = T.TrainConfig(groups=frozenset(), batch_size=2, loss="rest", temperature=1.0)
+    assert T.extra_bytes(rest, model, 10, 100) == 4 * 2 * 10 * 100 * 4
+    assert T.extra_bytes(dataclasses.replace(rest, loss="tempered"), model, 10, 100) == 0
+    streamed = dataclasses.replace(rest, stream="resident")
+    assert T.extra_bytes(streamed, model, 10, 100) == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2
+    assert T.memory_estimate(GIB, 1024, extra=7) - T.memory_estimate(GIB, 1024) == 7
 
 
 # the 35B's vq-latent at 2-bit d4-K256: ~32.2 G expert weights, 40 layers

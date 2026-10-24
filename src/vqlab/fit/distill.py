@@ -403,7 +403,8 @@ def cmd_train(a) -> int:
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
-        distill_train.activation_scale(art.config)),
+        distill_train.activation_scale(art.config),
+        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config))),
         "this training step", a.force_memory)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")

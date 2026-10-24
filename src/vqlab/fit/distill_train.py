@@ -798,43 +798,84 @@ MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmen
 # initial values still held a copy and every module a second code array.
 LATENT_CODE_BYTES = 0.5   # the uint16 code per d4 subvector the forward runs
 LATENT_SIZES = {"fp32": 4, "bf16": 2}
+# `--loss rest`'s full-vocabulary fp32 arrays alive at once per position
+# (topk_kl_rest: the fp32 logits, the masked copy, logsumexp's exp, and the
+# gradient of the logits), none of them in the tempered loss the seeds
+# were measured with
+REST_LOGIT_COPIES = 4
 
 
 def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str = "") -> float:
     """What one vq-latent weight holds resident during a step: the latent
     (its own master), its codes, Adam's two moments (in its dtype; none for
     sgd/sign), and in memory the whole model's gradient (streamed: one
-    layer's, inside the activation term) plus, for a bf16 latent under Adam,
-    the fp32 view its update is taken in (adam_step evaluates the tree at
-    once; a stateless update goes a tensor at a time)."""
+    layer's, inside the activation term) plus, under Adam, the fp32 tree
+    adam_step evaluates at once: its fp32 output beside the latent, and for
+    a bf16 latent the fp32 view its update is taken in (a stateless update
+    goes a tensor at a time). The output term is from optimizer_step's
+    code, not a measurement: re-measuring fp32 + Adam on the 2B is owed."""
     s = LATENT_SIZES[dtype]
     held = s + LATENT_CODE_BYTES + (2 * s if opt == "adam" else 0)
     if not stream:
-        held += s + (4 if opt == "adam" and s < 4 else 0)
+        held += s                                   # the gradient
+        if opt == "adam":
+            held += 4 + (4 if s < 4 else 0)         # fp32 output (+ fp32 view)
     return held
+
+
+def _text_shape(cfg: dict) -> tuple[int, int]:
+    """(hidden size, decoder layers) of a config.json dict (a VLM's
+    text_config)."""
+    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    return t["hidden_size"], t["num_hidden_layers"]
 
 
 def activation_scale(cfg: dict) -> float:
     """A model's activation bytes per token relative to the estimate's
     reference shape: hidden size x decoder layers (a VLM's text_config)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
-    return t["hidden_size"] * t["num_hidden_layers"] / ESTIMATE_REF_SHAPE
+    hidden, layers = _text_shape(cfg)
+    return hidden * layers / ESTIMATE_REF_SHAPE
+
+
+def boundary_bytes(cfg: dict, batch_size: int, seq: int) -> int:
+    """What a streamed step keeps beside its one-row activation term: every
+    row's boundary hidden at every layer (stream_train._forward_sweep keeps
+    them for the reverse sweep), bf16."""
+    hidden, layers = _text_shape(cfg)
+    return batch_size * layers * seq * hidden * 2
+
+
+def rest_loss_bytes(tokens: int, vocab: int) -> int:
+    """`--loss rest`'s full-vocabulary fp32 arrays over `tokens` positions
+    alive in one forward (REST_LOGIT_COPIES)."""
+    return REST_LOGIT_COPIES * tokens * vocab * 4
+
+
+def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:
+    """The step bytes the seeded coefficients do not cover for run `cfg` at
+    `seq` positions a row on a model of config `model_cfg` and `vocab`:
+    --loss rest's vocabulary arrays (over one row streamed, the batch in
+    memory) and a streamed run's kept boundary hiddens."""
+    tokens = seq * (1 if cfg.stream else cfg.batch_size)
+    out = rest_loss_bytes(tokens, vocab) if Loss(cfg.loss) is Loss.REST else 0
+    return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
                     measured_peak: int | None = None, latent_bytes: int = 0,
-                    shape: float = 1.0) -> int:
+                    shape: float = 1.0, extra: int = 0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
     one row), in mode `stream`, its activations `shape` x the reference's
     (`activation_scale`), plus `latent_bytes` of vq-latent state
-    (latent_bytes_per_weight x the latent weights held at once); a run's
-    measured step peak, when given, replaces the seeded model."""
+    (latent_bytes_per_weight x the latent weights held at once) and
+    `extra` the seeds do not cover (`extra_bytes`); a run's measured step
+    peak, when given, replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
     return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
-            + latent_bytes)
+            + latent_bytes + extra)
 
 
 # ---------------------------------------------------------------- writes
