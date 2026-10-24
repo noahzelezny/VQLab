@@ -181,7 +181,7 @@ def boxes() -> dict:
         teachers  = "/path/to/local/teachers"     # optional: that box's LOCAL teacher copies
         models    = "/path/to/models"             # optional: that box's served-artifacts root
                                                     # (check-release --cluster-peer reads it)
-        hostname  = "box-b"                         # optional: its short hostname, if not NAME
+        hostname  = "box-b"                         # optional: its short hostname, if not NAME or the ssh host
                                                     # (vision-smoke --knurlogic NAME needs it)
 
     `teachers` makes `teachers()` resolve to the box's local copy when
@@ -212,13 +212,23 @@ def this_box() -> str | None:
     return os.environ.get("VQLAB_BOX") or box_for_host(short_host())
 
 
+def _box_keys(name: str, b: dict) -> set[str]:
+    """Every lower-cased name box NAME answers to: NAME, its `hostname`, its
+    `ssh` target, that target's host and the host's short name (the first
+    label, as `short_host` records it: `u@box-b.local` answers to `box-b`)."""
+    remote = str(b.get("ssh", "")).lower()
+    host = remote.split("@")[-1]
+    return {k for k in (name.lower(), str(b.get("hostname", "")).lower(),
+                        remote, host, host.split(".")[0]) if k}
+
+
 def box_for_host(host: str | None) -> str | None:
-    """The [boxes.NAME] whose NAME or `hostname` is the short hostname
-    `host` (as queue state records it), or None."""
+    """The [boxes.NAME] that the short hostname `host` (as queue state
+    records it) names: by NAME, `hostname` or `ssh` host (`_box_keys`), or None."""
     if not host:
         return None
     for name, b in boxes().items():
-        if host.lower() in (name.lower(), str(b.get("hostname", "")).lower()):
+        if host.lower() in _box_keys(name, b):
             return name
     return None
 
@@ -236,9 +246,7 @@ def box_models(peer: str) -> str | None:
     config holds: it names a path on THAT box, so it is not expanded here."""
     host = peer.split("@")[-1].lower()
     for name, b in boxes().items():
-        remote = str(b.get("ssh", "")).lower()
-        keys = {name.lower(), remote, remote.split("@")[-1],
-                str(b.get("hostname", "")).lower()}
+        keys = _box_keys(name, b)
         if peer.lower() in keys or host in keys:
             v = b.get("models")
             return str(v) if v else None

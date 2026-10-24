@@ -252,6 +252,32 @@ def test_box_for_host_matches_name_or_hostname(cfg):
     assert C.box_for_host(None) is None
 
 
+def test_stop_by_the_hostname_the_remote_runner_recorded(cfg, monkeypatch):
+    """A remote runner records its own short hostname, which need not be the
+    box NAME; with no `hostname` key the box's `ssh` host still names it."""
+    with (cfg / "config.toml").open("a") as f:
+        f.write(f'[boxes.peer]\nssh = "u@box-b.local"\nrepo = "{cfg}/clone"\n'
+                f'python = "/py"\nconfig = "{cfg}/peer.toml"\nqueue_dir = "{cfg}/q-peer"\n')
+    C._file_table.cache_clear()
+    assert C.box_for_host("Box-B") == "peer" and C.box_for_host("box") is None
+    d = cfg / "q-peer" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7,
+                                              "host": "box-b", "steps": []}))
+    sent = []
+    monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
+    monkeypatch.setattr(runner.os, "kill", lambda *a: pytest.fail("signalled a local pid"))
+    assert runner.main(["stop", str(d)]) == 0
+    (argv,) = sent
+    assert argv[-2] == "u@box-b.local" and "VQLAB_BOX=peer " in argv[-1]
+    assert argv[-1].endswith(f"queue stop {d}")
+    # and --on takes that hostname too
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: _readable_ssh(argv))
+    monkeypatch.setattr(rq, "_fast_forward", lambda clone: "abc1234567")
+    assert runner.main(["run", "--on", "box-b", "--resume", str(d)]) == 0
+    assert "VQLAB_BOX=peer " in sent[-1][-1] and f"--resume {d} " in sent[-1][-1]
+
+
 def test_a_box_with_no_clone_cannot_run_queues_and_says_so(cfg, monkeypatch):
     # reachable for Knurlogic and the leak guard, but no vqlab clone there
     (cfg / "config.toml").write_text('[boxes.peer]\nssh = "u@peer"\nmodels = "/m"\n')
