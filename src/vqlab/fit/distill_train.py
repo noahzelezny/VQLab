@@ -91,7 +91,7 @@ FP16_MAX = 65504.0
 LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "affine_lr": 0.0, "codebook_lr": 0.0, "attn_lr": 0.0,
                "bias_correction": False, "latent_init": "teacher", "latent_teacher": "",
-               "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0}
+               "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": ""}
 
 
 @dataclass(frozen=True)
@@ -124,6 +124,7 @@ class TrainConfig:
     commit: float = 0.0              # vq-latent commitment beta (0: pure straight-through)
     reassign_every: int = 1          # vq-latent: re-choose the codes every N steps
     latent_lr: float = 0.0           # vq-latent's own lr (0: lr)
+    page_dir: str = ""               # disk mode: where the pages live ("": <run>/pages)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""

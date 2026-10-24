@@ -41,7 +41,8 @@ weights, its trainables' fp32 masters and its Adam moments:
             checked bit-equal against the lazily loaded model and the run
             refused otherwise (a loader that transforms a tensor would
             train the wrong numbers). Masters and Adam are per-layer files
-            `page_NNNN_sSSSSSS` (distill_train.pack_page format): read at
+            `page_NNNN_sSSSSSS` (distill_train.pack_page format; under
+            `--page-dir`, else `<run>/pages`): read at
             step s, written at s+1, the step-s pages deleted only after
             state.json commits s+1 (`PageCheckpointer`), so a crash at any
             point resumes from a whole step. The pages ARE the checkpoint.
@@ -168,6 +169,12 @@ def _load_stream(cpu_stream: bool) -> Iterator[None]:
     creation). Opt-in per family, as the streamed scorers' cpu_stream_load."""
     with mx.stream(mx.cpu) if cpu_stream else contextlib.nullcontext():
         yield
+
+
+def page_root(run: Path, page_dir: str = "") -> Path:
+    """Where a disk-mode run keeps its pages: `page_dir` (`--page-dir`, a
+    faster disk than the run's) or `<run>/pages`."""
+    return Path(page_dir) if page_dir else Path(run) / PAGE_DIR
 
 
 def page_file(root: Path, i: int, step: int) -> Path:
@@ -610,7 +617,10 @@ class PageCheckpointer:
 
     def __init__(self, run: Path, strategy: Streamed | None = None) -> None:
         self.run, self.strategy = Path(run), strategy
-        self.root = self.run / PAGE_DIR
+        rec = self.run / RUN_JSON
+        page_dir = (strategy.cfg.page_dir if strategy is not None else
+                    read_json(rec).get("config", {}).get("page_dir", "") if rec.exists() else "")
+        self.root = page_root(self.run, page_dir)
 
     def resume(self) -> State:
         """state.json's step; every page of any other step (a torn step past
@@ -664,7 +674,7 @@ def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path,
         if cfg.stream == "resident":
             s = Streamed(model, cfg, HeldPages(), init, dtypes, run, latent_start)
             return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
-        pages = DiskPages(model, artifact, Path(run) / PAGE_DIR, cfg.cpu_stream_load)
+        pages = DiskPages(model, artifact, page_root(run, cfg.page_dir), cfg.cpu_stream_load)
         pages.verify()
         s = Streamed(model, cfg, pages, init, dtypes, run, latent_start)
         return s, PageCheckpointer(run, s)

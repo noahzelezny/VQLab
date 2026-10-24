@@ -424,3 +424,21 @@ def test_moe_latent_export_round_trips(tmp_path, monkeypatch, stream):
     modules = provenance.load(out)["modules"]
     assert any(v.get("changed_vs_base", 0) > 0 for k, v in modules.items()
                if k.endswith(".codes"))
+
+
+def test_disk_pages_go_to_the_page_dir_and_export_finds_them(tmp_path, monkeypatch):
+    """--page-dir moves a disk run's pages off the run dir; the run record
+    keeps it, so resume and export --step read them there."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg, _ = _loop_setup(tmp_path)
+    run, pages = tmp_path / "run", tmp_path / "fast" / "pages"
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=2, lr=1e-3, ckpt_every=2,
+                        stream="disk", grad_checkpoint=False, page_dir=str(pages))
+    run.mkdir()
+    model = fresh()
+    T.train(model, tg, run, cfg, [], lambda *_: None, S.streamed(model, cfg, run, base))
+    assert len(S.pages_at(pages, 2)) == 4 and not (run / S.PAGE_DIR).exists()
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(fresh())[1],
+                       len(decoder_stack(model).layers))
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+    assert len(S.PageCheckpointer(run).params_at(2)) > 0

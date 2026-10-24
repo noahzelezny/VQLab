@@ -326,26 +326,14 @@ def cmd_train(a) -> int:
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
         cpu_stream_load=a.cpu_stream_load, device=a.device, latent_init=a.latent_init,
         latent_teacher=a.latent_teacher or "", commit=a.commit,
-        reassign_every=a.reassign_every, latent_lr=a.latent_lr)
+        reassign_every=a.reassign_every, latent_lr=a.latent_lr, page_dir=a.page_dir or "")
     latent = vq_train.Group.VQ_LATENT in cfg.groups
     deferred = latent and cfg.stream == "disk"
-    if deferred and a.parity_tokens > 0:
-        raise DistillError("--stream disk with vq-latent pages the latents a layer at a "
-                           "time, so the whole-model parity forward cannot run; give "
-                           "--parity-tokens 0")
-    if latent and cfg.groups & vq_train.PROBE_GROUPS:
-        raise DistillError("vq-latent exports codes, a probe group exports plain "
-                           "weights; train them in separate runs")
-    if cfg.stream and cfg.groups & vq_train.PROBE_GROUPS:
-        raise DistillError("a probe group's parameters (vq-offsets, "
-                           "codebooks-per-expert) are no artifact tensors, so a "
-                           "streamed run has no page to keep them in; train them "
-                           "in memory")
-    if a.canary_cache and not cfg.eval_every:
-        raise DistillError("--canary-cache needs --eval-every N (the canary is off by "
-                           "default)")
+    _refuse_train(cfg, a)
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
+    if cfg.page_dir:
+        config.require_storage(cfg.page_dir)
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact, vocab_size
     seq = cfg.prefix or read_json(cache / topk_cache.META)["shape"][1]
@@ -393,6 +381,28 @@ def cmd_train(a) -> int:
         raise
     return 0
 
+
+
+def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
+    """The flag combinations a run refuses, before anything loads."""
+    latent = vq_train.Group.VQ_LATENT in cfg.groups
+    if latent and cfg.stream == "disk" and a.parity_tokens > 0:
+        raise DistillError("--stream disk with vq-latent pages the latents a layer at a "
+                           "time, so the whole-model parity forward cannot run; give "
+                           "--parity-tokens 0")
+    if latent and cfg.groups & vq_train.PROBE_GROUPS:
+        raise DistillError("vq-latent exports codes, a probe group exports plain "
+                           "weights; train them in separate runs")
+    if cfg.stream and cfg.groups & vq_train.PROBE_GROUPS:
+        raise DistillError("a probe group's parameters (vq-offsets, "
+                           "codebooks-per-expert) are no artifact tensors, so a "
+                           "streamed run has no page to keep them in; train them "
+                           "in memory")
+    if a.canary_cache and not cfg.eval_every:
+        raise DistillError("--canary-cache needs --eval-every N (the canary is off by "
+                           "default)")
+    if cfg.page_dir and cfg.stream != "disk":
+        raise DistillError("--page-dir is where --stream disk keeps its pages")
 
 
 def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
@@ -581,6 +591,10 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "(give --parity-tokens 0 there: the parity check runs the whole "
                         "model). Equal to the in-memory step up to the GPU's codebook "
                         "scatter-add order; --anchor is refused")
+    r.add_argument("--page-dir",
+                   help="--stream disk: the dir for the per-layer pages (default "
+                        "<out>/pages); any configured storage root, e.g. a faster "
+                        "internal disk listed in vqlab.config's roots")
     r.add_argument("--cpu-stream-load", action="store_true",
                    help="--stream disk: bind the layer reads to the CPU stream "
                         "(FINDINGS IV.1; opt-in per family)")
