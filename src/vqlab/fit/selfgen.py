@@ -199,6 +199,11 @@ SEED_MASK = 0x7FFFFFFF     # a request seed is a non-negative 31-bit int
 # local generation: memory checked every this many decode steps (~3 s at the
 # ~10 tok/s per row ANSWER_TIMEOUT_S is sized from)
 CHECK_EVERY_STEPS = 32
+# MLX's buffer cache keeps every freed KV block for reuse, and a continuous
+# batch frees and reallocates blocks without end: the 27B at batch 16 died
+# in metal::malloc ("Resource limit (499000) exceeded", a buffer COUNT, at
+# 58 GiB in use) after ~40 min (F217). Emptying the cache this often bounds it.
+CLEAR_CACHE_EVERY_STEPS = 256
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
 KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
@@ -372,7 +377,9 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     next prompt is admitted, so memory follows the live sequences, not the
     longest answer of a fixed batch. An EOS ends a sequence and is not kept,
     as batch_generate does. `check()` runs every CHECK_EVERY_STEPS decode steps
-    (memory.watchdog: it raises, and the answers already yielded stand)."""
+    (memory.watchdog: it raises, and the answers already yielded stand); the
+    buffer cache is emptied every CLEAR_CACHE_EVERY_STEPS."""
+    import mlx.core as mx
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
                          sampler=sampler, max_tokens=max_tokens,
@@ -393,6 +400,8 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
             steps += 1
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
+            if steps % CLEAR_CACHE_EVERY_STEPS == 0:
+                mx.clear_cache()
     finally:
         gen.close()
 

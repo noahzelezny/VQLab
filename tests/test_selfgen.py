@@ -371,3 +371,19 @@ def test_chat_framing_sends_each_seed_as_a_user_turn(tmp_path):
     assert prompts == [[7, 3, 8], [7, 2, 8], [7, 2, 8]]
     prompts, names = selfgen.prompts_for(_FramingTok(), "text", None, "chat")
     assert names == selfgen.SEEDS and prompts[0] == [7, 3, 8]
+
+
+def test_continuous_answers_empty_the_buffer_cache_and_keep_their_answers(
+        tiny, on_cpu, monkeypatch):
+    """F217: a long continuous batch ran out of Metal buffers; the cache is
+    emptied every CLEAR_CACHE_EVERY_STEPS, and the answers do not change."""
+    import mlx.core as mx
+    from mlx_lm.sample_utils import make_sampler
+    greedy = make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3))
+    cleared = []
+    real = mx.clear_cache
+    monkeypatch.setattr(mx, "clear_cache", lambda: (cleared.append(1), real()))
+    monkeypatch.setattr(selfgen, "CLEAR_CACHE_EVERY_STEPS", 2)
+    assert dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3)) == want
+    assert len(cleared) >= 5
