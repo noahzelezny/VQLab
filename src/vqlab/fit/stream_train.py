@@ -106,6 +106,7 @@ from vqlab.fit.distill_train import (
     canary_kl,
     mean_kl,
     microbatches,
+    moved_fraction,
     optimizer_step,
     pack_page,
     save_tensors,
@@ -295,6 +296,7 @@ class Pager:
         self.latent_start = latent_start or (lambda name: modules[name][vq_train.LATENT])
         # (1-based step the codes serve, code_record) per re-assignment this step
         self.code_log: list[tuple[int, dict]] = []
+        self.moved = [0, 0]     # this step's latent elements changed / total
         self.layers = decoder_stack(model).layers
         self.n = len(self.layers)
         if self.n < 2:
@@ -364,7 +366,8 @@ class Pager:
         """Adam on layer i's params, the result kept for step+1 with the codes
         step+1 runs (re-chosen from the new masters on a re-assignment
         step, else these), the layer's weights out."""
-        new = optimizer_step(params, grads, opt, self.cfg, self.step + 1) if params else params
+        new = (optimizer_step(params, grads, opt, self.cfg, self.step + 1, self.moved)
+               if params else params)
         if codes and (self.step + 1) % max(1, self.cfg.reassign_every) == 0:
             apply_params(self.model, new, self.dtypes)
             rec = vq_train.reassign_codes(self.layers[i])
@@ -548,12 +551,15 @@ class Streamed:
         return train_graph(self.model, checkpoint_layers=False)
 
     def step(self, batch: Batch) -> float:
-        self.pager.code_log = []
+        self.pager.code_log, self.pager.moved = [], [0, 0]
         loss = stream_step(self.pager, microbatches(batch, batch[0].shape[0]),
                            self.cfg.objective)
         self.pager.step += 1
         self._log_codes()
         return loss
+
+    def latent_moved(self) -> float | None:
+        return moved_fraction(self.pager.moved)
 
     def _log_codes(self) -> None:
         """The step's re-assignments, summed over layers, one CODE_LOG record

@@ -477,7 +477,9 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
 
 def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
     """vq-latent's latents on `model` (vq_train.init_latents; `deferred`: left
-    empty for the disk pager) -> the pager's latent source when deferred."""
+    empty for the disk pager), their lr checked against their magnitude
+    (distill_train.check_latent_lr) -> the pager's latent source when
+    deferred."""
     teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
     how = vq_train.LatentInit(cfg.latent_init)
     teacher = Path(teacher) if teacher else None
@@ -492,7 +494,15 @@ def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
          + (f" ({cfg.latent_rounding} rounding)" if cfg.latent_dtype == "bf16" else "")
          + f", re-assigned every {cfg.reassign_every} steps"
          + (", paged a layer at a time" if deferred else ""))
-    return vq_train.latent_source(model, how, teacher, dtype) if deferred else None
+    source = vq_train.latent_source(model, how, teacher, dtype) if deferred else None
+    if deferred:
+        # one module's latent stands in: the rest are never held at once
+        first = next(name for name, _ in vq_train.latent_modules(model))
+        sample = {first: source(first)}
+    else:
+        sample = vq_train.latent_params(model)
+    distill_train.check_latent_lr(cfg, distill_train.latent_median(sample), _log)
+    return source
 
 
 def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.RunSizes, int]:

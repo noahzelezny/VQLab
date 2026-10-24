@@ -217,7 +217,7 @@ class State:
         d = read_json(f)
         old = d.pop("loss", None)
         if old and not (Path(run) / LOSS_LOG).exists():
-            _append_losses(Path(run), [tuple(x) for x in old])
+            _append_losses(Path(run), [(x[0], x[1], None) for x in old])
             d["last_loss"] = old[-1][1]
         return cls(**{k: v for k, v in d.items() if k in {f.name for f in dataclasses.fields(cls)}})
 
@@ -225,10 +225,18 @@ class State:
         write_json_atomic(Path(run) / STATE, dataclasses.asdict(self))
 
 
-def _append_losses(run: Path, losses: Iterable[tuple[int, float]]) -> None:
+Logged = tuple[int, float, float | None]   # (step, loss, latent elements moved / total)
+
+
+def _append_losses(run: Path, losses: Iterable[Logged]) -> None:
+    """Append loss.jsonl records; a vq-latent step's carries `latent_moved`,
+    the fraction of latent elements its update changed."""
     with (run / LOSS_LOG).open("a") as f:
-        for step, loss in losses:
-            f.write(json.dumps({"step": step, "loss": loss}) + "\n")
+        for step, loss, moved in losses:
+            rec = {"step": step, "loss": loss}
+            if moved is not None:
+                rec["latent_moved"] = moved
+            f.write(json.dumps(rec) + "\n")
 
 
 def _trim_log(run: Path, step: int, name: str = LOSS_LOG) -> None:
@@ -337,13 +345,17 @@ def rounding_key(seed: int, step: int, key: str) -> mx.array:
 
 
 def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
-                   opt: optim.Optimizer, cfg: TrainConfig, step: int) -> dict[str, mx.array]:
+                   opt: optim.Optimizer, cfg: TrainConfig, step: int,
+                   moved: list[int] | None = None) -> dict[str, mx.array]:
     """One update of `params` at (1-based) `step`: Adam on cfg.adam_keys at
     each key's lr_scale, a stateless latent (`--latent-opt`) by
     p - lr * g (sgd) or p - lr * sign(g) (sign) at the latent lr; the
     update is taken in fp32 and lands in each param's own dtype
     (`to_storage`), one tensor at a time, so a bf16 latent never has an fp32
-    copy beside it for longer than its own update."""
+    copy beside it for longer than its own update. `moved` ([changed,
+    total], added to) tallies the latent elements whose stored value the
+    update changed: a bf16 latent under nearest rounding can drop every
+    update below half an ulp (`check_latent_lr`)."""
     adam = cfg.adam_keys(params)
     out = dict(params)
     if adam:
@@ -358,8 +370,50 @@ def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
             out[k] = to_storage(out[k], v.dtype, cfg.latent_rounding,
                                 rounding_key(cfg.seed, step, k))
             mx.eval(out[k])
+        if moved is not None and is_latent(k):
+            moved[0] += int(mx.sum(out[k] != v).item())
+            moved[1] += v.size
     mx.eval(out)
     return out
+
+
+# below this fraction of a latent's median magnitude, a bf16 update under
+# nearest rounding lands under half an ulp and is dropped (bf16 keeps 8
+# significant bits: an ulp is 2^-7..2^-8 of the value, half of it 2^-8..2^-9)
+BF16_VANISHING_LR = 2.0 ** -9
+MEDIAN_SAMPLE = 1 << 16     # latent elements sampled per tensor for the median
+
+
+def latent_median(latents: Mapping[str, mx.array]) -> float:
+    """The median |latent| over a strided sample of every latent (the 35B's
+    are ~32 G elements; a sample sets an lr floor as well as all of them)."""
+    parts = []
+    for v in latents.values():
+        flat = v.reshape(-1)
+        stride = max(1, flat.size // MEDIAN_SAMPLE)
+        parts.append(np.abs(np.array(flat[::stride].astype(mx.float32))))
+    return float(np.median(np.concatenate(parts))) if parts else 0.0
+
+
+def check_latent_lr(cfg: TrainConfig, median: float, log: Callable[..., None]) -> None:
+    """Refuse a bf16 latent under nearest rounding with `--latent-opt sign`
+    at a latent lr below BF16_VANISHING_LR x the latents' `median`
+    magnitude: every update rounds back to the value it left, so the run
+    trains nothing. sgd's update is lr x |g|, so it is warned, not refused.
+    Stochastic rounding keeps such updates alive in expectation."""
+    if (cfg.latent_dtype != "bf16" or cfg.latent_rounding != "nearest"
+            or cfg.latent_opt == "adam" or not median):
+        return
+    lr, floor = cfg.latent_lr or cfg.lr, BF16_VANISHING_LR * median
+    if lr >= floor:
+        return
+    msg = (f"latent lr {lr:g} is below 2^-9 x the median |latent| ({median:.3g}) = "
+           f"{floor:.3g}: under bf16 nearest rounding")
+    if cfg.latent_opt == "sign":
+        raise DistillError(f"{msg} every sign update rounds away; raise --latent-lr, "
+                           f"use --latent-rounding stochastic or --latent-dtype fp32")
+    log(f"WARNING: {msg} an sgd update moves a latent only where lr x |g| reaches "
+        f"half an ulp; watch latent_moved in loss.jsonl")
 
 
 # ------------------------------------------------------------------ loss
@@ -498,6 +552,11 @@ def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict
                                    if k.startswith("o:")])
 
 
+def moved_fraction(moved: Sequence[int]) -> float | None:
+    """[changed, total] latent elements -> the fraction (None: no latents)."""
+    return moved[0] / moved[1] if moved[1] else None
+
+
 # ------------------------------------------------------------ strategies
 class Strategy(Protocol):
     """How one optimizer step is taken, and where the fp32 masters and the
@@ -508,6 +567,8 @@ class Strategy(Protocol):
     def graph(self) -> contextlib.AbstractContextManager[None]: ...
 
     def step(self, batch: Batch) -> float: ...
+
+    def latent_moved(self) -> float | None: ...
 
     def params(self) -> dict[str, mx.array]: ...
 
@@ -551,6 +612,7 @@ class InMemory:
         # init never holds a latent (`initial`): it starts as the model's own
         self.p = {**init, **vq_train.latent_params(model)}
         self.step_no = 0
+        self.moved = [0, 0]     # the last step's latent elements changed / total
         self.opt = cfg.adam(self.p)
 
         objective = cfg.objective
@@ -586,10 +648,14 @@ class InMemory:
         if self.latent:
             self._reassign()
         self.step_no += 1
+        self.moved = [0, 0]
         loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
         self.p = optimizer_step(self.p, dict(tree_flatten(grads)), self.opt, self.cfg,
-                                self.step_no)
+                                self.step_no, self.moved)
         return float(loss.item())
+
+    def latent_moved(self) -> float | None:
+        return moved_fraction(self.moved)
 
     def params(self) -> dict[str, mx.array]:
         return self.p
@@ -716,7 +782,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     state.writes.update(write_record or {})
     log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
-    pending: list[tuple[int, float]] = []
+    pending: list[Logged] = []
     canaries = canaries if cfg.eval_every else []
     with strategy.graph():
         if not state.canary and canaries:
@@ -734,11 +800,13 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                 state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
             state.step += 1
             state.last_loss = loss
-            pending.append((state.step, loss))
+            moved = strategy.latent_moved()
+            pending.append((state.step, loss, moved))
             last = state.step == cfg.steps
             if state.step % 10 == 0 or last:
                 log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
-                    f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
+                    + (f"latent moved {moved:.2%} " if moved is not None else "")
+                    + f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),
@@ -761,7 +829,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
 
 
 def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
-                 pending: list[tuple[int, float]], run: Path) -> None:
+                 pending: list[Logged], run: Path) -> None:
     """Run the watchdog between steps; on MemoryPressure checkpoint the
     step just finished (a whole step), then let it propagate."""
     try:
