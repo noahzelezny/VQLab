@@ -66,7 +66,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import functools
 import json
 import sys
 from collections.abc import Callable
@@ -104,31 +103,9 @@ def _use_device(name: str) -> None:
         mx.set_default_device(mx.cpu)
 
 
-def _memory_guard(need: int, what: str, force: bool) -> dict:
-    """Refuse `what` before it loads when `need` bytes do not fit (exit 75
-    when they would fit an idle machine: memory.require_bytes), then cap
-    MLX at what is available, so a missed estimate raises instead of
-    swapping. `--force-memory` skips both, logged. -> the record kept."""
-    rec = {"estimate_gib": round(need / memory.GIB, 2), "forced": force}
-    if force:
-        _log(f"--force-memory: {what} needs ~{need / memory.GIB:.1f} GiB; the memory "
-             f"preflight and limit are OFF for this run")
-        return rec
-    try:
-        memory.require_bytes(need, what)
-    except ValueError as e:
-        raise DistillError(str(e)) from e
-    limit = memory.available_bytes() - memory.HEADROOM_BYTES
-    memory.apply_limit(limit)
-    _log(f"memory: {what} needs ~{need / memory.GIB:.1f} GiB; MLX limit "
-         f"{limit / memory.GIB:.1f} GiB")
-    return {**rec, "limit_gib": round(limit / memory.GIB, 2)}
-
-
-def _watchdog(a, what: str) -> Callable[[], None] | None:
-    """memory.watchdog for `what`, checked between steps; none under
-    --force-memory."""
-    return None if a.force_memory else functools.partial(memory.watchdog, what)
+def _targets_watchdog(a) -> Callable[[], None] | None:
+    """The targets pass's pressure check between teacher batches."""
+    return memory.step_watchdog("the targets pass", a.force_memory)
 
 
 def _forward_progress(i: int, n: int) -> None:
@@ -183,15 +160,15 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling) -> Non
     longest = max(len(selfgen.chat_prompt(load_tokenizer(Path(a.model)), r["messages"]))
                   for r in todo)
     batch = min(a.batch_size, len(todo))
-    mem = _memory_guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
-                                                a.max_tokens),
-                        "generation", a.force_memory)
+    mem = memory.guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
+                                               a.max_tokens),
+                       "generation", a.force_memory, _log)
     selfgen.note_answer_run(out, {"memory": mem, "batch_size": a.batch_size,
                                   "longest_prompt": longest})
     _use_device(a.device)
     model, tok = load_artifact(a.model)
     selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
-                           _watchdog(a, "generation"))
+                           memory.step_watchdog("generation", a.force_memory))
 
 
 # ================================================================ targets
@@ -226,9 +203,9 @@ def cmd_targets(a) -> int:
     from vqlab.family import version_stamp
     from vqlab.family.model_loader import load_artifact, vocab_size
     teacher = Artifact.open(a.teacher)
-    mem = _memory_guard(targets.memory_estimate(teacher.size(), a.batch_size, a.seq_len,
-                                                vocab_size(teacher.config)),
-                        "the targets pass", a.force_memory)
+    mem = memory.guard(targets.memory_estimate(teacher.size(), a.batch_size, a.seq_len,
+                                               vocab_size(teacher.config)),
+                       "the targets pass", a.force_memory, _log)
     _use_device(a.device)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
@@ -272,7 +249,7 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
                                           a.seq_len, a.top_k, a.batch_size)
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
-                                       _forward_progress, _watchdog(a, "the targets pass"),
+                                       _forward_progress, _targets_watchdog(a),
                                        {"memory": mem}))
 
 
@@ -317,7 +294,7 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
             lambda m, w=what: cross_template.check_dropped(m["batch_sums"], w))
         _report(d, targets.write_split(model, d, identity, len(rows.spans),
                                        lambda r=rows.teacher: r, _forward_progress,
-                                       _watchdog(a, "the targets pass"), {"memory": mem},
+                                       _targets_watchdog(a), {"memory": mem},
                                        student))
 
 
@@ -350,7 +327,7 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
                                  a.temp, a.max_per_seed, a.gen_batch_size, _log)
             return selfgen.text_rows(text, a.seq_len, False, n_rows)[0]
         _report(d, targets.write_split(model, d, identity, n_rows, rows,
-                                       _forward_progress, _watchdog(a, "the targets pass"),
+                                       _forward_progress, _targets_watchdog(a),
                                        {"memory": mem}))
 
 
@@ -398,13 +375,13 @@ def cmd_train(a) -> int:
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     held = largest if cfg.stream == "disk" else sizes.latent_weights
-    mem = _memory_guard(distill_train.memory_estimate(
+    mem = memory.guard(distill_train.memory_estimate(
         art.size(), tokens, cfg.stream,
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
         distill_train.activation_scale(art.config)),
-        "this training step", a.force_memory)
+        "this training step", a.force_memory, _log)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
@@ -435,7 +412,7 @@ def cmd_train(a) -> int:
              if cfg.stream else None)
     try:
         distill_train.train(model, tg, run, cfg, canaries, _log, build,
-                            _watchdog(a, "training"), mem, writes)
+                            memory.step_watchdog("training", a.force_memory), mem, writes)
     except RuntimeError as e:
         # the MLX limit set above: the run resumes from its last checkpoint
         if memory.is_allocation_failure(e):
@@ -773,7 +750,7 @@ def main(argv=None) -> int:
                  "vqlab.selftest.distill_checks)")
     try:
         return COMMANDS[a.cmd](a)
-    except DistillError as e:
+    except (DistillError, memory.TooLargeForMachine) as e:
         sys.exit(f"REFUSED: {e}")
     except memory.MemoryPressure as e:
         # a pause, not a failure: the queue backs off and reruns, which resumes
