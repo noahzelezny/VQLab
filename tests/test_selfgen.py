@@ -430,3 +430,17 @@ def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(on_cpu,
     monkeypatch.setattr(selfgen, "_moved", counted)
     assert dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3)) == want
     assert sum(moved) >= 3                  # sequences really changed generators
+
+
+def test_chat_prompt_unwraps_a_batch_encoding_and_can_omit_the_generation_prompt():
+    class Tok:
+        def __init__(self, wrap):
+            self.wrap = wrap
+
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+            ids = [1, 2] + ([9] if add_generation_prompt else [])
+            return {"input_ids": ids} if self.wrap else ids
+    msgs = [{"role": "user", "content": "hi"}]
+    for wrap in (False, True):
+        assert selfgen.chat_prompt(Tok(wrap), msgs) == [1, 2, 9]
+        assert selfgen.chat_prompt(Tok(wrap), msgs, generation_prompt=False) == [1, 2]

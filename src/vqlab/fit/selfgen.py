@@ -507,10 +507,13 @@ def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch
             put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
 
 
-def chat_prompt(tok, messages: list[dict]) -> list[int]:
-    """A conversation chat-framed with the generation prompt, as ids."""
-    return [int(t) for t in tok.apply_chat_template(messages, add_generation_prompt=True,
-                                                    tokenize=True)]
+def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:
+    """A conversation through `tok`'s chat template (with the generation
+    prompt unless told not to), as ids; a tokenizer that returns a
+    BatchEncoding is unwrapped."""
+    got = tok.apply_chat_template(messages, add_generation_prompt=generation_prompt,
+                                  tokenize=True)
+    return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
 
 
 def full_attention_layers(cfg: dict) -> int:

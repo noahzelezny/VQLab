@@ -36,6 +36,7 @@ import mlx.core as mx
 import numpy as np
 
 from vqlab.core.source import topk_cache
+from vqlab.fit.selfgen import chat_prompt
 from vqlab.fit.vq_train import DistillError
 
 log = logging.getLogger(__name__)
@@ -55,18 +56,10 @@ def drop_ids(teacher_tok, student_tok, also: Iterable[int] = ()) -> np.ndarray:
     return np.array(sorted(lacks | set(also)), dtype=np.int32)
 
 
-def chat_ids(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:
-    """`messages` through `tok`'s chat template, as ids (a tokenizer that
-    returns a BatchEncoding is unwrapped)."""
-    got = tok.apply_chat_template(messages, add_generation_prompt=generation_prompt,
-                                  tokenize=True)
-    return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
-
-
 def generation_suffix(tok, messages: list[dict]) -> list[int]:
     """The ids the template appends to open the assistant turn (Qwen's
     `<|im_start|>assistant\\n<think>\\n`): what the answer continues."""
-    full, bare = chat_ids(tok, messages), chat_ids(tok, messages, False)
+    full, bare = chat_prompt(tok, messages), chat_prompt(tok, messages, False)
     if full[:len(bare)] != bare:
         return full
     return full[len(bare):]
@@ -92,13 +85,13 @@ def align(rec: dict, teacher_tok, student_tok) -> Aligned | str:
         return "no messages/prompt_tokens (re-run generate)"
     msgs, n = rec["messages"], int(rec["prompt_tokens"])
     pw, ans = [int(t) for t in rec["tokens"][:n]], [int(t) for t in rec["tokens"][n:]]
-    if chat_ids(teacher_tok, msgs) != pw:
+    if chat_prompt(teacher_tok, msgs) != pw:
         return "the teacher's template does not reproduce the stored prompt"
     if generation_suffix(teacher_tok, msgs) != generation_suffix(student_tok, msgs):
         return "the templates open the assistant turn differently"
     if (teacher_tok.convert_ids_to_tokens(ans) != student_tok.convert_ids_to_tokens(ans)):
         return "an answer id differs between the vocabularies"
-    return Aligned(rec["id"], pw, chat_ids(student_tok, msgs), ans)
+    return Aligned(rec["id"], pw, chat_prompt(student_tok, msgs), ans)
 
 
 @dataclass
