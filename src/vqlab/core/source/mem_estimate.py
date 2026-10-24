@@ -21,6 +21,20 @@ RECURRENT_STATE_BYTES = FP32_BYTES   # mlx-lm keeps the gated-delta state in fp3
 TOPK_SLICE_COPIES = 2
 
 
+ADAM_MOMENTS = 2                     # Adam's m and v, each in its master's dtype
+
+
+def adam_param_bytes(n_params: int, storage_bytes: int, in_weights: bool) -> int:
+    """Resident bytes of `n_params` parameters trained by fit distill's Adam
+    (distill_train: fp32 masters): the master, Adam's two fp32 moments,
+    adam_step's fp32 output tree, the gradient in the storage dtype
+    (`storage_bytes` per element), and the stored copy itself unless the
+    weights already count it (`in_weights`: an artifact tensor, not a new
+    adapter)."""
+    per = FP32_BYTES * (2 + ADAM_MOMENTS) + storage_bytes
+    return n_params * (per + (0 if in_weights else storage_bytes))
+
+
 def logits_bytes(positions: int, vocab: int, dtype_bytes: int = FP32_BYTES,
                  copies: int = 1) -> int:
     """`copies` full-vocabulary arrays over `positions` positions."""

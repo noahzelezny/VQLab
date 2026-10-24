@@ -122,6 +122,31 @@ class Artifact:
     def header(self, shard: str) -> dict:
         return read_header(self.dir / shard)
 
+    @cached_property
+    def shapes(self) -> dict:
+        """tensor -> its stored shape, from every shard's header (read once)."""
+        return {k: v["shape"] for s in self.shards for k, v in self.header(s).items()
+                if k in self.index}
+
+    def linear_shape(self, module: str) -> tuple[int, int, int] | None:
+        """(experts, out, in) of the linear `module` (experts 0 for a dense
+        one), from its config entry (VQ), its scales and group size
+        (affine: the quantization map's entry, else its top level) or its
+        weight (plain); None when it stores no 2-D or 3-D weight."""
+        e = {**self.map("vq_linear"), **self.map("vq_modules")}.get(module)
+        if e:
+            return int(e.get("experts", 0)), int(e["out"]), int(e["in"])
+        scales, weight = self.shapes.get(f"{module}.scales"), self.shapes.get(f"{module}.weight")
+        if scales is not None:
+            q = self.config.get("quantization") or {}
+            group = (q[module] if isinstance(q.get(module), dict) else q)["group_size"]
+            *lead, out, groups = scales
+            return (lead[0] if lead else 0), out, groups * group
+        if weight is not None and len(weight) in (2, 3):
+            *lead, out, in_d = weight
+            return (lead[0] if lead else 0), out, in_d
+        return None
+
     def stored_bytes(self, keys: Iterable[str]) -> int:
         """The data bytes `keys` occupy in the shards as stored (packed codes
         at their pack_bits, unpacked ones at their own dtype), read from the

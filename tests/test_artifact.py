@@ -1,6 +1,6 @@
 """core/artifacts/artifact.py: the teacher files a build copies verbatim, the
 single-file index, stored tensor bytes, and the replace-some-tensors writer
-(write_with_tensors)."""
+(write_with_tensors), and the shape of a stored linear (linear_shape)."""
 from vqlab.core.artifacts.artifact import copy_config_files, copy_tokenizer_files
 
 
@@ -21,6 +21,31 @@ def test_teacher_tokenizer_files_are_copied_verbatim(tmp_path):
     assert (dst / "tokenizer.json").read_bytes() == teacher
     assert (dst / "tokenizer_config.json").read_text() == "{}"
     assert not (dst / "config.json").exists()
+
+
+def test_linear_shape_reads_vq_affine_and_plain_linears(tmp_path):
+    """(experts, out, in) from a VQ entry, an affine module's scales x its
+    group size (its own quantization entry over the top level), a plain
+    weight; None for what is no linear."""
+    import json
+
+    import mlx.core as mx
+
+    from vqlab.core.artifacts.artifact import Artifact
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {
+        "a.q.weight": mx.zeros((8, 4), mx.uint32), "a.q.scales": mx.zeros((8, 2)),
+        "a.e.weight": mx.zeros((3, 8, 4), mx.uint32), "a.e.scales": mx.zeros((3, 8, 4)),
+        "a.p.weight": mx.zeros((5, 7)), "a.n.weight": mx.zeros((7,)),
+        "a.v.codes": mx.zeros((8, 4), mx.uint8)})
+    (tmp_path / "config.json").write_text(json.dumps({
+        "quantization": {"group_size": 64, "bits": 4, "a.e": {"group_size": 32, "bits": 4}},
+        "vq_modules": {"a.v": {"out": 8, "in": 16, "dim": 4}}}))
+    art = Artifact.open(tmp_path)
+    assert art.linear_shape("a.q") == (0, 8, 128)
+    assert art.linear_shape("a.e") == (3, 8, 128)
+    assert art.linear_shape("a.p") == (0, 5, 7)
+    assert art.linear_shape("a.v") == (0, 8, 16)
+    assert art.linear_shape("a.n") is None
 
 
 def test_teacher_processor_config_is_copied(tmp_path):

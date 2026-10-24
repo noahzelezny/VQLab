@@ -106,7 +106,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": "",
                "loss": "tempered",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
-               "latent_layers": ""}
+               "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -152,6 +152,9 @@ class TrainConfig:
     latent_opt: str = "adam"         # vq-latent's optimizer (LATENT_OPTS)
     latent_rounding: str = "stochastic"  # a bf16 latent's update rounding (LATENT_ROUNDINGS)
     latent_layers: str = ""          # vq-latent's decoder band "a-b" ("": every layer)
+    lora_rank: int = 0               # the LoRA groups' rank (0: no LoRA group)
+    lora_alpha: float = 0.0          # their update's alpha (scale alpha / rank)
+    lora_lr: float = 0.0             # their own lr (0: lr)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -188,8 +191,10 @@ class TrainConfig:
         matching entry wins, so attn_lr overrides affine_lr for them. A
         vq-latent weight flips a code only once it crosses a Voronoi
         boundary (~scale x half a codeword gap away), so it may want its
-        own lr too."""
+        own lr too. LoRA adapters start at B = 0 and are conventionally
+        trained near 1e-4, far above a VQ codebook's lr."""
         own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
+               (self.lora_lr, vq_train.LORA_GROUPS),
                (self.latent_lr, frozenset({vq_train.Group.VQ_LATENT})),
                (self.codebook_lr, vq_train.CODEBOOK_GROUPS),
                (self.attn_lr, frozenset({vq_train.Group.AFFINE_ATTN})))
@@ -1004,21 +1009,30 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
+def trained_bytes(lora_params: int, full_weights: int, full_storage_bytes: int = 2) -> int:
+    """The Adam-trained state of LoRA adapters (fp32, new tensors) and of
+    full-linear weights (artifact tensors of `full_storage_bytes` each),
+    counts as held at once (the largest layer's, disk-streamed)."""
+    return (mem_estimate.adam_param_bytes(lora_params, mem_estimate.FP32_BYTES, False)
+            + mem_estimate.adam_param_bytes(full_weights, full_storage_bytes, True))
+
+
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
                     measured_peak: int | None = None, latent_bytes: int = 0,
-                    shape: float = 1.0, extra: int = 0) -> int:
+                    shape: float = 1.0, extra: int = 0, trained: int = 0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
     one row), in mode `stream`, its activations `shape` x the reference's
     (`activation_scale`), plus `latent_bytes` of vq-latent state
-    (latent_bytes_per_weight x the latent weights held at once) and
-    `extra` the seeds do not cover (`extra_bytes`); a run's measured step
-    peak, when given, replaces the seeded model."""
+    (latent_bytes_per_weight x the latent weights held at once), `trained`
+    of LoRA / full-linear state (`trained_bytes`) and `extra` the seeds do
+    not cover (`extra_bytes`); a run's measured step peak, when given,
+    replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
     return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
-            + latent_bytes + extra)
+            + latent_bytes + trained + extra)
 
 
 # ---------------------------------------------------------------- writes
@@ -1189,9 +1203,9 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
     tuned numbers into the wrong place. A probe's parameters (vq-offsets,
     per-expert codebooks) are no artifact tensors (export materializes them
     into plain weights), nor is a vq-latent (export turns it into the
-    module's codes, `distill_export.latent_codes`): neither is checked."""
-    paths = [p for p in paths
-             if p.rsplit(".", 1)[-1] not in (*vq_train.PROBE_PARAMS, vq_train.LATENT)]
+    module's codes, `distill_export.latent_codes`), nor a LoRA adapter
+    (export merges it, `distill_export.merge_lora`): none is checked."""
+    paths = [p for p in paths if not vq_train.is_unstored(p)]
     art = Artifact.open(artifact)
     missing = [p for p in paths if p not in art.index]
     if missing:

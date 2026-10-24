@@ -133,6 +133,16 @@ def test_attn_lr_overrides_affine_lr_for_attention_only():
     assert "attn_lr" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
 
 
+def test_lora_lr_scales_only_the_adapters_and_is_recorded_only_when_set():
+    groups = frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.NORMS})
+    cfg = T.TrainConfig(groups=groups, lr=1e-5, lora_rank=8, lora_alpha=16.0, lora_lr=1e-4)
+    a, b = "m.layers.0.self_attn.q_proj.lora_a", "m.layers.0.self_attn.q_proj.lora_b"
+    norm = "m.layers.0.input_layernorm.weight"
+    assert cfg.lr_scale([a, b, norm]) == {a: pytest.approx(10), b: pytest.approx(10)}
+    assert cfg.as_json()["lora_rank"] == 8
+    assert "lora_rank" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
+
+
 def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
     assert cfg.as_json()["bias_correction"] is True

@@ -31,7 +31,10 @@ WHY THESE CHOICES (the lab notebook's distill plan, 2026-10-20):
     scales (default), +affine (what DWQ tunes minus the lm_head and the
     experts: attention, linear-attention, shared expert; split as
     +affine-attn / +affine-mlp), +affine-experts (affine expert stacks),
-    +norms; two probes the VQ format does not carry, so their runs export
+    +norms; LoRA adapters on any base (lora-attn, lora-linear-attn,
+    lora-mlp, lora-shared, lora-experts; --lora-rank/--lora-alpha/--lora-lr,
+    merged on export) and full-linear (a small dense student's plain
+    linears whole); two probes the VQ format does not carry, so their runs export
     MATERIALIZED (plain weights) and do not load under the base's runtime:
     vq-offsets (a per-group offset) and codebooks-per-expert (each switch
     module's codebook untied into private per-expert copies, its own
@@ -93,6 +96,7 @@ from vqlab.util.log import make_log
 from vqlab.util.ranges import parse_ranges
 
 SELFGEN_TOKENS = 65536      # training tokens `targets` self-generates by default
+DEFAULT_LORA_RANK = 16      # the plan's r16-32 range, low end (PLAN-27B-TO-35B section 2)
 _log = make_log(stamp=True)
 
 
@@ -339,8 +343,12 @@ def cmd_train(a) -> int:
     re-running the same command: the run record is checked or written, the
     trainable tensors proven exportable, the graph's parity with the runtime
     gated, then the loop runs."""
+    groups = vq_train.parse_groups(a.train)
+    rank = (a.lora_rank or DEFAULT_LORA_RANK) if groups & vq_train.LORA_GROUPS else 0
     cfg = distill_train.TrainConfig(
-        groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
+        groups=groups, steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
+        lora_rank=rank, lora_alpha=(a.lora_alpha or 2.0 * rank) if rank else 0.0,
+        lora_lr=(a.lora_lr or 0.0) if rank else 0.0,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
         batch_size=a.batch_size, temperature=a.temp, loss=a.loss, seed=a.seed,
         anchor=a.anchor, ckpt_every=a.ckpt_every, eval_every=a.eval_every,
@@ -368,17 +376,23 @@ def cmd_train(a) -> int:
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     held = largest if cfg.stream == "disk" else sizes.latent_weights
+    trained = [t[1] if cfg.stream == "disk" else t[0] for t in _trained_sizes(art, cfg)]
     mem = memory.guard(distill_train.memory_estimate(
         art.size(), tokens, cfg.stream,
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
         distill_train.activation_scale(art.config),
-        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config))),
+        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config)),
+        distill_train.trained_bytes(*trained)),
         "this training step", a.force_memory, _log)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
+    if cfg.lora_rank:
+        wrapped = vq_train.add_lora(model, cfg.groups, cfg.lora_rank, cfg.lora_alpha, cfg.seed)
+        _log(f"LoRA: {len(wrapped)} linears, rank {cfg.lora_rank}, alpha {cfg.lora_alpha:g} "
+             f"({trained[0] / 1e6:,.1f}M adapter params held)")
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
@@ -443,6 +457,13 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
                            "vq-latent run; --train has no vq-latent")
     if cfg.page_dir and cfg.stream != "disk":
         raise DistillError("--page-dir is where --stream disk keeps its pages")
+    if not cfg.lora_rank and any(v is not None for v in (a.lora_rank, a.lora_alpha,
+                                                         a.lora_lr)):
+        raise DistillError("--lora-rank / --lora-alpha / --lora-lr set a LoRA run; --train "
+                           "has no lora-* group")
+    if cfg.lora_rank and (latent or cfg.groups & vq_train.PROBE_GROUPS):
+        raise DistillError("a LoRA run exports merged weights, vq-latent codes and a probe "
+                           "materialized ones; train them in separate runs")
 
 
 def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
@@ -498,6 +519,33 @@ def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.Run
     sizes = distill_train.RunSizes(0, sum(by_layer.values()), art.stored_bytes(coded),
                                    code_count)
     return sizes, max(by_layer.values(), default=0)
+
+
+def _trained_sizes(art, cfg: distill_train.TrainConfig
+                   ) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The LoRA adapter parameters and full-linear weights run `cfg` trains
+    on `art`, from its config and shard headers before anything loads
+    (vq_train.linear_group names the modules, Artifact.linear_shape sizes
+    them; LoRA: r x (in + out) per linear and expert) -> ((LoRA total, the
+    largest decoder layer's), (full-linear total, largest layer's)): disk
+    streaming holds one layer's at a time."""
+    from vqlab.core.artifacts.artifact import layer_of
+    lora: dict[int, int] = {}
+    full: dict[int, int] = {}
+    for m in art.modules:
+        group = vq_train.linear_group(m)
+        shape = art.linear_shape(m) if group is not None else None
+        if shape is None:
+            continue
+        experts, out_d, in_d = shape
+        if group in cfg.groups:
+            lora[layer_of(m)] = lora.get(layer_of(m), 0) \
+                + max(experts, 1) * cfg.lora_rank * (in_d + out_d)
+        plain = not {f"{m}.scales", f"{m}.codes"} & set(art.modules[m])
+        if vq_train.Group.FULL_LINEAR in cfg.groups and plain and not experts:
+            full[layer_of(m)] = full.get(layer_of(m), 0) + out_d * in_d
+    return ((sum(lora.values()), max(lora.values(), default=0)),
+            (sum(full.values()), max(full.values(), default=0)))
 
 
 def _write_guard(cfg: distill_train.TrainConfig, sizes: distill_train.RunSizes, a) -> dict:
@@ -625,7 +673,11 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="trainable groups: codebooks,scales,affine (= affine-attn + "
                         "affine-mlp; never lm_head),affine-experts,norms,vq-latent "
                         "(straight-through code switching, dense and expert VQ); affine-8bit "
-                        "lets the affine groups take 8-bit linears; probes that "
+                        "lets the affine groups take 8-bit linears; low-rank adapters "
+                        "(merged on export): lora-attn,lora-linear-attn,lora-mlp (dense "
+                        "MLP),lora-shared (MoE shared expert),lora-experts (routed "
+                        "experts); full-linear trains a small dense student's plain "
+                        "linears whole; probes that "
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
@@ -664,6 +716,12 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--latent-layers",
                    help="vq-latent: only these decoder layers (a-b inclusive, or 0-3,7) get "
                         "latents; the rest keep their codes frozen")
+    r.add_argument("--lora-rank", type=int,
+                   help=f"the LoRA groups' rank (default {DEFAULT_LORA_RANK})")
+    r.add_argument("--lora-alpha", type=float,
+                   help="the LoRA update's alpha, scale alpha / rank (default 2 x rank)")
+    r.add_argument("--lora-lr", type=float,
+                   help="the LoRA adapters' own lr (default --lr; ~1e-4 is usual)")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
                    help="refuse a run estimated to write more than this many GB in "
                         "total (checkpoints, pages, snapshots, final)")

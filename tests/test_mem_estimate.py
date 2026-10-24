@@ -18,3 +18,10 @@ def test_cache_bytes_is_kv_over_the_tokens_plus_recurrent_state():
     per = mem_estimate.kv_bytes_per_token(cfg)
     assert per == 2 * 2 * 2 * 8 * 2
     assert mem_estimate.cache_bytes(cfg, 3, 5) == 3 * 5 * per
+
+
+def test_adam_param_bytes_count_master_moments_update_gradient_and_copy():
+    # fp32 master, m, v, adam_step's fp32 output; a bf16 gradient
+    assert mem_estimate.adam_param_bytes(10, 2, in_weights=True) == 10 * (16 + 2)
+    # a new fp32 adapter also holds itself
+    assert mem_estimate.adam_param_bytes(10, 4, in_weights=False) == 10 * (16 + 4 + 4)

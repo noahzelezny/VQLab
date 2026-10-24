@@ -304,6 +304,73 @@ def test_latent_flags_need_vq_latent(tmp_path):
                       str(tmp_path / "run"), "--latent-opt", "sign"])
 
 
+def test_lora_flags_need_a_lora_group_and_no_latent(tmp_path):
+    with pytest.raises(SystemExit, match="REFUSED: --lora-rank / --lora-alpha"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--lora-rank", "8"])
+    with pytest.raises(SystemExit, match="REFUSED: a LoRA run exports merged"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--train", "lora-attn,vq-latent"])
+
+
+def _plain_llama_artifact(tmp_path):
+    """A tiny llama saved with a loadable config (load_artifact reads it)."""
+    import dataclasses
+
+    from vqlab.selftest import synthetic_model as sm
+    from vqlab.util.fs import write_json
+    model = sm.tiny_lm()
+    d = sm.save_tiny_artifact(model, tmp_path / "base")
+    args = {k: v for k, v in dataclasses.asdict(model.args).items() if v is not None}
+    write_json(d / "config.json", {**args, "max_position_embeddings": 512,
+                                   "torch_dtype": "float32"})
+    return model, d
+
+
+def test_trained_sizes_price_lora_and_full_linear(tmp_path):
+    """r x (in + out) per adapted linear; full-linear's out x in per plain
+    linear; per layer for disk streaming."""
+    from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.fit import distill_train, vq_train
+    G = vq_train.Group
+    _, d = _plain_llama_artifact(tmp_path)
+    cfg = distill_train.TrainConfig(groups=frozenset({G.LORA_ATTN, G.LORA_MLP,
+                                                      G.FULL_LINEAR}), lora_rank=4)
+    (lora, lora_layer), (full, full_layer) = distill._trained_sizes(Artifact.open(d), cfg)
+    per_layer = 4 * 4 * (64 + 64) + 3 * 4 * (64 + 128)      # q k v o; gate up down
+    assert (lora, lora_layer) == (2 * per_layer, per_layer)
+    assert (full, full_layer) == (2 * (4 * 64 * 64 + 3 * 64 * 128), 4 * 64 * 64 + 3 * 64 * 128)
+    assert distill_train.trained_bytes(lora, 0) == lora * 24
+    assert distill_train.memory_estimate(0, 0, trained=100) == 100
+
+
+def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):
+    """`fit distill train --train lora-attn` on the CPU: adapters wrapped
+    before unfreeze, recorded rank and alpha, only lora_a / lora_b trained."""
+    import numpy as np
+
+    from vqlab.fit import distill_train
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "targets")
+    run = tmp_path / "run"
+
+    def load(path, lazy=False):           # the weights, without a tokenizer
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+    assert distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                         "--out", str(run), "--train", "lora-attn", "--steps", "2",
+                         "--lora-rank", "2", "--lr", "1e-3", "--device", "cpu",
+                         "--parity-tokens", "4"]) == 0
+    rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    assert rec["config"]["lora_rank"] == 2 and rec["config"]["lora_alpha"] == 4.0
+    assert rec["parity"]["max_abs_diff"] == 0.0
+    assert {k.rsplit(".", 1)[-1] for k in rec["trainable"]} == {"lora_a", "lora_b"}
+
+
 def test_latent_sizes_count_the_band_and_the_stored_codes():
     """_latent_sizes: weights per layer from the config, code bytes as the
     shards store them (packed K512 at 9 bits, not a uint16 per code; a
