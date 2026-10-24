@@ -21,7 +21,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `act_stats.py`: `score act-stats`: how often each clamp in a family's parity list fires
 - `code_sandbox.py`: runs model-written Python under a deny-by-default sandbox-exec profile (gen-evals' HumanEval+; refused off macOS)
 - `humaneval_plus.py`: HumanEval+ test programs (base + plus inputs, cached canonical outputs, EvalPlus's comparison)
-- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators
+- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators; a local run is refused before it loads when its generation peak does not fit (core/box/memory.guard, `--force-memory`)
 - `ifeval_checks.py`: IFEval's verifiable-instruction checkers, strict
 - `json_schema.py`: strict validation against the JSON-schema subset tool definitions use (gen-evals' tool calls; stdlib only)
 - `kernel_truth.py`: `score kernel-truth`: which dense VQ path is closer to exact float64

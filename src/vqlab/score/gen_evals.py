@@ -47,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from vqlab.core.box import memory
 from vqlab.fit import selfgen
 from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema
 from vqlab.util.fs import read_jsonl, write_json_atomic
@@ -352,10 +353,28 @@ def answering(tok, answer: Answer) -> Generate:
     return gen
 
 
-def local_generator(model, tok, how: selfgen.Sampling, batch_size: int) -> Generate:
-    """A loaded build answering through selfgen.generate_local."""
+def local_generator(model, tok, how: selfgen.Sampling, batch_size: int,
+                    check: Callable[[], None] | None = None) -> Generate:
+    """A loaded build answering through selfgen.generate_local (`check`: its
+    between-steps memory watchdog)."""
     return answering(tok, lambda rows, out: selfgen.generate_local(
-        model, tok, rows, out, how, batch_size, log.info))
+        model, tok, rows, out, how, batch_size, log.info, check))
+
+
+def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]]) -> dict:
+    """Refuse a local run before the build loads when its generation peak
+    (selfgen.memory_estimate at the longest templated prompt) does not fit,
+    as `fit distill generate` does (memory.guard) -> the guard's record."""
+    from mlx_lm.utils import load_tokenizer
+
+    from vqlab.core.artifacts.artifact import Artifact
+    tok = load_tokenizer(Path(a.model))
+    convs = [it.messages for fam in items.values() for it in fam]
+    longest = max((len(selfgen.chat_prompt(tok, m)) for m in convs), default=0)
+    art = Artifact.open(a.model)
+    need = selfgen.memory_estimate(art.size(), art.config, min(a.batch_size, len(convs) or 1),
+                                   longest, a.max_tokens)
+    return memory.guard(need, "gen-evals generation", a.force_memory, log.info)
 
 
 def served_generator(endpoint: str, served: str, tok, how: selfgen.Sampling,
@@ -418,6 +437,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--batch-size", type=int, default=16, help="sequences decoded at once")
     ap.add_argument("--temp", type=float, default=0.0, help="0 = greedy")
     ap.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    ap.add_argument("--force-memory", action="store_true",
+                    help="skip the memory preflight, limit and watchdog (local runs; "
+                         "recorded in the results JSON)")
     return ap
 
 
@@ -439,14 +461,18 @@ def main(argv: list[str] | None = None) -> int:
         tok = load_tokenizer(Path(a.model))
         generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
                                     how, a.concurrency)
+        mem = None
     else:
         from vqlab.family.model_loader import load_artifact
+        mem = guard_memory(a, items)
         model, tok = load_artifact(a.model)
-        generate = local_generator(model, tok, how, a.batch_size)
+        generate = local_generator(model, tok, how, a.batch_size,
+                                   memory.step_watchdog("gen-evals generation",
+                                                        a.force_memory))
     results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
-        "batch_size": a.batch_size, "families": results})
+        "batch_size": a.batch_size, "memory": mem, "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
     return 0

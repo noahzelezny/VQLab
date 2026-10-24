@@ -101,6 +101,7 @@ def test_main_writes_json(data_dir, monkeypatch):
             return s.split()
     monkeypatch.setattr("vqlab.family.model_loader.load_artifact", lambda p: (None, Tok()))
     monkeypatch.setattr(G, "local_generator", lambda *a: fake_generate)
+    monkeypatch.setattr(G, "guard_memory", lambda a, items: {"estimate_gib": 1.0})
     out = data_dir / "gen.json"
     assert G.main(["--model", "m", "--out", str(out), "--data-dir", str(data_dir),
                    "--families", "gsm8k,tools", "--limit", "2"]) == 0
@@ -108,6 +109,50 @@ def test_main_writes_json(data_dir, monkeypatch):
     assert set(doc["families"]) == {"gsm8k", "tools"}
     assert doc["families"]["tools"]["summary"]["n"] == 2
     assert doc["sampling"] == {"max_tokens": 4096, "temp": 0.0, "seed": 1234, "effort": "auto"}
+    assert doc["memory"] == {"estimate_gib": 1.0}
+
+
+def test_main_refuses_before_loading_when_memory_does_not_fit(data_dir, monkeypatch):
+    def too_large(a, items):
+        raise G.memory.TooLargeForMachine("gen-evals generation needs ~999 GiB")
+
+    def never(p):
+        raise AssertionError("the build loaded before the memory guard refused")
+    monkeypatch.setattr(G, "guard_memory", too_large)
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", never)
+    with pytest.raises(G.memory.TooLargeForMachine):
+        G.main(["--model", "m", "--out", str(data_dir / "o.json"), "--data-dir",
+                str(data_dir), "--families", "gsm8k", "--limit", "1"])
+
+
+def test_guard_memory_prices_the_longest_prompt_at_the_batch(monkeypatch):
+    class Tok:
+        def apply_chat_template(self, messages, **kw):
+            return list(range(sum(len(m["content"]) for m in messages)))
+
+    class Art:
+        @property
+        def config(self):
+            return {"num_hidden_layers": 1}
+
+        def size(self):
+            return 100
+    seen = {}
+
+    def estimate(weights, cfg, batch, longest, max_tokens):
+        seen.update(weights=weights, batch=batch, longest=longest, max_tokens=max_tokens)
+        return 7
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda p: Tok())
+    monkeypatch.setattr("vqlab.core.artifacts.artifact.Artifact.open", lambda p: Art())
+    monkeypatch.setattr(G.selfgen, "memory_estimate", estimate)
+    monkeypatch.setattr(G.memory, "guard", lambda need, what, force, log: {"need": need,
+                                                                          "force": force})
+    items = {"gsm8k": [G.Item("gsm8k", "a", [{"role": "user", "content": "x" * 5}]),
+                       G.Item("gsm8k", "b", [{"role": "user", "content": "x" * 9}])]}
+    a = G.parser().parse_args(["--model", "m", "--out", "o", "--batch-size", "16",
+                               "--max-tokens", "32", "--force-memory"])
+    assert G.guard_memory(a, items) == {"need": 7, "force": True}
+    assert seen == {"weights": 100, "batch": 2, "longest": 9, "max_tokens": 32}
 
 
 def test_missing_dataset_refused():
