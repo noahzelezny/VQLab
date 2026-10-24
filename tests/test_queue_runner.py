@@ -147,3 +147,23 @@ def test_queue_stop_ends_a_foreground_preflight(tmp_path, monkeypatch, capsys):
     assert state["steps"][1]["status"] == "pending"
     assert not {"pid", "runner_cmd"} & state.keys()
     assert "--resume" in capsys.readouterr().out
+
+
+def test_a_step_timeout_counts_active_time_not_thermal_pauses(monkeypatch):
+    import subprocess
+
+    import pytest
+    now = [0.0]
+
+    class Proc:
+        pid, args = 4242, ["x"]
+
+        def wait(self, timeout=None):
+            now[0] += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner.thermal, "paused_seconds",
+                        lambda pid, since: 100.0 if pid == 4242 else 0.0)
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner._wait_active(Proc(), 50, 0.0)
+    assert now[0] == pytest.approx(150.0)          # 50 s active + the 100 s paused

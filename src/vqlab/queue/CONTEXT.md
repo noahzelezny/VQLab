@@ -14,7 +14,10 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
 - `runner.py` — `vqlab queue run|status|list|wait|stop` (CLI `main`); `run()` is
   the runner process: take the GPU lease, drain the steps, tidy preflight
   outputs and the pinned worktree. `run_step()` checks then runs one step
-  with retries.
+  with retries. A step's `timeout_s` counts ACTIVE time: the thermal pauses
+  that held its pid (in-process or by `lab thermal-guard`, both in
+  `core/box/thermal`'s pause log) are left out, logged, and recorded as the
+  step's `thermal_pause_s`.
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:

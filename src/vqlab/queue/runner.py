@@ -97,7 +97,7 @@ import sys
 import time
 
 from vqlab import config as _config
-from vqlab.core.box import alerts, exo, memory
+from vqlab.core.box import alerts, exo, memory, thermal
 from vqlab.core.box import gpu_lease
 from vqlab.gate import knurlogic_link
 from vqlab.queue import report
@@ -145,15 +145,36 @@ def _gate(st, tree, args, force) -> tuple[dict | None, list[str]]:
     return None, warns
 
 
+TIMEOUT_POLL_S = 30      # how often a step's timeout re-reads the thermal pause log
+
+
+def _wait_active(p: subprocess.Popen, timeout_s: float | None, t0: float) -> int:
+    """Wait for `p`; past `timeout_s` of ACTIVE time (wall time less the
+    thermal pauses it was held for, thermal.paused_seconds) raise
+    TimeoutExpired. A step does not time out for being paused while hot."""
+    if not timeout_s:
+        return p.wait()
+    while True:
+        left = timeout_s + thermal.paused_seconds(p.pid, t0) - (time.time() - t0)
+        if left <= 0:
+            raise subprocess.TimeoutExpired(p.args, timeout_s)
+        try:
+            return p.wait(timeout=min(left, TIMEOUT_POLL_S))
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def _spawn(argv, tree, env, sdir, timeout_s, rec) -> int:
-    """One attempt, stdout/stderr into sdir; its exit code."""
+    """One attempt, stdout/stderr into sdir; its exit code. Thermal pause
+    time is kept out of the timeout and recorded (`thermal_pause_s`)."""
     with open(sdir / "stdout", "wb") as o, open(sdir / "stderr", "wb") as e:
+        t0 = time.time()
         p = subprocess.Popen(argv, cwd=str(tree), env=env, stdin=subprocess.DEVNULL,
                              stdout=o, stderr=e, start_new_session=True)
         _stop["proc"] = p
         rec["pid"] = p.pid
         try:
-            rc = p.wait(timeout=timeout_s)
+            rc = _wait_active(p, timeout_s, t0)
         except subprocess.TimeoutExpired:
             p.terminate()
             try:
@@ -163,6 +184,11 @@ def _spawn(argv, tree, env, sdir, timeout_s, rec) -> int:
                 rc = p.wait()
             rc = rc or -9
         _stop["proc"] = None
+        paused = thermal.paused_seconds(p.pid, t0)
+        if paused:
+            rec["thermal_pause_s"] = round(paused, 1)
+            print(f"  thermal pauses held this step {paused:.0f} s (not counted "
+                  f"against its timeout)", flush=True)
     return rc
 
 
@@ -194,7 +220,8 @@ def _attempts(st, rec, sdir, state, argv, expect, retries) -> dict:
         for f in ("stdout", "stderr"):
             if (sdir / f).exists():
                 (sdir / f).rename(sdir / f"{f}.attempt{launch - 1}")
-        for k in ("rc", "seconds", "attempts", "finished", "reasons", "warnings"):
+        for k in ("rc", "seconds", "attempts", "finished", "reasons", "warnings",
+                  "thermal_pause_s"):
             rec.pop(k, None)                    # the last attempt's verdict
         rec.update(status="running", attempt=attempt, started=rec.get("started") or now_iso())
         save_state(pathlib.Path(state["qdir"]), state)
@@ -208,7 +235,8 @@ def _attempts(st, rec, sdir, state, argv, expect, retries) -> dict:
                 attempt -= 1                    # a pause is not a failed attempt
                 continue
             break
-        if st.get("timeout_s") and verdict["seconds"] >= st["timeout_s"]:
+        active = verdict["seconds"] - rec.get("thermal_pause_s", 0)
+        if st.get("timeout_s") and active >= st["timeout_s"]:
             verdict["reasons"].append(f"timed out after {st['timeout_s']} s")
             verdict.update(ok=False, verdict="fail")
         if verdict["ok"] or _stop["flag"]:
