@@ -617,6 +617,7 @@ class PageCheckpointer:
     step's pages are dropped only then). Opened without a strategy it only
     reads (`params_at`, for export)."""
     every_step = True
+    code_log_ahead = 1
 
     def __init__(self, run: Path, strategy: Streamed | None = None) -> None:
         self.run, self.strategy = Path(run), strategy

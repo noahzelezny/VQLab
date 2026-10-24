@@ -531,6 +531,10 @@ class Checkpointer(Protocol):
     """How a run's strategy state is persisted and read back."""
 
     every_step: bool    # it must save after every step (the strategy's state is paged)
+    # steps past a committed one its CODE_LOG holds records for: disk pages
+    # carry the codes re-chosen for the NEXT step, logged under it, and a
+    # resume never re-chooses them (the in-memory run re-chooses and re-logs)
+    code_log_ahead: int
 
     def resume(self) -> State: ...
 
@@ -616,6 +620,7 @@ class WholeCheckpointer:
     newest `keep`) then state.json, which commits it. Opened without a
     strategy it only reads (`params_at`, for export)."""
     every_step = False
+    code_log_ahead = 0
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
         self.run, self.strategy, self.keep = Path(run), strategy, keep
@@ -708,7 +713,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
     _trim_log(run, state.step)
-    _trim_log(run, state.step, CODE_LOG)
+    _trim_log(run, state.step + ckpt.code_log_ahead, CODE_LOG)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")
