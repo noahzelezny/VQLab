@@ -8,7 +8,6 @@ check_kl   refuses a KL JSON whose fingerprint for --this is not the
 """
 from __future__ import annotations
 
-import json
 import pathlib
 import sys
 
@@ -16,7 +15,6 @@ from vqlab.records import provenance
 from vqlab.ship import card_tables
 from vqlab.util.fs import read_json
 from vqlab.core.artifacts.artifact import Artifact
-from vqlab.util.hashing import sha256_file
 
 
 class Refuse(SystemExit):
@@ -54,7 +52,7 @@ def check_kl(kl_paths, this: str, artifact: pathlib.Path) -> dict:
     if len(keys) > 1:
         raise Refuse("KL measured under MIXED builds (not one harness): "
                      + " | ".join(f"{b} variant={v}" for b, v in sorted(keys, key=str)))
-    bad = sorted(s for s in stamped if s != have)
+    bad = sorted(s for s in stamped if not provenance.fingerprint_matches(artifact, s))
     added = None
     if bad and len(stamped) == 1:
         added = text_match(artifact, bad[0])
@@ -64,14 +62,6 @@ def check_kl(kl_paths, this: str, artifact: pathlib.Path) -> dict:
     return {"fingerprint": next(iter(stamped)) if stamped else None, "tokens": tokens,
             "variant": next(iter(keys))[1], "added_since": added or []}
 
-
-def _fp(files) -> str:
-    import hashlib
-    import os
-    return hashlib.sha256(json.dumps(
-        {f.name: [os.path.getsize(os.path.realpath(f)), sha256_file(os.path.realpath(f),
-                                                                       provenance.HEAD)]
-         for f in files}, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def text_match(artifact: pathlib.Path, want: str):
@@ -95,6 +85,7 @@ def text_match(artifact: pathlib.Path, want: str):
             or all(tensor_class(k) != "text" for k in read_header(f))]
     for r in range(1, len(side) + 1):
         for drop in combinations(side, r):
-            if _fp([f for f in files if f not in drop]) == want:
+            kept = [f for f in files if f not in drop]
+            if provenance.files_fingerprint(kept, provenance.fingerprint_version(want)) == want:
                 return [f.name for f in drop]
     return None

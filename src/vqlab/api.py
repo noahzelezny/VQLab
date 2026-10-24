@@ -291,7 +291,7 @@ def disk_free() -> JSONDict:
 def artifact_info(*, path: str) -> JSONDict:
     """One artifact's registry entry: model_type, VQ geometry mix, text GiB,
     shard fingerprint, bundled runtime (md5/profile/flags) and build record.
-    Reads headers and the first MiB of each shard. Does NOT write the
+    Reads headers and ~10 sampled MiB of each shard. Does NOT write the
     registry."""
     _need(path=path)
     p = Path(path)

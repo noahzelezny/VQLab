@@ -1,6 +1,22 @@
 """records/scores.py: kl-ladder's measured cells, one line each, naming the
 artifact and the instrument; the newest per (bytes, runtime, cache) wins."""
+import json
+
+from vqlab import config
 from vqlab.records import scores
+
+
+def test_a_v1_stamped_line_joins_its_artifacts_current_fingerprint(lab_dirs):
+    """A cell scored before the v2 fingerprint and its rescore after are one
+    measurement of one registered artifact, not two rows."""
+    reg = config.registry_dir() / "artifacts.jsonl"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({"fingerprint": "v2-new", "fingerprint_v1": "old"}) + "\n")
+    cache = {"dir": str(lab_dirs.root / "c")}
+    scores.append(_m("/a", fp="old"), "prose", cache, {"mean_kl_millinats": 5.0})
+    assert [r["fingerprint"] for r in scores.latest()] == ["v2-new"]
+    scores.append(_m("/a", fp="v2-new"), "prose", cache, {"mean_kl_millinats": 4.0})
+    assert [(r["fingerprint"], r["kl_mnats"]) for r in scores.latest()] == [("v2-new", 4.0)]
 
 
 def _m(path, fp="f1", md5="r1"):

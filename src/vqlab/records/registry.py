@@ -103,6 +103,8 @@ def entry(d: pathlib.Path) -> dict:
         "skipzero": bool(cfg.get("vq_skipzero")),
         "text_gib": round(text_bytes / GIB, 3), "shards": len(shards),
         "fingerprint": fp,
+        # the pre-v2 format, so score lines stamped before v2 still join (scores.latest)
+        "fingerprint_v1": provenance.shard_fingerprint(d, version=1),
         "runtime": ({"md5": rt["model_py_md5"][:8], "profile": rt["profile"],
                      "flags": rt["flags"]} if rt else None),
         "build_record": rec["id"] if rec else None,

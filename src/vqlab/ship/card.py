@@ -41,7 +41,7 @@ import sys
 from vqlab.core.artifacts.artifact import sizes
 from vqlab.records import provenance
 from vqlab.ship import card_tables
-from vqlab.ship.card_checks import Refuse, _fp, check_kl, text_match  # noqa: F401  (re-exported)
+from vqlab.ship.card_checks import Refuse, check_kl, text_match  # noqa: F401  (re-exported)
 from vqlab.util.fs import GIB
 
 TODO = "TODO(card)"
