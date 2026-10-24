@@ -46,7 +46,7 @@ import sys
 
 from vqlab import config as _config
 from vqlab import config
-from vqlab.core.artifacts.artifact import read_header, tensor_class
+from vqlab.core.artifacts.artifact import read_header, tensor_class, text_config
 from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
 from vqlab.core.source import fit_store as fitstore
 from vqlab.util import hashing
@@ -253,7 +253,7 @@ def main(argv=None) -> int:
 
     T = pathlib.Path(a.teacher)
     cfg = json.loads((T / "config.json").read_text())
-    tc = cfg.get("text_config") or cfg
+    tc = text_config(cfg)
     shapes, dtypes, by_class = {}, {}, {}
     for shard in sorted(T.glob("*.safetensors")):
         for k, v in read_header(os.path.realpath(shard)).items():

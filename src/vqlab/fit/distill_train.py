@@ -71,7 +71,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.core.artifacts.artifact import Artifact
+from vqlab.core.artifacts.artifact import Artifact, text_config
 from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
 from vqlab.family import version_stamp
@@ -950,7 +950,7 @@ def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str 
 def _text_shape(cfg: dict) -> tuple[int, int]:
     """(hidden size, decoder layers) of a config.json dict (a VLM's
     text_config)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    t = text_config(cfg)
     return t["hidden_size"], t["num_hidden_layers"]
 
 

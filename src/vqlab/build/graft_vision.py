@@ -32,6 +32,7 @@ from vqlab.core.artifacts.artifact import (
     copy_config_files,
     tensor_bytes,
     tensor_class,
+    text_config,
 )
 from vqlab.util.fs import GIB, read_json, write_json
 
@@ -116,7 +117,7 @@ def main(argv=None) -> int:
     # several; a different model, release, or family matches on none.
     _artcfg = read_json(ART / "config.json")
     src_cfg = read_json(SRC / "config.json")
-    _th = (_artcfg.get("text_config") or _artcfg).get("hidden_size")
+    _th = text_config(_artcfg).get("hidden_size")
     _oh = (src_cfg.get("vision_config") or {}).get("out_hidden_size")
     if _th is not None and _oh is not None and _th != _oh:
         raise SystemExit(

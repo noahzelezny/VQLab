@@ -9,7 +9,7 @@ stamp fields, and comparisons against its Hugging Face repo.
 - Machine-specific values (storage roots) come from `vqlab.config`, never from code.
 
 ## Files
-- `artifact.py`: the one place that knows how an artifact directory is laid out
+- `artifact.py`: the one place that knows how an artifact directory is laid out, and `text_config(cfg)`, the one reading of a config.json's language-model block (a VLM's `text_config`, else the config)
 - `artifact_size.py`: an artifact's index total_size checked against its shards' tensor bytes (the library half of `vqlab size`; the command is `ship/size.py`)
 - `codepack.py`: the one packing decision for MoE expert codes, shared by `vqlab pack` and `fit-moe --pack`
 - `pin_record.py`: the pin record (`vqlab_pin.json`) and the check every scorer runs on it

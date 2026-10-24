@@ -129,3 +129,12 @@ def test_text_layer_bytes_counts_text_tensors_per_layer(tmp_path):
                "vision_tower.blocks.0.weight": np.zeros(100, np.float32)},
               str(tmp_path / "model.safetensors"))
     assert text_layer_bytes(tmp_path) == {-1: 40, 0: 16, 1: 32}
+
+
+def test_text_config_is_a_vlms_text_block_else_the_config():
+    from vqlab.core.artifacts.artifact import text_config
+    assert text_config({"text_config": {"hidden_size": 8}, "vision_config": {}}) == \
+        {"hidden_size": 8}
+    flat = {"hidden_size": 8, "num_hidden_layers": 2}
+    assert text_config(flat) is flat
+    assert text_config({"text_config": None, "hidden_size": 8})["hidden_size"] == 8

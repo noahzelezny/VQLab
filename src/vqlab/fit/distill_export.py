@@ -48,6 +48,7 @@ from vqlab import config
 from vqlab.core.artifacts.artifact import (
     Artifact,
     layer_of,
+    text_config,
     write_config,
     write_index,
     write_rewritten,
@@ -276,7 +277,7 @@ def latent_codes(base: Artifact, params: dict[str, mx.array],
 def _model_dtype(base: Artifact) -> mx.Dtype:
     """The dtype the base's activations run in (its text config's), which a
     materialized weight is cast to."""
-    name = (base.config.get("text_config") or base.config).get("dtype") \
+    name = text_config(base.config).get("dtype") \
         or base.config.get("torch_dtype", "bfloat16")
     return getattr(mx, name)
 

@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 from vqlab import config
+from vqlab.core.artifacts.artifact import text_config
 from vqlab.core.artifacts.pin_record import (  # noqa: F401  (re-exported)
     MARKER, SCHEMA, SMOKE_LOG, _sha, check_pin)
 
@@ -48,7 +49,7 @@ _SKIP = {"__pycache__", MARKER, SMOKE_LOG, ".DS_Store"}
 def _kind(src: pathlib.Path) -> str:
     """moe if the config names routed experts, else dense."""
     cfg = json.loads((src / "config.json").read_text())
-    tc = cfg.get("text_config", cfg)
+    tc = text_config(cfg)
     keys = ("num_experts", "num_local_experts", "n_routed_experts")
     return "moe" if any(tc.get(k) or cfg.get(k) for k in keys) else "dense"
 

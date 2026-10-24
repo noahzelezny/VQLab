@@ -38,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
+from vqlab.core.artifacts.artifact import text_config
 from vqlab.fit.vq_train import DistillError
 from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
@@ -592,7 +593,7 @@ def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_token
     (the batch's KV cache is padded to its longest live row), their
     recurrent state, and one decode step's fp32 logits and logprobs. `cfg`
     is a config.json dict (a VLM's text_config is used)."""
-    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    t = text_config(cfg)
     kv = batch_size * (prompt_tokens + max_tokens) * kv_bytes_per_token(t)
     state = batch_size * recurrent_bytes_per_sequence(t)
     logits = batch_size * t["vocab_size"] * 4 * 2
