@@ -201,3 +201,52 @@ def test_write_split_with_a_student_keeps_its_rows_weights_and_refuses_before_re
                       student=T.StudentRows(rows, np.ones((2, 8), np.float32),
                                             student.transform, refuse))
     assert not (tmp_path / "d").exists()
+
+
+def test_a_student_split_killed_after_its_rows_rewrite_resumes_from_the_teachers_rows(tmp_path):
+    """The kill lands between the student rows rewrite (TOKENS) and the
+    rename (here: accept refuses once). The resume scores the TEACHER's rows
+    again, so the cache equals an unkilled run's, never the student's rows
+    scored with the teacher-offset remap."""
+    model = sm.tiny_lm()
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SCORED_TEXT, "gen_seed": 0}, "train", 8, 5, 1)
+
+    def transform(_start, i, lp):
+        return i, lp, {"n": 1.0}
+    calls = {"accept": 0}
+
+    def kill_once(_m):
+        calls["accept"] += 1
+        if calls["accept"] == 1:
+            raise _Killed
+    student = T.StudentRows(rows[::-1].copy(), np.ones((2, 8), np.float32), transform,
+                            kill_once)
+    whole = T.write_split(model, tmp_path / "whole", ident, 2, lambda: rows,
+                          student=T.StudentRows(student.tokens, student.weights,
+                                                student.transform, lambda m: None))
+    with pytest.raises(_Killed):
+        T.write_split(model, tmp_path / "c", ident, 2, lambda: rows, student=student)
+    part = tmp_path / "c.partial"
+    assert np.array_equal(np.array(mx.load(str(part / "tokens.safetensors"))["tokens"]),
+                          rows[::-1])                      # TOKENS was rewritten
+    meta = T.write_split(model, tmp_path / "c", ident, 2, lambda: pytest.fail("rows redone"),
+                         student=student)
+    assert meta == whole and not part.exists()
+    for f in ("teacher_topk.safetensors", "tokens.safetensors"):
+        assert (tmp_path / "c" / f).read_bytes() == (tmp_path / "whole" / f).read_bytes()
+
+
+def test_a_partial_without_its_teacher_rows_is_discarded(tmp_path):
+    """An older-layout partial (identity, but its rows only in TOKENS) is
+    rescored from rows(), not resumed from rows it cannot vouch for."""
+    model = sm.tiny_lm()
+    rows = np.random.default_rng(8).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 8, 5, 1)
+    part = tmp_path / "c.partial"
+    part.mkdir()
+    mx.save_safetensors(str(part / "tokens.safetensors"), {"tokens": mx.array(rows[::-1].copy())})
+    (part / T.PARTIAL_IDENTITY).write_text(json.dumps({**ident, "num_samples": 2}))
+    T.write_split(model, tmp_path / "c", ident, 2, lambda: rows)
+    toks = np.array(mx.load(str(tmp_path / "c" / "tokens.safetensors"))["tokens"])
+    assert (toks == rows).all()
