@@ -9,7 +9,7 @@
   "hf_revision": "995ad96eacd98c81ed38be0c5b274b04031597b0",
   "config_sha256": "93a4693fa9d8392fbfccd4b3c9873f4bfdcb14fdede978b123d07d19675efe99",
   "shards": 26,
-  "shard_fingerprint": "0e53d79a6c5bbde7f3f8ad3b2b55ca9e3746eee7ee18bfdf7de355ca9a0d5466"
+  "profile_shard_hash": "0e53d79a6c5bbde7f3f8ad3b2b55ca9e3746eee7ee18bfdf7de355ca9a0d5466"
  },
  "arch": {
   "model_type": "qwen3_5_moe",

@@ -314,8 +314,8 @@ def main(argv=None) -> int:
                      "hf_revision": fp.get("hf_revision"),
                      "config_sha256": hashlib.sha256((T / "config.json").read_bytes()).hexdigest(),
                      "shards": len(fp.get("shards", {})),
-                     "shard_fingerprint": hashlib.sha256(json.dumps(
-                         fp.get("shards", {}), sort_keys=True).encode()).hexdigest()},
+                     fitstore.PROFILE_HASH_KEY: fitstore.profile_shard_hash(
+                         fp.get("shards", {}))},
         "arch": {"model_type": cfg.get("model_type"),
                  "text_model_type": (cfg.get("text_config") or {}).get("model_type"),
                  "layers": L,

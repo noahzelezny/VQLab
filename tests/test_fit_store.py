@@ -34,7 +34,7 @@ def test_a_teacher_copy_is_named_by_a_checked_in_profile(tmp_path, monkeypatch):
     (t / "model.safetensors").write_bytes(b"\0" * 64)
     csha, shard_fp = fs.teacher_identity(t)
     _profile(checkout, "qwen3_5", "Org--T",
-             identity={"config_sha256": csha, "shard_fingerprint": shard_fp})
+             identity={"config_sha256": csha, fs.PROFILE_HASH_KEY: shard_fp})
     monkeypatch.setattr(config, "checkout_families_dir", lambda: checkout)
     monkeypatch.setattr(config, "families_dir", lambda: user)
     fs._SLUGS.clear()
@@ -58,3 +58,20 @@ def test_a_table_fit_is_described_and_counted(tmp_path):
     assert (d["E"], d["OUT"], d["IN"], d["layer"], d["proj"]) == (1, 6, 40, 1, "shard_0")
     use = fs.code_usage({**d, "location": str(p)})
     assert use["lookups"] == 60 and use["dead"] == 0
+
+
+def test_a_profile_written_before_the_rename_still_names_its_teacher(tmp_path, monkeypatch):
+    """Profiles carried the hash as `shard_fingerprint` (a name that means
+    something else in records/provenance) before PROFILE_HASH_KEY."""
+    checkout, user = tmp_path / "checkout", tmp_path / "user"
+    t = tmp_path / "copy"
+    t.mkdir()
+    (t / "config.json").write_text("{}")
+    (t / "model.safetensors").write_bytes(b"\1" * 64)
+    csha, shard_fp = fs.teacher_identity(t)
+    _profile(checkout, "qwen3_5", "Org--Old",
+             identity={"config_sha256": csha, "shard_fingerprint": shard_fp})
+    monkeypatch.setattr(config, "checkout_families_dir", lambda: checkout)
+    monkeypatch.setattr(config, "families_dir", lambda: user)
+    fs._SLUGS.clear()
+    assert fs.teacher_slug(t) == "Org--Old"
