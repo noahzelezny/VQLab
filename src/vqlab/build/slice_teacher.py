@@ -39,8 +39,17 @@ import struct
 import sys
 
 from vqlab import config as C
-from vqlab.core.artifacts.artifact import (Artifact, CONFIG, layer_of, place, read_header,
-                                 tensor_class, write_config, write_index)
+from vqlab.core.artifacts.artifact import (
+    CONFIG,
+    Artifact,
+    layer_of,
+    place,
+    read_header,
+    tensor_class,
+    write_config,
+    write_index,
+)
+from vqlab.util.ranges import parse_ranges
 
 _LAYER_RX = re.compile(r"((?:^|\.)layers\.)(\d+)(\.)")
 MAP_KEYS = ("quantization", "quantization_config", "vq_modules", "vq_skipzero")
@@ -48,11 +57,7 @@ CHUNK = 1 << 26
 
 
 def parse_layers(spec: str, n: int) -> list:
-    out = []
-    for part in spec.split(","):
-        lo, _, hi = part.partition("-")
-        out.extend(range(int(lo), int(hi or lo) + 1))
-    out = sorted(set(out))
+    out = parse_ranges(spec)
     if not out or out[0] < 0 or out[-1] >= n:
         raise SystemExit(f"--layers {spec}: the teacher has layers 0-{n - 1}")
     return out

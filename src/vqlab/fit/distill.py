@@ -89,6 +89,7 @@ from vqlab.fit.vq_train import DistillError
 from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
+from vqlab.util.ranges import parse_ranges
 
 SELFGEN_TOKENS = 65536      # training tokens `targets` self-generates by default
 _log = make_log(stamp=True)
@@ -285,14 +286,15 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
     selfgen.warn_unanswered(text, _log)
     student_dir = Path(a.student_template)
     stok = load_tokenizer(student_dir)
-    drop = cross_template.extra_ids(tok, stok)
-    _log(f"{len(drop)} teacher ids the student lacks are dropped from the top-k: "
-         f"{drop.tolist()[:10]}")
+    drop = cross_template.drop_ids(tok, stok, parse_ranges(a.drop_ids or ""))
+    _log(f"{len(drop)} teacher ids are dropped from the top-k: {drop.tolist()[:10]}")
     source = {**common, "source": targets.SCORED_TEXT, "text_sha256": sha256_file(text),
               "text": str(text.resolve()), "gen_seed": a.seed,
               "student_template": str(student_dir.resolve()),
-              "student_template_sha256": sha256_file(student_dir / "tokenizer_config.json"),
-              "loss_weights": "answer"}
+              "student_template_sha256": {f.name: sha256_file(f) for f in (
+                  student_dir / "chat_template.jinja", student_dir / "tokenizer_config.json")
+                  if f.exists()},
+              "loss_weights": "answer", "drop_ids": drop.tolist()}
     recs = selfgen.read_answers(text)
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         rows = cross_template.build_rows(
@@ -573,6 +575,11 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "
                         "conversation per row, answer positions only weighted)")
+    t.add_argument("--drop-ids", default=None,
+                   help="with --student-template: teacher ids (e.g. 248070-248076) to drop "
+                        "from its top-k besides the ones the student's vocabulary lacks "
+                        "or spells differently: ids both vocabularies list that the "
+                        "student never trained on")
 
 
 def _train_args(r: argparse.ArgumentParser) -> None:

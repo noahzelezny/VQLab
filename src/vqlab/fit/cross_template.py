@@ -19,7 +19,8 @@ truncated to the row length, never packed with another, so no position
 sees a second conversation through its context.
 
 EXTRA IDS. Ids the teacher's tokenizer has that the student's spells
-differently or lacks (`extra_ids`; Qwen3.8's seven audio ids against 3.6)
+differently or lacks, plus any named (`drop_ids`; Qwen3.8's seven audio
+ids 248070-76 are listed by Qwen3.6's tokenizer too, so they are named)
 are dropped from the teacher's top-k as each batch is scored (logprob to
 fp16's minimum: zero probability, so their mass falls into the rest of the
 vocabulary) and their mass logged; a cache whose mean dropped mass passes
@@ -45,11 +46,13 @@ FP16_MIN = -65504.0         # a dropped id's logprob: exp() is exactly 0
 PROMPT_FILLS = "the prompt fills the row"
 
 
-def extra_ids(teacher_tok, student_tok) -> np.ndarray:
-    """Teacher ids the student's vocabulary lacks or spells differently."""
+def drop_ids(teacher_tok, student_tok, also: Iterable[int] = ()) -> np.ndarray:
+    """Teacher ids dropped from its top-k: those the student's vocabulary
+    lacks or spells differently, plus `also` (ids both vocabularies list
+    that the student never trained on, which no tokenizer can tell)."""
     sv = student_tok.get_vocab()
-    return np.array(sorted(i for t, i in teacher_tok.get_vocab().items() if sv.get(t) != i),
-                    dtype=np.int32)
+    lacks = {i for t, i in teacher_tok.get_vocab().items() if sv.get(t) != i}
+    return np.array(sorted(lacks | set(also)), dtype=np.int32)
 
 
 def chat_ids(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:

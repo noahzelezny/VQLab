@@ -43,9 +43,10 @@ def _rec(rid, answer, holdout=False, msgs=MSGS, tok=TEACHER):
             "tokens": prompt + answer}
 
 
-def test_extra_ids_are_the_teachers_ids_the_student_lacks():
-    assert X.extra_ids(TEACHER, STUDENT).tolist() == [30, 31]
-    assert X.extra_ids(STUDENT, STUDENT).tolist() == []
+def test_drop_ids_are_the_teachers_ids_the_student_lacks_plus_those_named():
+    assert X.drop_ids(TEACHER, STUDENT).tolist() == [30, 31]
+    assert X.drop_ids(STUDENT, STUDENT).tolist() == []
+    assert X.drop_ids(STUDENT, STUDENT, [7, 3]).tolist() == [3, 7]
 
 
 def test_align_keeps_the_answer_ids_and_each_templates_prompt():

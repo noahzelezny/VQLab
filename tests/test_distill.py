@@ -287,7 +287,8 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
                      "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
     text.write_text("".join(json.dumps(r) + "\n" for r in recs))
     a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234,
-                           student_template=str(student_dir), force_memory=True)
+                           student_template=str(student_dir), force_memory=True,
+                           drop_ids="21")
     out = tmp_path / "cache"
     distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
                          {"forced": True})
@@ -296,6 +297,10 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     assert t.weights[0].tolist() == [0, 0, 1, 1, 1] + [0] * 7
     meta = json.loads((out / topk_cache.META).read_text())
     assert meta["batch_sums"]["answer_positions"] == 9 and meta["loss_weights"] == "answer"
+    # ids 94, 95 the student's vocabulary lacks, 21 named
+    assert meta["drop_ids"] == [21, 94, 95]
+    assert not np.isin(np.array(t.batch(range(3))[1]), [21, 94, 95])[
+        np.array(t.batch(range(3))[2]) > -60000].any()
     assert len(targets.Targets.load(out / targets.VALID)) == 1
     lp = t.batch(range(1))[2]
     assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k

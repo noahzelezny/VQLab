@@ -154,3 +154,12 @@ def test_read_jsonl_reads_a_gzipped_file(tmp_path):
     f = tmp_path / "rows.jsonl.gz"
     f.write_bytes(gzip.compress(b'{"a": 1}\n\n{"a": 2}\n'))
     assert read_jsonl(f, strict=True) == [{"a": 1}, {"a": 2}]
+
+
+def test_parse_ranges():
+    import pytest
+
+    from vqlab.util.ranges import parse_ranges
+    assert parse_ranges("0-3,7,2") == [0, 1, 2, 3, 7] and parse_ranges("") == []
+    with pytest.raises(ValueError):
+        parse_ranges("a-b")
