@@ -231,7 +231,11 @@ def main(argv: list[str] | None = None) -> int:
     per_pos.mkdir(parents=True, exist_ok=True)
     link_reference(Path(ref_dir), ref, corpora, per_pos)
     rec = read_json(run / distill_train.RUN_JSON)
-    exported = exports_needed(rec, steps, {int(x) for x in a.export.split(",") if x})
+    keep = {int(x) for x in a.export.split(",") if x}
+    if stray := sorted(keep - set(steps)):
+        raise SystemExit(f"FAIL: --export {','.join(map(str, stray))} not among the steps "
+                         f"scored ({','.join(map(str, steps))})")
+    exported = exports_needed(rec, steps, keep)
     try:
         writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes)
     except DistillError as e:

@@ -184,3 +184,12 @@ def test_base_scores_the_in_place_steps_on_a_pin(tmp_path, monkeypatch):
     calls = _fake_ladder(monkeypatch, cache)
     assert KS.main(_argv(run, cache, tmp_path, "--base", str(pin))) == 0
     assert set(calls[0][0].values()) == {pin}
+
+
+def test_an_export_step_that_is_not_scored_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    cache = _caches(tmp_path)
+    _fake_ladder(monkeypatch, cache)
+    with pytest.raises(SystemExit, match="--export 3 not among the steps scored"):
+        KS.main(_argv(run, cache, tmp_path, "--steps", "2", "--export", "3"))
