@@ -135,9 +135,19 @@ def test_main_refuses_before_loading_when_memory_does_not_fit(data_dir, monkeypa
         raise AssertionError("the build loaded before the memory guard refused")
     monkeypatch.setattr(G, "guard_memory", too_large)
     monkeypatch.setattr("vqlab.family.model_loader.load_artifact", never)
-    with pytest.raises(G.memory.TooLargeForMachine):
+    with pytest.raises(SystemExit, match="REFUSED: gen-evals generation needs"):
         G.main(["--model", "m", "--out", str(data_dir / "o.json"), "--data-dir",
                 str(data_dir), "--families", "gsm8k", "--limit", "1"])
+
+
+def test_main_exits_paused_under_memory_pressure(data_dir, monkeypatch):
+    def pressure(a, items):
+        raise G.memory.MemoryPressure("memory pressure is critical")
+    monkeypatch.setattr(G, "guard_memory", pressure)
+    with pytest.raises(SystemExit) as e:
+        G.main(["--model", "m", "--out", str(data_dir / "o.json"), "--data-dir",
+                str(data_dir), "--families", "gsm8k", "--limit", "1"])
+    assert e.value.code == G.memory.PAUSED_EXIT
 
 
 def test_guard_memory_prices_the_longest_prompt_at_the_batch(monkeypatch):

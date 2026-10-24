@@ -45,6 +45,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from vqlab.core.box import memory
 from vqlab.family import version_stamp
 from vqlab.fit import distill_export, distill_train
 from vqlab.fit.vq_train import DistillError
@@ -128,7 +129,13 @@ def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Pa
         cmd += ["--tuned", f"{name}={spec}"]
     if force_memory:
         cmd.append("--force-memory")
-    subprocess.run(cmd, check=True)
+    rc = subprocess.run(cmd).returncode
+    if rc == memory.PAUSED_EXIT:
+        # a memory pause, not a failure: a queue reruns kl-snapshots and the
+        # ladder resumes from the cells already saved (kl_ladder.score_one)
+        raise SystemExit(memory.PAUSED_EXIT)
+    if rc:
+        raise SystemExit(f"FAIL: kl-ladder exited {rc}")
 
 
 def exports_needed(rec: dict, steps: list[int], keep: set[int]) -> list[int]:

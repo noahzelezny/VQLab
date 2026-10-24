@@ -160,3 +160,14 @@ def test_a_run_that_cannot_score_in_place_exports_every_step_under_the_guard(tmp
 def test_a_run_without_snapshots_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="kept no snapshots"):
         KS.main(["--run", str(tmp_path), "--cache", "code=c", "--ref-per-pos", "d:base"])
+
+
+def test_a_paused_ladder_exits_paused_and_a_failed_one_fails(monkeypatch, tmp_path):
+    import subprocess
+    for rc, want in ((KS.memory.PAUSED_EXIT, KS.memory.PAUSED_EXIT),
+                     (1, "FAIL: kl-ladder exited 1")):
+        monkeypatch.setattr(subprocess, "run",
+                            lambda cmd, rc=rc: subprocess.CompletedProcess(cmd, rc))
+        with pytest.raises(SystemExit) as e:
+            KS.run_ladder(["c=d"], {"step2": tmp_path}, tmp_path, tmp_path / "o.json", {})
+        assert e.value.code == want
