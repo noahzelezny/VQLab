@@ -82,3 +82,11 @@ def test_refused_without_sandbox_exec(monkeypatch):
     monkeypatch.setattr(S.sys, "platform", "linux")
     with pytest.raises(S.SandboxUnavailable):
         S.run_program("pass\n")
+
+
+@needs_sandbox
+def test_memory_over_the_ceiling_kills_the_group(monkeypatch):
+    monkeypatch.setattr(S, "MEMORY_LIMIT_BYTES", 64 << 20)   # 64 MiB test ceiling
+    r = S.run_program("import time\nx = b\"x\" * (200 << 20)\ntime.sleep(5)\n")
+    assert r.memory_killed and not r.passed and not r.timed_out
+    assert not S.run_program("x = bytearray(1 << 20)\n").memory_killed

@@ -16,7 +16,9 @@ and under a macOS `sandbox-exec` profile that denies everything except:
 
 The network is denied with everything else. The program first lowers its
 own `resource` limits (CPU time, address space, file size, open files,
-processes) before running, so nothing it does can raise them back.
+processes) before running, so nothing it does can raise them back. macOS
+ignores RLIMIT_AS, so the parent also polls the group's resident set
+(MEMORY_POLL_S) and kills it over MEMORY_LIMIT_BYTES (a memory-killed result).
 
 Where `sandbox-exec` does not exist (any OS but macOS) code evals are
 REFUSED (SandboxUnavailable): there is no equivalent here, and running a
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +43,8 @@ from vqlab import config
 
 TIMEOUT_S = 10.0              # HumanEval+'s slowest canonical tests run well under 1 s
 CPU_LIMIT_S = 10              # RLIMIT_CPU: matches the wall-clock timeout
-MEMORY_LIMIT_BYTES = 2 << 30  # RLIMIT_AS, 2 GiB (ignored where the OS refuses it)
+MEMORY_LIMIT_BYTES = 2 << 30  # RLIMIT_AS and the RSS poll's ceiling, 2 GiB
+MEMORY_POLL_S = 0.1           # between RSS polls: a 2 GiB list takes ~1 s to build
 FILE_LIMIT_BYTES = 16 << 20   # RLIMIT_FSIZE, 16 MiB
 OPEN_FILES = 64               # RLIMIT_NOFILE
 PROCESSES = 1                 # RLIMIT_NPROC: per user, so 1 = no new process at all
@@ -67,12 +71,14 @@ class SandboxUnavailable(RuntimeError):
 
 @dataclass(frozen=True)
 class RunResult:
-    """How one program ended: passed = exit 0 within the timeout."""
+    """How one program ended: passed = exit 0 within the timeout and the
+    memory ceiling."""
     passed: bool
     timed_out: bool
     returncode: int | None
     stderr_tail: str
     stdout: str = ""
+    memory_killed: bool = False
 
 
 def sandbox_exec() -> str:
@@ -150,12 +156,26 @@ def run_program(source: str, timeout_s: float | None = None) -> RunResult:
         proc = subprocess.Popen(_command(Path(tmp), script), cwd=tmp, env=SANDBOX_ENV,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
-        try:
-            out, err = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            return RunResult(False, True, None, "")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                out, err = proc.communicate(timeout=min(MEMORY_POLL_S, timeout_s))
+                break
+            except subprocess.TimeoutExpired:
+                if group_rss_bytes(proc.pid) > MEMORY_LIMIT_BYTES:
+                    _kill_group(proc)
+                    return RunResult(False, False, None, "", memory_killed=True)
+                if time.monotonic() >= deadline:
+                    _kill_group(proc)
+                    return RunResult(False, True, None, "")
     return RunResult(proc.returncode == 0, False, proc.returncode, err[-OUTPUT_TAIL:], out)
+
+
+def group_rss_bytes(pgid: int) -> int:
+    """Resident bytes of every process in group `pgid` (0 once it is gone)."""
+    ps = subprocess.run(["ps", "-o", "rss=", "-g", str(pgid)], capture_output=True,
+                        text=True, check=False)
+    return sum(int(kib) for kib in ps.stdout.split()) * 1024
 
 
 def _kill_group(proc: subprocess.Popen) -> None:

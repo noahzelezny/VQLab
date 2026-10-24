@@ -235,7 +235,8 @@ def humaneval_program(item: Item, answer: str) -> str:
 
 def grade_humaneval(item: Item, answer: str) -> dict:
     res = code_sandbox.run_program(humaneval_program(item, answer))
-    return {"pass": res.passed, "timed_out": res.timed_out, "stderr": res.stderr_tail}
+    return {"pass": res.passed, "timed_out": res.timed_out,
+            "memory_killed": res.memory_killed, "stderr": res.stderr_tail}
 
 
 def grade_ifeval(item: Item, answer: str) -> dict:
@@ -280,8 +281,13 @@ def run_family(family: str, items: Sequence[Item], generate: Generate,
     """Generate every item's answer, grade it, and summarize the family."""
     texts = generate([it.messages for it in items])
     splits = [split_thinking(t) for t in texts]
+    def grade(it: Item, s: Split) -> dict:
+        if family == "humaneval":   # sandboxed programs run beside a resident build
+            memory.watchdog("gen-evals humaneval sandbox")
+        return grade_split(family, it, s)
+
     with ThreadPoolExecutor(SANDBOX_WORKERS if family == "humaneval" else 1) as pool:
-        grades = list(pool.map(lambda it, s: grade_split(family, it, s), items, splits))
+        grades = list(pool.map(grade, items, splits))
     rows = [{"id": it.id, **g, "think_tokens": count_tokens(s.thinking) if s.thinking else 0,
              "refusal": is_refusal(s.answer), "truncated_thinking": s.truncated, "text": t}
             for it, s, g, t in zip(items, splits, grades, texts, strict=True)]
