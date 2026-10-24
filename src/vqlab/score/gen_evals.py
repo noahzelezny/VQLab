@@ -516,7 +516,8 @@ def evaluate(argv: list[str] | None = None) -> int:
     results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
-        "batch_size": a.batch_size, "memory": mem, **made, "families": results})
+        "batch_size": a.batch_size, "memory": mem, "args": vars(a), **made,
+        "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
     return 0
