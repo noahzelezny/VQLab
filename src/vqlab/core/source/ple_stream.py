@@ -47,6 +47,13 @@ import mlx.core as mx
 from vqlab.core.artifacts.artifact import INDEX, Artifact, read_header
 
 STATS = {"calls": 0, "rows": 0, "secs": 0.0}
+PLE_SHARD = ".ngram_embedding.shard_"
+
+
+def is_streamed_table(key: str) -> bool:
+    """True for a PLE n-gram shard weight: the tensor this module gathers
+    rows from on disk, so a streamed pass never holds it."""
+    return PLE_SHARD in key and key.endswith(".weight")
 
 
 def _index(model_path):
@@ -94,9 +101,9 @@ def install_ple_stream(model, model_path, verbose=True):
     for emb, path in targets:
         keys = {}
         for k, f in wmap.items():
-            if ".ngram_embedding.shard_" not in k or not k.endswith(".weight"):
+            if not is_streamed_table(k):
                 continue
-            s = k.split(".ngram_embedding.shard_")[1].split(".")[0]
+            s = k.split(PLE_SHARD)[1].split(".")[0]
             if s.isdigit():
                 keys[int(s)] = (os.path.join(model_path, f), k)
         if not keys:

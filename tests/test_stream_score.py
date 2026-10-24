@@ -52,6 +52,44 @@ def test_memory_need_prices_a_tuned_snapshot(tmp_path):
     assert stream_score.memory_need(d, 6, tuned=f"{run}:4") == base + 32 + 32
 
 
+def _header_only(d, cfg, tensors):
+    """A fake artifact whose safetensors header declares `tensors`
+    ({name: bytes}) without writing their data: memory_need prices from
+    headers alone, so 100 GiB layers cost nothing to fake."""
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps(cfg))
+    head, off = {}, 0
+    for k, n in tensors.items():
+        head[k] = {"dtype": "BF16", "shape": [n // 2], "data_offsets": [off, off + n]}
+        off += n
+    raw = json.dumps(head).encode()
+    (d / "model.safetensors").write_bytes(len(raw).to_bytes(8, "little") + raw)
+    return d
+
+
+def test_streamed_ple_tables_leave_the_layer_term(tmp_path):
+    shards = {f"model.layers.1.ngram_embedding.shard_{s}.weight": 25 * GIB // 32
+              for s in range(128)}                       # ~100 GiB layer 1 (F115)
+    d = _header_only(tmp_path / "flash", {**CFG, "vocab_size": 10},
+                     {"model.embed_tokens.weight": 2 * GIB, "model.layers.0.w": 3 * GIB,
+                      "model.layers.1.w": GIB, **shards})
+    eager = stream_score.memory_need(d, 6)
+    streamed = stream_score.memory_need(d, 6, stream_ple=True)
+    assert eager - streamed == 101 * GIB - 3 * GIB    # layer 1 whole -> layer 0
+    assert streamed < 96 * GIB < eager
+
+
+def test_stream_ple_leaves_a_teacher_without_ple_tables_unchanged(tmp_path):
+    # the 35B/27B/397B teachers (24-40 GiB layers) keep their price
+    d = _header_only(tmp_path / "moe", {**CFG, "vocab_size": 10},
+                     {"model.embed_tokens.weight": 2 * GIB,
+                      "model.layers.0.mlp.experts.w": 40 * GIB,
+                      "model.layers.1.mlp.experts.w": 24 * GIB})
+    need = stream_score.memory_need(d, 6)
+    assert need == stream_score.memory_need(d, 6, stream_ple=True)
+    assert 42 * GIB <= need < 43 * GIB
+
+
 def test_a_busy_machine_pauses_the_cell_before_it_loads(tmp_path, monkeypatch, capsys):
     d = _artifact(tmp_path / "m")
     monkeypatch.setattr(stream_score, "memory_need", lambda *a: 50 * GIB)

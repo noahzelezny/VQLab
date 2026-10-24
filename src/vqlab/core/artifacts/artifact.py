@@ -360,13 +360,14 @@ def text_config(cfg: dict) -> dict:
     return cfg.get("text_config") or cfg
 
 
-def text_layer_bytes(path) -> dict[int, int]:
+def text_layer_bytes(path, skip: Callable[[str], bool] | None = None) -> dict[int, int]:
     """Text-weight bytes per decoder layer (-1: the top-level tensors, the
     embedding, final norm and head): what a layer-streamed pass holds is
-    the top level plus one layer."""
+    the top level plus one layer. `skip` drops tensors the forward never
+    holds (a streamed scorer's row-gathered PLE tables)."""
     out: dict[int, int] = collections.defaultdict(int)
     for k, n in _tensor_sizes(Artifact.open(path)):
-        if tensor_class(k) == "text":
+        if tensor_class(k) == "text" and not (skip and skip(k)):
             out[layer_of(k)] += n
     return dict(out)
 

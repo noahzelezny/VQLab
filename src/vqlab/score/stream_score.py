@@ -48,7 +48,7 @@ FULL_CACHE = "teacher_full.safetensors"
 
 
 def memory_need(model_dir, tokens: int, kl_cache=None, save_full: bool = False,
-                tuned: str | None = None) -> int:
+                tuned: str | None = None, stream_ple: bool = False) -> int:
     """Bytes one streamed score peaks at: the top-level weights plus the
     LARGEST layer whole, the KV cache and recurrent state of `tokens`
     positions (mem_estimate.cache_bytes), the whole sequence's fp32 logits
@@ -60,8 +60,15 @@ def memory_need(model_dir, tokens: int, kl_cache=None, save_full: bool = False,
     tensor left lazy is still materialised by the forward that reads it, so
     the budget bounds the eval, not the peak. F120's lesson is the same one
     seen from the other side: where a read is bound decides what it costs,
-    and a lazy read is not a free one."""
-    layers = text_layer_bytes(model_dir)
+    and a lazy read is not a free one.
+
+    The exception is a tensor the forward never holds: with `stream_ple`
+    the PLE n-gram tables (qwen4_exp's ~100 GiB layer 1, F115) are gathered
+    row by row from disk (core.source.ple_stream), so they leave the layer
+    term; the gathered rows are about a megabyte and are not priced. Without
+    it every touched shard is materialised and the layer stays priced whole."""
+    from vqlab.core.source import ple_stream
+    layers = text_layer_bytes(model_dir, ple_stream.is_streamed_table if stream_ple else None)
     layer = max((n for li, n in layers.items() if li >= 0), default=0)
     cfg = read_json(pathlib.Path(model_dir) / "config.json")
     vocab = runtime_load.vocab_size(cfg)
@@ -529,7 +536,8 @@ def score():
     # finish inside a GPU command buffer (see runtime_load). It is NOT
     # arithmetic-neutral, so it stays off for families whose published
     # numbers were measured without it.
-    mem = memory.guard(memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned),
+    mem = memory.guard(memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
+                                   a.stream_ple),
                        "this streamed score", a.force_memory, lambda m: print(m, flush=True))
     a.memory_check = memory.step_watchdog("this streamed score", a.force_memory)
     model, config = runtime_load.load_for_family(
@@ -591,6 +599,9 @@ def score():
         rec["route_probe"] = {"record": a.route_record, "replay": a.route_replay,
                               "weights": a.route_weights if a.route_replay else None}
     rec["memory"] = mem
+    # what the price above assumed: a streamed PLE leaves its tables out
+    rec["memory_budget"] = {"stream_ple": bool(a.stream_ple),
+                            "lazy_over_gb": a.lazy_over_gb}
     if tuned:
         rec["tuned"] = tuned
     if build_check is not None:
