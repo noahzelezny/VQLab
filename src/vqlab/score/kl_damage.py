@@ -200,7 +200,7 @@ def cmd_cache(args):
     t0 = time.time()
 
     def progress(done, total):
-        print(f"  {done}/{total} ({time.time() - t0:.0f}s, peak "
+        print(f"  {done}/{total} ({time.time() - t0:.0f}s wall, peak "
               f"{mx.get_peak_memory() / GIB:.1f}G)", flush=True)
 
     top = topk_cache.teacher_topk(model, arr, args.top_k, args.batch_size, progress)
@@ -299,7 +299,7 @@ def cmd_score(args):
         del s_lp_full, kl, ag
         gc.collect()
         mx.clear_cache()
-        print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s)", flush=True)
+        print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s wall)", flush=True)
         if check is not None:
             check()
 

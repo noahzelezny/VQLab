@@ -365,7 +365,7 @@ def test_eta_distill_train_from_its_step_lines(tmp_path):
     (sd / "stdout").write_text(
         "[13:44:37] 602 target rows x 4096, 0 canary caches; teacher t\n"
         "[13:52:57] step 10/602 loss 0.03043 (50.02s/step, peak 42.4G)\n"
-        "[14:01:17] step 20/602 loss 0.02911 (50.00s/step, peak 42.4G)\n")
+        "[14:01:17] step 20/602 loss 0.02911 (50.00s/step wall, peak 42.4G)\n")
     now = (sd / "stdout").stat().st_mtime + 30
     e = queue_eta.queue_eta(d, tmp_path, now=now)
     assert e["steps"][0]["eta_s"] == round(50.0 * 582 - 30)

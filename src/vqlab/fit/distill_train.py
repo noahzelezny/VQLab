@@ -899,7 +899,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
             if state.step % 10 == 0 or last:
                 log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
                     + (f"latent moved {moved:.2%} " if moved is not None else "")
-                    + f"({(time.time() - t0) / (state.step - first):.2f}s/step, peak "
+                    + f"({(time.time() - t0) / (state.step - first):.2f}s/step wall, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),

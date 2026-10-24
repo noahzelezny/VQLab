@@ -270,7 +270,7 @@ def score_glm5_next(model, ids_list, args):
         del blk, parts
         gc.collect()
         mx.clear_cache()
-        print(f"  layer {i}/{n-1} {time.time()-t0:.1f}s "
+        print(f"  layer {i}/{n-1} {time.time()-t0:.1f}s wall "
               f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
         if getattr(args, "memory_check", None) is not None:
             args.memory_check()

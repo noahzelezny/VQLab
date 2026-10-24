@@ -11,7 +11,7 @@ order, and is "ETA unknown" when neither applies (never a guess):
      cell, ``(resumed from saved record)`` for a cell it did not recompute;
      the cell count is --rung x --cache from the step's args (1 under
      --preflight). Resumed cells are excluded from the rate.
-   * distill (`fit distill train`) prints ``step i/N loss L (Ss/step, peak
+   * distill (`fit distill train`) prints ``step i/N loss L (Ss/step wall, peak
      ...)`` every 10 steps, S this attempt's mean seconds per step
      (fit/distill_train.py); `fit distill targets` prints ``generated N/M
      sequences, T tokens, X tok/s`` while it self-generates (fit/selfgen.py),
