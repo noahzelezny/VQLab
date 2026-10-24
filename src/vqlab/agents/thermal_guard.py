@@ -107,30 +107,47 @@ def is_test_runner(argv: list[str]) -> bool:
                            or _module_after_m(argv) == "pytest")
 
 
-def process_cwd(pid: int) -> Path | None:
-    """Process `pid`'s working directory (lsof), or None."""
+def parse_lsof_cwds(text: str) -> dict[int, Path]:
+    """`lsof -Fpn` output -> each process's working directory."""
+    out, pid = {}, None
+    for ln in text.splitlines():
+        if ln.startswith("p") and ln[1:].isdigit():
+            pid = int(ln[1:])
+        elif ln.startswith("n") and pid is not None:
+            out[pid] = Path(ln[1:])
+    return out
+
+
+def process_cwds(pids: list[int]) -> dict[int, Path]:
+    """The working directories of `pids`, in ONE lsof call ({} if it fails)."""
+    if not pids:
+        return {}
     try:
-        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-                             capture_output=True, text=True, check=False,
+        out = subprocess.run(["lsof", "-a", "-p", ",".join(map(str, pids)), "-d", "cwd",
+                              "-Fpn"], capture_output=True, text=True, check=False,
                              timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
-        return None
-    return next((Path(ln[1:]) for ln in out.splitlines() if ln.startswith("n")), None)
+        return {}
+    return parse_lsof_cwds(out)
 
 
-def in_checkout(pid: int) -> bool:
-    """Whether process `pid` runs inside this checkout (False for a wheel)."""
-    root, cwd = config.checkout_dir(), process_cwd(pid)
-    return bool(root and cwd) and (cwd == root.resolve() or root.resolve() in cwd.parents)
+def in_checkout(pids: list[int]) -> set[int]:
+    """Those of `pids` running inside this checkout (none for a wheel)."""
+    root = config.checkout_dir()
+    if root is None:
+        return set()
+    root = root.resolve()
+    return {pid for pid, cwd in process_cwds(pids).items()
+            if cwd == root or root in cwd.parents}
 
 
 def candidates(procs: list[Proc], own_pid: int, uid: int,
-               test_runner_ok: Callable[[int], bool] | None) -> list[Target]:
+               test_runners_ok: Callable[[list[int]], set[int]] | None) -> list[Target]:
     """This user's running vqlab GPU commands of a pipeline stage (`lab`
     commands, this guard among them, are the lab around it), and with
-    `test_runner_ok` the pytest runs it accepts; never this process, never
-    one already stopped."""
-    out = []
+    `test_runners_ok` the pytest runs it accepts (one call for all of
+    them); never this process, never one already stopped."""
+    out, runners = [], []
     for p in procs:
         if p.pid == own_pid or p.uid != uid or p.stopped:
             continue
@@ -141,9 +158,10 @@ def candidates(procs: list[Proc], own_pid: int, uid: int,
         name = vqlab_command(argv)
         if name and COMMANDS[name].stage != "lab" and COMMANDS[name].gpu:
             out.append(Target(p.pid, name, p.cmdline))
-        elif test_runner_ok and is_test_runner(argv) and test_runner_ok(p.pid):
-            out.append(Target(p.pid, "pytest", p.cmdline))
-    return out
+        elif test_runners_ok and is_test_runner(argv):
+            runners.append(Target(p.pid, "pytest", p.cmdline))
+    ok = test_runners_ok([t.pid for t in runners]) if runners and test_runners_ok else set()
+    return out + [t for t in runners if t.pid in ok]
 
 
 def never_paused(t: Target) -> bool:

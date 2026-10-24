@@ -39,9 +39,19 @@ def _pids(targets):
 def test_candidates_are_this_users_running_pipeline_gpu_commands():
     procs = G.parse_ps(PS)
     assert _pids(G.candidates(procs, 106, ME, None)) == [101, 102, 111, 112]
-    assert _pids(G.candidates(procs, 106, ME, lambda pid: True)) == [101, 102, 107,
-                                                                     111, 112]
-    assert 107 not in _pids(G.candidates(procs, 106, ME, lambda pid: False))
+    asked = []
+
+    def ok(pids):
+        asked.append(pids)
+        return set(pids)
+    assert _pids(G.candidates(procs, 106, ME, ok)) == [101, 102, 111, 112, 107]
+    assert asked == [[107]]                       # one lookup for every runner
+    assert 107 not in _pids(G.candidates(procs, 106, ME, lambda pids: set()))
+
+
+def test_lsof_cwds_parse_per_process():
+    assert G.parse_lsof_cwds("p10\nfcwd\nn/a/b\np11\nfcwd\nn/c\n") == {
+        10: G.Path("/a/b"), 11: G.Path("/c")}
 
 
 def test_only_the_executable_names_the_command():
