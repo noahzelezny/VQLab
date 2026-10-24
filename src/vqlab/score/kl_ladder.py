@@ -164,19 +164,29 @@ def limit_applied(rec: dict) -> bool:
     return (rec.get("memory") or {}).get("limit_gib") is not None
 
 
-def resumable(old_rec: dict, rdir: str, cache_dir: str, tuned: str | None,
-              run_build: dict | None, limited: bool) -> bool:
-    """Whether a saved cell record is this rung's (same dir, cache, tuned
-    snapshot and numerics build, and scored under an MLX limit exactly when
-    this run applies one: `limited`), so a rerun keeps it. The limit is an
-    instrument change until its A/B is measured (score/CONTEXT.md), so a
-    ladder never pairs a limited cell with an unlimited one."""
+def resume_mismatch(old_rec: dict, rdir: str, cache_dir: str, tuned: str | None,
+                    run_build: dict | None, limited: bool) -> str:
+    """Why a saved cell record is NOT this rung's, or "" when a rerun keeps
+    it (same dir, cache, tuned snapshot and numerics build, and scored under
+    an MLX limit exactly when this run applies one: `limited`). The limit is
+    an instrument change until its A/B is measured (score/CONTEXT.md), so a
+    ladder never pairs a limited cell with an unlimited one. The reason is
+    printed for every saved cell rescored, so a rerun never re-pays one
+    silently."""
     ob = old_rec.get("numerics")
-    same_build = not (ob and run_build) or all(
-        ob.get(k) == run_build.get(k) for k in PREFLIGHT_FIELDS)
-    return (old_rec.get("model") == rdir and old_rec.get("_cache_dir") == cache_dir
-            and old_rec.get("_tuned") == tuned and same_build
-            and limit_applied(old_rec) == limited)
+    if old_rec.get("model") != rdir:
+        return f"model mismatch: {old_rec.get('model')!r} vs {rdir!r}"
+    if old_rec.get("_cache_dir") != cache_dir:
+        return f"cache mismatch: {old_rec.get('_cache_dir')!r} vs {cache_dir!r}"
+    if old_rec.get("_tuned") != tuned:
+        return f"tuned mismatch: {old_rec.get('_tuned')!r} vs {tuned!r}"
+    diff = [k for k in PREFLIGHT_FIELDS if ob and run_build and ob.get(k) != run_build.get(k)]
+    if diff:
+        return "build mismatch: " + ", ".join(diff)
+    if limit_applied(old_rec) != limited:
+        return (f"limit mismatch: saved cell limited={limit_applied(old_rec)}, "
+                f"this run limited={limited}")
+    return ""
 
 
 def index_cells(table, before, changed, meta) -> None:
@@ -282,10 +292,13 @@ def main(argv=None):
             rj = pp + ".json"
             rec = None
             old_rec = read_json(rj) if os.path.exists(pp) and os.path.exists(rj) else None
-            if old_rec and resumable(old_rec, rdir, cm["dir"], tuned.get(rname), run_build,
-                                     not a.force_memory):
+            why = old_rec and resume_mismatch(old_rec, rdir, cm["dir"], tuned.get(rname),
+                                              run_build, not a.force_memory)
+            if old_rec and not why:
                 rec = old_rec
                 print("    (resumed from saved record)", flush=True)
+            elif old_rec:
+                print(f"    (saved record not resumed: {why})", flush=True)
             if rec is None:
                 rec = score_one(a.python, rdir, cm["dir"], cm["corpus"],
                                 cm["tokens"], cm["chunk"], a.stream_ple,
