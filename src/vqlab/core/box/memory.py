@@ -16,13 +16,14 @@ keeps the artifact-size check on top of it.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -185,6 +186,20 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     apply_limit(limit)
     log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
     return {**rec, "limit_applied": True, "limit_gib": round(limit / GIB, 2)}
+
+
+@contextlib.contextmanager
+def exit_codes() -> Iterator[None]:
+    """A job's memory outcomes as its exit: TooLargeForMachine a REFUSED
+    line (it can never run here), MemoryPressure its report and
+    PAUSED_EXIT (a pause, not a failure: a queue reruns it and it resumes)."""
+    try:
+        yield
+    except TooLargeForMachine as e:
+        raise SystemExit(f"REFUSED: {e}") from e
+    except MemoryPressure as e:
+        print(e.report(), file=sys.stderr)
+        raise SystemExit(PAUSED_EXIT) from e
 
 
 def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:

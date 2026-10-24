@@ -111,3 +111,13 @@ def test_step_watchdog_trips_at_critical_and_is_off_when_forced(monkeypatch):
     assert M.step_watchdog("x", True) is None
     with pytest.raises(M.MemoryPressure, match="during x"):
         M.step_watchdog("x", False)()
+
+
+def test_exit_codes_refuse_a_job_too_large_and_pause_one_under_pressure(capsys):
+    with pytest.raises(SystemExit, match="REFUSED: too big"), M.exit_codes():
+        raise M.TooLargeForMachine("too big")
+    with pytest.raises(SystemExit) as e, M.exit_codes():
+        raise M.MemoryPressure("busy")
+    assert e.value.code == M.PAUSED_EXIT and "busy" in capsys.readouterr().err
+    with M.exit_codes():
+        pass

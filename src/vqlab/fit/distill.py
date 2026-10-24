@@ -773,14 +773,10 @@ def main(argv=None) -> int:
     try:
         # `--device cpu` runs the command on the CPU (a smoke on a busy GPU
         # box; the runtime's Metal kernels cannot run there, so skip parity)
-        with default_device(a.device):
+        with memory.exit_codes(), default_device(a.device):
             return COMMANDS[a.cmd](a)
-    except (DistillError, memory.TooLargeForMachine) as e:
+    except DistillError as e:
         sys.exit(f"REFUSED: {e}")
-    except memory.MemoryPressure as e:
-        # a pause, not a failure: the queue backs off and reruns, which resumes
-        print(e.report(), file=sys.stderr)
-        sys.exit(memory.PAUSED_EXIT)
 
 
 if __name__ == "__main__":

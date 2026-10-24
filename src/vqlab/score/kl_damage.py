@@ -87,7 +87,6 @@ is what the methodology rule wants.
 import argparse
 import gc
 import json
-import sys
 import time
 from pathlib import Path
 
@@ -393,14 +392,8 @@ def main():
     s.set_defaults(func=cmd_score)
 
     args = ap.parse_args()
-    try:
+    with memory.exit_codes():
         args.func(args)
-    except memory.TooLargeForMachine as e:
-        raise SystemExit(f"REFUSED: {e}") from e
-    except memory.MemoryPressure as e:
-        # a pause, not a failure: a queue reruns it
-        print(e.report(), file=sys.stderr)
-        raise SystemExit(memory.PAUSED_EXIT) from e
 
 
 if __name__ == "__main__":

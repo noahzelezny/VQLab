@@ -30,7 +30,6 @@ import gc
 import json
 import math
 import pathlib
-import sys
 import time
 
 import mlx.core as mx
@@ -430,13 +429,8 @@ SCORERS.update(_plugin_scorers())
 def main():
     """`score`, with a memory pause exiting PAUSED_EXIT (kl-ladder and a
     queue rerun it; kl-ladder resumes the cells it finished)."""
-    try:
+    with memory.exit_codes():
         score()
-    except memory.TooLargeForMachine as e:
-        raise SystemExit(f"REFUSED: {e}") from e
-    except memory.MemoryPressure as e:
-        print(e.report(), file=sys.stderr)
-        raise SystemExit(memory.PAUSED_EXIT) from e
 
 
 def score():

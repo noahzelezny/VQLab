@@ -469,13 +469,8 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """`evaluate`, with a build too large for this machine REFUSED and a
     memory pause exiting PAUSED_EXIT (a queue reruns it), as score kl does."""
-    try:
+    with memory.exit_codes():
         return evaluate(argv)
-    except memory.TooLargeForMachine as e:
-        raise SystemExit(f"REFUSED: {e}") from e
-    except memory.MemoryPressure as e:
-        print(e.report(), file=sys.stderr)
-        raise SystemExit(memory.PAUSED_EXIT) from e
 
 
 def evaluate(argv: list[str] | None = None) -> int:
