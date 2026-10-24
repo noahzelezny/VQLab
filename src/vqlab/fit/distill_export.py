@@ -75,6 +75,44 @@ def checkpointer(run: Path) -> distill_train.Checkpointer:
     return distill_train.WholeCheckpointer(run)
 
 
+def _groups(rec: dict) -> set[str]:
+    return set(rec.get("config", {}).get("groups", []))
+
+
+def materialized(rec: dict) -> bool:
+    """Whether a run (its run.json record) exports MATERIALIZED: it trained a
+    probe group (module docstring)."""
+    return bool(_groups(rec) & {g.value for g in vq_train.PROBE_GROUPS})
+
+
+def scores_in_place(rec: dict) -> bool:
+    """Whether a run's params can be scored loaded onto its base
+    (`apply_tuned`): its export is the base's own tensors re-valued, not
+    materialized weights or re-chosen vq-latent codes."""
+    return not materialized(rec) and vq_train.Group.VQ_LATENT.value not in _groups(rec)
+
+
+def export_write_bytes(run: Path) -> int:
+    """Bytes one `export` of `run` writes: every base shard it rewrites
+    whole (the ones holding a tuned tensor; materialized, the ones holding a
+    VQ tensor) plus, materialized, every VQ module's dense weight in the
+    model's dtype. Its other shards are symlinks and cost nothing."""
+    rec = read_json(Path(run) / distill_train.RUN_JSON)
+    base = Artifact.open(rec["artifact"])
+    dense = 0
+    if materialized(rec):
+        mods = base.map("vq_modules")
+        keys = {f"{m}.{t}" for m in mods for t in VQ_TENSORS}
+        dense = sum(e.get("experts", 1) * e["out"] * e["in"] for e in mods.values()) \
+            * _model_dtype(base).size
+    else:
+        # a vq-latent's export writes its module's codes
+        keys = {f"{k.rsplit('.', 1)[0]}.codes" if k.endswith(f".{vq_train.LATENT}") else k
+                for k in rec["dtypes"]}
+    shards = {base.index[k] for k in keys if k in base.index}
+    return sum(Path(base.shard_path(f)).stat().st_size for f in shards) + dense
+
+
 def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly
@@ -84,10 +122,9 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     (probe groups, vq-latent codes) -> what was applied, for the record."""
     run = Path(run)
     rec = read_json(run / distill_train.RUN_JSON)
-    groups = set(rec.get("config", {}).get("groups", []))
-    if groups & {g.value for g in (*vq_train.PROBE_GROUPS, vq_train.Group.VQ_LATENT)}:
-        raise DistillError(f"{run} trained {sorted(groups)}: its export is not the base's "
-                           f"own tensors re-valued; export it and score the export")
+    if not scores_in_place(rec):
+        raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
+                           f"base's own tensors re-valued; export it and score the export")
     if Path(model_dir).resolve() != Path(rec["artifact"]).resolve():
         raise DistillError(f"{run} was trained on {rec['artifact']}, not {model_dir}")
     if provenance.shard_fingerprint(Path(model_dir)) != rec["artifact_fingerprint"]:
@@ -96,6 +133,16 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     params = distill_train.tuned_params(run, step, checkpointer(run))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
     return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
+
+
+def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
+    """A scorer's `--tuned RUN[:STEP]` (no STEP or 0: final) applied with
+    `apply_tuned` -> what was applied, or None without a spec. One parser
+    for every scorer that takes it (score kl, stream_score, so kl-ladder)."""
+    if not spec:
+        return None
+    run, _, step = spec.partition(":")
+    return apply_tuned(model, Path(model_dir), Path(run), int(step or 0))
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
@@ -233,8 +280,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
-    plain = bool({g.value for g in vq_train.PROBE_GROUPS}
-                 & set(rec.get("config", {}).get("groups", [])))
+    plain = materialized(rec)
     if at_init and not plain:
         raise DistillError("--init exports the step-0 params, which are the base itself "
                            "unless the run is materialized (a probe group)")

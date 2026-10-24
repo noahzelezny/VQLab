@@ -30,14 +30,37 @@ import gc
 import json
 import math
 import pathlib
+import sys
 import time
 
 import mlx.core as mx
 
+from vqlab.core.artifacts.artifact import text_layer_bytes
+from vqlab.core.box import memory
 from vqlab.family import model_loader as runtime_load
 from vqlab.core.source.mem_budget import stream_layers
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
+
+
+LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
+FULL_CACHE = "teacher_full.safetensors"
+
+
+def memory_need(model_dir, tokens: int, lazy_over_gb: float, kl_cache=None,
+                save_full: bool = False) -> int:
+    """Bytes one streamed score peaks at: the top-level weights plus one
+    layer (capped at the --lazy-over-gb eager budget: the rest of a block
+    stays lazy, F115), the whole sequence's fp32 logits LOGIT_COPIES times
+    (a third with --save-full), and a full-vocabulary --kl-cache's teacher
+    array, which loads whole."""
+    layers = text_layer_bytes(model_dir)
+    layer = max((n for li, n in layers.items() if li >= 0), default=0)
+    vocab = runtime_load.vocab_size(read_json(pathlib.Path(model_dir) / "config.json"))
+    full = pathlib.Path(kl_cache) / FULL_CACHE if kl_cache else None
+    return (layers.get(-1, 0) + min(layer, int(lazy_over_gb * GIB))
+            + (LOGIT_COPIES + save_full) * tokens * vocab * 4
+            + (full.stat().st_size if full is not None and full.exists() else 0))
 
 
 def _chunk(args) -> int:
@@ -116,7 +139,7 @@ def score_qwen4_exp(model, ids_list, args):
         return parts
 
     h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward)
+                      forward, getattr(args, "memory_check", None))
 
     mixer = core.hyper_connection_mixer
     head = model.lm_head if not model.args.text.tie_word_embeddings else None
@@ -233,6 +256,8 @@ def score_glm5_next(model, ids_list, args):
         mx.clear_cache()
         print(f"  layer {i}/{n-1} {time.time()-t0:.1f}s "
               f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
+        if getattr(args, "memory_check", None) is not None:
+            args.memory_check()
 
     h = h.mean(axis=2)                      # hc bookend #2
     with mx.stream(mx.cpu):
@@ -331,7 +356,7 @@ def score_qwen3_5_moe(model, ids_list, args):
         return parts
 
     h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward)
+                      forward, getattr(args, "memory_check", None))
 
     head = None if lm.args.tie_word_embeddings else lm.lm_head
     with mx.stream(mx.cpu):
@@ -392,6 +417,18 @@ SCORERS.update(_plugin_scorers())
 
 
 def main():
+    """`score`, with a memory pause exiting PAUSED_EXIT (kl-ladder and a
+    queue rerun it; kl-ladder resumes the cells it finished)."""
+    try:
+        score()
+    except memory.TooLargeForMachine as e:
+        raise SystemExit(f"REFUSED: {e}") from e
+    except memory.MemoryPressure as e:
+        print(e.report(), file=sys.stderr)
+        raise SystemExit(memory.PAUSED_EXIT) from e
+
+
+def score():
     # A 335 GiB teacher streamed through a 96 GB box sits at the edge: MLX's
     # buffer cache holding freed allocations is enough to push it into swap,
     # where the GPU command buffer then times out waiting on paging. Cap the
@@ -454,6 +491,13 @@ def main():
                     help="with --route-replay: own = this model's gate weights "
                          "renormalized over the forced experts; recorded = the "
                          "recorded probabilities")
+    ap.add_argument("--tuned", default=None, metavar="RUN[:STEP]",
+                    help="a `fit distill train` run of --model: its params at STEP "
+                         "(0/none: final) loaded onto the model as its export would "
+                         "hold them, so a snapshot scores without an export")
+    ap.add_argument("--force-memory", action="store_true",
+                    help="skip the memory preflight, the MLX limit and the per-layer "
+                         "pressure watchdog (recorded)")
     a = ap.parse_args()
     if a.route_record and a.route_replay:
         raise SystemExit("FAIL: --route-record and --route-replay are one each per run")
@@ -480,10 +524,18 @@ def main():
     # finish inside a GPU command buffer (see runtime_load). It is NOT
     # arithmetic-neutral, so it stays off for families whose published
     # numbers were measured without it.
+    mem = memory.guard(memory_need(mp, a.tokens, a.lazy_over_gb, a.kl_cache,
+                                   a.save_full),
+                       "this streamed score", a.force_memory, lambda m: print(m, flush=True))
+    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory)
     model, config = runtime_load.load_for_family(
         entry["family"], mp, lazy=True,
         cpu_stream=entry.get("cpu_stream_load", False))
     print(runtime_load.resolved_runtime_note(model), flush=True)
+    from vqlab.fit import distill_export
+    tuned = distill_export.apply_tuned_spec(model, mp, a.tuned)
+    if tuned:
+        print(f"tuned params applied: {tuned}", flush=True)
     if a.stream_ple:
         from vqlab.core.source import ple_stream
         if not ple_stream.install_ple_stream(model, str(mp)):
@@ -536,6 +588,9 @@ def main():
         rec["route_probe"] = {"record": a.route_record, "replay": a.route_replay,
                               "weights": a.route_weights if a.route_replay else None}
     rec["numerics"] = build
+    rec["memory"] = mem
+    if tuned:
+        rec["tuned"] = tuned
     if build_check is not None:
         rec["numerics_check"] = build_check
     if not entry["validated"]:
@@ -549,7 +604,7 @@ def main():
             raise SystemExit("FAIL: token ids differ from the cache — the "
                              "KL would compare different positions. Same "
                              "corpus, same --tokens, same tokenizer required.")
-        full_f = cd / "teacher_full.safetensors"
+        full_f = cd / FULL_CACHE
         kl_top = None
         if full_f.exists():
             # FULL-VOCABULARY KL (paper v5). Exact KL(teacher || student)

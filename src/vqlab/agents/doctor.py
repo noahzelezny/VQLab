@@ -142,6 +142,29 @@ def cache_problems(caches=None, scratch=None) -> list:
     return out
 
 
+def distill_exports(scratch=None) -> list[dict]:
+    """Every `kl-snapshots --export` artifact under scratch (`<run>/exports/
+    step_N`, ~36 GB each on the 35B): {path, bytes, rebuildable} where
+    rebuildable means its run still keeps the snapshot (scratch's `exports`
+    class, which lists it with its rm line)."""
+    from vqlab.agents import scratch as reclaim
+    from vqlab.util.fs import dir_bytes
+    items, kept = reclaim.export_items([pathlib.Path(scratch or _config.scratch())], [])
+    return ([{"path": i.path, "bytes": i.bytes, "rebuildable": True} for i in items]
+            + [{"path": k.path, "bytes": dir_bytes(pathlib.Path(k.path)),
+                "rebuildable": False} for k in kept])
+
+
+def exports_note(exports: list[dict]) -> list[str]:
+    """The note doctor prints for `distill_exports` (none when there are none)."""
+    if not exports:
+        return []
+    n_re = sum(e["rebuildable"] for e in exports)
+    size = sum(e["bytes"] for e in exports) / GIB
+    return [f"{len(exports)} distill snapshot export(s) under runs' exports/ ({size:.1f} GiB, "
+            f"{n_re} rebuildable from their run): `vqlab lab scratch reclaimable` lists them"]
+
+
 def report():
     import vqlab
     from vqlab import config as C
@@ -207,6 +230,7 @@ def report():
                           f"{STALE_DAYS}+ days and named in no finding: {names}"
                           + (f" and {more} more" if more > 0 else "")
                           + ". Close them out (AGENTS.md: close a campaign's scratch)")
+    r["notes"].extend(exports_note(r.setdefault("distill_exports", distill_exports())))
     r["problems"].extend(cache_problems())
     from vqlab.agents import updates
     r["release"] = updates.release_doc()

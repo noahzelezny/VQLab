@@ -56,35 +56,85 @@ def _arrays(d, name, kl, cache):
                          "teacher_head_sha256": "h", "teacher_bytes": 1}}))
 
 
-def test_snapshots_export_once_score_in_one_ladder_and_pair_against_the_base(
-        tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
-    run = _run(tmp_path)
-    assert KS.kept_steps(run) == [2, 4]
+def _caches(tmp_path):
     cache = tmp_path / "corpus-cache"
     cache.mkdir()
     save_file({"tokens": np.array([[5, 6, 7, 5, 6, 9, 7]], np.int32)},
               str(cache / "tokens.safetensors"))
     _arrays(tmp_path / "base-pp", "base", [10.0] * 6, cache)
+    return cache
+
+
+def _fake_ladder(monkeypatch, cache):
     calls = []
 
-    def ladder(caches, rungs, per_pos, out):
-        calls.append(dict(rungs))
-        for name, d in rungs.items():
-            assert (d / "model.safetensors").exists()
+    def ladder(caches, rungs, per_pos, out, tuned, force_memory=False):
+        calls.append((dict(rungs), dict(tuned)))
+        for name in rungs:
             _arrays(per_pos, name, [9.0, 9.0, 9.0, 5.0, 9.0, 9.0], cache)
     monkeypatch.setattr(KS, "run_ladder", ladder)
-    argv = ["--run", str(run), "--cache", f"code={cache}", "--cache", f"prose={cache}",
-            "--ref-per-pos", f"{tmp_path / 'base-pp'}:base", "--split", "copy"]
-    assert KS.main(argv) == 0
-    assert list(calls[0]) == ["step2", "step4"]
+    return calls
+
+
+def _argv(run, cache, tmp_path, *more):
+    return ["--run", str(run), "--cache", f"code={cache}", "--cache", f"prose={cache}",
+            "--ref-per-pos", f"{tmp_path / 'base-pp'}:base", *more]
+
+
+def test_snapshots_score_in_place_in_one_ladder_and_pair_against_the_base(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    assert KS.kept_steps(run) == [2, 4]
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--split", "copy")) == 0
+    rungs, tuned = calls[0]
+    assert list(rungs) == ["step2", "step4"]
+    assert set(rungs.values()) == {tmp_path / "base"}          # the base, no export
+    assert tuned == {"step2": f"{run.resolve()}:2", "step4": f"{run.resolve()}:4"}
+    assert not (run / KS.EXPORTS).exists()
     out = capsys.readouterr().out
     assert "-16.67%" in out and "-50.00%" in out and "-10.00%" in out   # whole, copy, first
+    assert (run / KS.PER_POS / "base__code.safetensors").is_symlink()
+
+
+def test_export_is_opt_in_reused_and_scored_from_the_export(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--export", "2")) == 0
+    rungs, tuned = calls[0]
+    assert rungs["step2"] == KS.export_dir(run, 2) and list(tuned) == ["step4"]
     exported = KS.export_dir(run, 2) / "model.safetensors"
     stamp = exported.stat().st_mtime_ns
-    assert KS.main(argv) == 0                                     # exports reused
+    assert KS.main(_argv(run, cache, tmp_path, "--export", "2")) == 0   # reused
     assert exported.stat().st_mtime_ns == stamp
-    assert (run / KS.PER_POS / "base__code.safetensors").is_symlink()
+
+
+def test_exports_over_the_write_budget_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    with pytest.raises(SystemExit, match=r"REFUSED: .*2 export\(s\).*allow-heavy-writes"):
+        KS.main(_argv(run, cache, tmp_path, "--export", "2,4", "--max-write-gb", "0"))
+    assert not calls and not (run / KS.EXPORTS).exists()
+    assert KS.main(_argv(run, cache, tmp_path, "--export", "2,4", "--max-write-gb", "0",
+                         "--allow-heavy-writes")) == 0
+
+
+def test_a_run_that_cannot_score_in_place_exports_every_step_under_the_guard(tmp_path):
+    run = _run(tmp_path)
+    rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    rec["config"]["groups"] = [*rec["config"]["groups"], vq_train.Group.VQ_LATENT.value]
+    write_json(run / distill_train.RUN_JSON, rec)
+    assert KS.exports_needed(run, [2, 4], set()) == [2, 4]
+    each = KS.distill_export.export_write_bytes(run)
+    assert each == (tmp_path / "base" / "model.safetensors").stat().st_size   # the one shard
+    got = KS.check_export_writes(run, [2, 4], 1e6, False)
+    assert got["total_bytes"] == 2 * each and got["exports"] == 2
 
 
 def test_a_run_without_snapshots_is_refused(tmp_path):

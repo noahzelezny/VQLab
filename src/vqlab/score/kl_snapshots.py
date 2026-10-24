@@ -1,16 +1,29 @@
 """kl-snapshots: a distillation run's snapshots on the KL gate, one command.
 
     vqlab score kl-snapshots --run R --cache code=C1 --cache lit=C2 \\
-        --cache prose=C3 --ref-per-pos DIR:NAME [--steps 50,100] [--split copy]
+        --cache prose=C3 --ref-per-pos DIR:NAME [--steps 50,100] [--split copy] \\
+        [--export 100]
 
-For each kept step it exports the snapshot (`fit distill export`'s
-`distill_export.export`, into `<run>/exports/step_NNNNNN`, reused when
-already there), scores every export in ONE `kl-ladder` invocation with its
-per-position arrays kept under `<run>/kl_per_position` (kl-ladder resumes
-cell by cell), then pairs each step against the base's saved arrays
+Each kept step is scored IN PLACE: its rung is the run's base with the
+snapshot's params loaded (`kl-ladder --tuned`, `distill_export.apply_tuned`:
+exactly what its export would hold), so nothing is written but the
+per-position arrays. Every step goes to ONE `kl-ladder` invocation with its
+arrays kept under `<run>/kl_per_position` (kl-ladder resumes cell by cell),
+then each step is paired against the base's saved arrays
 (`DIR/NAME__<corpus>.safetensors`, linked in beside them) with `kl-pair`'s
 `pair_one`. It prints one table, step x corpus: delta % and t (and the
 copy / first-occurrence subsets with `--split copy`).
+
+EXPORTS ARE OPT-IN. `--export STEPS` keeps a real artifact for the steps
+that may ship (`distill_export.export`, into `<run>/exports/step_NNNNNN`,
+reused when there) and scores those from it. A run whose export is not the
+base's tensors re-valued (a probe group, vq-latent codes) cannot score in
+place, so every step exports. Each export rewrites every shard it touches
+(~36 GB a snapshot on the 35B), so the new ones are priced first
+(`distill_export.export_write_bytes`) and refused over `--max-write-gb`
+unless `--allow-heavy-writes`: the write guard `fit distill train` uses
+(`distill_train.check_writes`). `vqlab lab scratch reclaimable` and `vqlab
+lab doctor` list `<run>/exports` once the finding is written.
 
 WHY. The canary is the training distribution and does not track the gate
 (fit/distill_train.py); the gate on the snapshots is the training curve
@@ -31,7 +44,9 @@ import sys
 from pathlib import Path
 
 from vqlab.fit import distill_export, distill_train
+from vqlab.fit.vq_train import DistillError
 from vqlab.score import kl_pair
+from vqlab.util.fs import read_json
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +54,7 @@ EXPORTS = "exports"                 # <run>/exports/step_NNNNNN
 PER_POS = "kl_per_position"         # <run>/kl_per_position/<rung>__<corpus>.safetensors
 LADDER_JSON = "kl_snapshots.json"   # kl-ladder's --out
 _SNAPSHOT = re.compile(r"step_(\d+)\.safetensors")   # distill_train.snapshot's name
+_EXPORT = re.compile(r"step_(\d+)")                  # export_dir's name
 
 
 def rung(step: int) -> str:
@@ -56,6 +72,13 @@ def kept_steps(run: Path) -> list[int]:
 def export_dir(run: Path, step: int) -> Path:
     """Where the export of `step` lives (and is reused from)."""
     return run / EXPORTS / f"step_{step:06d}"
+
+
+def exported_steps(run: Path) -> dict[int, Path]:
+    """The exports under `run` (step -> dir), as export_dir names them."""
+    d = run / EXPORTS
+    found = ((_EXPORT.fullmatch(f.name), f) for f in d.iterdir()) if d.is_dir() else ()
+    return {int(m.group(1)): f for m, f in found if m and f.is_dir()}
 
 
 def ensure_export(run: Path, step: int, ap: argparse.ArgumentParser,
@@ -85,16 +108,41 @@ def link_reference(ref_dir: Path, name: str, corpora: list[str], per_pos: Path) 
             dst.symlink_to(src.resolve())
 
 
-def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Path) -> None:
+def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Path,
+               tuned: dict[str, str], force_memory: bool = False) -> None:
     """One kl-ladder invocation over every rung (its own process: it holds
-    the GPU and resumes finished cells)."""
+    the GPU and resumes finished cells); `tuned` maps a rung to the
+    RUN:STEP kl-ladder loads onto its dir."""
     cmd = [sys.executable, "-m", "vqlab.score.kl_ladder", "--per-pos-dir", str(per_pos),
            "--out", str(out)]
     for c in caches:
         cmd += ["--cache", c]
     for name, d in rungs.items():
         cmd += ["--rung", f"{name}={d}"]
+    for name, spec in tuned.items():
+        cmd += ["--tuned", f"{name}={spec}"]
+    if force_memory:
+        cmd.append("--force-memory")
     subprocess.run(cmd, check=True)
+
+
+def exports_needed(run: Path, steps: list[int], keep: set[int]) -> list[int]:
+    """The steps that must be exported: the ones asked for with --export,
+    or every step when the run cannot score in place."""
+    in_place = distill_export.scores_in_place(read_json(run / distill_train.RUN_JSON))
+    return [s for s in steps if s in keep or not in_place]
+
+
+def check_export_writes(run: Path, steps: list[int], max_gb: float, allow: bool) -> dict:
+    """The write guard on the exports not already on disk: each rewrites
+    `export_write_bytes(run)` -> its record."""
+    new = [s for s in steps if not export_dir(run, s).exists()]
+    each = distill_export.export_write_bytes(run) if new else 0
+    est = {"exports": len(new), "export_bytes": each, "total_bytes": len(new) * each}
+    return distill_train.check_writes(
+        est, max_gb, allow,
+        detail=f"{len(new)} export(s) of {each / 1e9:,.1f} GB",
+        advice="Score in place (drop --export, or export fewer --steps)")
 
 
 def table(steps: list[int], ref: str, corpora: list[str], per_pos: Path,
@@ -136,6 +184,15 @@ def parser() -> argparse.ArgumentParser:
                     help="comma-separated steps (default: every kept snapshot)")
     ap.add_argument("--split", choices=kl_pair.SPLITS, default=None,
                     help="also report kl-pair's copy / first-occurrence subsets")
+    ap.add_argument("--export", default="",
+                    help="comma-separated steps to keep as real artifacts under "
+                         "<run>/exports (scored from them); the rest score in place")
+    ap.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
+                    help="refuse exports estimated to write more than this many GB")
+    ap.add_argument("--allow-heavy-writes", action="store_true",
+                    help="export past --max-write-gb anyway")
+    ap.add_argument("--force-memory", action="store_true",
+                    help="kl-ladder's cells skip their memory preflight (recorded)")
     return ap
 
 
@@ -157,8 +214,18 @@ def main(argv: list[str] | None = None) -> int:
     per_pos = run / PER_POS
     per_pos.mkdir(parents=True, exist_ok=True)
     link_reference(Path(ref_dir), ref, corpora, per_pos)
-    rungs = {rung(s): ensure_export(run, s, ap, a) for s in steps}
-    run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON)
+    exported = exports_needed(run, steps, {int(x) for x in a.export.split(",") if x})
+    try:
+        writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes)
+    except DistillError as e:
+        raise SystemExit(f"REFUSED: {e}") from e
+    if writes["total_bytes"]:
+        log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
+                 writes["total_bytes"] / 1e9, a.max_write_gb)
+    base = Path(read_json(run / distill_train.RUN_JSON)["artifact"])
+    rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
+    tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
+    run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
     print(format_table(table(steps, ref, corpora, per_pos, a.split), ref, corpora))
     return 0
 

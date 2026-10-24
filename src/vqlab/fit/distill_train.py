@@ -1041,20 +1041,30 @@ def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
             "total_bytes": total}
 
 
-def check_writes(est: dict, max_gb: float, allow: bool) -> dict:
-    """The write guard: refuse a run estimated to write over `max_gb` GB in
-    total unless `allow` (--allow-heavy-writes); -> the record state.json
-    keeps (the estimate, the limit and whether it was overridden)."""
+TRAIN_WRITE_ADVICE = ("Raise --ckpt-every / --snapshot-every, keep the latents in memory "
+                      "(not --stream disk), use --latent-opt sign and --latent-dtype bf16")
+
+
+def _train_write_detail(est: dict) -> str:
+    return (f"{est['checkpoints']} checkpoint(s) of {est['checkpoint_bytes'] / 1e9:,.1f} GB, "
+            f"{est['kept_files']} kept file(s) of {est['kept_bytes'] / 1e9:,.2f} GB; up to "
+            f"{est['per_step_bytes'] / 1e9:,.1f} GB in one step")
+
+
+def check_writes(est: dict, max_gb: float, allow: bool, detail: str | None = None,
+                 advice: str = TRAIN_WRITE_ADVICE) -> dict:
+    """The write guard (`--max-write-gb`, `--allow-heavy-writes`): refuse a
+    job estimated to write over `max_gb` GB in total (`est["total_bytes"]`)
+    unless `allow`; -> the record the job keeps (the estimate, the limit and
+    whether it was overridden). `detail` says what the bytes are (default:
+    a training run's write_estimate) and `advice` how to write fewer; a
+    training run and kl-snapshots' exports share it."""
     rec = {**est, "max_write_gb": max_gb, "allow_heavy_writes": allow}
     if est["total_bytes"] > max_gb * 1e9 and not allow:
         raise DistillError(
-            f"this run would write ~{est['total_bytes'] / 1e9:,.0f} GB "
-            f"({est['checkpoints']} checkpoint(s) of {est['checkpoint_bytes'] / 1e9:,.1f} GB, "
-            f"{est['kept_files']} kept file(s) of {est['kept_bytes'] / 1e9:,.2f} GB; up to "
-            f"{est['per_step_bytes'] / 1e9:,.1f} GB in one step), over the "
-            f"{max_gb:g} GB budget. Raise --ckpt-every / --snapshot-every, keep the "
-            f"latents in memory (not --stream disk), use --latent-opt sign and "
-            f"--latent-dtype bf16, or pass --allow-heavy-writes (recorded)")
+            f"this would write ~{est['total_bytes'] / 1e9:,.0f} GB "
+            f"({_train_write_detail(est) if detail is None else detail}), over the "
+            f"{max_gb:g} GB budget. {advice}, or pass --allow-heavy-writes (recorded)")
     return rec
 
 

@@ -9,7 +9,8 @@ pauses itself with a checkpoint (exit 75, `PAUSED_EXIT`) instead of
 swapping, and (3) runs under an MLX limit set from what was available at
 its start. A pause names the processes holding the memory.
 
-It sits in core (box) so every stage can call it: fit's trainers, plan's
+It sits in core (box) so every stage can call it: fit's trainers (`guard`,
+`step_watchdog`), score's KL scorers (score kl, stream_score per cell), plan's
 preflight-ram, the queue runner and ops' supervisor. plan/preflight_ram.py
 keeps the artifact-size check on top of it.
 """

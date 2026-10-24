@@ -84,7 +84,8 @@ def score_arm(a: argparse.Namespace, arm: Arm, corpus: str, cm: dict) -> dict:
     rec = kl_ladder.score_one(a.python, a.teacher if arm.teacher else a.student,
                               cm["dir"], cm["corpus"], cm["tokens"], cm["chunk"],
                               False, a.lazy_over_gb, per_pos=str(pp),
-                              extra=arm_args(arm, out, corpus))
+                              extra=[*arm_args(arm, out, corpus),
+                                     *kl_ladder.rung_args(None, a.force_memory)])
     rec["_cache_dir"] = cm["dir"]
     rj.write_text(json.dumps(rec))
     return rec
@@ -108,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="routes/, per-pos/ and route_probe.json go here")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--lazy-over-gb", type=float, default=8.0)
+    ap.add_argument("--force-memory", action="store_true",
+                    help="each arm skips its memory preflight and watchdog (recorded)")
     a = ap.parse_args(argv)
 
     from vqlab.core.artifacts.pin_record import check_pin

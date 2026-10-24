@@ -34,6 +34,11 @@ and on 2026-10-17 this command found 2 GiB where a manual inventory found
              (same files, sizes, sha256) to a REGISTERED cache elsewhere
              (families/**/teacher_caches.json). A registered cache is ALWAYS
              kept: the release gate is measured against it.
+  exports    a `kl-snapshots --export` artifact (`<run>/exports/step_N` of a
+             `fit distill train` run) whose snapshot the run still keeps:
+             `fit distill export --step N` rebuilds it in minutes of CPU,
+             while each one rewrites its touched shards (~36 GB on the 35B).
+             One whose snapshot is gone is its only copy and is KEPT.
   campaigns  a top-level `F###-name` folder whose finding has an entry in the
              findings log: an ARCHIVE candidate (finished, possibly unique),
              never on the rm list.
@@ -57,10 +62,12 @@ from vqlab import config as C
 from vqlab.agents.doctor import CAMPAIGN
 from vqlab.core.source import fit_store
 from vqlab.family import registry
+from vqlab.fit import distill_train
 from vqlab.ops.findings import findings_entries
 from vqlab.queue import report as queue_report
 from vqlab.queue.files import load_state
 from vqlab.records import provenance
+from vqlab.score import kl_snapshots
 from vqlab.util import hashing
 from vqlab.util.fs import GIB, dir_bytes
 
@@ -68,8 +75,8 @@ from vqlab.util.fs import GIB, dir_bytes
 PACKERS = {"pack": "src", "pack-dense": "src"}
 MAX_DEPTH = 4
 CACHE_MARK = "teacher_topk.safetensors"     # kl_damage writes it into every cache
-CLASSES = ("packed", "preflight", "fits", "caches", "campaigns")
-DELETE_CLASSES = ("packed", "preflight", "fits", "caches")
+CLASSES = ("packed", "preflight", "fits", "caches", "exports", "campaigns")
+DELETE_CLASSES = ("packed", "preflight", "fits", "caches", "exports")
 
 
 @dataclass(frozen=True)
@@ -407,6 +414,29 @@ def cache_items(roots: list[pathlib.Path], links: list[tuple[str, str]],
     return items, kept
 
 
+# ------------------------------------------------------------------ exports
+def export_items(roots: list[pathlib.Path], links: list[tuple[str, str]]
+                 ) -> tuple[list[Item], list[Kept]]:
+    """Distill runs' snapshot exports their run can rebuild (class `exports`)."""
+    items, kept = [], []
+    for run in _walk(roots):
+        if not (run / distill_train.RUN_JSON).is_file():
+            continue
+        for step, d in sorted(kl_snapshots.exported_steps(run).items()):
+            snap = distill_train.snapshot(run, step)
+            why = None if snap.is_file() else (f"{snap.name} is gone from {run}: this "
+                                               "export is the only copy of that step")
+            if not why and (hit := _links_into(links, d)):
+                why = f"{len(hit)} symlink(s) resolve into it, e.g. {hit[0]}"
+            if why:
+                kept.append(Kept("exports", str(d), why))
+                continue
+            items.append(Item("exports", str(d), dir_bytes(d),
+                              f"rebuilt by `vqlab fit distill export --run {run} --step "
+                              f"{step}` from {snap.name}"))
+    return items, kept
+
+
 # ---------------------------------------------------------------- campaigns
 def campaign_items(roots: list[pathlib.Path], entries: list[dict] | None = None
                    ) -> tuple[list[Item], list[Kept]]:
@@ -470,7 +500,7 @@ def survey(roots: Iterable, full: bool = False) -> dict:
     kept: list[Kept] = []
     for got, refused in (packed_items(roots, links, full), preflight_items(roots, links),
                          fit_items(roots, links, full), cache_items(roots, links),
-                         campaign_items(roots)):
+                         export_items(roots, links), campaign_items(roots)):
         items += got
         kept += refused
     items = _nested_out(items)

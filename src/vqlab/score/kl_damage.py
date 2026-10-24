@@ -87,12 +87,14 @@ is what the methodology rule wants.
 import argparse
 import gc
 import json
+import sys
 import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
+from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
 from vqlab.core.source.topk_cache import forward_logprobs
 from vqlab.util.fs import GIB
@@ -226,16 +228,24 @@ def _weighted_only(kl: mx.array, ag: mx.array, weights: np.ndarray | None
     return kl.reshape(-1)[keep], ag.reshape(-1)[keep]
 
 
-def _apply_tuned(model, args) -> dict | None:
-    """--tuned RUN[:STEP]: the run's params at STEP loaded onto `model`
-    (fit/distill_export.apply_tuned) -> what was applied, or None."""
-    if not args.tuned:
-        return None
-    from vqlab.fit import distill_export
-    run, _, step = args.tuned.partition(":")
-    tuned = distill_export.apply_tuned(model, Path(args.model), Path(run), int(step or 0))
-    print(f"tuned params applied: {tuned}", flush=True)
-    return tuned
+def memory_need(model_dir, batch_size: int, seq_len: int) -> int:
+    """Bytes `cmd_score` peaks at: the student's weights plus one batch's
+    full-vocab logits, priced as the targets pass prices its teacher
+    (fit/targets.memory_estimate: the same forward over the same rows)."""
+    from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.family.model_loader import vocab_size
+    from vqlab.fit import targets
+    art = Artifact.open(model_dir)
+    return targets.memory_estimate(art.size(), batch_size, seq_len, vocab_size(art.config))
+
+
+def _memory_preflight(args, batch_size: int, seq_len: int):
+    """memory.guard on `memory_need` before the student loads -> (its
+    record, the per-batch pressure check or None under --force-memory)."""
+    what = "this KL score"
+    mem = memory.guard(memory_need(args.model, batch_size, seq_len), what,
+                       args.force_memory, print)
+    return mem, memory.step_watchdog(what, args.force_memory)
 
 
 # --------------------------------------------------------------------------
@@ -253,8 +263,12 @@ def cmd_score(args):
           f"captured_mass {meta.get('captured_mass')}")
     print(f"student: {args.model}\n", flush=True)
 
+    mem, check = _memory_preflight(args, B, meta["seq_len"])
     model, _ = load_direct(args.model, args.allow_unmatched, args.cpu_stream_load)
-    tuned = _apply_tuned(model, args)
+    from vqlab.fit import distill_export
+    tuned = distill_export.apply_tuned_spec(model, Path(args.model), args.tuned)
+    if tuned:
+        print(f"tuned params applied: {tuned}", flush=True)
     from vqlab.family import version_stamp as numerics
     build = _build(args.model, model)
     build_check = numerics.check_cache(meta, build, allow=args.allow_build_mismatch)
@@ -286,6 +300,8 @@ def cmd_score(args):
         gc.collect()
         mx.clear_cache()
         print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s)", flush=True)
+        if check is not None:
+            check()
 
     mean_kl = kl_sum / n_tok
     result = {
@@ -304,6 +320,7 @@ def cmd_score(args):
         "numerics_check": build_check,
         "cpu_stream_load": args.cpu_stream_load,
         "tuned": tuned,
+        "memory": mem,
     }
     from vqlab.records.provenance import measured
     result["measured"] = measured(args.model)
@@ -312,9 +329,13 @@ def cmd_score(args):
           f"top-1 agreement {agree / n_tok:.2%}")
     print("LOWER KL = less damage. Compare rungs at matched size; the knee "
           "is where KL starts climbing faster than bytes are saved.")
+    _write_outputs(args, result, per_kl, per_ag)
+
+
+def _write_outputs(args, result: dict, per_kl: list, per_ag: list) -> None:
+    """--per-position (every position's KL and argmax match, so a caller can
+    split them by span or pair two students without re-scoring) and --out."""
     if args.per_position:
-        # every position's KL and argmax match, so a caller can split them by
-        # span (or pair two students) without re-scoring
         Path(args.per_position).parent.mkdir(parents=True, exist_ok=True)
         mx.save_safetensors(args.per_position, {
             "kl_millinats": mx.array(np.concatenate(per_kl)),
@@ -366,10 +387,20 @@ def main():
                    help="a `fit distill train` run of --model: its params at STEP "
                         "(0/none: final; a snapshot step) loaded onto the model, as "
                         "its export would hold them, without writing the export")
+    s.add_argument("--force-memory", action="store_true",
+                   help="skip the memory preflight, the MLX limit and the pressure "
+                        "watchdog (recorded)")
     s.set_defaults(func=cmd_score)
 
     args = ap.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except memory.TooLargeForMachine as e:
+        raise SystemExit(f"REFUSED: {e}") from e
+    except memory.MemoryPressure as e:
+        # a pause, not a failure: a queue reruns it
+        print(e.report(), file=sys.stderr)
+        raise SystemExit(memory.PAUSED_EXIT) from e
 
 
 if __name__ == "__main__":

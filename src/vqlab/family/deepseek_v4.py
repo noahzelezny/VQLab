@@ -80,7 +80,7 @@ def score_deepseek_v4(model, ids_list, args):
 
     from vqlab.core.source.mem_budget import stream_layers
     h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward)
+                      forward, getattr(args, "memory_check", None))
 
     with mx.stream(mx.cpu):
         mx.eval(core.hc_head.parameters(), core.norm.parameters(),

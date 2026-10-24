@@ -346,6 +346,25 @@ def tensor_class(key: str) -> str:
     return "text"
 
 
+def _tensor_sizes(a: Artifact):
+    """(tensor name, data bytes) for every tensor in `a`'s shards."""
+    for f in a.shards:
+        for k, v in a.header(f).items():
+            s, e = v["data_offsets"]
+            yield k, e - s
+
+
+def text_layer_bytes(path) -> dict[int, int]:
+    """Text-weight bytes per decoder layer (-1: the top-level tensors, the
+    embedding, final norm and head): what a layer-streamed pass holds is
+    the top level plus one layer."""
+    out: dict[int, int] = collections.defaultdict(int)
+    for k, n in _tensor_sizes(Artifact.open(path)):
+        if tensor_class(k) == "text":
+            out[layer_of(k)] += n
+    return dict(out)
+
+
 def sizes(path) -> dict:
     """Bytes three ways (memory note artifact-size-three-ways): text weights,
     the vision tower, an MTP head (indexed or sidecar), and the full download
@@ -353,10 +372,8 @@ def sizes(path) -> dict:
     reconcile across cards."""
     a = Artifact.open(path)
     out = {"text": 0, "tower": 0, "mtp": 0}
-    for f in a.shards:
-        for k, v in a.header(f).items():
-            s, e = v["data_offsets"]
-            out[tensor_class(k)] += e - s
+    for k, n in _tensor_sizes(a):
+        out[tensor_class(k)] += n
     listed = set(a.shards)
     side = [p for p in a.dir.glob("mtp-head*.safetensors") if p.name not in listed]
     out["mtp_sidecar"] = sum(p.stat().st_size for p in side)

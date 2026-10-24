@@ -28,9 +28,11 @@ import pathlib
 import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 from vqlab import _layout
+from vqlab.core.box import memory
 from vqlab.util.fs import read_json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _kv(pairs, what):
@@ -90,6 +92,11 @@ def score_one(python, model, cache_dir, corpus, tokens, chunk, stream_ple,
     if allow_build_mismatch:
         cmd.append("--allow-build-mismatch")
     r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == memory.PAUSED_EXIT:
+        # a memory pause, not a failure: pass it on so a queue reruns the
+        # ladder, which resumes from the cells already saved
+        print(r.stderr.strip(), file=sys.stderr, flush=True)
+        raise SystemExit(memory.PAUSED_EXIT)
     line = [l for l in r.stdout.splitlines() if l.startswith("{")]
     if not line:
         tail = (r.stderr or r.stdout or "").strip().splitlines()
@@ -143,6 +150,25 @@ def _preflight_builds(python, rungs, meta, caches, allow):
     return run
 
 
+def rung_args(tuned: str | None, force_memory: bool) -> list[str]:
+    """The stream_score arguments a rung adds: its --tuned snapshot (the
+    base's dir with a distill run's params loaded, no export written) and
+    --force-memory."""
+    return [*(["--tuned", tuned] if tuned else []),
+            *(["--force-memory"] if force_memory else [])]
+
+
+def resumable(old_rec: dict, rdir: str, cache_dir: str, tuned: str | None,
+              run_build: dict | None) -> bool:
+    """Whether a saved cell record is this rung's (same dir, cache, tuned
+    snapshot and numerics build), so a rerun keeps it."""
+    ob = old_rec.get("numerics")
+    same_build = not (ob and run_build) or all(
+        ob.get(k) == run_build.get(k) for k in PREFLIGHT_FIELDS)
+    return (old_rec.get("model") == rdir and old_rec.get("_cache_dir") == cache_dir
+            and old_rec.get("_tuned") == tuned and same_build)
+
+
 def index_cells(table, before, changed, meta) -> None:
     """Every cell of every rung that did not change during the run goes to
     the scores index, resumed ones included (a crashed campaign's cells were
@@ -165,7 +191,7 @@ def index_cells(table, before, changed, meta) -> None:
                       f"index: {type(exc).__name__}: {exc}", flush=True)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", action="append", required=True,
                     help="name=dir, repeatable (one per corpus)")
@@ -185,12 +211,22 @@ def main():
                     help="score against caches built with different numerics (mlx, "
                          "mlx-lm, arch file, scorer variant). REFUSED by default; "
                          "recorded in every cell and in --out when allowed.")
-    a = ap.parse_args()
+    ap.add_argument("--tuned", action="append", default=[], metavar="RUNG=RUN[:STEP]",
+                    help="repeatable: score rung RUNG (its dir the run's base) with a "
+                         "`fit distill train` run's params at STEP loaded, as its export "
+                         "would hold them, without writing the export. Not indexed as "
+                         "the base's score.")
+    ap.add_argument("--force-memory", action="store_true",
+                    help="each cell skips its memory preflight and watchdog (recorded)")
+    a = ap.parse_args(argv)
     if a.preflight:
         a.cache, a.rung = a.cache[:1], a.rung[:1]
         print(f"PREFLIGHT: {a.cache[0]} x {a.rung[0]} only", flush=True)
 
     caches, rungs = _kv(a.cache, "cache"), _kv(a.rung, "rung")
+    tuned = _kv(a.tuned, "tuned")
+    if unknown := sorted(set(tuned) - set(rungs)):
+        raise SystemExit(f"FAIL: --tuned names no --rung: {', '.join(unknown)}")
     meta = read_caches(caches)
 
     # A pinned rung (vqlab pin) must have passed its smoke; checked for EVERY
@@ -235,21 +271,18 @@ def main():
             # throws away every rung scored before it (2026-09-24).
             rj = pp + ".json"
             rec = None
-            if os.path.exists(pp) and os.path.exists(rj):
-                old_rec = read_json(rj)
-                ob = old_rec.get("numerics")
-                same_build = not (ob and run_build) or all(
-                    ob.get(k) == run_build.get(k) for k in PREFLIGHT_FIELDS)
-                if (old_rec.get("model") == rdir
-                        and old_rec.get("_cache_dir") == cm["dir"] and same_build):
-                    rec = old_rec
-                    print("    (resumed from saved record)", flush=True)
+            old_rec = read_json(rj) if os.path.exists(pp) and os.path.exists(rj) else None
+            if old_rec and resumable(old_rec, rdir, cm["dir"], tuned.get(rname), run_build):
+                rec = old_rec
+                print("    (resumed from saved record)", flush=True)
             if rec is None:
                 rec = score_one(a.python, rdir, cm["dir"], cm["corpus"],
                                 cm["tokens"], cm["chunk"], a.stream_ple,
                                 a.lazy_over_gb, per_pos=pp,
-                                allow_build_mismatch=a.allow_build_mismatch)
+                                allow_build_mismatch=a.allow_build_mismatch,
+                                extra=rung_args(tuned.get(rname), a.force_memory))
                 rec["_cache_dir"] = cm["dir"]
+                rec["_tuned"] = tuned.get(rname)
                 with open(rj + ".tmp", "w") as f:
                     json.dump(rec, f)
                 os.replace(rj + ".tmp", rj)
@@ -318,7 +351,8 @@ def main():
         print("WARNING: NOT recorded in the scores index: "
               f"{', '.join(changed)}", flush=True)
     if not a.preflight:              # a preflight cell is not a result
-        index_cells(table, before, changed, meta)
+        # a tuned rung's numbers are not its base dir's bytes: never indexed
+        index_cells(table, before, [*changed, *tuned], meta)
     if a.out:
         pathlib.Path(a.out).write_text(json.dumps(
             {"measured": before, "changed_during_run": changed,

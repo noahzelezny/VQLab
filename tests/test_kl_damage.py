@@ -36,13 +36,14 @@ def test_score_per_position_keeps_every_positions_kl_and_match(monkeypatch, tmp_
     monkeypatch.setattr(kl_damage.topk_cache, "read", lambda d: (toks, idx, lp, meta))
     monkeypatch.setattr(kl_damage, "load_direct", lambda *a: (nn.Embedding(vocab, vocab), None))
     monkeypatch.setattr(kl_damage, "_build", lambda *a: {})
+    monkeypatch.setattr(kl_damage, "memory_need", lambda *a: 2**20)
     monkeypatch.setattr("vqlab.family.version_stamp.check_cache", lambda *a, **k: None)
     monkeypatch.setattr("vqlab.records.provenance.measured", lambda *a: {})
     out = tmp_path / "pp.safetensors"
     kl_damage.cmd_score(argparse.Namespace(
         cache_dir=str(tmp_path), batch_size=None, out=None, allow_unmatched=False,
         allow_build_mismatch=False, cpu_stream_load=False, model="m", tuned=None,
-        per_position=str(out)))
+        per_position=str(out), force_memory=True))
     arrs = mx.load(str(out))
     assert arrs["kl_millinats"].shape == (n, seq) == arrs["top1_agree"].shape
     assert float(mx.min(arrs["kl_millinats"])) >= -1e-3
@@ -69,13 +70,14 @@ def test_score_on_a_weighted_cache_counts_only_weighted_positions(monkeypatch, t
     model = nn.Embedding(vocab, vocab)
     monkeypatch.setattr(kl_damage, "load_direct", lambda *a: (model, None))
     monkeypatch.setattr(kl_damage, "_build", lambda *a: {})
+    monkeypatch.setattr(kl_damage, "memory_need", lambda *a: 2**20)
     monkeypatch.setattr("vqlab.family.version_stamp.check_cache", lambda *a, **k: None)
     monkeypatch.setattr("vqlab.records.provenance.measured", lambda *a: {})
     out, res = tmp_path / "pp.safetensors", tmp_path / "r.json"
     kl_damage.cmd_score(argparse.Namespace(
         cache_dir=str(tmp_path), batch_size=None, out=str(res), allow_unmatched=False,
         allow_build_mismatch=False, cpu_stream_load=False, model="m", tuned=None,
-        per_position=str(out)))
+        per_position=str(out), force_memory=True))
     kl = mx.load(str(out))["kl_millinats"]
     full = kl_damage.topk_cache.topk_kl(kl_damage.forward_logprobs(model, toks), idx,
                                         lp.astype(mx.float32))
@@ -84,3 +86,67 @@ def test_score_on_a_weighted_cache_counts_only_weighted_positions(monkeypatch, t
     import json
     rec = json.loads(res.read_text())
     assert rec["tokens_scored"] == 3 and rec["loss_weighted"] is True
+
+
+def test_score_memory_need_is_the_targets_pass_price(tmp_path):
+    import json
+
+    from vqlab.fit import targets
+    from vqlab.score import kl_damage
+
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 10}))
+    (tmp_path / "model.safetensors").write_bytes(b"\0" * 100)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model.safetensors"}}))
+    assert kl_damage.memory_need(tmp_path, 2, 64) == targets.memory_estimate(100, 2, 64, 10)
+
+
+def test_score_pauses_before_loading_when_memory_is_busy(monkeypatch, tmp_path):
+    import argparse
+
+    import pytest
+
+    from vqlab.core.box import memory
+    from vqlab.score import kl_damage
+
+    meta = {"teacher": "t", "num_samples": 1, "seq_len": 8, "top_k": 4, "batch_size": 1}
+    monkeypatch.setattr(kl_damage.topk_cache, "read", lambda d: ([], None, None, meta))
+    monkeypatch.setattr(kl_damage.topk_cache, "read_weights", lambda d: None)
+    asked = {}
+    monkeypatch.setattr(kl_damage, "memory_need",
+                        lambda m, b, s: asked.update(b=b, s=s) or 50 * 2**30)
+    monkeypatch.setattr(memory, "ram_bytes", lambda: 96 * 2**30)
+    monkeypatch.setattr(memory, "available_bytes", lambda: 10 * 2**30)
+    monkeypatch.setattr(memory, "top_holders", lambda n=5: [])
+    monkeypatch.setattr(kl_damage, "load_direct", lambda *a: pytest.fail("loaded"))
+    with pytest.raises(memory.MemoryPressure):
+        kl_damage.cmd_score(argparse.Namespace(
+            cache_dir=str(tmp_path), batch_size=None, out=None, allow_unmatched=False,
+            allow_build_mismatch=False, cpu_stream_load=False, model="m", tuned=None,
+            per_position=None, force_memory=False))
+    assert asked == {"b": 1, "s": 8}
+
+
+def test_score_main_exits_paused_or_refused(monkeypatch, capsys):
+    import sys
+
+    import pytest
+
+    from vqlab.core.box import memory
+    from vqlab.score import kl_damage
+
+    monkeypatch.setattr(sys, "argv", ["kl_damage", "score", "--model", "m", "--cache-dir", "c"])
+
+    def busy(args):
+        raise memory.MemoryPressure("busy", holders=[])
+    monkeypatch.setattr(kl_damage, "cmd_score", busy)
+    with pytest.raises(SystemExit) as e:
+        kl_damage.main()
+    assert e.value.code == memory.PAUSED_EXIT
+    assert capsys.readouterr().err.startswith("PAUSED-MEMORY: busy")
+
+    def huge(args):
+        raise memory.TooLargeForMachine("needs a larger machine")
+    monkeypatch.setattr(kl_damage, "cmd_score", huge)
+    with pytest.raises(SystemExit, match="REFUSED: needs a larger machine"):
+        kl_damage.main()

@@ -51,13 +51,16 @@ def eval_params_budgeted(module, budget_gb):
     return keep_bytes, skip_bytes
 
 
-def stream_layers(core, caches, h, lazy_over_gb, forward):
+def stream_layers(core, caches, h, lazy_over_gb, forward, check=None):
     """The streamed scorers' layer walk: one block materialised at a time.
 
     For each layer i: budgeted eval of its weights under the CPU stream,
     `parts = forward(blk, caches[i], h)` (the family's chunk loop, one output
     per chunk), concatenate, eval, then drop the block and its cache so its
-    memory is returned before the next one loads. Returns the final h.
+    memory is returned before the next one loads. `check` (a
+    core.box.memory.step_watchdog), when given, runs after each layer so a
+    machine at critical pressure stops the pass instead of swapping.
+    Returns the final h.
     """
     n = len(core.layers)
     for i in range(n):
@@ -80,4 +83,6 @@ def stream_layers(core, caches, h, lazy_over_gb, forward):
         mx.clear_cache()
         print(f"  layer {i}/{n-1} {time.time()-t0:.1f}s "
               f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
+        if check is not None:
+            check()
     return h

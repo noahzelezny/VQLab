@@ -115,3 +115,17 @@ def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):
     with pytest.raises(ValueError, match="not in"):
         write_with_tensors(Artifact(src), tmp_path / "o3", {"z": mx.zeros((1,))})
 
+
+
+def test_text_layer_bytes_counts_text_tensors_per_layer(tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    from vqlab.core.artifacts.artifact import text_layer_bytes
+    (tmp_path / "config.json").write_text("{}")
+    save_file({"model.embed_tokens.weight": np.zeros(10, np.float32),
+               "model.layers.0.mlp.weight": np.zeros(4, np.float32),
+               "model.layers.1.mlp.weight": np.zeros(8, np.float32),
+               "vision_tower.blocks.0.weight": np.zeros(100, np.float32)},
+              str(tmp_path / "model.safetensors"))
+    assert text_layer_bytes(tmp_path) == {-1: 40, 0: 16, 1: 32}

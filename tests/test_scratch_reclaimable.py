@@ -230,3 +230,40 @@ def test_campaigns_are_archive_not_rm(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "rm -rf" not in out and "ARCHIVE candidates" in out
     assert "KEPT [campaigns]" in out
+
+
+def _distill_run(root: pathlib.Path) -> pathlib.Path:
+    """A distill run with snapshot step 2 kept, exports of steps 2 and 4
+    (step 4's snapshot gone), and a fit-like export shard."""
+    run = root / "F300-distill" / "run"
+    (run / "snapshots").mkdir(parents=True)
+    (run / "run.json").write_text("{}")
+    (run / "snapshots" / "step_000002.safetensors").write_bytes(b"s")
+    for step in (2, 4):
+        d = run / "exports" / f"step_{step:06d}"
+        d.mkdir(parents=True)
+        (d / "config.json").write_text("{}")
+        (d / "model.safetensors").write_bytes(b"x" * 100)
+    return run
+
+
+def test_distill_exports_listed_when_their_snapshot_rebuilds_them(tmp_path):
+    root = tmp_path / "scratch"
+    run = _distill_run(root)
+    items, kept = scratch_cmd.export_items([root], [])
+    assert [i.path for i in items] == [str(run / "exports" / "step_000002")]
+    assert "--step 2" in items[0].evidence and items[0].bytes >= 100
+    assert [k.path for k in kept] == [str(run / "exports" / "step_000004")]
+    assert "only copy" in kept[0].reason
+    assert "exports" in scratch_cmd.DELETE_CLASSES
+
+
+def test_doctor_lists_distill_exports(tmp_path):
+    from vqlab.agents import doctor
+    root = tmp_path / "scratch"
+    _distill_run(root)
+    got = doctor.distill_exports(root)
+    assert sorted((pathlib.Path(e["path"]).name, e["rebuildable"]) for e in got) == [
+        ("step_000002", True), ("step_000004", False)]
+    assert "2 distill snapshot export(s)" in doctor.exports_note(got)[0]
+    assert doctor.exports_note([]) == []

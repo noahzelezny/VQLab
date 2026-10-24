@@ -156,3 +156,16 @@ def test_latent_export_writes_the_argmin_codes_as_the_base_stores_them(tmp_path,
     assert (unpacked == np.array(want)).all()
     assert changed[m] == pytest.approx(float((np.array(want) != codes).mean()))
     assert changed[m] > 0 and mx.array_equal(got[f"{m}.vq_scales"], sc)
+
+
+def test_apply_tuned_spec_parses_run_and_step(monkeypatch):
+    from pathlib import Path
+
+    from vqlab.fit import distill_export
+    seen = []
+    monkeypatch.setattr(distill_export, "apply_tuned",
+                        lambda m, d, r, s: seen.append((d, r, s)) or {"step": s})
+    assert distill_export.apply_tuned_spec("model", "base", None) is None
+    assert distill_export.apply_tuned_spec("model", "base", "/runs/a:40") == {"step": 40}
+    distill_export.apply_tuned_spec("model", "base", "/runs/a")
+    assert seen == [(Path("base"), Path("/runs/a"), 40), (Path("base"), Path("/runs/a"), 0)]
