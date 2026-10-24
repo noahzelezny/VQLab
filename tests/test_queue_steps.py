@@ -22,3 +22,11 @@ def test_a_dir_name_argument_is_checked_as_its_dir():
     assert steps.bare_path("http://x") == "http://x"
     # preflight's redirect keeps the name: strip_name still strips a prefix only
     assert steps.strip_name("/V/perpos:base") == "/V/perpos:base"
+    assert steps.path_args(["--tuned=/V/run:40"], "score") == (["/V/run"], [])
+
+
+def test_a_colon_in_any_other_path_is_part_of_the_path():
+    """Only a flag known to take DIR:NAME loses a trailing `:name`."""
+    assert steps.path_args(["--model", "/V/a:b", "/V/c:d"], "score") == (["/V/a:b", "/V/c:d"], [])
+    assert steps.bare_path("/V/run:40") == "/V/run:40"
+    assert steps.bare_path("/V/run:40", "--tuned") == "/V/run"
