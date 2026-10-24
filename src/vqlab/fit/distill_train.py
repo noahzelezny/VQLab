@@ -46,7 +46,9 @@ and final keep it as its codes (`Strategy.kept`).
 RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
 written, each whole (temp + rename). Re-running the same command resumes
 from the latest checkpoint; the data order is a pure function of (seed,
-step), so a resumed run equals an uninterrupted one bit for bit. The loss
+step) and a checkpoint keeps the vq-latent codes its next step runs (so
+`--reassign-every N` resumes between re-assignments), so a resumed run
+equals an uninterrupted one bit for bit. The loss
 of every step is appended to loss.jsonl at each checkpoint (state.json
 stays small: rewriting a growing list at every checkpoint is quadratic).
 """
@@ -536,12 +538,19 @@ def snapshot(run: Path, step: int) -> Path:
     return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
 
 
-def pack_page(params: dict[str, mx.array], opt_state: dict) -> dict[str, mx.array]:
-    """fp32 params and an optimizer state tree as one flat tensor dict
-    (p:/o: keys): the checkpoint format, whole-run here and per layer in
-    stream_train."""
+CODES_PREFIX = "c:"     # a checkpoint's bound vq-latent codes, beside p: and o:
+
+
+def pack_page(params: dict[str, mx.array], opt_state: dict,
+              codes: Mapping[str, mx.array] | None = None) -> dict[str, mx.array]:
+    """fp32 params, an optimizer state tree and the vq-latent codes the next
+    step runs (module path -> codes) as one flat tensor dict (p:/o:/c:
+    keys): the checkpoint format, whole-run here and per layer in
+    stream_train. The codes are state: under --reassign-every N > 1 a
+    resume between re-assignments must run the codes it stopped on."""
     tensors = {f"p:{k}": v for k, v in params.items()}
     tensors.update({f"o:{k}": v for k, v in tree_flatten(opt_state)})
+    tensors.update({f"{CODES_PREFIX}{k}": v for k, v in (codes or {}).items()})
     return tensors
 
 
@@ -550,6 +559,13 @@ def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict
     params = {k[2:]: v for k, v in tensors.items() if k.startswith("p:")}
     return params, tree_unflatten([(k[2:], v) for k, v in tensors.items()
                                    if k.startswith("o:")])
+
+
+def unpack_codes(tensors: Mapping[str, mx.array]) -> dict[str, mx.array]:
+    """A packed page's codes (module path -> codes; empty when it has none:
+    no latents, or a checkpoint written before codes were kept)."""
+    return {k[len(CODES_PREFIX):]: v for k, v in tensors.items()
+            if k.startswith(CODES_PREFIX)}
 
 
 def moved_fraction(moved: Sequence[int]) -> float | None:
@@ -578,14 +594,18 @@ class Strategy(Protocol):
 
 
 class Resumable(Protocol):
-    """A strategy whose whole state is one params dict and one optimizer
-    state tree (what `WholeCheckpointer` saves)."""
+    """A strategy whose whole state is one params dict, one optimizer state
+    tree and the vq-latent codes its next step runs (what
+    `WholeCheckpointer` saves)."""
 
     def params(self) -> dict[str, mx.array]: ...
 
     def opt_state(self) -> dict: ...
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None: ...
+    def codes(self) -> dict[str, mx.array]: ...
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None: ...
 
 
 class Checkpointer(Protocol):
@@ -629,9 +649,9 @@ class InMemory:
 
     def _reassign(self) -> None:
         """vq-latent: the codes re-chosen from the params about to step (on
-        a process's first step, a resume's included, then every
-        reassign_every steps), logged to CODE_LOG when the strategy has a
-        run."""
+        a run's first step, a resume's when its checkpoint kept no codes,
+        then every reassign_every steps), logged to CODE_LOG when the
+        strategy has a run."""
         if self.assigned and self.step_no % max(1, self.cfg.reassign_every):
             return
         self.assigned = True
@@ -669,8 +689,24 @@ class InMemory:
     def opt_state(self) -> dict:
         return self.opt.state
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None:
+    def codes(self) -> dict[str, mx.array]:
+        """The codes each latent module's next step runs (none before the
+        first re-assignment: the run's first step chooses them)."""
+        if not self.assigned:
+            return {}
+        return {name: vq_train.bound_codes(m)
+                for name, m in vq_train.latent_modules(self.model)}
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None:
+        """A checkpoint's state; its codes rebound, so the next re-assignment
+        comes on the step it would have uninterrupted."""
         self.p, self.opt.state, self.step_no = dict(params), opt_state, step
+        if codes:
+            modules = dict(vq_train.latent_modules(self.model))
+            for name, c in codes.items():
+                vq_train.bind_codes(modules[name], c)
+            self.assigned = True
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
         apply_params(self.model, self.p, self.dtypes)
@@ -678,9 +714,9 @@ class InMemory:
 
 
 class WholeCheckpointer:
-    """ckpt/step_NNNNNN.safetensors (fp32 params + optimizer state, the
-    newest `keep`) then state.json, which commits it. Opened without a
-    strategy it only reads (`params_at`, for export)."""
+    """ckpt/step_NNNNNN.safetensors (fp32 params, optimizer state and
+    vq-latent codes, the newest `keep`) then state.json, which commits it.
+    Opened without a strategy it only reads (`params_at`, for export)."""
     every_step = False
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
@@ -709,13 +745,15 @@ class WholeCheckpointer:
             raise DistillError(f"{self.run}: state.json commits step {state.step} but its "
                                f"checkpoint {f.name} is gone; the run cannot resume, "
                                f"give a new --out")
-        self.strategy.restore(*unpack_page(dict(mx.load(str(f)))), state.step)
+        tensors = dict(mx.load(str(f)))
+        self.strategy.restore(*unpack_page(tensors), state.step, unpack_codes(tensors))
         return state
 
     def save(self, state: State) -> None:
         self._file(state.step).parent.mkdir(exist_ok=True)
         save_tensors(self._file(state.step),
-                     pack_page(self.strategy.params(), self.strategy.opt_state()))
+                     pack_page(self.strategy.params(), self.strategy.opt_state(),
+                               self.strategy.codes()))
         state.write(self.run)
         for _, old in sorted(self._files().items())[:-self.keep]:
             old.unlink()
@@ -959,7 +997,7 @@ class RunSizes:
     params: int          # the non-latent trainables as fp32 masters
     latent_weights: int  # every latent weight (the band's, with --latent-layers)
     code_bytes: int      # those latents' codes in the artifact's stored form
-    code_count: int      # their subvector count (a page's c: tensors, uint16)
+    code_count: int      # their subvector count (a checkpoint's c: tensors, uint16)
 
 
 def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
@@ -971,10 +1009,9 @@ def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
     command)."""
     latents = sizes.latent_weights * LATENT_SIZES[cfg.latent_dtype]
     adam = 2 * sizes.params + (2 * latents if cfg.latent_opt == "adam" else 0)
-    ckpt = sizes.params + latents + adam
+    ckpt = sizes.params + latents + adam + 2 * sizes.code_count   # c: codes, uint16
     kept = sizes.params + sizes.code_bytes
     if cfg.stream == "disk":
-        ckpt += 2 * sizes.code_count
         n_ckpt = cfg.steps
     else:
         n_ckpt = cfg.steps // cfg.ckpt_every + (1 if cfg.steps % cfg.ckpt_every else 0)

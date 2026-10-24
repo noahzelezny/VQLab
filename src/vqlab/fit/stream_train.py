@@ -53,9 +53,12 @@ runs live there too (`c:` tensors), so both sweeps of a step and a resumed
 step run the same codes. Codes for step s+1 are re-chosen at layer i's
 page-out of step s (from the masters just updated: what the in-memory step
 re-assigns from at the start of s+1) when s+1 is a `--reassign-every`
-step, else carried; a page without codes (step 0, a resident resume) has
-them chosen at page-in. Disk mode never holds more than one layer's
-latents: `init_latents(defer=True)` leaves every latent empty, the step-0
+step, else carried; a resident checkpoint keeps them too (`c:` tensors in
+WholeCheckpointer's file), so a resume between re-assignments runs the
+codes it stopped on; a page without codes (step 0, a checkpoint written
+before codes were kept) has them chosen at page-in. Disk mode never holds
+more than one layer's latents: `init_latents(defer=True)` leaves every
+latent empty, the step-0
 page-in fills a layer's from `vq_train.latent_source`, page-out empties
 it again, the forward sweep reads only the codes (a latent is not an input
 of the forward, so its lazy read is never evaluated there), and a
@@ -111,6 +114,7 @@ from vqlab.fit.distill_train import (
     pack_page,
     save_tensors,
     shares,
+    unpack_codes,
     unpack_page,
 )
 from vqlab.fit.pipeline_train import Stage, stage_forward
@@ -130,7 +134,6 @@ PAGE_DIR = "pages"
 # masters (fp32; a latent in its own dtype), Adam state tree, the codes each
 # latent module's forward runs
 LayerState = tuple[dict[str, mx.array], dict, dict[str, mx.array]]
-CODES_PREFIX = "c:"     # a page's codes tensors, beside pack_page's p: and o:
 
 
 class Pages(Protocol):
@@ -269,15 +272,10 @@ class DiskPages:
         if not f.exists():
             return None
         tensors = dict(mx.load(str(f)))
-        codes = {k[len(CODES_PREFIX):]: v for k, v in tensors.items()
-                 if k.startswith(CODES_PREFIX)}
-        return (*unpack_page(tensors), codes)
+        return (*unpack_page(tensors), unpack_codes(tensors))
 
     def write(self, i: int, step: int, state: LayerState) -> None:
-        params, opt_state, codes = state
-        tensors = pack_page(params, opt_state)
-        tensors.update({f"{CODES_PREFIX}{k}": v for k, v in codes.items()})
-        save_tensors(page_file(self.root, i, step), tensors)
+        save_tensors(page_file(self.root, i, step), pack_page(*state))
 
 
 class Pager:
@@ -325,7 +323,7 @@ class Pager:
                   for k in self.keys[i]}
         return params, self.cfg.adam(params), {}
 
-    def _latents(self, i: int) -> list[tuple[str, nn.Module]]:
+    def latents(self, i: int) -> list[tuple[str, nn.Module]]:
         """(model path, module) of layer i's latent modules."""
         return [(f"{self.path}.layers.{i}.{name}", m)
                 for name, m in vq_train.latent_modules(self.layers[i])]
@@ -333,9 +331,9 @@ class Pager:
     def _bind(self, i: int, codes: dict[str, mx.array], log: bool) -> dict[str, mx.array]:
         """Layer i's latent modules (masters applied) given the codes their
         forward runs: the page's, else re-chosen now from the masters (step
-        0, a resumed resident run), logged under this step when `log`."""
+        0, a checkpoint that kept no codes), logged under this step when `log`."""
         out = {}
-        for path, m in self._latents(i):
+        for path, m in self.latents(i):
             if path in codes:
                 vq_train.bind_codes(m, codes[path])
             else:
@@ -346,7 +344,7 @@ class Pager:
             rec = vq_train.reassign_codes(self.layers[i])
             if log:
                 self.code_log.append((self.step + 1, rec))
-            out = {path: vq_train.bound_codes(m) for path, m in self._latents(i)}
+            out = {path: vq_train.bound_codes(m) for path, m in self.latents(i)}
         return out
 
     def page_in(self, i: int, log: bool = False
@@ -373,7 +371,7 @@ class Pager:
             rec = vq_train.reassign_codes(self.layers[i])
             if self.step + 1 < self.cfg.steps:
                 self.code_log.append((self.step + 2, rec))
-            codes = {path: vq_train.bound_codes(m) for path, m in self._latents(i)}
+            codes = {path: vq_train.bound_codes(m) for path, m in self.latents(i)}
         self.pages.write(i, self.step + 1, (new, opt.state, codes))
         self.pages.weights_out(i)
 
@@ -587,14 +585,25 @@ class Streamed:
             flat.update(tree_flatten(self.pager.state(i)[1].state))
         return tree_unflatten(list(flat.items()))
 
-    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int) -> None:
+    def codes(self) -> dict[str, mx.array]:
+        """Every layer's codes for the next step (a resident checkpoint's)."""
+        out: dict[str, mx.array] = {}
+        for i in range(self.pager.n):
+            out.update(self.pager.state(i)[2])
+        return out
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None:
+        """A whole checkpoint split into per-layer pages, each with its
+        layer's codes (none kept: chosen at page-in)."""
         self.pager.step = step
         flat = dict(tree_flatten(opt_state))
         for i, keys in enumerate(self.pager.keys):
             mine = {k: params[k] for k in keys}
             own = [(k, v) for k, v in flat.items()
                    if k in ("step", "learning_rate") or k.rsplit(".", 1)[0] in mine]
-            self.pager.pages.write(i, self.pager.step, (mine, tree_unflatten(own), {}))
+            layer = {path: codes[path] for path, _ in self.pager.latents(i) if path in codes}
+            self.pager.pages.write(i, self.pager.step, (mine, tree_unflatten(own), layer))
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
         if self.pager.pages.resident:

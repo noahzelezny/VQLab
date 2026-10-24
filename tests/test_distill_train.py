@@ -518,15 +518,17 @@ def test_write_guard_refuses_disk_paged_latents_on_the_35b():
 
 def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():
     """Resident bf16 + sign on the 35B checkpointed once (at the end) and
-    snapshotted as codes every 200 steps writes one 64 GB checkpoint and six
-    8 GB code files: over 50 GB, under a 150 GB budget; checkpointing every
-    50 steps is refused at that budget too."""
+    snapshotted as codes every 200 steps writes one ~81 GB checkpoint (64 GB
+    of latents, 16 GB of the codes they run) and six 8 GB code files: over
+    50 GB, under a 150 GB budget; checkpointing every 50 steps is refused at
+    that budget too."""
     groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
     cfg = T.TrainConfig(groups=groups, steps=1000, stream="resident", latent_dtype="bf16",
                         latent_opt="sign", ckpt_every=1000, snapshot_every=200)
     est = T.write_estimate(cfg, Q35)
     assert est["checkpoints"] == 1 and est["kept_files"] == 6
-    assert 100e9 < est["total_bytes"] < 130e9
+    assert est["checkpoint_bytes"] - 2 * Q35.code_count == 0.4e9 + 64.4e9 + 0.8e9
+    assert 120e9 < est["total_bytes"] < 140e9
     T.check_writes(est, 150, False)
     often = T.write_estimate(dataclasses.replace(cfg, ckpt_every=50), Q35)
     with pytest.raises(DistillError):
