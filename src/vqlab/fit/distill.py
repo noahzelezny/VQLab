@@ -379,21 +379,22 @@ def cmd_train(a) -> int:
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     held = largest if cfg.stream == "disk" else sizes.latent_weights
-    trained = [t[1] if cfg.stream == "disk" else t[0] for t in _trained_sizes(art, cfg)]
+    trained = _trained_sizes(art, cfg)
     mem = memory.guard(distill_train.memory_estimate(
         art.size(), tokens, cfg.stream,
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
         distill_train.activation_scale(art.config),
-        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config)),
-        distill_train.trained_bytes(*trained)),
+        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config),
+                                  trained.upcast_width),
+        distill_train.trained_bytes(*trained.held(cfg.stream))),
         "this training step", a.force_memory, _log)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
     if cfg.lora_rank:
-        _add_lora(model, cfg, art, trained[0])
+        _add_lora(model, cfg, art, trained.held(cfg.stream)[0])
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
@@ -541,21 +542,22 @@ def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.Run
     return sizes, max(by_layer.values(), default=0)
 
 
-def _trained_sizes(art, cfg: distill_train.TrainConfig
-                   ) -> tuple[tuple[int, int], tuple[int, int]]:
+def _trained_sizes(art, cfg: distill_train.TrainConfig) -> distill_train.TrainedSizes:
     """The LoRA adapter parameters and full-linear weights run `cfg` trains
     on `art`, from its config and shard headers before anything loads
     (vq_train.linear_group names the modules, Artifact.linear_shape sizes
-    them; LoRA: r x (in + out) per linear and expert) -> ((LoRA total, the
-    largest decoder layer's), (full-linear total, largest layer's)): disk
-    streaming holds one layer's at a time. Text modules only (an MTP head
+    them; LoRA: r x (in + out) per linear and expert; the adapters' fp32
+    input upcasts by in, x top-k for the routed experts) -> TrainedSizes,
+    per layer for disk streaming. Text modules only (an MTP head
     or a tower is never adapted). A selected LoRA group no stored linear
     matches is refused here: the artifact keeps that block under another
     layout than the model's (a fused HF expert stack, `mlp.experts.
     gate_up_proj`), so its adapters could be trained but never merged."""
-    from vqlab.core.artifacts.artifact import layer_of, tensor_class
+    from vqlab.core.artifacts.artifact import layer_of, text_config, tensor_class
+    top_k = text_config(art.config).get("num_experts_per_tok", 1)
     lora: dict[int, int] = {}
     full: dict[int, int] = {}
+    width: dict[int, int] = {}
     seen = set()
     for m in art.modules:
         group = vq_train.linear_group(m)
@@ -565,6 +567,7 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig
         experts, out_d, in_d = shape
         if group in cfg.groups:
             seen.add(group)
+            width[layer_of(m)] = width.get(layer_of(m), 0) + in_d * (top_k if experts else 1)
             lora[layer_of(m)] = lora.get(layer_of(m), 0) \
                 + max(experts, 1) * vq_train.group_rank(group, cfg.lora_rank,
                                                         cfg.lora_rank_experts) * (in_d + out_d)
@@ -576,8 +579,9 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig
         raise DistillError(f"{', '.join(missing)}: no linear this artifact stores under the "
                            f"model's own paths (a fused expert stack?); its adapters could "
                            f"not be merged. Train on an artifact in the runtime's layout")
-    return ((sum(lora.values()), max(lora.values(), default=0)),
-            (sum(full.values()), max(full.values(), default=0)))
+    return distill_train.TrainedSizes(sum(lora.values()), max(lora.values(), default=0),
+                                      sum(full.values()), max(full.values(), default=0),
+                                      max(width.values(), default=0))
 
 
 def _write_guard(cfg: distill_train.TrainConfig, sizes: distill_train.RunSizes, a) -> dict:

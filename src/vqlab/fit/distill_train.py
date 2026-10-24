@@ -63,7 +63,7 @@ import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import mlx.core as mx
 import mlx.optimizers as optim
@@ -1001,14 +1001,40 @@ def rest_loss_bytes(tokens: int, vocab: int) -> int:
     return mem_estimate.logits_bytes(tokens, vocab, copies=REST_LOGIT_COPIES)
 
 
-def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int) -> int:
+# fp32 copies of an adapted linear's input alive per token: the forward's
+# upcast for the fp32 adapter (LoRALinear._update; a routed expert's, once
+# per routed pair, gathered on the sorted path) and its gradient
+LORA_UPCAST_COPIES = 2
+
+
+def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
+                lora_width: int = 0) -> int:
     """The step bytes the seeded coefficients do not cover for run `cfg` at
     `seq` positions a row on a model of config `model_cfg` and `vocab`:
     --loss rest's vocabulary arrays (over one row streamed, the batch in
-    memory) and a streamed run's kept boundary hiddens."""
+    memory), a streamed run's kept boundary hiddens, and the LoRA adapters'
+    fp32 input upcasts over one layer (`lora_width`: TrainedSizes'
+    upcast_width; the step holds one layer's graph at a time)."""
     tokens = seq * (1 if cfg.stream else cfg.batch_size)
     out = rest_loss_bytes(tokens, vocab) if Loss(cfg.loss) is Loss.REST else 0
+    out += tokens * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
+
+
+class TrainedSizes(NamedTuple):
+    """What a LoRA / full-linear run trains, priced before loading
+    (`fit distill train`'s `_trained_sizes`)."""
+    lora: int            # LoRA adapter params, all layers
+    lora_layer: int      # ...the largest decoder layer's
+    full: int            # full-linear weights, all layers
+    full_layer: int      # ...the largest layer's
+    upcast_width: int    # the largest layer's adapted input widths (x top-k for experts)
+
+    def held(self, stream: str) -> tuple[int, int]:
+        """(LoRA params, full-linear weights) a step holds: one layer's
+        under disk streaming, else all."""
+        return ((self.lora_layer, self.full_layer) if stream == "disk"
+                else (self.lora, self.full))
 
 
 def trained_bytes(lora_params: int, full_weights: int, full_storage_bytes: int = 2) -> int:

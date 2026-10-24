@@ -340,11 +340,18 @@ def test_trained_sizes_price_lora_and_full_linear(tmp_path):
     _, d = _plain_llama_artifact(tmp_path)
     cfg = distill_train.TrainConfig(groups=frozenset({G.LORA_ATTN, G.LORA_MLP,
                                                       G.FULL_LINEAR}), lora_rank=4)
-    (lora, lora_layer), (full, full_layer) = distill._trained_sizes(Artifact.open(d), cfg)
+    got = distill._trained_sizes(Artifact.open(d), cfg)
     per_layer = 4 * 4 * (64 + 64) + 3 * 4 * (64 + 128)      # q k v o; gate up down
-    assert (lora, lora_layer) == (2 * per_layer, per_layer)
-    assert (full, full_layer) == (2 * (4 * 64 * 64 + 3 * 64 * 128), 4 * 64 * 64 + 3 * 64 * 128)
+    full_layer = 4 * 64 * 64 + 3 * 64 * 128
+    assert (got.lora, got.lora_layer) == (2 * per_layer, per_layer)
+    assert (got.full, got.full_layer) == (2 * full_layer, full_layer)
+    assert got.held("disk") == (per_layer, full_layer)
+    assert got.upcast_width == 6 * 64 + 128                  # q k v o gate up in 64, down 128
+    lora = got.lora
     assert distill_train.trained_bytes(lora, 0) == lora * 24
+    plain = distill_train.TrainConfig(groups=cfg.groups)
+    assert distill_train.extra_bytes(plain, {}, 10, 96, got.upcast_width) == \
+        10 * got.upcast_width * 4 * distill_train.LORA_UPCAST_COPIES
     assert distill_train.memory_estimate(0, 0, trained=100) == 100
     experts = distill_train.TrainConfig(groups=frozenset({G.LORA_EXPERTS}), lora_rank=4)
     with pytest.raises(DistillError, match="lora-experts: no linear this artifact stores"):
