@@ -175,7 +175,10 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     (apply_limit) as a last stop for an estimate that missed. The swap
     protection is the pressure watchdog (step_watchdog) a job checks between
     steps; the limit only bounds MLX's own allocations. `force` (a job's
-    --force-memory) skips both, logged. -> the record a job keeps."""
+    --force-memory) skips both, logged. The [thermal] limits the step
+    watchdog will use are read here too, so a bad table refuses before the
+    load (thermal.BadLimits). -> the record a job keeps."""
+    thermal.Limits.from_config()
     rec = {"estimate_gib": round(need / GIB, 2), "forced": force, "limit_applied": False}
     if force:
         log(f"--force-memory: {what} needs ~{need / GIB:.1f} GiB; the memory "
@@ -192,10 +195,11 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
 def exit_codes() -> Iterator[None]:
     """A job's memory outcomes as its exit: TooLargeForMachine a REFUSED
     line (it can never run here), MemoryPressure its report and
-    PAUSED_EXIT (a pause, not a failure: a queue reruns it and it resumes)."""
+    PAUSED_EXIT (a pause, not a failure: a queue reruns it and it resumes);
+    a bad [thermal] table (thermal.BadLimits) a REFUSED line too."""
     try:
         yield
-    except TooLargeForMachine as e:
+    except (TooLargeForMachine, thermal.BadLimits) as e:
         raise SystemExit(f"REFUSED: {e}") from e
     except MemoryPressure as e:
         print(e.report(), file=sys.stderr)

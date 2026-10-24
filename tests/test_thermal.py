@@ -1,9 +1,18 @@
 """core/box/thermal.py: die-sensor selection, the limits from vqlab.config
 and the in-process cool-down wait (the sensor and the clock are faked)."""
+import json
+import os
+
 import pytest
 
 from vqlab import config
 from vqlab.core.box import thermal as T
+
+
+@pytest.fixture(autouse=True)
+def _own_pause_log(tmp_path, monkeypatch):
+    """Each test reads only the pauses it wrote."""
+    monkeypatch.setenv("VQLAB_RECORDS", str(tmp_path / "records"))
 
 
 class FakeBox:
@@ -33,14 +42,38 @@ def test_hottest_die_prefers_die_sensors_and_drops_bogus_readings():
 
 def test_limits_come_from_the_thermal_table(tmp_path, monkeypatch):
     cfg = tmp_path / "c.toml"
-    cfg.write_text("[thermal]\nhot_c = 85\ncool_c = 72\nunknown = 1\n")
+    cfg.write_text("[thermal]\nhot_c = 85\ncool_c = 72\n")
     monkeypatch.setenv("VQLAB_CONFIG", str(cfg))
     config._file_table.cache_clear()
     assert T.Limits.from_config() == T.Limits(hot_c=85, cool_c=72)
     monkeypatch.setenv("VQLAB_CONFIG", str(tmp_path / "none.toml"))
     assert T.Limits.from_config() == T.Limits(80, 70, 600, 15)
-    with pytest.raises(ValueError, match="cool_c"):
+    with pytest.raises(T.BadLimits, match="cool_c"):
         T.Limits(hot_c=70, cool_c=70)
+
+
+@pytest.mark.parametrize("table, why", [("hot = 85", "unknown keys"),
+                                        ('hot_c = "hot"', "must be numbers"),
+                                        ("poll_s = 0", "positive")])
+def test_a_bad_thermal_table_is_refused_at_the_preflight(tmp_path, monkeypatch, table,
+                                                          why):
+    from vqlab.core.box import memory
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f"[thermal]\n{table}\n")
+    monkeypatch.setenv("VQLAB_CONFIG", str(cfg))
+    config._file_table.cache_clear()
+    with pytest.raises(SystemExit, match=f"REFUSED: .*{why}"), memory.exit_codes():
+        memory.guard(1, "x", True, lambda _m: None)
+
+
+def test_pauses_go_to_the_pause_log_and_sum_by_pid_since_a_time():
+    box = FakeBox([81, 65])
+    T.ThermalWatch("x", T.Limits(poll_s=5), None, box.read, box.sleep, box.clock,
+                   lambda _m: None)()
+    (line,) = T.pauses_path().read_text().splitlines()
+    assert json.loads(line)["pids"] == [os.getpid()]
+    assert T.paused_seconds(os.getpid(), 0) == 5.0
+    assert T.paused_seconds(os.getpid(), 4e9) == 0.0 and T.paused_seconds(1, 0) == 0.0
 
 
 def test_wait_until_cool_stops_at_cool_or_at_the_max_pause():
@@ -61,6 +94,7 @@ def test_watch_pauses_when_hot_logs_and_records_and_rate_limits():
     assert w().cooled
     (pause,) = rec["thermal_pauses"]
     assert pause == {"what": "training", "start": pause["start"], "seconds": 5.0,
+                     "start_epoch": pause["start_epoch"],
                      "start_c": 81, "end_c": 65, "cooled": True}
     assert "pausing" in logged[0] and "resumed" in logged[1]
     assert w() is None and box.temps == []        # within poll_s: no read at all
