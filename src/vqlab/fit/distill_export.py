@@ -408,7 +408,8 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
     ||stored - W'|| / ||delta|| with W' the base weight rounded to the
     stored dtype (so a VQ decode's or a dequant's own re-rounding is not
     counted), warned below RETAINED_WARN, and an export in which every
-    merged module stores exactly W' is refused (nothing was merged)
+    merged module stores exactly W' is refused (nothing was merged) by a
+    dry pass before anything is written
     -> module: {kind, retained}."""
     lins = {m: _stored_linear(base, m) for m in lora_modules(params)}
     rest = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] not in vq_train.LORA_PARAMS}
@@ -423,9 +424,8 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
             kept[k] = rest[k]
         return kept
 
-    retained, identical = {}, set()
-
-    def merged(m: str) -> mx.array:
+    def merged(m: str) -> tuple[mx.array, float]:
+        """Module m's merged weight and its retained fraction."""
         w = dense_weight(base, m, lins[m])
         delta = vq_train.lora_delta(params[f"{m}.{vq_train.LORA_A}"],
                                     params[f"{m}.{vq_train.LORA_B}"], scale)
@@ -438,17 +438,23 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
         norm = float(mx.linalg.norm(delta.reshape(-1)).item())
         moved = float(mx.linalg.norm((out.astype(mx.float32)
                                       - ref.astype(mx.float32)).reshape(-1)).item())
-        retained[m] = moved / norm if norm else 0.0
-        if mx.array_equal(out, ref).item():
-            identical.add(m)
-        return out
+        return out, moved / norm if norm else 0.0
+
+    # a dry pass, one module at a time, before any byte is written: an
+    # export that would merge nothing (the 35B's experts: ~64 GB) is refused
+    # first. It costs a second merge of each module, never a second write.
+    retained = {}
+    for m in lins:
+        out_m, retained[m] = merged(m)
+        mx.eval(out_m)
+        del out_m
+        mx.clear_cache()
+    if all(r == 0.0 for r in retained.values()):
+        raise DistillError("every merged module would store its base's bits exactly: the "
+                           "adapters' updates round away in the base dtype; nothing to merge")
     write_rewritten(base, out, {base.index[k] for k in (*dropped, *rest)}, rewrite)
     weight_map = {k: f for k, f in base.index.items() if k not in dropped}
-    _write_layers(out, lins, merged, MERGED, weight_map, log)
-    if len(identical) == len(lins):
-        shutil.rmtree(out, ignore_errors=True)
-        raise DistillError("every merged module stores its base's bits exactly: the "
-                           "adapters' updates round away in the base dtype; nothing to merge")
+    _write_layers(out, lins, lambda m: merged(m)[0], MERGED, weight_map, log)
     kinds = {m: lin.kind for m, lin in lins.items()}
     low = sorted(m for m, r in retained.items() if r < RETAINED_WARN)
     log(f"merged {len(kinds)} LoRA modules ({sum(k != 'plain' for k in kinds.values())} "

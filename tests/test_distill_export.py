@@ -261,6 +261,7 @@ def test_merge_lora_refuses_vanished_adapters_on_a_vq_base(tmp_path):
     with pytest.raises(DistillError, match="round away"):
         distill_export.merge_lora(Artifact.open(d), tmp_path / "out", tiny, 2.0,
                                   mx.bfloat16, lambda _m: None)
+    assert not (tmp_path / "out").exists()          # refused before any write
     got = distill_export.merge_lora(Artifact.open(d), tmp_path / "out2", params, 2.0,
                                     mx.bfloat16, lambda _m: None)
     assert all(0.5 < v["retained"] < 1.5 for v in got.values())
