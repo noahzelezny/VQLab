@@ -208,7 +208,8 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     if lora_run(rec):
         cfg = rec["config"]
         vq_train.add_lora(model, frozenset(map(vq_train.Group, cfg["groups"])),
-                          cfg["lora_rank"], cfg["lora_alpha"], cfg.get("seed", 0))
+                          cfg["lora_rank"], cfg["lora_alpha"], cfg.get("seed", 0),
+                          cfg.get("lora_rank_experts", 0))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
     return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
 
@@ -262,6 +263,7 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
     tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
     lora = None if merged is None else {
         "rank": rec["config"]["lora_rank"], "alpha": rec["config"]["lora_alpha"],
+        "rank_experts": rec["config"].get("lora_rank_experts") or None,
         "merge": "W + (alpha/r) B A in fp32, into the weight the base computes with",
         "modules": merged,
         "retained_warn_below": RETAINED_WARN,

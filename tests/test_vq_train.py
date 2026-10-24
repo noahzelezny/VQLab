@@ -1011,6 +1011,20 @@ def test_lora_on_the_35b_shape_every_group_and_experts_routed():
     assert all(v.shape[0] == 6 for k, v in g.items() if "switch_mlp" in k)
 
 
+def test_expert_rank_is_its_own_and_the_scale_is_shared():
+    model = sm.tiny_hybrid_moe_lm()
+    vq_train.add_lora(model, frozenset({G.LORA_ATTN, G.LORA_EXPERTS}), 4, 8.0, seed=0,
+                      expert_rank=2)
+    mods = dict(model.named_modules())
+    attn = mods["language_model.model.layers.1.self_attn.q_proj"]
+    experts = mods["language_model.model.layers.1.mlp.switch_mlp.up_proj"]
+    assert attn.lora_a.shape[0] == 4 and experts.lora_a.shape[:2] == (6, 2)
+    assert attn.scale == experts.scale == 2.0
+    with pytest.raises(vq_train.DistillError, match="at least 1"):
+        vq_train.add_lora(sm.tiny_hybrid_moe_lm(), frozenset({G.LORA_EXPERTS}), 4, 8.0,
+                          seed=0, expert_rank=-1)
+
+
 def test_expert_lora_is_each_experts_own_update_and_skips_unrouted_ones():
     sw = SwitchLinear(16, 8, 4, bias=False)
     w = vq_train.LoRASwitchLinear(sw, 2, 0.5, mx.random.key(0))

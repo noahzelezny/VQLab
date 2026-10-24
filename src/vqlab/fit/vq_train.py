@@ -489,18 +489,29 @@ def _adaptable(name: str, m: nn.Module, groups: frozenset[Group]) -> bool:
     return cls in (_SWITCH_LINEARS if group is Group.LORA_EXPERTS else _DENSE_LINEARS)
 
 
+def group_rank(group: Group, rank: int, expert_rank: int = 0) -> int:
+    """A LoRA group's rank: `expert_rank` for the routed experts when set
+    (an expert stack holds E adapters, so it usually wants a lower one),
+    else `rank`."""
+    return expert_rank if group is Group.LORA_EXPERTS and expert_rank else rank
+
+
 def add_lora(model: nn.Module, groups: frozenset[Group], rank: int, alpha: float,
-             seed: int) -> list[str]:
+             seed: int, expert_rank: int = 0) -> list[str]:
     """Wrap every linear the selected LoRA groups name in a LoRALinear
     (LoRASwitchLinear for an expert stack) at its own path, A seeded from
     `seed` in module order (so a resume rebuilds the same step 0) -> the
-    wrapped paths. Raises DistillError for a selected group that matches
-    no linear, or a rank below 1. Never wraps a wrapper's base twice."""
+    wrapped paths. Every adapter's rank is `group_rank`'s; its scale is
+    alpha / `rank` for all of them, so a lower expert rank shrinks the
+    experts' capacity, not their update's scale. Raises DistillError for a
+    selected group that matches no linear, or a rank below 1. Never wraps a
+    wrapper's base twice."""
     selected = groups & LORA_GROUPS
     if not selected:
         return []
-    if rank < 1:
-        raise DistillError(f"--lora-rank must be at least 1 (got {rank})")
+    if min(rank, group_rank(Group.LORA_EXPERTS, rank, expert_rank)) < 1:
+        raise DistillError(f"LoRA ranks must be at least 1 (got {rank}, experts "
+                           f"{expert_rank or rank})")
     modules = dict(model.named_modules())
     targets = sorted(n for n, m in modules.items() if _adaptable(n, m, selected))
     empty = sorted(g.value for g in selected
@@ -513,7 +524,8 @@ def add_lora(model: nn.Module, groups: frozenset[Group], rank: int, alpha: float
     for i, name in enumerate(targets):
         parent, attr = name.rsplit(".", 1)
         cls = LoRASwitchLinear if linear_group(name) is Group.LORA_EXPERTS else LoRALinear
-        wrapper = cls(modules[name], rank, scale, keys[i])
+        wrapper = cls(modules[name], group_rank(linear_group(name), rank, expert_rank),
+                      scale, keys[i])
         setattr(modules[parent], attr, wrapper)
         adapters += [wrapper[k] for k in LORA_PARAMS]
     mx.eval(adapters)       # only the adapters: a lazily loaded base stays unread

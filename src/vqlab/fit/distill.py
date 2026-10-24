@@ -349,6 +349,7 @@ def cmd_train(a) -> int:
         groups=groups, steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         lora_rank=rank, lora_alpha=(a.lora_alpha or 2.0 * rank) if rank else 0.0,
         lora_lr=(a.lora_lr or 0.0) if rank else 0.0,
+        lora_rank_experts=(a.lora_rank_experts or 0) if rank else 0,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
         batch_size=a.batch_size, temperature=a.temp, loss=a.loss, seed=a.seed,
         anchor=a.anchor, ckpt_every=a.ckpt_every, eval_every=a.eval_every,
@@ -456,9 +457,12 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     if cfg.page_dir and cfg.stream != "disk":
         raise DistillError("--page-dir is where --stream disk keeps its pages")
     if not cfg.lora_rank and any(v is not None for v in (a.lora_rank, a.lora_alpha,
-                                                         a.lora_lr)):
-        raise DistillError("--lora-rank / --lora-alpha / --lora-lr set a LoRA run; --train "
-                           "has no lora-* group")
+                                                         a.lora_lr, a.lora_rank_experts)):
+        raise DistillError("--lora-rank / --lora-alpha / --lora-lr / --lora-rank-experts set "
+                           "a LoRA run; --train has no lora-* group")
+    if cfg.lora_rank_experts and vq_train.Group.LORA_EXPERTS not in cfg.groups:
+        raise DistillError("--lora-rank-experts sets lora-experts' rank; --train has no "
+                           "lora-experts")
     if cfg.lora_rank and (latent or cfg.groups & vq_train.PROBE_GROUPS):
         raise DistillError("a LoRA run exports merged weights, vq-latent codes and a probe "
                            "materialized ones; train them in separate runs")
@@ -468,7 +472,8 @@ def _add_lora(model, cfg: distill_train.TrainConfig, art, held: int) -> None:
     """The run's adapters on `model` (vq_train.add_lora), refused when an
     adapted linear is not stored under the model's own path (a loader
     rename): export could not merge it. `held`: the adapter params priced."""
-    wrapped = vq_train.add_lora(model, cfg.groups, cfg.lora_rank, cfg.lora_alpha, cfg.seed)
+    wrapped = vq_train.add_lora(model, cfg.groups, cfg.lora_rank, cfg.lora_alpha, cfg.seed,
+                                cfg.lora_rank_experts)
     unstored = [m for m in wrapped if m not in art.modules]
     if unstored:
         raise DistillError(f"{len(unstored)} adapted linears are not stored under the "
@@ -559,7 +564,8 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig
         if group in cfg.groups:
             seen.add(group)
             lora[layer_of(m)] = lora.get(layer_of(m), 0) \
-                + max(experts, 1) * cfg.lora_rank * (in_d + out_d)
+                + max(experts, 1) * vq_train.group_rank(group, cfg.lora_rank,
+                                                        cfg.lora_rank_experts) * (in_d + out_d)
         plain = not {f"{m}.scales", f"{m}.codes"} & set(art.modules[m])
         if vq_train.Group.FULL_LINEAR in cfg.groups and plain and not experts:
             full[layer_of(m)] = full.get(layer_of(m), 0) + out_d * in_d
@@ -742,8 +748,12 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "latents; the rest keep their codes frozen")
     r.add_argument("--lora-rank", type=int,
                    help=f"the LoRA groups' rank (default {DEFAULT_LORA_RANK})")
+    r.add_argument("--lora-rank-experts", type=int,
+                   help="lora-experts' own rank (default --lora-rank): an expert stack "
+                        "holds one adapter per expert")
     r.add_argument("--lora-alpha", type=float,
-                   help="the LoRA update's alpha, scale alpha / rank (default 2 x rank)")
+                   help="the LoRA update's alpha, scale alpha / --lora-rank for every "
+                        "adapter (default 2 x --lora-rank)")
     r.add_argument("--lora-lr", type=float,
                    help="the LoRA adapters' own lr (default --lr; ~1e-4 is usual)")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,

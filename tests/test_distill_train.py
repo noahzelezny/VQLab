@@ -537,6 +537,21 @@ def test_write_guard_refuses_disk_paged_latents_on_the_35b():
     assert rec["allow_heavy_writes"] and rec["max_write_gb"] == T.MAX_WRITE_GB
 
 
+def test_write_guard_refuses_disk_paged_expert_lora_on_the_35b():
+    """lora-experts at r16 on the 35B is ~1.28 G fp32 adapter params; disk
+    mode rewrites them and their Adam moments every step (~15 GB), so a
+    200-step run is refused under the default budget; resident is not."""
+    groups = frozenset({vq_train.Group.LORA_EXPERTS})
+    sizes = T.RunSizes(4 * 1_279_500_000, 0, 0, 0)
+    disk = T.write_estimate(T.TrainConfig(groups=groups, stream="disk", lora_rank=16), sizes)
+    assert disk["per_step_bytes"] > 15e9
+    with pytest.raises(DistillError, match="allow-heavy-writes"):
+        T.check_writes(disk, T.MAX_WRITE_GB, False)
+    resident = T.write_estimate(T.TrainConfig(groups=groups, stream="resident", lora_rank=16,
+                                              ckpt_every=200), sizes)
+    T.check_writes(resident, T.MAX_WRITE_GB, False)
+
+
 def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():
     """Resident bf16 + sign on the 35B checkpointed once (at the end) and
     snapshotted as codes every 200 steps writes one ~81 GB checkpoint (64 GB

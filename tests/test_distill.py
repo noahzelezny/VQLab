@@ -308,6 +308,10 @@ def test_lora_flags_need_a_lora_group_and_no_latent(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --lora-rank / --lora-alpha"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
                       str(tmp_path / "run"), "--lora-rank", "8"])
+    with pytest.raises(SystemExit, match="REFUSED: --lora-rank-experts sets lora-experts"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--train", "lora-attn", "--lora-rank-experts",
+                      "4"])
     with pytest.raises(SystemExit, match="REFUSED: a LoRA run exports merged"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
                       str(tmp_path / "run"), "--train", "lora-attn,vq-latent"])

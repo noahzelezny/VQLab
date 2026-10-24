@@ -106,7 +106,8 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": "",
                "loss": "tempered",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
-               "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0}
+               "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
+               "lora_rank_experts": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -153,7 +154,8 @@ class TrainConfig:
     latent_rounding: str = "stochastic"  # a bf16 latent's update rounding (LATENT_ROUNDINGS)
     latent_layers: str = ""          # vq-latent's decoder band "a-b" ("": every layer)
     lora_rank: int = 0               # the LoRA groups' rank (0: no LoRA group)
-    lora_alpha: float = 0.0          # their update's alpha (scale alpha / rank)
+    lora_rank_experts: int = 0       # lora-experts' own rank (0: lora_rank)
+    lora_alpha: float = 0.0          # their update's alpha (scale alpha / lora_rank)
     lora_lr: float = 0.0             # their own lr (0: lr)
 
     def as_json(self) -> dict:
