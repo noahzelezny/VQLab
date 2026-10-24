@@ -180,6 +180,20 @@ def test_base_scores_the_in_place_steps_on_a_pin(tmp_path, monkeypatch):
     assert set(calls[0][0].values()) == {pin}
 
 
+def test_base_is_also_what_an_export_reads(tmp_path, monkeypatch):
+    import shutil
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    pin = tmp_path / "pin"
+    shutil.copytree(tmp_path / "base", pin)
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    shutil.rmtree(tmp_path / "base")             # only the copy holds the bytes now
+    assert KS.main(_argv(run, cache, tmp_path, "--base", str(pin), "--export", "2")) == 0
+    assert calls[0][0] == {"step2": KS.export_dir(run, 2), "step4": pin}
+    assert (KS.export_dir(run, 2) / "model.safetensors").exists()
+
+
 def test_an_export_step_that_is_not_scored_is_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     run = _run(tmp_path)

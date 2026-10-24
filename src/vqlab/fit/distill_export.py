@@ -98,13 +98,13 @@ def scores_in_place(rec: dict) -> bool:
     return not materialized(rec) and vq_train.Group.VQ_LATENT.value not in _groups(rec)
 
 
-def export_write_bytes(run: Path) -> int:
+def export_write_bytes(run: Path, base: Path | None = None) -> int:
     """Bytes one `export` of `run` writes: every base shard it rewrites
     whole (the ones holding a tuned tensor; materialized, the ones holding a
     VQ tensor) plus, materialized, every VQ module's dense weight in the
     model's dtype. Its other shards are symlinks and cost nothing."""
     rec = read_json(Path(run) / distill_train.RUN_JSON)
-    base = Artifact.open(rec["artifact"])
+    base = Artifact.open(base or rec["artifact"])
     dense = 0
     if materialized(rec):
         mods = base.map("vq_modules")
@@ -119,11 +119,12 @@ def export_write_bytes(run: Path) -> int:
     return sum(Path(base.shard_path(f)).stat().st_size for f in shards) + dense
 
 
-def check_export_writes(run: Path, n: int, max_gb: float, allow: bool, advice: str) -> dict:
+def check_export_writes(run: Path, n: int, max_gb: float, allow: bool, advice: str,
+                        base: Path | None = None) -> dict:
     """The write guard (distill_train.check_writes) on `n` exports of
     `run`, each priced by export_write_bytes -> its record. `advice` says
     how the caller writes fewer."""
-    each = export_write_bytes(run) if n else 0
+    each = export_write_bytes(run, base) if n else 0
     return distill_train.check_writes(
         {"exports": n, "export_bytes": each, "total_bytes": n * each}, max_gb, allow,
         detail=f"{n} export(s) of {each / 1e9:,.1f} GB", advice=advice)
@@ -334,11 +335,14 @@ def _model_dtype(base: Artifact) -> mx.Dtype:
 
 def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
            args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False,
-           before_write: Callable[[], None] | None = None) -> Path:
+           before_write: Callable[[], None] | None = None,
+           base: Path | None = None) -> Path:
     """Write the run's params at `step` (0: final; `at_init`: its step-0
     params, materialized runs only) into the NEW dir `out`; `ap`/`args` are
     the command line the build record keeps. A run that trained a probe
-    group is materialized (module docstring). Raises DistillError when the run,
+    group is materialized (module docstring). `base` reads the run's base
+    from another copy of the same bytes (a pin; default: the dir it trained
+    on), refused unless it holds them. Raises DistillError when the run,
     the base or `out` forbids it; `before_write` (a write guard) runs once
     they all pass, before the first byte."""
     run, out = Path(run), Path(out)
@@ -350,7 +354,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
                            "unless the run is materialized (a probe group)")
     final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
-    base = Path(rec["artifact"])
+    base = Path(base or rec["artifact"])
     if not trained_on(base, rec, run):
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
                            f"tuned params describe the artifact as it was")

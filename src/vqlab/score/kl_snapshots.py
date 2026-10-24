@@ -24,7 +24,9 @@ place, so every step exports. Each export rewrites every shard it touches
 (~36 GB a snapshot on the 35B), so the new ones are priced first
 (`distill_export.export_write_bytes`) and refused over `--max-write-gb`
 unless `--allow-heavy-writes`: the write guard `fit distill train` uses
-(`distill_train.check_writes`). `vqlab lab scratch reclaimable` and `vqlab
+(`distill_train.check_writes`). `--base DIR` (a pin of the base) is the base for
+both: the in-place steps score on it and the exports read it, so one
+invocation never measures two copies. `vqlab lab scratch reclaimable` and `vqlab
 lab doctor` list `<run>/exports` once the finding is written.
 
 WHY. The canary is the training distribution and does not track the gate
@@ -88,15 +90,17 @@ def exported_steps(run: Path) -> dict[int, Path]:
 
 
 def ensure_export(run: Path, step: int, ap: argparse.ArgumentParser,
-                  args: argparse.Namespace) -> Path:
-    """The export of `step`, written by distill_export unless already there
-    (an export is renamed into place whole, so one that exists is complete)."""
+                  args: argparse.Namespace, base: Path) -> Path:
+    """The export of `step`, written by distill_export from `base` (the
+    --base copy when given, so in-place and exported steps read the same
+    bytes) unless already there (an export is renamed into place whole, so
+    one that exists is complete)."""
     out = export_dir(run, step)
     if out.exists():
         log.info("step %d: reusing %s", step, out)
         return out
     out.parent.mkdir(exist_ok=True)
-    return distill_export.export(run, out, step, ap, args, log.info)
+    return distill_export.export(run, out, step, ap, args, log.info, base=base)
 
 
 def link_reference(ref_dir: Path, name: str, corpora: list[str], per_pos: Path) -> None:
@@ -145,13 +149,14 @@ def exports_needed(rec: dict, steps: list[int], keep: set[int]) -> list[int]:
     return [s for s in steps if s in keep or not in_place]
 
 
-def check_export_writes(run: Path, steps: list[int], max_gb: float, allow: bool) -> dict:
+def check_export_writes(run: Path, steps: list[int], max_gb: float, allow: bool,
+                        base: Path | None = None) -> dict:
     """distill_export's write guard on the exports not already on disk ->
     its record."""
     new = [s for s in steps if not export_dir(run, s).exists()]
     return distill_export.check_export_writes(
         run, len(new), max_gb, allow,
-        advice="Score in place (drop --export, or export fewer --steps)")
+        advice="Score in place (drop --export, or export fewer --steps)", base=base)
 
 
 def table(steps: list[int], ref: str, corpora: list[str], per_pos: Path,
@@ -203,9 +208,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-memory", action="store_true",
                     help="kl-ladder's cells skip their memory preflight (recorded)")
     ap.add_argument("--base", metavar="DIR",
-                    help="score the in-place steps on this copy of the run's base (a "
-                         "`vqlab pin`; default: the artifact run.json names); it must "
-                         "hold the bytes the run trained on")
+                    help="this copy of the run's base (a `vqlab pin`; default: the "
+                         "artifact run.json names) for every step: the in-place steps "
+                         "score on it and --export reads it; it must hold the bytes the "
+                         "run trained on")
     return ap
 
 
@@ -233,19 +239,20 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"FAIL: --export {','.join(map(str, stray))} not among the steps "
                          f"scored ({','.join(map(str, steps))})")
     exported = exports_needed(rec, steps, keep)
+    # --base is the run's base for every step: the in-place cells score on it
+    # and the exports read it. Checked before any export or GPU minute.
+    base = Path(a.base or rec["artifact"])
+    if not distill_export.trained_on(base, rec, run):
+        raise SystemExit(f"REFUSED: {base} does not hold the bytes {run} trained on "
+                         f"(shard fingerprint)")
     try:
-        writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes)
+        writes = check_export_writes(run, exported, a.max_write_gb, a.allow_heavy_writes, base)
     except DistillError as e:
         raise SystemExit(f"REFUSED: {e}") from e
     if writes["total_bytes"]:
         log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
                  writes["total_bytes"] / 1e9, a.max_write_gb)
-    base = Path(a.base or rec["artifact"])
-    # before any export or GPU minute: every in-place cell would refuse it
-    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
-        raise SystemExit(f"REFUSED: {base} does not hold the bytes {run} trained on "
-                         f"(shard fingerprint)")
-    rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
+    rungs = {rung(s): ensure_export(run, s, ap, a, base) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
     run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
     rows = table(steps, ref, corpora, per_pos, a.split)
