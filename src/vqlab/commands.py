@@ -66,6 +66,10 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('report-bug', 'vqlab.agents.bug_report', 'bug_report.py', 'lab', False, True,
        'a GitHub issue filled in with the versions, chip and last failed command '
        '(no paths); prints the link, --open opens it, nothing is sent'),
+    _C('thermal-guard', 'vqlab.agents.thermal_guard', 'thermal_guard.py', 'lab',
+       False, False,
+       'pause this machine\'s GPU vqlab jobs by signal while the die is hot ([thermal] '
+       'limits); resumes them when cool, logs every pause to records'),
     _C('config', 'vqlab.agents.config_cmd', 'config_cmd.py', 'lab', False, True,
        'show where vqlab reads/writes (and why), or `config init` a starter config'),
     _C('fits', 'vqlab.fit.fits', 'fits.py', 'fit', True, False,
@@ -412,6 +416,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
     'lab': ('the lab around the pipeline: records, queues, boxes, agents', {
         'doctor': 'doctor',
         'report-bug': 'report-bug',
+        'thermal-guard': 'thermal-guard',
         'config': 'config',
         'runs': 'runs',
         'provenance': 'provenance',
