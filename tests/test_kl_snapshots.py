@@ -193,3 +193,16 @@ def test_an_export_step_that_is_not_scored_is_refused(tmp_path, monkeypatch):
     _fake_ladder(monkeypatch, cache)
     with pytest.raises(SystemExit, match="--export 3 not among the steps scored"):
         KS.main(_argv(run, cache, tmp_path, "--steps", "2", "--export", "3"))
+
+
+def test_a_changed_base_is_refused_before_the_ladder(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    save_file({"w": np.zeros(4, np.float32)}, str(other / "model.safetensors"))
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    with pytest.raises(SystemExit, match="REFUSED: .* does not hold the bytes"):
+        KS.main(_argv(run, cache, tmp_path, "--base", str(other)))
+    assert calls == []

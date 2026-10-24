@@ -244,6 +244,10 @@ def main(argv: list[str] | None = None) -> int:
         log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
                  writes["total_bytes"] / 1e9, a.max_write_gb)
     base = Path(a.base or rec["artifact"])
+    # before any export or GPU minute: every in-place cell would refuse it
+    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
+        raise SystemExit(f"REFUSED: {base} does not hold the bytes {run} trained on "
+                         f"(shard fingerprint)")
     rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
     run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
