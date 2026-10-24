@@ -15,6 +15,7 @@ keeps the artifact-size check on top of it.
 """
 from __future__ import annotations
 
+import functools
 import os
 import re
 import subprocess
@@ -45,6 +46,11 @@ class Holder(NamedTuple):
 
     def __str__(self) -> str:
         return f"{self.name} (pid {self.pid}) {self.rss_bytes / GIB:.1f} GiB"
+
+
+class TooLargeForMachine(ValueError):
+    """A job larger than this machine's RAM outright: it can never run here
+    (a refusal, unlike MemoryPressure's pause)."""
 
 
 class MemoryPressure(Exception):
@@ -138,11 +144,11 @@ def check_bytes(need: int, headroom: int = HEADROOM_BYTES) -> tuple[bool, int]:
 
 
 def require_bytes(need: int, what: str, headroom: int = HEADROOM_BYTES) -> None:
-    """Refuse a job before it loads: ValueError when `need` exceeds this
+    """Refuse a job before it loads: TooLargeForMachine (a ValueError) when `need` exceeds this
     machine's RAM outright (it can never run here), MemoryPressure when it
     exceeds only what is available now (it can, later)."""
     if need + headroom > ram_bytes():
-        raise ValueError(f"{what} needs ~{need / GIB:.1f} GiB and this machine has "
+        raise TooLargeForMachine(f"{what} needs ~{need / GIB:.1f} GiB and this machine has "
                          f"{ram_bytes() / GIB:.0f} GiB of RAM; run it on a larger machine "
                          f"or shrink it (fewer tokens per step, --stream)")
     ok, avail = check_bytes(need, headroom)
@@ -158,6 +164,30 @@ def watchdog(what: str) -> None:
     if pressure() == "critical":
         raise MemoryPressure(f"memory pressure is critical during {what} "
                              f"({available_bytes() / GIB:.1f} GiB available)")
+
+
+def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict:
+    """A job's memory preflight: refuse `what` before it loads when `need`
+    bytes do not fit (require_bytes: TooLargeForMachine, or MemoryPressure
+    when they would fit an idle machine), then cap MLX at what is available
+    (apply_limit), so a missed estimate raises instead of swapping. `force`
+    (a job's --force-memory) skips both, logged. -> the record a job keeps."""
+    rec = {"estimate_gib": round(need / GIB, 2), "forced": force}
+    if force:
+        log(f"--force-memory: {what} needs ~{need / GIB:.1f} GiB; the memory "
+            f"preflight and limit are OFF for this run")
+        return rec
+    require_bytes(need, what)
+    limit = available_bytes() - HEADROOM_BYTES
+    apply_limit(limit)
+    log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
+    return {**rec, "limit_gib": round(limit / GIB, 2)}
+
+
+def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:
+    """`watchdog` for `what` as a no-argument check a job calls between its
+    steps (layers, batches); None under `force` (--force-memory)."""
+    return None if force else functools.partial(watchdog, what)
 
 
 def apply_limit(limit: int) -> None:

@@ -81,3 +81,32 @@ def test_allocation_failures_are_recognized():
     assert M.is_allocation_failure(RuntimeError("[metal::malloc] Unable to allocate 9 bytes"))
     assert not M.is_allocation_failure(RuntimeError("shape mismatch"))
     assert not M.is_allocation_failure(ValueError("alloc"))
+
+
+def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
+    _machine(monkeypatch, 96, 50)
+    limits = []
+    monkeypatch.setattr(M, "apply_limit", limits.append)
+    rec = M.guard(10 * GIB, "x", False, lambda _m: None)
+    assert rec == {"estimate_gib": 10.0, "forced": False, "limit_gib": 46.0}
+    assert limits == [46 * GIB]
+    with pytest.raises(M.TooLargeForMachine):
+        M.guard(200 * GIB, "x", False, lambda _m: None)
+    with pytest.raises(M.MemoryPressure):
+        M.guard(60 * GIB, "x", False, lambda _m: None)
+
+
+def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
+    _machine(monkeypatch, 0, 0)
+    logged = []
+    assert M.guard(10 * GIB, "x", True, logged.append) == {"estimate_gib": 10.0,
+                                                          "forced": True}
+    assert "--force-memory" in logged[0]
+
+
+def test_step_watchdog_trips_at_critical_and_is_off_when_forced(monkeypatch):
+    monkeypatch.setattr(M, "pressure", lambda: "critical")
+    _machine(monkeypatch, 96, 1)
+    assert M.step_watchdog("x", True) is None
+    with pytest.raises(M.MemoryPressure, match="during x"):
+        M.step_watchdog("x", False)()
