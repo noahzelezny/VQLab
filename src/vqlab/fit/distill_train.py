@@ -74,6 +74,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
+from vqlab.family import version_stamp
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Targets
 from vqlab.fit.vq_train import DistillError
@@ -1112,7 +1113,8 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
                dtypes: dict, n_layers: int | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
-    inputs by identity, the settings, and each trainable tensor's storage
+    inputs by identity, the settings, the vqlab commit and mlx / mlx-lm
+    versions that ran it (restamped on resume), and each trainable tensor's storage
     dtype (`dtypes`: the unfrozen model's, from `masters`). Disk mode also
     records the decoder's `n_layers`: a step's page set is whole only with
     one page per layer."""
@@ -1123,12 +1125,15 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
             "targets_meta_sha256": sha256_file(targets / topk_cache.META),
             "canary_caches": [str(c.resolve()) for c in canary_caches],
             "config": cfg.as_json(), "trainable": sorted(dtypes),
-            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
+            "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()},
+            "code": provenance.code_state(), "versions": version_stamp.versions()}
 
 
 # run.json keys a resume does not compare as values: the fingerprint is
-# checked in its stamp's own format (a v1 stamp still names the same bytes).
-RESTAMPED = ("artifact_fingerprint",)
+# checked in its stamp's own format (a v1 stamp still names the same bytes);
+# code and versions say what last ran the run (an upgrade mid-run is kept in
+# `restamped`, not refused).
+RESTAMPED = ("artifact_fingerprint", "code", "versions")
 
 
 def check_run_record(run: Path, rec: dict) -> bool:
@@ -1147,8 +1152,8 @@ def check_run_record(run: Path, rec: dict) -> bool:
                            f"a new --out, or re-run with the settings it records")
     restamp = {k: rec[k] for k in RESTAMPED if k in rec and old.get(k) != rec[k]}
     if restamp:
-        # an older run.json (a v1 fingerprint) whose bytes
-        # still match: brought to the current stamp, the old values kept
+        # an older stamp whose bytes still match, or another commit / mlx
+        # resuming: brought to the current stamp, the old values kept
         write_json_atomic(f, {**old, **restamp, "restamped": [
             *old.get("restamped", []), {k: old.get(k) for k in restamp}]})
     return True

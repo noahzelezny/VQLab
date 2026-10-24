@@ -316,14 +316,13 @@ def cmd_score(args):
         "top_k": meta["top_k"],
         "captured_mass": meta.get("captured_mass"),
         "chat_wrapped": meta.get("chat_wrapped"),
-        "numerics": build,
         "numerics_check": build_check,
         "cpu_stream_load": args.cpu_stream_load,
         "tuned": tuned,
         "memory": mem,
     }
-    from vqlab.records.provenance import measured
-    result["measured"] = measured(args.model)
+    from vqlab.records import provenance
+    result.update(provenance.scorer_record(args.model, build))
     print("\n" + json.dumps(result, indent=1))
     print(f"\nmean KL {mean_kl * 1000:.3f} millinats/token   "
           f"top-1 agreement {agree / n_tok:.2%}")

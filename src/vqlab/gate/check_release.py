@@ -68,9 +68,8 @@ def _cluster_smoke(args, A) -> list[str]:
     base = args.cluster_smoke.rstrip("/")
     dirname = A.resolve().name                     # Owner--Name
     model_id = dirname.replace("--", "/", 1)
-    served = json.load(urllib.request.urlopen(f"{base}/v1/models",
-                                              timeout=10))
-    ids = {m["id"] for m in served["data"]}
+    from vqlab.core.box import knurlogic_client
+    ids = {m["id"] for m in knurlogic_client.models(base)}
     if model_id not in ids:
         return [f"cluster at {base} does not list {model_id}"]
     # local-rank identity: exo's models root is the parent of dirs named

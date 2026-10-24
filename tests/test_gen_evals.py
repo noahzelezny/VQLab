@@ -102,6 +102,7 @@ def test_main_writes_json(data_dir, monkeypatch):
     monkeypatch.setattr("vqlab.family.model_loader.load_artifact", lambda p: (None, Tok()))
     monkeypatch.setattr(G, "local_generator", lambda *a: fake_generate)
     monkeypatch.setattr(G, "guard_memory", lambda a, items: {"estimate_gib": 1.0})
+    monkeypatch.setattr("vqlab.family.version_stamp.build", lambda **kw: {"mlx": "x"})
     out = data_dir / "gen.json"
     assert G.main(["--model", "m", "--out", str(out), "--data-dir", str(data_dir),
                    "--families", "gsm8k,tools", "--limit", "2"]) == 0
@@ -110,6 +111,20 @@ def test_main_writes_json(data_dir, monkeypatch):
     assert doc["families"]["tools"]["summary"]["n"] == 2
     assert doc["sampling"] == {"max_tokens": 4096, "temp": 0.0, "seed": 1234, "effort": "auto"}
     assert doc["memory"] == {"estimate_gib": 1.0}
+    assert doc["numerics"] == {"mlx": "x"} and "commit" in doc["code"]
+    assert doc["measured"]["path"] == "m" and "served" not in doc
+    gsm = doc["datasets"]["gsm8k"]
+    assert gsm["sha256"] == G.sha256_file(gsm["path"])
+
+
+def test_a_served_run_records_what_the_server_serves(monkeypatch):
+    import argparse
+    monkeypatch.setattr("vqlab.family.version_stamp.build", lambda **kw: {})
+    monkeypatch.setattr("vqlab.core.box.knurlogic_client.models",
+                        lambda url: [{"id": "other"}, {"id": "m", "owned_by": "k"}])
+    a = argparse.Namespace(model="m", endpoint="http://srv", served_name=None)
+    got = G.reproduction(a, {}, None)["served"]
+    assert got == {"endpoint": "http://srv", "name": "m", "entry": {"id": "m", "owned_by": "k"}}
 
 
 def test_main_refuses_before_loading_when_memory_does_not_fit(data_dir, monkeypatch):

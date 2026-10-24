@@ -249,6 +249,15 @@ def measured(d) -> dict:
     return out
 
 
+def scorer_record(model_dir, build: dict) -> dict:
+    """Everything a score needs to be reproduced, in one block every scorer
+    merges into its result: `measured` (the artifact's bytes and runtime),
+    `numerics` (`build`: the numerics build the scorer resolved with
+    family.version_stamp.build, which carries the mlx / mlx-lm / knurlogic
+    versions) and `code` (vqlab's commit, dirty flag and version)."""
+    return {"measured": measured(model_dir), "numerics": build, "code": code_state()}
+
+
 def runtime_state(art: pathlib.Path):
     mp = art / "model.py"
     if not mp.exists():

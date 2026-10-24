@@ -51,6 +51,7 @@ from vqlab.core.box import memory
 from vqlab.fit import selfgen
 from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema
 from vqlab.util.fs import read_jsonl, write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 log = logging.getLogger(__name__)
 
@@ -384,6 +385,30 @@ def served_generator(endpoint: str, served: str, tok, how: selfgen.Sampling,
         endpoint, served, tok, rows, out, how, concurrency, log.info))
 
 
+def served_identity(endpoint: str, served: str) -> dict:
+    """What the server says it is serving under `served` (its /v1/models
+    entry; None when it lists no such model)."""
+    from vqlab.core.box import knurlogic_client
+    return {"endpoint": endpoint, "name": served,
+            "entry": next((m for m in knurlogic_client.models(endpoint)
+                           if m.get("id") == served), None)}
+
+
+def reproduction(a: argparse.Namespace, paths: dict[str, Path], model) -> dict:
+    """The results' provenance: the scorer record of --model (for a served
+    run, the build whose tokenizer was read), each dataset file's sha256, and
+    for --endpoint the served model's identity."""
+    from vqlab.family import version_stamp
+    from vqlab.records import provenance
+    out = {**provenance.scorer_record(a.model, version_stamp.build(model_dir=a.model,
+                                                                   model=model)),
+           "datasets": {fam: {"path": str(p), "sha256": sha256_file(p)}
+                        for fam, p in paths.items()}}
+    if a.endpoint:
+        out["served"] = served_identity(a.endpoint, a.served_name or Path(a.model).name)
+    return out
+
+
 # ------------------------------------------------------------------ cli
 def data_paths(a: argparse.Namespace) -> dict[str, Path]:
     """Each requested family's dataset file: its flag, else --data-dir's
@@ -461,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         tok = load_tokenizer(Path(a.model))
         generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
                                     how, a.concurrency)
-        mem = None
+        mem, model = None, None
     else:
         from vqlab.family.model_loader import load_artifact
         mem = guard_memory(a, items)
@@ -472,7 +497,8 @@ def main(argv: list[str] | None = None) -> int:
     results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
-        "batch_size": a.batch_size, "memory": mem, "families": results})
+        "batch_size": a.batch_size, "memory": mem, **reproduction(a, paths, model),
+        "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
     return 0

@@ -587,7 +587,6 @@ def score():
     if probe is not None:
         rec["route_probe"] = {"record": a.route_record, "replay": a.route_replay,
                               "weights": a.route_weights if a.route_replay else None}
-    rec["numerics"] = build
     rec["memory"] = mem
     if tuned:
         rec["tuned"] = tuned
@@ -702,8 +701,8 @@ def score():
         st = _ps.STATS
         print(f"[ple_stream] {st['calls']} calls, {st['rows']} rows, "
               f"{st['secs']:.1f}s in the gather", flush=True)
-    from vqlab.records.provenance import measured as _measured
-    rec["measured"] = _measured(mp)          # what this number is a number OF
+    from vqlab.records import provenance
+    rec.update(provenance.scorer_record(mp, build))   # what this number is a number OF
     print(json.dumps(rec), flush=True)
     if a.kl_cache and getattr(a, "kl_per_position", None):
         # The array's MANIFEST: rung, artifact fingerprint, cache identity and
