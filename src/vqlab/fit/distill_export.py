@@ -113,6 +113,16 @@ def export_write_bytes(run: Path) -> int:
     return sum(Path(base.shard_path(f)).stat().st_size for f in shards) + dense
 
 
+def check_export_writes(run: Path, n: int, max_gb: float, allow: bool, advice: str) -> dict:
+    """The write guard (distill_train.check_writes) on `n` exports of
+    `run`, each priced by export_write_bytes -> its record. `advice` says
+    how the caller writes fewer."""
+    each = export_write_bytes(run) if n else 0
+    return distill_train.check_writes(
+        {"exports": n, "export_bytes": each, "total_bytes": n * each}, max_gb, allow,
+        detail=f"{n} export(s) of {each / 1e9:,.1f} GB", advice=advice)
+
+
 def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly

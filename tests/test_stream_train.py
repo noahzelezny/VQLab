@@ -544,6 +544,10 @@ def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     _train(fresh, base, tg, canary, run, "", steps=4, snapshot_every=2)
     _record(fresh, base, tmp_path, run, "")
     out = tmp_path / "export2"
+    with pytest.raises(SystemExit, match="REFUSED: this would write"):
+        distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2",
+                      "--max-write-gb", "0"])
+    assert not out.exists()
     assert distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2"]) == 0
     exported = dict(mx.load(str(out / "model.safetensors")))
     model = fresh()

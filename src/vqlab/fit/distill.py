@@ -523,7 +523,15 @@ def _write_guard(cfg: distill_train.TrainConfig, sizes: distill_train.RunSizes, 
 
 # ================================================================= export
 def cmd_export(a) -> int:
-    """distill_export.export: the run's tuned params into a NEW artifact."""
+    """distill_export.export: the run's tuned params into a NEW artifact,
+    priced and refused over --max-write-gb first (the write guard every
+    export takes)."""
+    rec = distill_export.check_export_writes(
+        Path(a.run), 1, a.max_write_gb, a.allow_heavy_writes,
+        advice="Score the snapshot in place (vqlab score kl-snapshots)")
+    over = rec["total_bytes"] > a.max_write_gb * 1e9
+    _log(f"writes: ~{rec['total_bytes'] / 1e9:,.1f} GB (budget {a.max_write_gb:g} GB"
+         f"{', OVERRIDDEN by --allow-heavy-writes' if over else ''})")
     distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log, a.init)
     return 0
 
@@ -750,6 +758,10 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--init", action="store_true",
                    help="a materialized (probe) run only: export its step-0 params, "
                         "the plain-weight reference its steps pair against")
+    e.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
+                   help="refuse an export estimated to write more than this many GB")
+    e.add_argument("--allow-heavy-writes", action="store_true",
+                   help="export past --max-write-gb anyway")
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 

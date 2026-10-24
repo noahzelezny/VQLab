@@ -146,14 +146,11 @@ def exports_needed(rec: dict, steps: list[int], keep: set[int]) -> list[int]:
 
 
 def check_export_writes(run: Path, steps: list[int], max_gb: float, allow: bool) -> dict:
-    """The write guard on the exports not already on disk: each rewrites
-    `export_write_bytes(run)` -> its record."""
+    """distill_export's write guard on the exports not already on disk ->
+    its record."""
     new = [s for s in steps if not export_dir(run, s).exists()]
-    each = distill_export.export_write_bytes(run) if new else 0
-    est = {"exports": len(new), "export_bytes": each, "total_bytes": len(new) * each}
-    return distill_train.check_writes(
-        est, max_gb, allow,
-        detail=f"{len(new)} export(s) of {each / 1e9:,.1f} GB",
+    return distill_export.check_export_writes(
+        run, len(new), max_gb, allow,
         advice="Score in place (drop --export, or export fewer --steps)")
 
 
