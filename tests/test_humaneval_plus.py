@@ -65,6 +65,28 @@ def test_expected_outputs_are_cached_and_rekeyed(tmp_path, monkeypatch):
     assert len(runs) == 1                                # the edited row only
 
 
+def test_a_harness_change_rekeys_the_cache(monkeypatch):
+    before = H._key(RELEASE[0])
+    monkeypatch.setattr(H, "HARNESS", H.HARNESS + "\n# changed\n")
+    assert H._key(RELEASE[0]) != before
+
+
+def test_cache_falls_back_to_scratch_when_the_dataset_dir_is_read_only(tmp_path,
+                                                                     monkeypatch):
+    data = tmp_path / "ro"
+    data.mkdir()
+    path = data / "he.jsonl"
+    assert H.cache_path(path) == data / ("he.jsonl" + H.EXPECTED_SUFFIX)
+    monkeypatch.setattr(H.config, "scratch", lambda: tmp_path / "scratch")
+    data.chmod(0o555)
+    try:
+        got = H.cache_path(path)
+    finally:
+        data.chmod(0o755)
+    assert got.parent == tmp_path / "scratch" / "humaneval-plus"
+    assert got.name.endswith("he.jsonl" + H.EXPECTED_SUFFIX)
+
+
 def test_embedded_and_base_layouts_and_the_metric(tmp_path):
     emb, base = G.humaneval_items(_write(tmp_path / "e.jsonl", [EMBEDDED, BASE]))
     assert (emb.gold["mode"], base.gold["mode"]) == ("embedded", "base")

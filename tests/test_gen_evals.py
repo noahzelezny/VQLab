@@ -241,6 +241,17 @@ def test_answering_restores_the_think_opener_and_order():
     assert not G.opens_thinking(tok, list("<think>x</think>\n"))
 
 
+def test_humaneval_programs_stop_on_memory_pressure(monkeypatch):
+    def critical(what):
+        raise G.memory.MemoryPressure(f"memory pressure is critical during {what}")
+    monkeypatch.setattr(G.memory, "watchdog", critical)
+    monkeypatch.setattr(G.code_sandbox, "run_program", lambda src: pytest.fail("ran"))
+    item = G.Item("humaneval", "h0", [], {"prompt": "", "entry_point": "f", "tests": "",
+                                          "mode": "base"})
+    with pytest.raises(G.memory.MemoryPressure):
+        G.run_family("humaneval", [item], lambda msgs: ["```python\npass\n```"], len)
+
+
 def test_humaneval_refused_without_a_sandbox(data_dir, monkeypatch):
     monkeypatch.setattr(G.code_sandbox.sys, "platform", "linux")
     with pytest.raises(SystemExit, match="humaneval: code evals need macOS"):
