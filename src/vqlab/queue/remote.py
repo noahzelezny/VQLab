@@ -1,6 +1,7 @@
 """`vqlab queue run --on BOX`: launch a queue file on another box over ssh,
-after checking that every path it names READS there; `queue stop` of such a
-queue reaches its runner over the same path (`stop_on`)."""
+after checking that every path it names READS there; `--on BOX --resume QDIR`
+resumes one there (`resume_on`), and `queue stop` of such a queue reaches its
+runner over the same path (`stop_on`)."""
 from __future__ import annotations
 
 import json
@@ -152,59 +153,87 @@ def _remote_cli(name, b, fwd="") -> str:
             f"{shlex.quote(b['python'])} -m vqlab.cli")
 
 
-def _remote_command(name, b, file, fwd, preflight, force, override_reservation) -> str:
-    return (f"{_remote_cli(name, b, fwd)} queue run "
-            f"{shlex.quote(str(pathlib.Path(file).resolve()))} --detach"
-            + (" --preflight" if preflight else "") + (" --force" if force else "")
-            + (" --override-reservation" if override_reservation else ""))
-
-
-def _queue_box(name) -> dict:
-    """[boxes.NAME], refused unless it names what running queues there needs."""
-    b = _config.boxes().get(name)
+def _queue_box(box: str) -> tuple[str, dict]:
+    """(NAME, [boxes.NAME]) for BOX given as a box NAME or a short hostname
+    (`config.box_for_host`), refused unless it names what running queues
+    there needs."""
+    name = box if box in _config.boxes() else _config.box_for_host(box)
+    b = _config.boxes().get(name or "")
     if not b:
-        raise SystemExit(f"no [boxes.{name}] in {_config.config_file()}")
+        raise SystemExit(f"no [boxes.{box}] in {_config.config_file()}")
     missing = [k for k in ("repo", "python", "config", "queue_dir") if not b.get(k)]
     if missing:
         raise SystemExit(f"[boxes.{name}] cannot run queues: it names no {', '.join(missing)} "
                          "(a vqlab clone on that box, its python, config and a shared queue dir)")
-    return b
+    return name, b
 
 
-def stop_on(name, qdir) -> int:
-    """`vqlab queue stop QDIR` on box `name`, over the same ssh path and
-    environment `run --on` launched it with (its runner's pid means nothing
-    here); that box's exit status."""
-    b = _queue_box(name)
-    remote = f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}"
-    print(f"{name}: stopping {qdir} over ssh {b['ssh']}", flush=True)
+def _ssh(b, remote: str) -> int:
     return subprocess.call(["ssh", "-o", "ConnectTimeout=10", b["ssh"], remote])
 
 
-def run_on(name, file, preflight=False, force=False, override_reservation=False) -> int:
-    """Launch a queue file on another box: refuse a box reserved for someone
-    else, check every path the queue names is READABLE there, fast-forward its
-    clone (shared storage) to this repo's HEAD, then `queue run --detach` there
-    over ssh with that box's config and a SHARED queue dir, so `vqlab queue
-    wait <qdir>` works from here. The queue still pins its own worktree there."""
-    b = _queue_box(name)
+def stop_on(box, qdir) -> int:
+    """`vqlab queue stop QDIR` on BOX, over the same ssh path and
+    environment `run --on` launched it with (its runner's pid means nothing
+    here); that box's exit status."""
+    name, b = _queue_box(box)
+    print(f"{name}: stopping {qdir} over ssh {b['ssh']}", flush=True)
+    return _ssh(b, f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}")
+
+
+def _launch_box(box, override_reservation) -> tuple[str, dict]:
+    """`_queue_box`, refused first when BOX is reserved for someone else."""
+    name, b = _queue_box(box)
     why = resv.refusal(name, override_reservation)
     if why:
         raise SystemExit(why)
-    q = json.loads(pathlib.Path(file).read_text())
-    errs = _steps.validate(q)
-    if errs:
-        raise SystemExit("queue file invalid:\n  " + "\n  ".join(errs))
-    probs = remote_check(name, b, remote_paths(q, file, b, name, preflight))
+    return name, b
+
+
+def _launch(name, b, paths, run_args: list[str], override_reservation) -> int:
+    """The shared tail of `run_on` / `resume_on` (box already cleared by
+    `_launch_box`): refuse when `paths` do not READ there, fast-forward its
+    clone (shared storage) to this repo's HEAD, then `queue run <run_args>
+    --detach` there over ssh with that box's config and SHARED queue dir, so
+    `vqlab queue wait <qdir>` works from here."""
+    probs = remote_check(name, b, paths)
     if probs:
         raise SystemExit("REFUSED, nothing launched:\n  " + "\n  ".join(probs))
-    clone = pathlib.Path(b["repo"])
-    head = _fast_forward(clone)
+    head = _fast_forward(pathlib.Path(b["repo"]))
     # numerics switches must match on both boxes (runtime VQ_* flags, family
     # scorer variants such as VQLAB_DS4_SHARED_CLAMP): forward the ones set here
     fwd = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(os.environ.items())
                    if k.startswith(("VQ_", "VQLAB_DS4_")))
-    remote = _remote_command(name, b, file, fwd, preflight, force, override_reservation)
+    args = [*run_args, "--detach", *(["--override-reservation"] if override_reservation else [])]
+    remote = f"{_remote_cli(name, b, fwd)} queue run {shlex.join(args)}"
     print(f"{name}: paths readable, clone at {head[:10]}; launching over ssh {b['ssh']}"
           + (f" with {fwd}" if fwd else ""), flush=True)
-    return subprocess.call(["ssh", "-o", "ConnectTimeout=10", b["ssh"], remote])
+    return _ssh(b, remote)
+
+
+def run_on(box, file, preflight=False, force=False, override_reservation=False) -> int:
+    """Launch a queue file on BOX after checking every path it names is
+    READABLE there (`_launch`). The queue still pins its own worktree there."""
+    name, b = _launch_box(box, override_reservation)
+    q = json.loads(pathlib.Path(file).read_text())
+    errs = _steps.validate(q)
+    if errs:
+        raise SystemExit("queue file invalid:\n  " + "\n  ".join(errs))
+    args = [str(pathlib.Path(file).resolve()), *(["--preflight"] if preflight else []),
+            *(["--force"] if force else [])]
+    paths = remote_paths(q, file, b, name, preflight)
+    return _launch(name, b, paths, args, override_reservation)
+
+
+def resume_on(box, qdir, state: dict, force=False, override_reservation=False,
+              lease_wait: int | None = None) -> int:
+    """`queue run --resume QDIR --detach` on BOX: the queue dir as that box
+    recorded it (state's `qdir`; a shared queue dir names the same folder on
+    both boxes), after it READS there (`_launch`). The resumed runner keeps
+    the queue's own pinned worktree, so only the clone's runner code moves."""
+    name, b = _launch_box(box, override_reservation)
+    where = str(state.get("qdir") or qdir)
+    args = ["--resume", where, *(["--force"] if force else []),
+            *(["--lease-wait", str(lease_wait)] if lease_wait is not None else [])]
+    paths = [b["repo"], b["config"], where]
+    return _launch(name, b, paths, args, override_reservation)

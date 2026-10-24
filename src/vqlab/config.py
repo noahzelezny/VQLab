@@ -61,6 +61,7 @@ nothing runs. Its exit status is ignored; it gets 30 s::
 from __future__ import annotations
 
 import functools
+import ipaddress
 import os
 import pathlib
 import re
@@ -181,7 +182,8 @@ def boxes() -> dict:
         teachers  = "/path/to/local/teachers"     # optional: that box's LOCAL teacher copies
         models    = "/path/to/models"             # optional: that box's served-artifacts root
                                                     # (check-release --cluster-peer reads it)
-        hostname  = "box-b"                         # optional: its short hostname, if not NAME
+        hostname  = "box-b"                         # optional: its short hostname, if
+                                                    # neither NAME nor the ssh host
                                                     # (vision-smoke --knurlogic NAME needs it)
 
     `teachers` makes `teachers()` resolve to the box's local copy when
@@ -212,15 +214,42 @@ def this_box() -> str | None:
     return os.environ.get("VQLAB_BOX") or box_for_host(short_host())
 
 
+def _box_keys(name: str, b: dict) -> set[str]:
+    """Every lower-cased name box NAME answers to: NAME, its `hostname`, its
+    `ssh` target, that target's host and the host's short name (the first
+    label, as `short_host` records it: `u@box-b.local` answers to `box-b`)."""
+    remote = str(b.get("ssh", "")).lower()
+    host = remote.split("@")[-1]
+    keys = {name.lower(), str(b.get("hostname", "")).lower(), remote, host}
+    if not _is_ip(host):                     # 192.0.2.2 has no short name
+        keys.add(host.split(".")[0])
+    return {k for k in keys if k}
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def _box_named(*names: str) -> str | None:
+    """The one [boxes.NAME] answering to any of NAMES (`_box_keys`), or None.
+    Two boxes answering (a role NAME equal to another box's host) is a
+    config error: refused, naming both, never resolved to the first."""
+    want = {n.lower() for n in names if n}
+    hits = [name for name, b in boxes().items() if want & _box_keys(name, b)]
+    if len(hits) > 1:
+        raise SystemExit(f"{' / '.join(sorted(want))} names more than one box in "
+                         f"{config_file()}: {', '.join(hits)}; make their names and hosts distinct")
+    return hits[0] if hits else None
+
+
 def box_for_host(host: str | None) -> str | None:
-    """The [boxes.NAME] whose NAME or `hostname` is the short hostname
-    `host` (as queue state records it), or None."""
-    if not host:
-        return None
-    for name, b in boxes().items():
-        if host.lower() in (name.lower(), str(b.get("hostname", "")).lower()):
-            return name
-    return None
+    """The [boxes.NAME] that the short hostname `host` (as queue state
+    records it) names: by NAME, `hostname` or `ssh` host (`_box_named`), or None."""
+    return _box_named(host) if host else None
 
 
 def box_teachers(name: str | None = None) -> pathlib.Path | None:
@@ -234,15 +263,9 @@ def box_models(peer: str) -> str | None:
     """The `models` root of the [boxes.NAME] whose NAME, `ssh` or `hostname`
     is PEER (as given to --cluster-peer), or None. Returned as the string the
     config holds: it names a path on THAT box, so it is not expanded here."""
-    host = peer.split("@")[-1].lower()
-    for name, b in boxes().items():
-        remote = str(b.get("ssh", "")).lower()
-        keys = {name.lower(), remote, remote.split("@")[-1],
-                str(b.get("hostname", "")).lower()}
-        if peer.lower() in keys or host in keys:
-            v = b.get("models")
-            return str(v) if v else None
-    return None
+    name = _box_named(peer, peer.split("@")[-1])
+    v = boxes()[name].get("models") if name else None
+    return str(v) if v else None
 
 
 def lab() -> pathlib.Path:

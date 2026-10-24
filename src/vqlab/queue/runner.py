@@ -5,6 +5,7 @@ failing loudly.
     vqlab queue run <queue.json> [--commit REV] [--preflight] [--detach]
     vqlab queue run --resume <queue dir>      skip steps that already passed
     vqlab queue run <queue.json> --on peer    another box: reservation + remote-path check first
+    vqlab queue run --on peer --resume <qdir> resume it there (same checks)
     (a box reserved for someone else by `vqlab reserve` is refused unless
     --override-reservation, which state.json records)
     vqlab queue status [<queue dir>]          default: the latest queue
@@ -104,7 +105,7 @@ from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
 from vqlab.queue.files import (REPO, cli_launch, create, git, load_queue, load_state,
                                package_hash, save_state)
-from vqlab.queue.remote import run_on, stop_on
+from vqlab.queue.remote import resume_on, run_on, stop_on
 from vqlab.records import step_verdict as sv
 from vqlab.util.clock import now_iso, slug
 
@@ -378,7 +379,8 @@ def _parser() -> argparse.ArgumentParser:
                     help='with --detach: end with one line {"qdir": ..., "pid": ...} for tools')
     pr.add_argument("--force", action="store_true", help="ignore a placed exo instance")
     pr.add_argument("--lease-wait", type=int, default=1800)
-    pr.add_argument("--on", help="run on another box from [boxes.NAME] in the vqlab config")
+    pr.add_argument("--on", help="run (or --resume) on another box: a [boxes.NAME] "
+                                 "in the vqlab config, or its hostname")
     pr.add_argument("--override-reservation", action="store_true",
                     help="run on a box reserved for someone else (`vqlab reserve`); recorded in state.json")
     pr.add_argument("--keep-preflight", action="store_true",
@@ -433,8 +435,13 @@ def _cmd_run(ap, a) -> int:
     if a.json and not a.detach:
         ap.error("--json reports a detached runner; give --detach")
     if a.on:
-        if not a.file:
-            ap.error("--on takes a queue file")
+        if a.resume:
+            qdir = pathlib.Path(a.resume)
+            if not (qdir / "state.json").is_file():
+                raise SystemExit(f"REFUSED, nothing launched: {qdir} is not a queue dir "
+                                 "(no state.json)")
+            return resume_on(a.on, qdir, load_state(qdir), a.force,
+                             a.override_reservation, a.lease_wait)
         return run_on(a.on, a.file, a.preflight, a.force, a.override_reservation)
     why = resv.refusal("here", a.override_reservation)
     if why:

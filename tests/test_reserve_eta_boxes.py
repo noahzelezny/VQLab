@@ -210,9 +210,93 @@ def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):
     assert "no [boxes.NAME]" in capsys.readouterr().out
 
 
+def _readable_ssh(argv, **kw):
+    paths = json.loads(shlex.split(argv[-1])[-1])
+    return subprocess.CompletedProcess(argv, 0, json.dumps(
+        [{"path": p, "exists": True, "readable": True} for p in paths]), "")
+
+
+def test_resume_on_another_box(cfg, monkeypatch, capsys):
+    d = cfg / "q-m4" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({
+        "status": "stopped", "host": "m4", "qdir": "/shared/q-m4/night", "steps": []}))
+    probed, sent = [], []
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: probed.append(argv)
+                        or _readable_ssh(argv))
+    monkeypatch.setattr(rq, "_fast_forward", lambda clone: "abc1234567")
+    monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
+    monkeypatch.setattr(runner, "run", lambda *a, **k: pytest.fail("resumed here"))
+    assert runner.main(["run", "--on", "m4", "--resume", str(d), "--force"]) == 0
+    assert "/shared/q-m4/night" in json.loads(shlex.split(probed[0][-1])[-1])
+    (argv,) = sent
+    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@m4"]
+    assert "VQLAB_BOX=m4 " in argv[-1] and f"VQLAB_CONFIG={cfg}/m4.toml" in argv[-1]
+    assert argv[-1].endswith("queue run --resume /shared/q-m4/night --force "
+                             "--lease-wait 1800 --detach")
+
+
+def test_resume_on_a_missing_qdir_is_refused(cfg, monkeypatch):
+    monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(SystemExit, match="REFUSED, nothing launched"):
+        runner.main(["run", "--on", "m4", "--resume", str(cfg / "no-such-queue")])
+
+
+def test_resume_on_refuses_a_reserved_box(cfg, monkeypatch):
+    d = cfg / "q-m4" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"status": "stopped", "host": "m4",
+                                              "steps": []}))
+    monkeypatch.setattr(rq.resv, "refusal", lambda name, _override: f"{name} is reserved")
+    monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(SystemExit, match="m4 is reserved"):
+        runner.main(["run", "--on", "m4", "--resume", str(d)])
+
+
 def test_box_for_host_matches_name_or_hostname(cfg):
     assert C.box_for_host("M4") == "m4" and C.box_for_host("elsewhere") is None
     assert C.box_for_host(None) is None
+
+
+def test_two_boxes_answering_one_name_are_refused(cfg):
+    """A role NAME equal to another box's host is ambiguous: refused, naming
+    both, never the first; and an IP's first octet is not a short name."""
+    with (cfg / "config.toml").open("a") as f:
+        f.write('[boxes.alpha]\nssh = "u@host-a"\n[boxes.beta]\nssh = "u@alpha.lan"\n'
+                '[boxes.ipa]\nssh = "u@192.0.2.2"\n[boxes.ipb]\nssh = "u@192.0.2.3"\n')
+    C._file_table.cache_clear()
+    with pytest.raises(SystemExit, match="alpha, beta"):
+        C.box_for_host("alpha")
+    with pytest.raises(SystemExit, match="more than one box"):
+        C.box_models("u@alpha")
+    assert C.box_for_host("192") is None
+    assert C.box_for_host("192.0.2.3") == "ipb" and C.box_models("u@192.0.2.2") is None
+
+
+def test_stop_by_the_hostname_the_remote_runner_recorded(cfg, monkeypatch):
+    """A remote runner records its own short hostname, which need not be the
+    box NAME; with no `hostname` key the box's `ssh` host still names it."""
+    with (cfg / "config.toml").open("a") as f:
+        f.write(f'[boxes.peer]\nssh = "u@box-b.local"\nrepo = "{cfg}/clone"\n'
+                f'python = "/py"\nconfig = "{cfg}/peer.toml"\nqueue_dir = "{cfg}/q-peer"\n')
+    C._file_table.cache_clear()
+    assert C.box_for_host("Box-B") == "peer" and C.box_for_host("box") is None
+    d = cfg / "q-peer" / "night"
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7,
+                                              "host": "box-b", "steps": []}))
+    sent = []
+    monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
+    monkeypatch.setattr(runner.os, "kill", lambda *a: pytest.fail("signalled a local pid"))
+    assert runner.main(["stop", str(d)]) == 0
+    (argv,) = sent
+    assert argv[-2] == "u@box-b.local" and "VQLAB_BOX=peer " in argv[-1]
+    assert argv[-1].endswith(f"queue stop {d}")
+    # and --on takes that hostname too
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: _readable_ssh(argv))
+    monkeypatch.setattr(rq, "_fast_forward", lambda clone: "abc1234567")
+    assert runner.main(["run", "--on", "box-b", "--resume", str(d)]) == 0
+    assert "VQLAB_BOX=peer " in sent[-1][-1] and f"--resume {d} " in sent[-1][-1]
 
 
 def test_a_box_with_no_clone_cannot_run_queues_and_says_so(cfg, monkeypatch):

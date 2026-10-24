@@ -32,6 +32,7 @@ a lab box with `pytest -m lab`.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -53,7 +54,6 @@ PREFIX_ORDER = '_order = ("mlx_lm", "mlx_vlm")'
 
 def _run(argv: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess:
     env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-    import os
     env = {**os.environ, **env}
     return subprocess.run([sys.executable, *argv], cwd=cwd or REPO,
                           capture_output=True, text=True, env=env, timeout=600)
@@ -68,7 +68,27 @@ def _arch_importable(model_type: str) -> bool:
     return proc.returncode == 0
 
 
-def _a_multimodal_artifact(require_current_shim: bool = False) -> pathlib.Path | None:
+def _mlx_lm_arch_is_text_only(model_type: str) -> bool:
+    """Whether `mlx_lm.models.<model_type>` is a TEXT-ONLY arch in the
+    interpreter `vqlab.cli` runs: with Knurlogic's arch finder installed, as
+    every vqlab command installs it. Only then does the mutant's mlx_lm-first
+    order bind an arch without the multimodal surface. The finder serves some
+    names (glm5_next) as a multimodal arch, so mlx_lm-first still reaches the
+    tower there and a static PASS on the mutant is correct, not a blind gate.
+    Imports the arch module only; no weights."""
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "import importlib, sys, vqlab; vqlab.use_knurlogic_arch(); "
+         "from vqlab.gate.vision_smoke import MULTIMODAL_SURFACE as S; "
+         "m = importlib.import_module(f'mlx_lm.models.{sys.argv[1]}'); "
+         "sys.exit(0 if not all(hasattr(m, n) for n in S) else 1)",
+         model_type], capture_output=True, check=False,
+        env={**os.environ, "PYTHONPATH": str(SRC)})
+    return proc.returncode == 0
+
+
+def _a_multimodal_artifact(require_current_shim: bool = False,
+                           text_only_under_finder: bool = False) -> pathlib.Path | None:
     """A local artifact that declares a vision or audio tower.
 
     ``require_current_shim`` matters for the mutation test: not every artifact
@@ -91,10 +111,13 @@ def _a_multimodal_artifact(require_current_shim: bool = False) -> pathlib.Path |
             continue
         if not (data.get("vision_config") or data.get("audio_config")):
             continue
-        # The arch must be importable in the interpreter the test spawns:
-        # glm5_next lives in neither mlx-lm nor mlx-vlm (a serving stack
-        # registers its own), so a GLM rung cannot be smoked here at all.
-        if not _arch_importable(data.get("model_type", "")):
+        # The arch must be importable in the interpreter the test spawns.
+        # Under vqlab.cli, Knurlogic's finder also serves names stock mlx-lm
+        # lacks (glm5_next among them) as mlx_lm.models.<name>.
+        mt = data.get("model_type", "")
+        if not _arch_importable(mt):
+            continue
+        if text_only_under_finder and not _mlx_lm_arch_is_text_only(mt):
             continue
         if require_current_shim:
             try:
@@ -150,9 +173,12 @@ def test_vision_arm_fails_the_historical_bug():
     PASS unconditionally — and an unconditional PASS is exactly what the old
     gate set was.
     """
-    art = _a_multimodal_artifact(require_current_shim=True)
+    # Only an arch the finder serves TEXT-ONLY under mlx_lm can expose the
+    # bug: for a multimodal one (glm5_next) the mutant still binds the tower.
+    art = _a_multimodal_artifact(require_current_shim=True, text_only_under_finder=True)
     if art is None:
-        pytest.skip("no re-bundled multimodal artifact on this box to mutate")
+        pytest.skip("no re-bundled multimodal artifact whose mlx_lm arch is "
+                    "text-only on this box to mutate")
     model_py = (art / "model.py").read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as tmp:
