@@ -75,6 +75,7 @@ import numpy as np
 
 from vqlab import config
 from vqlab.core.box import memory
+from vqlab.core.box.device import default_device
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.fit import (
     cross_template,
@@ -93,14 +94,6 @@ from vqlab.util.ranges import parse_ranges
 
 SELFGEN_TOKENS = 65536      # training tokens `targets` self-generates by default
 _log = make_log(stamp=True)
-
-
-def _use_device(name: str) -> None:
-    """`--device cpu` runs everything on the CPU (a smoke on a busy GPU box;
-    the runtime's Metal kernels cannot run there, so skip parity)."""
-    if name == "cpu":
-        import mlx.core as mx
-        mx.set_default_device(mx.cpu)
 
 
 def _targets_watchdog(a) -> Callable[[], None] | None:
@@ -168,7 +161,6 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
     selfgen.note_answer_run(out, {"memory": mem, "batch_size": a.batch_size,
                                   "longest_prompt": longest,
                                   **selfgen.resume_facts(how, answered)})
-    _use_device(a.device)
     model, tok = load_artifact(a.model)
     selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
                            memory.step_watchdog("generation", a.force_memory))
@@ -209,7 +201,6 @@ def cmd_targets(a) -> int:
     mem = memory.guard(mem_estimate.topk_forward_bytes(teacher.size(), a.batch_size, a.seq_len,
                                                        vocab_size(teacher.config)),
                        "the targets pass", a.force_memory, _log)
-    _use_device(a.device)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
     # 35B bf16 teacher's reads inside a GPU command buffer trip the watchdog.
@@ -348,7 +339,6 @@ def cmd_train(a) -> int:
     re-running the same command: the run record is checked or written, the
     trainable tensors proven exportable, the graph's parity with the runtime
     gated, then the loop runs."""
-    _use_device(a.device)
     cfg = distill_train.TrainConfig(
         groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
@@ -763,6 +753,7 @@ def parser() -> argparse.ArgumentParser:
                    help="refuse an export estimated to write more than this many GB")
     e.add_argument("--allow-heavy-writes", action="store_true",
                    help="export past --max-write-gb anyway")
+    e.set_defaults(device="gpu")              # export writes; it has no --device
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 
@@ -780,7 +771,10 @@ def main(argv=None) -> int:
                  "`vqlab fit distill selftest` (or python -m "
                  "vqlab.selftest.distill_checks)")
     try:
-        return COMMANDS[a.cmd](a)
+        # `--device cpu` runs the command on the CPU (a smoke on a busy GPU
+        # box; the runtime's Metal kernels cannot run there, so skip parity)
+        with default_device(a.device):
+            return COMMANDS[a.cmd](a)
     except (DistillError, memory.TooLargeForMachine) as e:
         sys.exit(f"REFUSED: {e}")
     except memory.MemoryPressure as e:

@@ -3,7 +3,6 @@ reused), handed to ONE kl-ladder call (faked: it is the GPU step), and
 paired against the base's arrays into one step x corpus table."""
 import json
 
-import mlx.core as mx
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
@@ -18,12 +17,7 @@ BUILD = {"mlx": "0.31.2", "mlx_lm": "0.31.3", "arch_sha256": "aa", "scorer_varia
 CORPORA = ["code", "prose"]
 
 
-@pytest.fixture(autouse=True)
-def _cpu():
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def _run(tmp_path):

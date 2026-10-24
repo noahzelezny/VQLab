@@ -13,12 +13,7 @@ from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import synthetic_model as sm
 
 
-@pytest.fixture(autouse=True)
-def _cpu():
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def test_targets_prefix_keeps_each_rows_first_positions(tmp_path):

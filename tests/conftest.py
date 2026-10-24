@@ -50,6 +50,33 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
+@pytest.fixture(autouse=True)
+def _isolated():
+    """Every test leaves the process as it found it: MLX's default device
+    (a test, or library code such as `fit distill --device cpu`, may set
+    it), every VQLAB_* variable, and vqlab.config's cached file reads."""
+    import mlx.core as mx
+
+    from vqlab import config
+    device = mx.default_device()
+    env = {k: v for k, v in os.environ.items() if k.startswith("VQLAB_")}
+    yield
+    mx.set_default_device(device)
+    for k in [k for k in os.environ if k.startswith("VQLAB_") and k not in env]:
+        del os.environ[k]
+    os.environ.update(env)
+    config._file_paths.cache_clear()
+    config._file_table.cache_clear()
+
+
+@pytest.fixture
+def cpu():
+    """Run the test on the CPU device (tiny models; deterministic scatter-
+    adds); `_isolated` restores the device after it."""
+    import mlx.core as mx
+    mx.set_default_device(mx.cpu)
+
+
 @pytest.fixture
 def lab_dirs(tmp_path, monkeypatch):
     """Every lab location these tests touch, each an empty folder under

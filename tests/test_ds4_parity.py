@@ -17,12 +17,7 @@ A = pytest.importorskip("mlx_lm.models.deepseek_v4")
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(autouse=True)
-def _cpu():
-    prev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(prev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def _silu(x):

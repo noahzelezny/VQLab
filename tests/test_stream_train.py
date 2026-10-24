@@ -22,12 +22,7 @@ from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import write_json_atomic
 
 
-@pytest.fixture(autouse=True)
-def _cpu():
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
+pytestmark = pytest.mark.usefixtures("cpu")
 
 
 def test_streamed_step_equals_whole_step_in_both_stores(tmp_path):

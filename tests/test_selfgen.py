@@ -185,16 +185,7 @@ def tiny():
     return m
 
 
-@pytest.fixture
-def on_cpu():
-    import mlx.core as mx
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
-
-
-def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, on_cpu):
+def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, cpu):
     from mlx_lm import batch_generate
     from mlx_lm.sample_utils import make_sampler
     greedy = make_sampler(temp=0.0)
@@ -208,7 +199,7 @@ def test_continuous_batching_is_greedy_equal_to_fixed_batches(tiny, on_cpu):
     assert selfgen.batch_continue(tiny, _Tiny, PROMPTS, greedy, 12, 3) == fixed
 
 
-def test_a_finished_sequence_admits_the_next_prompt(tiny, on_cpu):
+def test_a_finished_sequence_admits_the_next_prompt(tiny, cpu):
     from mlx_lm.sample_utils import make_sampler
     order = [i for i, _ in selfgen.continuous_answers(tiny, _Tiny, PROMPTS,
                                                       make_sampler(temp=0.0), 12, 3)]
@@ -218,7 +209,7 @@ def test_a_finished_sequence_admits_the_next_prompt(tiny, on_cpu):
 
 
 def test_a_memory_pause_keeps_finished_answers_and_the_rerun_resumes(
-        tiny, on_cpu, tmp_path, monkeypatch):
+        tiny, cpu, tmp_path, monkeypatch):
     from vqlab.core.box import memory
     todo = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
             for i, p in enumerate(PROMPTS)]
@@ -374,7 +365,7 @@ def test_chat_framing_sends_each_seed_as_a_user_turn(tmp_path):
     assert names == selfgen.SEEDS and prompts[0] == [7, 3, 8]
 
 
-def test_generators_are_recycled_without_changing_greedy_answers(tiny, on_cpu, monkeypatch):
+def test_generators_are_recycled_without_changing_greedy_answers(tiny, cpu, monkeypatch):
     """F217: a generator's Metal buffer count grows with its lifetime, so one
     admits for RECYCLE_AFTER_STEPS steps, drains and is replaced; greedy
     answers are the same whatever the recycling."""
@@ -417,7 +408,7 @@ def _tiny_hybrid():
     return m
 
 
-def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(on_cpu, monkeypatch):
+def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(cpu, monkeypatch):
     from mlx_lm.sample_utils import make_sampler
     model, greedy = _tiny_hybrid(), make_sampler(temp=0.0)
     want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))

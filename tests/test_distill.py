@@ -233,16 +233,7 @@ def test_rest_loss_refuses_a_temperature(tmp_path):
                       "--out", str(tmp_path / "r"), "--loss", "rest", "--device", "cpu"])
 
 
-@pytest.fixture
-def _cpu():
-    import mlx.core as mx
-    dev = mx.default_device()
-    mx.set_default_device(mx.cpu)
-    yield
-    mx.set_default_device(dev)
-
-
-@pytest.mark.usefixtures("_cpu")
+@pytest.mark.usefixtures("cpu")
 def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeypatch):
     """`targets --text --student-template`: the teacher scores its own rows,
     the cache holds the student's rows with weights on the answer only,
