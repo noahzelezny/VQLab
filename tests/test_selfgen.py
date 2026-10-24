@@ -88,6 +88,9 @@ class _ChatTok:
                             enable_thinking):
         return [100, 101] if enable_thinking else [100]
 
+    def decode(self, ids):
+        return " ".join(map(str, ids))
+
 
 def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
     from vqlab.core.box import knurlogic_client as kc
@@ -104,6 +107,8 @@ def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
     rec = selfgen.served_answer("http://x", "m", _ChatTok(), {"id": "q", "messages": []},
                                 how)
     assert rec["tokens"] == [100, 101, 7, 8] and rec["finish"] == "stop"
+    assert rec["prompt_tokens"] == 2 and rec["answer"] == "7 8"
+    assert rec["messages"] == []
     assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
     assert sent["doc"]["seed"] == selfgen.request_seed(1234, "q")
     assert sent["headers"] == selfgen.NO_CACHE_KEEP

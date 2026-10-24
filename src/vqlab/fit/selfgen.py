@@ -244,9 +244,21 @@ def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> 
                                      tokenize=True,
                                      enable_thinking=thinking.get("applied", "on") != "off")
     done = [int(x["id"]) for x in choice["logprobs"]["content"]]
-    return {"id": row["id"], "category": row.get("category"), "holdout": bool(row.get("holdout")),
-            "tokens": [int(t) for t in prompt] + done, "finish": choice.get("finish_reason"),
+    return {**answer_row(tok, row, prompt, done), "finish": choice.get("finish_reason"),
             "thinking": thinking}
+
+
+def answer_row(tok, row: dict, prompt: Sequence[int], answer: Sequence[int]) -> dict:
+    """One answered conversation as `generate` stores it: the prompt's id,
+    category and holdout flag, the writer-template ids of prompt + answer
+    (`tokens`, `prompt_tokens` of them the prompt), and the conversation
+    itself (`messages`, `answer` text), so a later step can re-render it
+    under another model's template (targets --student-template)."""
+    return {"id": row["id"], "category": row.get("category"),
+            "holdout": bool(row.get("holdout")),
+            "tokens": [int(t) for t in prompt] + [int(t) for t in answer],
+            "prompt_tokens": len(prompt), "messages": row["messages"],
+            "answer": tok.decode([int(t) for t in answer])}
 
 
 def answer_record_path(out: Path) -> Path:
@@ -400,9 +412,7 @@ def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch
     with _answer_sink(out, len(todo), log) as put:
         for i, ids in continuous_answers(model, tok, prompts, make_sampler(temp=how.temp),
                                          how.max_tokens, batch_size, check):
-            r = todo[i]
-            put({"id": r["id"], "category": r.get("category"),
-                 "holdout": bool(r.get("holdout")), "tokens": ids})
+            put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
 
 
 def chat_prompt(tok, messages: list[dict]) -> list[int]:
