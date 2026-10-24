@@ -373,17 +373,23 @@ def test_chat_framing_sends_each_seed_as_a_user_turn(tmp_path):
     assert names == selfgen.SEEDS and prompts[0] == [7, 3, 8]
 
 
-def test_continuous_answers_empty_the_buffer_cache_and_keep_their_answers(
-        tiny, on_cpu, monkeypatch):
-    """F217: a long continuous batch ran out of Metal buffers; the cache is
-    emptied every CLEAR_CACHE_EVERY_STEPS, and the answers do not change."""
-    import mlx.core as mx
+def test_generators_are_recycled_without_changing_greedy_answers(tiny, on_cpu, monkeypatch):
+    """F217: a generator's Metal buffer count grows with its lifetime, so one
+    admits for RECYCLE_AFTER_STEPS steps, drains and is replaced; greedy
+    answers are the same whatever the recycling."""
+    import importlib
+
     from mlx_lm.sample_utils import make_sampler
+    G = importlib.import_module("mlx_lm.generate")    # the package attr is the function
     greedy = make_sampler(temp=0.0)
     want = dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3))
-    cleared = []
-    real = mx.clear_cache
-    monkeypatch.setattr(mx, "clear_cache", lambda: (cleared.append(1), real()))
-    monkeypatch.setattr(selfgen, "CLEAR_CACHE_EVERY_STEPS", 2)
-    assert dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3)) == want
-    assert len(cleared) >= 5
+    made = []
+    real = G.BatchGenerator
+
+    def counted(*a, **k):
+        made.append(1)
+        return real(*a, **k)
+    monkeypatch.setattr(G, "BatchGenerator", counted)
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 2)
+    got = dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, greedy, 12, 3))
+    assert got == want and len(got) == len(PROMPTS) and len(made) >= 3

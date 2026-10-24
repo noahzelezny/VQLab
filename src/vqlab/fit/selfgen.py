@@ -23,6 +23,7 @@ sha256). A resume must match it, so one file never mixes two writers; and
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import json
@@ -199,11 +200,14 @@ SEED_MASK = 0x7FFFFFFF     # a request seed is a non-negative 31-bit int
 # local generation: memory checked every this many decode steps (~3 s at the
 # ~10 tok/s per row ANSWER_TIMEOUT_S is sized from)
 CHECK_EVERY_STEPS = 32
-# MLX's buffer cache keeps every freed KV block for reuse, and a continuous
-# batch frees and reallocates blocks without end: the 27B at batch 16 died
-# in metal::malloc ("Resource limit (499000) exceeded", a buffer COUNT, at
-# 58 GiB in use) after ~40 min (F217). Emptying the cache this often bounds it.
-CLEAR_CACHE_EVERY_STEPS = 256
+# A BatchGenerator's Metal buffer count grows with its lifetime: the 27B at
+# batch 16 died in metal::malloc ("Resource limit (499000) exceeded", a
+# buffer COUNT, at 58 GiB in use) ~40 min into one generator, twice, and
+# emptying the buffer cache every 256 steps did not stop it (F217). F215's
+# fixed batches, a fresh generator per batch, never hit it. So a generator
+# admits prompts only for its first RECYCLE_AFTER_STEPS decode steps, drains
+# its live sequences (at most max_tokens more), and is replaced.
+RECYCLE_AFTER_STEPS = 4096
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
 KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
@@ -372,36 +376,57 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
                        check: Callable[[], None] | None = None
                        ) -> Iterator[tuple[int, list[int]]]:
     """(index into `prompts`, its ids plus the continuation) as each sequence
-    finishes, through ONE mlx-lm BatchGenerator holding `batch_size` live
-    sequences: a finished sequence's rows leave the batch's caches and the
-    next prompt is admitted, so memory follows the live sequences, not the
-    longest answer of a fixed batch. An EOS ends a sequence and is not kept,
-    as batch_generate does. `check()` runs every CHECK_EVERY_STEPS decode steps
-    (memory.watchdog: it raises, and the answers already yielded stand); the
-    buffer cache is emptied every CLEAR_CACHE_EVERY_STEPS."""
+    finishes, `batch_size` live sequences at a time through an mlx-lm
+    BatchGenerator: a finished sequence's rows leave the batch's caches and
+    the next prompt is admitted, so memory follows the live sequences, not
+    the longest answer of a fixed batch. A generator admits for
+    RECYCLE_AFTER_STEPS steps, drains, and is replaced (its buffer count
+    grows with its lifetime). An EOS ends a sequence and is not kept, as
+    batch_generate does. `check()` runs every CHECK_EVERY_STEPS decode steps
+    (memory.watchdog: it raises, and the answers already yielded stand)."""
     import mlx.core as mx
+    todo = collections.deque(range(len(prompts)))
+    while todo:
+        yield from _one_generator(model, tokenizer, prompts, todo, sampler, max_tokens,
+                                  batch_size, check)
+        mx.clear_cache()
+
+
+def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
+                   sampler, max_tokens: int, batch_size: int,
+                   check: Callable[[], None] | None) -> Iterator[tuple[int, list[int]]]:
+    """continuous_answers' one generator: prompts taken from `todo` as
+    slots free, until RECYCLE_AFTER_STEPS, then its live sequences drained."""
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
                          sampler=sampler, max_tokens=max_tokens,
                          completion_batch_size=batch_size,
                          prefill_batch_size=min(batch_size, PREFILL_BATCH))
+    index: dict[int, int] = {}
+    got: dict[int, list[int]] = {}
+
+    def admit(n: int) -> None:
+        take = [todo.popleft() for _ in range(min(n, len(todo)))]
+        if take:
+            for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
+                index[u], got[u] = i, []
     try:
-        uids = gen.insert([list(p) for p in prompts])
-        index = {u: i for i, u in enumerate(uids)}
-        got: dict[int, list[int]] = {u: [] for u in uids}
+        admit(batch_size)
         steps = 0
         while responses := gen.next_generated():
+            freed = 0
             for r in responses:
                 if r.finish_reason != "stop":
                     got[r.uid].append(int(r.token))
                 if r.finish_reason is not None:
-                    i = index[r.uid]
+                    i = index.pop(r.uid)
+                    freed += 1
                     yield i, [int(t) for t in prompts[i]] + got.pop(r.uid)
             steps += 1
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
-            if steps % CLEAR_CACHE_EVERY_STEPS == 0:
-                mx.clear_cache()
+            if freed and steps < RECYCLE_AFTER_STEPS:
+                admit(freed)
     finally:
         gen.close()
 
