@@ -38,8 +38,13 @@ DEQUANTIZED in the model's dtype and its quantization / VQ config entry is
 dropped (re-quantizing the merged model is a separate build, never done
 here: it is a new rung to fit and gate). One `model-merged-LNNN.safetensors`
 per layer, a layer at a time. The build record's `lora` block names the
-rank, alpha and the dequantized modules. `--tuned` scores a LoRA snapshot
-unmerged, by wrapping the scorer's model (`apply_tuned`).
+rank, alpha and every merged module with its kind and `retained` fraction.
+MERGED IS NOT UNMERGED. The merged weight is rounded to 16 bits (an update
+under half an ulp of W vanishes: `retained`), and a quantized module leaves
+its quantized forward for a plain bf16 GEMM, so the export computes a
+different function from the snapshot `--tuned` scores (unmerged, by
+wrapping the scorer's model, `apply_tuned`). A `--tuned` number does not
+transfer: gate a merged export with its own kl-ladder.
 
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
@@ -86,6 +91,9 @@ VQ_TENSORS = ("codes", "codebook", "vq_scales")
 MATERIALIZED = "model-materialized-L{:03d}.safetensors"
 # ...and a LoRA export its merged weights
 MERGED = "model-merged-L{:03d}.safetensors"
+# a merged module keeping less than this fraction of its update (after the
+# base dtype's rounding) is warned about (merge_lora)
+RETAINED_WARN = 0.5
 
 
 def checkpointer(run: Path) -> distill_train.Checkpointer:
@@ -120,9 +128,9 @@ def scores_in_place(rec: dict) -> bool:
     """Whether a run's params can be scored loaded onto its base
     (`apply_tuned`): its export is the base's own tensors re-valued, not
     materialized weights or re-chosen vq-latent codes. A LoRA run is: its
-    adapters run beside the base's own forward, unmerged (the merged
-    export rounds W + scale*B*A to the model dtype once, so the two differ
-    by that rounding only)."""
+    adapters run unmerged beside the base's own forward. That is NOT what
+    its merged export computes (weight rounding, and a quantized module's
+    plain bf16 path; module docstring), so the export is gated on its own."""
     return not materialized(rec) and vq_train.Group.VQ_LATENT.value not in _groups(rec)
 
 
@@ -248,15 +256,17 @@ def tuned_bytes(model_dir: Path, spec: str | None) -> int:
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
-            at_init: bool, plain: bool, merged: dict[str, str] | None = None) -> dict:
+            at_init: bool, plain: bool, merged: dict[str, dict] | None = None) -> dict:
     """The build record's method block (`merged`: a LoRA export's module ->
-    kind, merge_lora's)."""
+    {kind, retained}, merge_lora's)."""
     tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
     lora = None if merged is None else {
         "rank": rec["config"]["lora_rank"], "alpha": rec["config"]["lora_alpha"],
         "merge": "W + (alpha/r) B A in fp32, into the weight the base computes with",
-        "modules": len(merged),
-        "dequantized": sorted(m for m, k in merged.items() if k != "plain"),
+        "modules": merged,
+        "retained_warn_below": RETAINED_WARN,
+        "gate": "score this export itself (kl-ladder); a --tuned snapshot score does not "
+                "transfer to it",
         "requantize": "a quantized module is written dequantized in the model dtype; "
                       "re-quantizing the merged model is a separate build"}
     return {**({"lora": lora} if lora else {}),
@@ -394,7 +404,7 @@ def dense_weight(base: Artifact, m: str, lin: Linear) -> mx.array:
 
 
 def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: float,
-               dtype: mx.Dtype, log: Callable[[str], None]) -> dict[str, str]:
+               dtype: mx.Dtype, log: Callable[[str], None]) -> dict[str, dict]:
     """Write the NEW dir `out`: `base` with every LoRA-adapted module's
     weight merged, W + scale * B A (`vq_train.lora_delta`) in fp32 on the
     weight the base computes with (`dense_weight`), and `params`' other
@@ -402,8 +412,13 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
     affine or VQ one cannot hold the sum in its format, so it is written
     DEQUANTIZED in `dtype` (the model's) and its quantization / VQ config
     entry dropped: re-quantizing the merged model is a separate build.
-    Merged weights go to one `model-merged-LNNN.safetensors` per layer ->
-    module: kind."""
+    Merged weights go to one `model-merged-LNNN.safetensors` per layer.
+    ROUNDING. The sum is stored in a 16-bit dtype, so an update smaller
+    than half an ulp of W is rounded away: per module, `retained` =
+    ||stored - W|| / ||delta|| (W in fp32; for a quantized base it also
+    carries W's own rounding), warned below RETAINED_WARN, and an export in
+    which every merged module stores its base's bits exactly is refused
+    (nothing was merged) -> module: {kind, retained}."""
     lins = {m: stored_linear(base, m) for m in lora_modules(params)}
     rest = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] not in vq_train.LORA_PARAMS}
     dropped = {k for lin in lins.values() for k in lin.stored}
@@ -417,18 +432,35 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
             kept[k] = rest[k]
         return kept
 
+    retained, identical = {}, set()
+
     def merged(m: str) -> mx.array:
         w = dense_weight(base, m, lins[m])
         delta = vq_train.lora_delta(params[f"{m}.{vq_train.LORA_A}"],
                                     params[f"{m}.{vq_train.LORA_B}"], scale)
-        return (w.astype(mx.float32) + delta).astype(w.dtype if lins[m].kind == "plain"
-                                                     else dtype)
+        w32 = w.astype(mx.float32)
+        out = (w32 + delta).astype(w.dtype if lins[m].kind == "plain" else dtype)
+        norm = float(mx.linalg.norm(delta.reshape(-1)).item())
+        moved = float(mx.linalg.norm((out.astype(mx.float32) - w32).reshape(-1)).item())
+        retained[m] = moved / norm if norm else 0.0
+        if lins[m].kind == "plain" and mx.array_equal(out, w).item():
+            identical.add(m)
+        return out
     write_rewritten(base, out, {base.index[k] for k in (*dropped, *rest)}, rewrite)
     weight_map = {k: f for k, f in base.index.items() if k not in dropped}
     _write_layers(out, lins, merged, MERGED, weight_map, log)
+    if len(identical) == len(lins):
+        shutil.rmtree(out, ignore_errors=True)
+        raise DistillError("every merged module stores its base's bits exactly: the "
+                           "adapters' updates round away in the base dtype; nothing to merge")
     kinds = {m: lin.kind for m, lin in lins.items()}
+    low = sorted(m for m, r in retained.items() if r < RETAINED_WARN)
     log(f"merged {len(kinds)} LoRA modules ({sum(k != 'plain' for k in kinds.values())} "
-        f"written dequantized)")
+        f"written dequantized); median retained "
+        f"{sorted(retained.values())[len(retained) // 2]:.3f}")
+    if low:
+        log(f"WARNING: {len(low)} merged modules keep under {RETAINED_WARN:g} of their "
+            f"update after rounding (e.g. {low[0]}); score the export, not the snapshot")
     cfg = dict(base.config)
     for name in ("vq_modules", "vq_linear"):
         if cfg.get(name):
@@ -438,7 +470,7 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
             cfg[name] = {**cfg[name], **{m: False for m, k in kinds.items() if k == "affine"}}
     write_config(out, cfg)
     write_index(out, weight_map)
-    return kinds
+    return {m: {"kind": kinds[m], "retained": retained[m]} for m in kinds}
 
 
 

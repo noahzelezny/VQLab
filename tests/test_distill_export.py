@@ -223,7 +223,7 @@ def test_merge_lora_dequantizes_an_affine_base_and_reproduces_its_logits(tmp_pat
     out = tmp_path / "out"
     kinds = distill_export.merge_lora(Artifact.open(d), out, params, 2.0, mx.float32,
                                       lambda _m: None)
-    assert set(kinds.values()) == {"affine"} and len(kinds) == 14
+    assert {k["kind"] for k in kinds.values()} == {"affine"} and len(kinds) == 14
     q = read_json(out / "config.json")["quantization"]
     assert q["model.layers.0.self_attn.q_proj"] is False
     merged = _merged_model(sm.tiny_lm, out)
@@ -244,7 +244,7 @@ def test_merge_lora_on_vq_experts_reproduces_the_adapted_logits(tmp_path):
     out = tmp_path / "out"
     kinds = distill_export.merge_lora(Artifact.open(d), out, params, 2.0, mx.float32,
                                       lambda _m: None)
-    assert set(kinds.values()) == {"vq"} and len(kinds) == len(entries)
+    assert {k["kind"] for k in kinds.values()} == {"vq"} and len(kinds) == len(entries)
     assert read_json(out / "config.json")["vq_modules"] == {}
     merged = _merged_model(sm.tiny_moe_lm, out)
     assert np.allclose(np.array(merged(x)), np.array(want), atol=1e-3)
@@ -257,3 +257,30 @@ def test_merge_lora_refuses_a_module_the_base_does_not_store(tmp_path):
     with pytest.raises(DistillError, match="stores no linear"):
         distill_export.merge_lora(Artifact.open(d), tmp_path / "out", params, 2.0,
                                   mx.float32, lambda _m: None)
+
+
+def test_merge_lora_records_what_rounding_kept_and_refuses_a_vanished_update(tmp_path):
+    """bf16(W + delta) rounds an update under half an ulp of W away: each
+    module's `retained` fraction is recorded and a low one warned about,
+    and an export whose every merged module stores its base's bits is
+    refused (nothing was merged)."""
+    from vqlab.fit import vq_train
+    model = sm.tiny_lm()
+    model.set_dtype(mx.bfloat16)
+    d = sm.save_tiny_artifact(model, tmp_path / "base")
+    params = _adapt(model, frozenset({vq_train.Group.LORA_ATTN}))
+    logs = []
+    got = distill_export.merge_lora(Artifact.open(d), tmp_path / "out", params, 2.0,
+                                    mx.bfloat16, logs.append)
+    assert all(0.5 < v["retained"] < 1.5 for v in got.values())
+    tiny = {k: v * 1e-12 if k.endswith("lora_b") else v for k, v in params.items()}
+    with pytest.raises(DistillError, match="round away"):
+        distill_export.merge_lora(Artifact.open(d), tmp_path / "out2", tiny, 2.0,
+                                  mx.bfloat16, logs.append)
+    assert not (tmp_path / "out2").exists()
+    some = {k: v * (1e-12 if ".layers.0." in k else 1.0) if k.endswith("lora_b") else v
+            for k, v in params.items()}
+    got = distill_export.merge_lora(Artifact.open(d), tmp_path / "out3", some, 2.0,
+                                    mx.bfloat16, logs.append)
+    assert got["model.layers.0.self_attn.q_proj"]["retained"] < 0.5
+    assert any(m.startswith("WARNING") for m in logs)
