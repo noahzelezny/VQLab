@@ -55,6 +55,11 @@ from vqlab.plan import preflight_ram
 PROBE_DESC = "a yellow circle centred on a dark blue square"
 
 
+# The names a multimodal base arch exports and a text-only one does not:
+# the SURFACE check (F153) asks the bundle's resolved arch for all three.
+MULTIMODAL_SURFACE = ("TextConfig", "VisionConfig", "VisionModel")
+
+
 def _probe_image(path):
     from PIL import Image, ImageDraw
     im = Image.new("RGB", (448, 448), (20, 30, 140))
@@ -456,8 +461,7 @@ def main(argv=None) -> int:
     # ---- 1. SURFACE -------------------------------------------------------
     mod = _load_bundle_module(art)
     arch = getattr(mod, "_arch", None)
-    missing = [n for n in ("TextConfig", "VisionConfig", "VisionModel")
-               if not hasattr(mod, n)]
+    missing = [n for n in MULTIMODAL_SURFACE if not hasattr(mod, n)]
     print(f"bundle base arch : {getattr(arch, '__name__', '?')}")
     if missing:
         raise SystemExit(
