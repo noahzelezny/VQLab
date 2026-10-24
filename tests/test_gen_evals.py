@@ -3,6 +3,7 @@ the real datasets' formats, answered by a fake generator (no model load)."""
 import gzip
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from vqlab.score import gen_evals as G
 FIX = Path(__file__).parent / "fixtures" / "gen_evals"
 
 ANSWERS = {
-    # gsm8k: right, right via last number, wrong, unterminated thinking
+    # gsm8k: right, no marked answer (strict: a fail), wrong, unterminated thinking
     "Tom has 3": "<think>3 plus 4</think>So 3 + 4 = 7.\n#### 7",
     "A book costs": "<think>five times twelve</think>The cost is $60.",
     "There are 1,200": "</think>The answer is 700.",
@@ -70,18 +71,21 @@ def _results(data_dir, monkeypatch):
     return G.run(G.load_items(G.data_paths(a), None), fake_generate, _count)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="code evals need sandbox-exec")
 def test_end_to_end(data_dir, monkeypatch):
     r = _results(data_dir, monkeypatch)
     assert list(r) == list(G.FAMILIES)
     gsm = r["gsm8k"]["summary"]
-    assert (gsm["n"], gsm["score"]) == (4, 0.5)
+    assert (gsm["n"], gsm["score"], gsm["truncated_thinking"]) == (4, 0.25, 1)
     assert gsm["think_tokens_mean"] == pytest.approx((3 + 3 + 0 + 3) / 4)
     he = r["humaneval"]
     assert [i["pass"] for i in he["items"]] == [True, False, False]
     assert he["items"][2]["timed_out"]
+    assert he["summary"]["metric"] == "humaneval_plus"
     ife = r["ifeval"]["summary"]
     assert (ife["scored"], ife["score"]) == (3, 1.0)
     assert ife["unscored_ids"] == ["language:response_language"]
+    assert ife["official_equivalent"] is False   # response_language is unscored
     tools = r["tools"]
     assert tools["summary"]["n"] == 30
     passed = [i["id"] for i in tools["items"] if i["pass"]]
@@ -115,7 +119,7 @@ def test_missing_dataset_refused():
 @pytest.mark.parametrize("text,want", [
     ("<think>a</think> b", G.Split("a", "b")),
     ("a</think>b", G.Split("a", "b")),
-    ("<think>never closed", G.Split("never closed", "")),
+    ("<think>never closed", G.Split("never closed", "", truncated=True)),
     ("plain", G.Split("", "plain")),
 ])
 def test_split_thinking(text, want):
@@ -124,7 +128,7 @@ def test_split_thinking(text, want):
 
 @pytest.mark.parametrize("text,want", [
     ("work\n#### 1,234", "1,234"), ("so \\boxed{42}", "42"),
-    ("The answer is: 17 apples, not 3", "17"), ("x 1 then 2", "2"), ("none", None),
+    ("The answer is: 17 apples, not 3", "17"), ("x 1 then 2", None), ("none", None),
 ])
 def test_final_number(text, want):
     assert G.final_number(text) == want
@@ -140,3 +144,33 @@ def test_shipped_tool_prompts_are_consistent():
     assert len(items) == 30 and len({i.id for i in items}) == 30
     for it in items:
         assert it.gold["schema"]["type"] == "object"
+
+
+class _Tok:
+    """Ids are characters: decode joins them back."""
+    def decode(self, ids):
+        return "".join(ids)
+
+
+def test_answering_restores_the_think_opener_and_order():
+    tok = _Tok()
+
+    def answer(rows, out):   # a fake selfgen writer, answering in reverse order
+        with out.open("w") as f:
+            for r in reversed(rows):
+                cut = r["id"].endswith("0")
+                prompt = list("user: hi\n<think>\n") if cut else list("p")
+                text = "cut off mid-thought" if cut else "plain"
+                f.write(json.dumps({"id": r["id"], "tokens": prompt + list(text),
+                                    "prompt_tokens": len(prompt), "answer": text}) + "\n")
+    texts = G.answering(tok, answer)([[{"role": "user", "content": "a"}]] * 2)
+    assert texts == ["<think>cut off mid-thought", "plain"]
+    assert G.split_thinking(texts[0]).truncated
+    assert not G.opens_thinking(tok, list("<think>x</think>\n"))
+
+
+def test_humaneval_refused_without_a_sandbox(data_dir, monkeypatch):
+    monkeypatch.setattr(G.code_sandbox.sys, "platform", "linux")
+    with pytest.raises(SystemExit, match="humaneval: code evals need macOS"):
+        G.main(["--model", "m", "--out", str(data_dir / "o.json"), "--data-dir",
+                str(data_dir), "--families", "humaneval"])

@@ -5,8 +5,13 @@ KL and ppl say how far a build's next-token distribution moved; they do not
 say whether its answers still work. This runs greedy, thinking-on
 generation over
 
-  gsm8k      exact match on the final number (GSM8K test, `####` gold);
-  humaneval  pass@1, completion + HumanEval+ tests in code_sandbox;
+  gsm8k      exact match on the final number (GSM8K test, `####` gold),
+             STRICT: the number after the last `####`, `\\boxed{}` or
+             "answer is"; a reply naming none of them fails (no fallback
+             to the last number anywhere);
+  humaneval  pass@1, completion + HumanEval+ tests (humaneval_plus: base
+             and plus inputs; the summary's `metric` says humaneval_base
+             when the dataset carries only the base tests) in code_sandbox;
   ifeval     IFEval strict, prompt- and instruction-level (ifeval_checks;
              ids without a checker reported unscored);
   tools      a `<tool_call>{"name", "arguments"}</tool_call>` whose JSON
@@ -14,15 +19,18 @@ generation over
              (the house prompts in referee/tool_calls.json)
 
 and reports per family the score, the mean thinking length (tokens inside
-<think>...</think>) and a refusal-phrase rate, as a JSON file and a table.
+<think>...</think>), a refusal-phrase rate and the truncated-thinking count
+(a reply whose think block never closed: no answer, a fail), as a JSON
+file and a table. Code runs only under macOS sandbox-exec (code_sandbox);
+elsewhere the humaneval family is refused.
 
     vqlab score gen-evals --model <build> --data-dir <dir> --out gen.json
     vqlab score gen-evals --model <build> --endpoint <url> --gsm8k <file> ...
 
 The datasets are LOCAL files (flags, or `--data-dir` holding the DATA_FILES
 names); nothing is downloaded. Generation is fit/selfgen's: a loaded build
-decodes through `continuous_answers`, a served Knurlogic model answers
-through `served_answer` (`--model` then supplies only the tokenizer). The
+decodes through `generate_local`, a served Knurlogic model answers
+through `generate_served` (`--model` then supplies only the tokenizer). The
 two paths are different harnesses: never compare a number across them.
 """
 from __future__ import annotations
@@ -33,13 +41,14 @@ import logging
 import math
 import re
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from vqlab.fit import selfgen
-from vqlab.score import code_sandbox, ifeval_checks, json_schema
+from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema
 from vqlab.util.fs import read_jsonl, write_json_atomic
 
 log = logging.getLogger(__name__)
@@ -65,23 +74,41 @@ CountTokens = Callable[[str], int]
 
 
 # ------------------------------------------------------------- answers
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+
+
 @dataclass(frozen=True)
 class Split:
-    """An answer cut at its thinking: `thinking` inside <think>...</think>
-    (the template may have opened the tag in the prompt), `answer` after it.
-    An unterminated think block is all thinking and no answer."""
+    """An answer cut at its thinking: `thinking` inside <think>...</think>,
+    `answer` after it. An unterminated think block is all thinking, no
+    answer, and `truncated` (the length cap ended it mid-thought)."""
     thinking: str
     answer: str
+    truncated: bool = False
 
 
 def split_thinking(text: str) -> Split:
-    body = text.split("<think>", 1)[1] if "<think>" in text else text
-    if "</think>" in body:
-        thinking, answer = body.split("</think>", 1)
+    """Cut `text`; the generators start it with THINK_OPEN whenever the chat
+    template opened the block in the prompt (`with_opener`)."""
+    body = text.split(THINK_OPEN, 1)[1] if THINK_OPEN in text else text
+    if THINK_CLOSE in body:
+        thinking, answer = body.split(THINK_CLOSE, 1)
         return Split(thinking.strip(), answer.strip())
-    if "<think>" in text:
-        return Split(body.strip(), "")
+    if THINK_OPEN in text:
+        return Split(body.strip(), "", truncated=True)
     return Split("", text.strip())
+
+
+def opens_thinking(tok, prompt: Sequence[int]) -> bool:
+    """Whether a rendered prompt ends inside a think block the template
+    opened for the model (so the reply itself carries no opener)."""
+    tail = tok.decode(list(prompt[-8:]))
+    return THINK_OPEN in tail and THINK_CLOSE not in tail.rsplit(THINK_OPEN, 1)[1]
+
+
+def with_opener(tok, prompt: Sequence[int], text: str) -> str:
+    """`text` with THINK_OPEN restored when its prompt opened the block."""
+    return THINK_OPEN + text if opens_thinking(tok, prompt) else text
 
 
 def is_refusal(answer: str) -> bool:
@@ -112,11 +139,18 @@ def gsm8k_items(path: Path) -> list[Item]:
 
 
 def humaneval_items(path: Path) -> list[Item]:
-    """EvalPlus's HumanEvalPlus.jsonl(.gz): {task_id, prompt, entry_point, test}."""
+    """A HumanEval+ file in any layout humaneval_plus reads: each item's gold
+    holds its prompt, entry point, test code and which tests they are (a
+    release file's expected outputs are computed once, then cached)."""
+    rows = read_jsonl(path, strict=True)
+    release = [r for r in rows if humaneval_plus.mode_of(r) is humaneval_plus.Mode.RELEASE]
+    expected = humaneval_plus.expected_outputs(path, release) if release else {}
     return [Item("humaneval", r["task_id"],
                  _user(f"{HUMANEVAL_INSTRUCTION}\n\n```python\n{r['prompt']}```"),
-                 {k: r[k] for k in ("prompt", "entry_point", "test")})
-            for r in read_jsonl(path, strict=True)]
+                 {"prompt": r["prompt"], "entry_point": r["entry_point"],
+                  "tests": humaneval_plus.tests_for(r, expected.get(r["task_id"])),
+                  "mode": humaneval_plus.mode_of(r).value})
+            for r in rows]
 
 
 def ifeval_items(path: Path) -> list[Item]:
@@ -155,15 +189,15 @@ NUMBER = r"-?\$?\d[\d,]*(?:\.\d+)?"
 
 
 def final_number(answer: str) -> str | None:
-    """The answer's final number: after the last `####`, else the last
-    \\boxed{}, else after "answer is", else the last number in the text."""
+    """The answer's final number, strictly: after the last `####`, else the
+    last \\boxed{}, else after the last "answer is"; None otherwise (a
+    last-number-anywhere fallback credits a reply that never answered)."""
     for pattern in (rf"####\s*({NUMBER})", rf"\\boxed\{{\s*({NUMBER})",
                     rf"answer is[:\s]*\**\s*({NUMBER})"):
         hits = re.findall(pattern, answer, flags=re.IGNORECASE)
         if hits:
             return hits[-1]
-    hits = re.findall(NUMBER, answer)
-    return hits[-1] if hits else None
+    return None
 
 
 def _as_float(number: str | None) -> float | None:
@@ -189,13 +223,13 @@ def extract_code(answer: str) -> str:
 
 
 def humaneval_program(item: Item, answer: str) -> str:
-    """Prompt + completion + tests + check(entry_point). A completion that
+    """Prompt + completion + the item's tests. A completion that
     redefines the entry point follows the prompt (the later def wins, the
     prompt's imports stay); a body-only completion is appended to it."""
     code, g = extract_code(answer), item.gold
     joint = "\n" if re.search(rf"^def {re.escape(g['entry_point'])}\s*\(", code,
                               flags=re.MULTILINE) else ""
-    return f"{g['prompt']}{joint}{code}\n\n{g['test']}\n\ncheck({g['entry_point']})\n"
+    return f"{g['prompt']}{joint}{code}\n\n{g['tests']}"
 
 
 def grade_humaneval(item: Item, answer: str) -> dict:
@@ -232,29 +266,44 @@ GRADERS: dict[str, Callable[[Item, str], dict]] = {
 
 
 # -------------------------------------------------------------- harness
+def grade_split(family: str, item: Item, split: Split) -> dict:
+    """The family's grade of an answer; a truncated think block is a fail
+    with nothing to grade."""
+    if split.truncated:
+        return {"pass": False, "error": "thinking never closed"}
+    return GRADERS[family](item, split.answer)
+
+
 def run_family(family: str, items: Sequence[Item], generate: Generate,
                count_tokens: CountTokens) -> dict:
     """Generate every item's answer, grade it, and summarize the family."""
     texts = generate([it.messages for it in items])
     splits = [split_thinking(t) for t in texts]
-    grade = GRADERS[family]
     with ThreadPoolExecutor(SANDBOX_WORKERS if family == "humaneval" else 1) as pool:
-        grades = list(pool.map(grade, items, [s.answer for s in splits]))
+        grades = list(pool.map(lambda it, s: grade_split(family, it, s), items, splits))
     rows = [{"id": it.id, **g, "think_tokens": count_tokens(s.thinking) if s.thinking else 0,
-             "refusal": is_refusal(s.answer), "text": t}
+             "refusal": is_refusal(s.answer), "truncated_thinking": s.truncated, "text": t}
             for it, s, g, t in zip(items, splits, grades, texts, strict=True)]
-    return {"summary": summarize(family, rows), "items": rows}
+    return {"summary": summarize(family, rows, items), "items": rows}
 
 
-def summarize(family: str, rows: list[dict]) -> dict:
-    """Score over the scored items, mean thinking tokens, refusal rate; IFEval
-    adds instruction-level accuracy and the unscored ids."""
+def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict:
+    """Score over the scored items, mean thinking tokens, refusal rate and
+    truncated-thinking count; HumanEval names the tests `items` ran (its
+    `metric`), IFEval adds instruction-level accuracy, the unscored ids and
+    whether its checkers are the official ones."""
     scored = [r["pass"] for r in rows if r["pass"] is not None]
     out = {"n": len(rows), "scored": len(scored),
            "score": sum(scored) / len(scored) if scored else None,
            "think_tokens_mean": sum(r["think_tokens"] for r in rows) / len(rows) if rows else 0.0,
-           "refusal_rate": sum(r["refusal"] for r in rows) / len(rows) if rows else 0.0}
+           "refusal_rate": sum(r["refusal"] for r in rows) / len(rows) if rows else 0.0,
+           "truncated_thinking": sum(r["truncated_thinking"] for r in rows)}
+    if family == "humaneval":
+        out["metric"] = humaneval_plus.metric_name(
+            {humaneval_plus.Mode(it.gold["mode"]) for it in items})
     if family == "ifeval":
+        out.update(ifeval_checks.official_equivalent(
+            i for r in rows for i in r["instructions"]))
         inst = [v for r in rows for v in r["instructions"].values() if v is not None]
         out["instruction_score"] = sum(inst) / len(inst) if inst else None
         out["unscored_ids"] = sorted({i for r in rows for i in r["unscored"]})
@@ -271,45 +320,49 @@ def run(items: dict[str, list[Item]], generate: Generate, count_tokens: CountTok
 
 
 def format_table(results: dict) -> str:
-    lines = [f"{'family':<10} {'n':>5} {'scored':>6} {'score':>7} {'think':>8} {'refusal':>8}"]
+    lines = [f"{'family':<15} {'n':>5} {'scored':>6} {'score':>7} {'think':>8} "
+             f"{'refusal':>8} {'cut':>4}"]
     for fam, r in results.items():
         s = r["summary"]
         score = f"{s['score']:.3f}" if s["score"] is not None else "-"
-        lines.append(f"{fam:<10} {s['n']:>5} {s['scored']:>6} {score:>7} "
-                     f"{s['think_tokens_mean']:>8.1f} {s['refusal_rate']:>8.3f}")
+        lines.append(f"{s.get('metric', fam):<15} {s['n']:>5} {s['scored']:>6} {score:>7} "
+                     f"{s['think_tokens_mean']:>8.1f} {s['refusal_rate']:>8.3f} "
+                     f"{s['truncated_thinking']:>4}")
         if s.get("unscored_ids"):
-            lines.append(f"{'':<10} unscored ids: {', '.join(s['unscored_ids'])}")
+            lines.append(f"{'':<15} unscored ids: {', '.join(s['unscored_ids'])}")
     return "\n".join(lines)
 
 
 # ----------------------------------------------------------- generators
-def local_generator(model, tok, how: selfgen.Sampling, batch_size: int) -> Generate:
-    """A loaded build answering through selfgen.continuous_answers."""
-    import mlx.core as mx
-    from mlx_lm.sample_utils import make_sampler
+Answer = Callable[[list[dict], Path], None]   # (rows, answers file) -> lines appended
 
+
+def answering(tok, answer: Answer) -> Generate:
+    """A Generate over one of selfgen's answer writers: the conversations go
+    out as rows, come back as `answer_row` lines in a throwaway file, and are
+    returned in order, each with the think opener its prompt held."""
     def gen(convs: list[list[dict]]) -> list[str]:
-        if how.seed >= 0:
-            mx.random.seed(how.seed)
-        prompts = [selfgen.chat_prompt(tok, m) for m in convs]
-        out = [""] * len(prompts)
-        for i, ids in selfgen.continuous_answers(model, tok, prompts,
-                                                 make_sampler(temp=how.temp),
-                                                 how.max_tokens, batch_size):
-            out[i] = tok.decode(ids[len(prompts[i]):])
-        return out
+        rows = [{"id": f"gen-evals/{i}", "messages": m} for i, m in enumerate(convs)]
+        with tempfile.TemporaryDirectory(prefix="vqlab-gen-evals-") as tmp:
+            out = Path(tmp) / "answers.jsonl"
+            answer(rows, out)
+            got = {r["id"]: r for r in selfgen.read_answers(out)}
+        return [with_opener(tok, got[r["id"]]["tokens"][:got[r["id"]]["prompt_tokens"]],
+                            got[r["id"]]["answer"]) for r in rows]
     return gen
+
+
+def local_generator(model, tok, how: selfgen.Sampling, batch_size: int) -> Generate:
+    """A loaded build answering through selfgen.generate_local."""
+    return answering(tok, lambda rows, out: selfgen.generate_local(
+        model, tok, rows, out, how, batch_size, log.info))
 
 
 def served_generator(endpoint: str, served: str, tok, how: selfgen.Sampling,
                      concurrency: int) -> Generate:
-    """A served Knurlogic model answering through selfgen.served_answer."""
-    def gen(convs: list[list[dict]]) -> list[str]:
-        rows = [{"id": f"gen-evals/{i}", "messages": m} for i, m in enumerate(convs)]
-        with ThreadPoolExecutor(concurrency) as pool:
-            return [r["answer"] for r in pool.map(
-                lambda row: selfgen.served_answer(endpoint, served, tok, row, how), rows)]
-    return gen
+    """A served Knurlogic model answering through selfgen.generate_served."""
+    return answering(tok, lambda rows, out: selfgen.generate_served(
+        endpoint, served, tok, rows, out, how, concurrency, log.info))
 
 
 # ------------------------------------------------------------------ cli
@@ -373,7 +426,13 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     if bad := set(a.families.split(",")) - set(FAMILIES):
         raise SystemExit(f"FAIL: unknown families {sorted(bad)}")
-    items = load_items(data_paths(a), a.limit)
+    paths = data_paths(a)
+    if "humaneval" in paths:
+        try:
+            code_sandbox.sandbox_exec()
+        except code_sandbox.SandboxUnavailable as e:
+            raise SystemExit(f"FAIL: humaneval: {e}") from e
+    items = load_items(paths, a.limit)
     how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
     if a.endpoint:
         from mlx_lm.utils import load_tokenizer

@@ -4,18 +4,42 @@
 response (thinking already stripped) and the instruction's kwargs, as
 IFEval's `input_data.jsonl` stores them, and returns pass/fail; this is the
 STRICT variant (the response as written, no loose re-tries). An id with no
-checker here (e.g. `language:response_language`, which needs a language
+checker here (`language:response_language`, which needs a language
 detector) is reported as unscored, never counted as a pass or a fail.
+
+The checkers follow google-research's instruction_following_eval
+(instructions.py, instructions_util.py) rule for rule: words are `\\w+` runs
+(its nltk RegexpTokenizer(r"\\w+"), so no nltk is needed), sentences come
+from its regex splitter (split_into_sentences, ported), paragraphs, bullets,
+highlights, two_responses separators, end_checker's quote stripping and the
+nth-paragraph indexing keep its edge cases. Where it needs a library the
+vqlab env does not carry, the difference is named in NOT_OFFICIAL, and a
+result touching one of those ids is labelled not official-equivalent.
 """
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 Checker = Callable[[str, dict], bool]
 
 CONSTRAINED_RESPONSES = ("My answer is yes.", "My answer is no.", "My answer is maybe.")
+
+# Ids whose checker here is not the official one, and why.
+NOT_OFFICIAL = {
+    "change_case:english_lowercase": "official also requires langdetect to say English",
+    "change_case:english_capital": "official also requires langdetect to say English",
+    "change_case:capital_word_frequency": "words are \\w+ runs, not nltk.word_tokenize",
+    "language:response_language": "unscored: needs langdetect",
+}
+
+
+def official_equivalent(ids: Iterable[str]) -> dict:
+    """Whether a run over `ids` scored exactly as the official checkers would,
+    and the differences it touched."""
+    hit = {i: NOT_OFFICIAL[i] for i in sorted(set(ids)) if i in NOT_OFFICIAL}
+    return {"official_equivalent": not hit, "differences": hit}
 
 
 def _compare(value: int, relation: str, target: int) -> bool:
@@ -24,21 +48,45 @@ def _compare(value: int, relation: str, target: int) -> bool:
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"\b\w+\b", text)
+    return re.findall(r"\w+", text)
 
 
-def _sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+# instructions_util.split_into_sentences
+_ALPHABETS = "([A-Za-z])"
+_PREFIXES = "(Mr|St|Mrs|Ms|Dr)[.]"
+_SUFFIXES = "(Inc|Ltd|Jr|Sr|Co)"
+_STARTERS = (r"(Mr|Mrs|Ms|Dr|Prof|Capt|Cpt|Lt|He\s|She\s|It\s|They\s|Their\s|Our\s|We\s|"
+             r"But\s|However\s|That\s|This\s|Wherever)")
+_ACRONYMS = "([A-Z][.][A-Z][.](?:[A-Z][.])?)"
+_WEBSITES = "[.](com|net|org|io|gov|edu|me)"
+_DIGITS = "([0-9])"
+_MULTIPLE_DOTS = r"\.{2,}"
 
 
-def _paragraphs_by_rule(text: str) -> list[str]:
-    """Paragraphs split by the markdown divider `***` (number_paragraphs)."""
-    return [p for p in re.split(r"\s*\*\*\*\s*", text.strip()) if p.strip()]
-
-
-def _paragraphs_by_blank(text: str) -> list[str]:
-    """Paragraphs split by blank lines (nth_paragraph_first_word)."""
-    return [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+def split_into_sentences(text: str) -> list[str]:
+    """The official sentence splitter: periods inside titles, acronyms,
+    decimals, sites and ellipses protected, then split after . ? !"""
+    text = " " + text + "  "
+    text = text.replace("\n", " ")
+    text = re.sub(_PREFIXES, "\\1<prd>", text)
+    text = re.sub(_WEBSITES, "<prd>\\1", text)
+    text = re.sub(_DIGITS + "[.]" + _DIGITS, "\\1<prd>\\2", text)
+    text = re.sub(_MULTIPLE_DOTS, lambda m: "<prd>" * len(m.group(0)) + "<stop>", text)
+    text = text.replace("Ph.D.", "Ph<prd>D<prd>")
+    text = re.sub(r"\s" + _ALPHABETS + "[.] ", " \\1<prd> ", text)
+    text = re.sub(_ACRONYMS + " " + _STARTERS, "\\1<stop> \\2", text)
+    text = re.sub(_ALPHABETS + "[.]" + _ALPHABETS + "[.]" + _ALPHABETS + "[.]",
+                  "\\1<prd>\\2<prd>\\3<prd>", text)
+    text = re.sub(_ALPHABETS + "[.]" + _ALPHABETS + "[.]", "\\1<prd>\\2<prd>", text)
+    text = re.sub(" " + _SUFFIXES + "[.] " + _STARTERS, " \\1<stop> \\2", text)
+    text = re.sub(" " + _SUFFIXES + "[.]", " \\1<prd>", text)
+    text = re.sub(" " + _ALPHABETS + "[.]", " \\1<prd>", text)
+    for a, b in ((".”", "”."), ('."', '".'), ('!"', '"!'), ('?"', '"?')):
+        text = text.replace(a, b)
+    for mark in ".?!":
+        text = text.replace(mark, mark + "<stop>")
+    sentences = [s.strip() for s in text.replace("<prd>", ".").split("<stop>")]
+    return sentences[:-1] if sentences and not sentences[-1] else sentences
 
 
 def _no_comma(text: str, _kw: dict) -> bool:
@@ -50,35 +98,57 @@ def _number_words(text: str, kw: dict) -> bool:
 
 
 def _number_sentences(text: str, kw: dict) -> bool:
-    return _compare(len(_sentences(text)), kw["relation"], int(kw["num_sentences"]))
+    return _compare(len(split_into_sentences(text)), kw["relation"], int(kw["num_sentences"]))
 
 
 def _number_paragraphs(text: str, kw: dict) -> bool:
-    return len(_paragraphs_by_rule(text)) == int(kw["num_paragraphs"])
+    """Split on `***`; an empty first/last part is dropped, an empty middle
+    one fails."""
+    parts = re.split(r"\s?\*\*\*\s?", text)
+    n = len(parts)
+    for i, p in enumerate(parts):
+        if not p.strip():
+            if i not in (0, len(parts) - 1):
+                return False
+            n -= 1
+    return n == int(kw["num_paragraphs"])
 
 
 def _nth_paragraph_first_word(text: str, kw: dict) -> bool:
-    paras = _paragraphs_by_blank(text)
-    n = int(kw["nth_paragraph"])
-    if len(paras) != int(kw["num_paragraphs"]) or not 1 <= n <= len(paras):
+    """Split on blank lines; the count skips empty parts but the nth is
+    indexed in the raw split, as the official checker does."""
+    parts = re.split(r"\n\n", text)
+    n_paras = sum(1 for p in parts if p.strip())
+    nth = int(kw["nth_paragraph"])
+    if nth > n_paras:
         return False
-    first = re.sub(r"[^\w]", "", paras[n - 1].split()[0]).lower() if paras[n - 1].split() else ""
-    return first == str(kw["first_word"]).lower()
+    para = parts[nth - 1].strip()
+    if not para:
+        return False
+    word = para.split()[0].strip().lstrip("'").lstrip('"')
+    first = ""
+    for ch in word:
+        if ch in {".", ",", "?", "!", "'", '"'}:
+            break
+        first += ch.lower()
+    return n_paras == int(kw["num_paragraphs"]) and first == str(kw["first_word"]).lower()
 
 
 def _number_bullet_lists(text: str, kw: dict) -> bool:
-    bullets = re.findall(r"^\s*[*-]\s+\S", text, flags=re.MULTILINE)
-    return len(bullets) == int(kw["num_bullets"])
+    stars = re.findall(r"^\s*\*[^\*].*$", text, flags=re.MULTILINE)
+    dashes = re.findall(r"^\s*-.*$", text, flags=re.MULTILINE)
+    return len(stars) + len(dashes) == int(kw["num_bullets"])
 
 
 def _title(text: str, _kw: dict) -> bool:
-    return any(t.strip() for t in re.findall(r"<<([^\n]+?)>>", text))
+    return any(t.lstrip("<").rstrip(">").strip() for t in re.findall(r"<<[^\n]+>>", text))
 
 
 def _json_format(text: str, _kw: dict) -> bool:
     body = text.strip()
-    body = re.sub(r"^```(?:json|Json|JSON)?\s*", "", body)
-    body = re.sub(r"\s*```$", "", body)
+    for fence in ("```json", "```Json", "```JSON", "```"):
+        body = body.removeprefix(fence)
+    body = body.removesuffix("```").strip()
     try:
         json.loads(body)
     except ValueError:
@@ -92,9 +162,10 @@ def _multiple_sections(text: str, kw: dict) -> bool:
 
 
 def _highlighted_sections(text: str, kw: dict) -> bool:
-    marks = [m for m in re.findall(r"\*[^\n*]+\*", text) if m.strip("* ")]
-    marks += [m for m in re.findall(r"\*\*[^\n*]+\*\*", text) if m.strip("* ")]
-    return len(marks) >= int(kw["num_highlights"])
+    n = sum(1 for h in re.findall(r"\*[^\n\*]*\*", text) if h.strip("*").strip())
+    n += sum(1 for h in re.findall(r"\*\*[^\n\*]*\*\*", text)
+             if h.removeprefix("**").removesuffix("**").strip())
+    return n >= int(kw["num_highlights"])
 
 
 def _constrained_response(text: str, _kw: dict) -> bool:
@@ -102,11 +173,11 @@ def _constrained_response(text: str, _kw: dict) -> bool:
 
 
 def _lowercase(text: str, _kw: dict) -> bool:
-    return text == text.lower()
+    return text.islower()
 
 
 def _capital(text: str, _kw: dict) -> bool:
-    return text == text.upper()
+    return text.isupper()
 
 
 def _capital_word_frequency(text: str, kw: dict) -> bool:
@@ -134,7 +205,8 @@ def _letter_frequency(text: str, kw: dict) -> bool:
 
 
 def _end_checker(text: str, kw: dict) -> bool:
-    return text.strip().lower().endswith(str(kw["end_phrase"]).strip().lower())
+    """The response stripped of whitespace, then of surrounding quotes."""
+    return text.strip().strip('"').lower().endswith(str(kw["end_phrase"]).strip().lower())
 
 
 def _quotation(text: str, _kw: dict) -> bool:
@@ -144,8 +216,8 @@ def _quotation(text: str, _kw: dict) -> bool:
 
 def _postscript(text: str, kw: dict) -> bool:
     marker = str(kw["postscript_marker"]).strip()
-    pattern = r"\s*p\.\s?p\.\s?s.*$" if marker.lower() == "p.p.s" else (
-        r"\s*p\.\s?s\..*$" if marker.lower() == "p.s." else rf"\s*{re.escape(marker.lower())}.*$")
+    pattern = {"P.P.S": r"\s*p\.\s?p\.\s?s.*$", "P.S.": r"\s*p\.\s?s\..*$"}.get(
+        marker, rf"\s*{re.escape(marker.lower())}.*$")
     return bool(re.findall(pattern, text.lower(), flags=re.MULTILINE))
 
 
@@ -158,8 +230,16 @@ def _repeat_prompt(text: str, kw: dict) -> bool:
 
 
 def _two_responses(text: str, _kw: dict) -> bool:
-    parts = [p.strip() for p in text.split("******")]
-    return len(parts) == 2 and all(parts) and parts[0] != parts[1]
+    """Split on `******`; an empty first/last part (a leading or trailing
+    separator) is allowed, an empty middle one fails."""
+    parts = text.split("******")
+    valid = []
+    for i, p in enumerate(parts):
+        if p.strip():
+            valid.append(p)
+        elif i not in (0, len(parts) - 1):
+            return False
+    return len(valid) == 2 and valid[0].strip() != valid[1].strip()
 
 
 CHECKERS: dict[str, Checker] = {
