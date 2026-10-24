@@ -23,7 +23,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `act_stats.py`: `score act-stats`: how often each clamp in a family's parity list fires
 - `code_sandbox.py`: runs model-written Python under a deny-by-default sandbox-exec profile (gen-evals' HumanEval+; refused off macOS)
 - `humaneval_plus.py`: HumanEval+ test programs (base + plus inputs, cached canonical outputs, EvalPlus's comparison)
-- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators; a local run is refused before it loads when its generation peak does not fit (core/box/memory.guard, `--force-memory`)
+- `gen_evals.py`: `score gen-evals`: GSM8K / HumanEval+ / IFEval / tool-call generation scores through fit/selfgen's generators; a local run is refused before it loads when its generation peak does not fit (core/box/memory.guard, `--force-memory`); REFUSED / exit 75 like score kl; the results JSON carries `provenance.scorer_record` (measured, numerics, code), each dataset file's sha256 and, with `--endpoint`, the server's /v1/models entry
 - `ifeval_checks.py`: IFEval's verifiable-instruction checkers, strict
 - `json_schema.py`: strict validation against the JSON-schema subset tool definitions use (gen-evals' tool calls; stdlib only)
 - `kernel_truth.py`: `score kernel-truth`: which dense VQ path is closer to exact float64
@@ -31,7 +31,7 @@ Per-position arrays and JSON records. kl-ladder resumes from them.
 - `kl_damage.py`: `score kl`: quantization damage as KL from the model's own bf16 output (`score --per-position` keeps each position's KL and top-1 match; a cache with loss weights is scored over its weighted positions only; `--tuned RUN[:STEP]` scores a distill run's snapshot on its base without exporting it)
 - `kl_ladder.py`: `score kl-ladder`: rank rungs by KL against per-corpus teacher caches (the release gate)
 - `kl_pair.py`: `score kl-pair`: paired KL between two arms scored in separate runs
-- `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots scored in place (or exported, opt-in and write-guarded), kl-laddered and paired against the base's saved arrays, one table
+- `kl_snapshots.py`: `score kl-snapshots`: a distillation run's snapshots scored in place (or exported, opt-in and write-guarded), kl-laddered and paired against the base's saved arrays, one table, kept with its provenance in `<run>/kl_snapshots_pairs.json`; the base is checked against the run's fingerprint stamp before any cell, `--base` scores the in-place steps on a pin of it, a kl-ladder pause exits 75
 - `ppl_resident.py`: resident referee ppl through the runtime the artifact ships (`python -m vqlab.score.ppl_resident`; alloc-sweep scores with it; `scripts/score_ppl_resident.py` is a wrapper)
 - `referee/tool_calls.json`: the 30 house tool-call prompts gen-evals scores (ours)
 - `referee/score_streaming.py`: `score ppl`: the single-box streaming ppl referee over the house corpora
