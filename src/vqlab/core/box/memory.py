@@ -173,7 +173,7 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     when they would fit an idle machine), then cap MLX at what is available
     (apply_limit), so a missed estimate raises instead of swapping. `force`
     (a job's --force-memory) skips both, logged. -> the record a job keeps."""
-    rec = {"estimate_gib": round(need / GIB, 2), "forced": force}
+    rec = {"estimate_gib": round(need / GIB, 2), "forced": force, "limit_applied": False}
     if force:
         log(f"--force-memory: {what} needs ~{need / GIB:.1f} GiB; the memory "
             f"preflight and limit are OFF for this run")
@@ -182,7 +182,7 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     limit = available_bytes() - HEADROOM_BYTES
     apply_limit(limit)
     log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
-    return {**rec, "limit_gib": round(limit / GIB, 2)}
+    return {**rec, "limit_applied": True, "limit_gib": round(limit / GIB, 2)}
 
 
 def step_watchdog(what: str, force: bool) -> Callable[[], None] | None:

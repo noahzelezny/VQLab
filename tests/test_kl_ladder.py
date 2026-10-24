@@ -26,9 +26,20 @@ def test_rung_args():
 
 def test_a_saved_cell_resumes_only_for_the_same_tuned_snapshot():
     rec = {"model": "/b", "_cache_dir": "c", "_tuned": "r:2"}
-    assert KL.resumable(rec, "/b", "c", "r:2", None)
-    assert not KL.resumable(rec, "/b", "c", "r:4", None)
-    assert not KL.resumable(rec, "/b", "c", None, None)
+    assert KL.resumable(rec, "/b", "c", "r:2", None, False)
+    assert not KL.resumable(rec, "/b", "c", "r:4", None, False)
+    assert not KL.resumable(rec, "/b", "c", None, None, False)
+
+
+def test_cells_scored_with_and_without_the_mlx_limit_never_mix():
+    old = {"model": "/b", "_cache_dir": "c", "_tuned": None}          # before the guard
+    limited = {**old, "memory": {"limit_applied": True, "limit_gib": 80.0}}
+    forced = {**old, "memory": {"forced": True, "limit_applied": False}}
+    assert not KL.resumable(old, "/b", "c", None, None, True)
+    assert KL.resumable(old, "/b", "c", None, None, False)
+    assert KL.resumable(limited, "/b", "c", None, None, True)
+    assert not KL.resumable(limited, "/b", "c", None, None, False)
+    assert KL.resumable(forced, "/b", "c", None, None, False)
 
 
 def _ladder(monkeypatch):

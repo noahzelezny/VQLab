@@ -88,7 +88,8 @@ def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
     limits = []
     monkeypatch.setattr(M, "apply_limit", limits.append)
     rec = M.guard(10 * GIB, "x", False, lambda _m: None)
-    assert rec == {"estimate_gib": 10.0, "forced": False, "limit_gib": 46.0}
+    assert rec == {"estimate_gib": 10.0, "forced": False, "limit_applied": True,
+                   "limit_gib": 46.0}
     assert limits == [46 * GIB]
     with pytest.raises(M.TooLargeForMachine):
         M.guard(200 * GIB, "x", False, lambda _m: None)
@@ -99,8 +100,8 @@ def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
 def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
     _machine(monkeypatch, 0, 0)
     logged = []
-    assert M.guard(10 * GIB, "x", True, logged.append) == {"estimate_gib": 10.0,
-                                                          "forced": True}
+    assert M.guard(10 * GIB, "x", True, logged.append) == {
+        "estimate_gib": 10.0, "forced": True, "limit_applied": False}
     assert "--force-memory" in logged[0]
 
 
