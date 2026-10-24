@@ -1,5 +1,6 @@
-"""Making a loaded VQ model trainable: which parameters train, and the
-differentiable forward they train through.
+"""Making a loaded model trainable: which parameters train (VQ, affine and
+norm groups, LoRA adapters on any linear), and the differentiable forward
+they train through.
 
 The ONLY place that knows how to train VQ modules. runtime/** is spliced
 verbatim into every bundle, so no training code may live there; this module
@@ -92,8 +93,29 @@ TRAINABLE GROUPS (`--train`, Group):
              whole of what DWQ tunes except the lm_head.
   norms      RMSNorm/LayerNorm weights, and linear attention's gated
              output norm (RMSNormGated, qwen3_5)
-VQEmbedding, routers and bf16 weights are always frozen; codes too, except
-through vq-latent's re-assignment.
+  lora-attn, lora-linear-attn, lora-mlp, lora-shared, lora-experts
+             LOW-RANK ADAPTERS (`LoRALinear`, `LoRASwitchLinear`): each
+             selected linear is wrapped in place (its own module path; the
+             frozen base moves under `.lora_base`), y = base(x) +
+             (alpha/r) * (x A^T) B^T with A [r, in] seeded uniform
+             +-1/sqrt(in) and B [out, r] ZERO, so step 0 is the base bit
+             for bit and the parity gate stays exact. The base may be a
+             plain, affine or VQ linear: it runs its own forward (its train
+             graph under `train_graph`), only A and B take gradients, and the
+             adapters are fp32 (their own masters). Groups by module path
+             (`linear_group`): self_attn, linear_attn, a dense MLP, the MoE
+             shared expert, the routed experts (switch modules: per-expert
+             A [E, r, in] and B [E, out, r] through `gather_mm` on the
+             batch's routing, so an unrouted expert's adapter gets exactly
+             zero gradient). Routers, gates, norms, convolutions,
+             embeddings and the lm_head are never wrapped. Export MERGES
+             them (`distill_export.merge_lora`); `--tuned` scores them in
+             place (`add_lora` on the scorer's model).
+  full-linear every plain (bf16/fp) nn.Linear the LoRA groups would wrap,
+             trained whole (a small dense student; Adam priced by the
+             memory guard, mem_estimate.adam_param_bytes).
+VQEmbedding, routers and bf16 weights are always frozen (but for
+full-linear); codes too, except through vq-latent's re-assignment.
 
 NUMERICS. The graph computes in fp16 where the runtime does (its decode is
 `vq_dense._decode`'s fp16 gather times fp16 scales; the routed arm's
@@ -147,6 +169,12 @@ class Group(enum.Enum):
     AFFINE_MLP = "affine-mlp"
     AFFINE_EXPERTS = "affine-experts"
     NORMS = "norms"
+    LORA_ATTN = "lora-attn"
+    LORA_LINEAR_ATTN = "lora-linear-attn"
+    LORA_MLP = "lora-mlp"
+    LORA_SHARED = "lora-shared"
+    LORA_EXPERTS = "lora-experts"
+    FULL_LINEAR = "full-linear"
     # a modifier, no parameters of its own: the selected affine groups also
     # take linears at AFFINE_MAX_BITS and above (a probe on an 8-bit base,
     # which DWQ's rule would leave with nothing to train)
@@ -182,6 +210,16 @@ PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
 PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
 # the groups `--codebook-lr` sets the lr of
 CODEBOOK_GROUPS = frozenset({Group.CODEBOOKS, Group.CODEBOOKS_PER_EXPERT})
+# the low-rank adapter groups (`--lora-rank`, `--lora-alpha`, `--lora-lr`)
+LORA_GROUPS = frozenset({Group.LORA_ATTN, Group.LORA_LINEAR_ATTN, Group.LORA_MLP,
+                         Group.LORA_SHARED, Group.LORA_EXPERTS})
+# a LoRA wrapper's trainable pair, and the child its frozen base moves under
+LORA_A, LORA_B = "lora_a", "lora_b"
+LORA_PARAMS = (LORA_A, LORA_B)
+LORA_BASE = "lora_base"
+# parameters a run trains that are no artifact tensor (export turns each into
+# something the artifact does carry: materialized weights, codes, a merge)
+UNSTORED_PARAMS = (*PROBE_PARAMS, LATENT, *LORA_PARAMS)
 
 # the runtime entry points that dispatch a Metal kernel; any of them running
 # inside a train step means the graph is not the one being differentiated
@@ -281,6 +319,11 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
     elif (cls.endswith("Norm") or cls == "RMSNormGated") and Group.NORMS in groups \
             and "weight" in module:
         keys.append("weight")
+    elif cls in LORA_CLASSES and linear_group(name) in groups:
+        keys += list(LORA_PARAMS)
+    elif cls == "Linear" and Group.FULL_LINEAR in groups \
+            and linear_group(name) not in (None, Group.LORA_EXPERTS):
+        keys += [k for k in ("weight", "bias") if k in module]
     return keys
 
 
@@ -300,6 +343,10 @@ def key_group(path: str) -> Group:
     module, key = path.rsplit(".", 1) if "." in path else ("", path)
     if key in ("scales", "biases"):
         return affine_group(module) or Group.AFFINE      # lm_head: never unfrozen
+    if key in LORA_PARAMS and (group := linear_group(module)) is not None:
+        return group                        # a wrapper sits at the linear's own path
+    if key in ("weight", "bias") and linear_group(module) is not None:
+        return Group.FULL_LINEAR
     return _KEY_GROUPS[key]
 
 
@@ -323,10 +370,178 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
             paths += [f"{name}.{k}" if name else k for k in keys]
     if not paths:
         raise DistillError("the selected groups match no parameter in this model")
+    inner = [p for p in paths if f".{LORA_BASE}." in p]
+    if inner:
+        raise DistillError(f"{len(inner)} selected parameters sit inside a LoRA-wrapped "
+                           f"linear (e.g. {inner[0]}); train the adapter or the base's own "
+                           f"parameters, not both")
     if Group.VQ_LATENT in groups and not any(p.endswith(f".{LATENT}") for p in paths):
         raise DistillError("vq-latent is selected but no module has a latent: call "
                            "init_latents before unfreeze")
     return sorted(paths)
+
+
+# ------------------------------------------------------------------ LoRA
+# the linear classes a LoRA wrapper may hold: dense, and the routed-expert stacks
+_DENSE_LINEARS = ("Linear", "QuantizedLinear", "VQLinear")
+_SWITCH_LINEARS = ("SwitchLinear", "QuantizedSwitchLinear", "VQSwitchLinear")
+# module-path segments naming a block (`linear_group`), most specific first
+_PATH_GROUPS = (("self_attn", Group.LORA_ATTN), ("linear_attn", Group.LORA_LINEAR_ATTN),
+                ("shared_expert", Group.LORA_SHARED), ("shared_experts", Group.LORA_SHARED),
+                ("switch_mlp", Group.LORA_EXPERTS),
+                ("experts", Group.LORA_EXPERTS), ("mlp", Group.LORA_MLP),
+                ("feed_forward", Group.LORA_MLP))
+# leaf names that are never adapted: MoE routers and gates, the head
+_NOT_ADAPTED = ("gate", "shared_expert_gate", "router", "lm_head")
+# ...nor any leaf naming a norm, a convolution or an embedding
+_NOT_ADAPTED_PARTS = ("norm", "conv", "embed")
+
+
+def linear_group(path: str) -> Group | None:
+    """The LoRA group of the linear at module path `path` by the block it
+    sits in (attention, linear attention, the shared expert, the routed
+    experts, a dense MLP), or None: a router, gate, norm, convolution,
+    embedding, the lm_head, anything outside those blocks, and a LoRA
+    wrapper's own base (`.lora_base`). The same rule names `full-linear`'s
+    weights."""
+    parts = path.split(".")
+    leaf = parts[-1]
+    if LORA_BASE in parts or leaf in _NOT_ADAPTED \
+            or any(p in leaf for p in _NOT_ADAPTED_PARTS):
+        return None
+    return next((g for seg, g in _PATH_GROUPS if seg in parts), None)
+
+
+def linear_dims(m: nn.Module) -> tuple[int, int, int]:
+    """(experts, out, in) of a plain, affine or VQ linear (experts 0 for a
+    dense one): what an adapter on it is shaped by."""
+    cls = type(m).__name__
+    if cls.startswith("VQ"):
+        experts = int(m.codes.shape[0]) if cls == "VQSwitchLinear" else 0
+        return experts, int(m.output_dims), int(m.input_dims)
+    w = m["weight"]
+    if cls.startswith("Quantized"):
+        in_d = int(m["scales"].shape[-1]) * int(m.group_size)
+    else:
+        in_d = int(w.shape[-1])
+    return (int(w.shape[0]) if w.ndim == 3 else 0), int(w.shape[-2]), in_d
+
+
+class LoRALinear(nn.Module):
+    """A frozen linear plus a trainable low-rank update:
+    y = base(x) + scale * (x A^T) B^T, A [r, in], B [out, r] zero at the
+    start (so y is the base's output exactly), fp32."""
+
+    def __init__(self, base: nn.Module, rank: int, scale: float, key: mx.array) -> None:
+        super().__init__()
+        experts, out_d, in_d = linear_dims(base)
+        lead = (experts,) if experts else ()
+        bound = in_d ** -0.5
+        setattr(self, LORA_BASE, base)
+        setattr(self, LORA_A, mx.random.uniform(-bound, bound, (*lead, rank, in_d), key=key))
+        setattr(self, LORA_B, mx.zeros((*lead, out_d, rank)))
+        self.scale = scale
+
+    def _update(self, x: mx.array, like: mx.array) -> mx.array:
+        z = (x.astype(self[LORA_A].dtype) @ self[LORA_A].T) @ self[LORA_B].T
+        return (self.scale * z).astype(like.dtype)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = self[LORA_BASE](x)
+        return y + self._update(x, y)
+
+
+class LoRASwitchLinear(LoRALinear):
+    """LoRALinear on a routed-expert stack: per-expert A [E, r, in] and
+    B [E, out, r], each token's update through the experts it is routed to
+    (`gather_mm` on the base's own indices, sorted as the base is), so an
+    unrouted expert's adapter is absent from the graph."""
+
+    def __call__(self, x: mx.array, indices: mx.array,
+                 sorted_indices: bool = False) -> mx.array:
+        y = self[LORA_BASE](x, indices, sorted_indices=sorted_indices)
+        a, b = self[LORA_A], self[LORA_B]
+        z = mx.gather_mm(x.astype(a.dtype), a.swapaxes(-1, -2), rhs_indices=indices,
+                         sorted_indices=sorted_indices)
+        z = mx.gather_mm(z, b.swapaxes(-1, -2), rhs_indices=indices,
+                         sorted_indices=sorted_indices)
+        return y + (self.scale * z).astype(y.dtype)
+
+
+LORA_CLASSES = ("LoRALinear", "LoRASwitchLinear")
+
+
+def lora_scale(rank: int, alpha: float) -> float:
+    """The update's multiplier, alpha / r."""
+    return alpha / rank
+
+
+def lora_delta(a: mx.array, b: mx.array, scale: float) -> mx.array:
+    """The weight an adapter adds, scale * B A, fp32 ([out, in], or
+    [E, out, in] for an expert stack): what a merge writes into the base."""
+    return scale * (b.astype(mx.float32) @ a.astype(mx.float32))
+
+
+def _adaptable(name: str, m: nn.Module, groups: frozenset[Group]) -> bool:
+    """Whether `groups` wrap the linear `m` at path `name`."""
+    group, cls = linear_group(name), type(m).__name__
+    if group not in groups:
+        return False
+    return cls in (_SWITCH_LINEARS if group is Group.LORA_EXPERTS else _DENSE_LINEARS)
+
+
+def group_rank(group: Group, rank: int, expert_rank: int = 0) -> int:
+    """A LoRA group's rank: `expert_rank` for the routed experts when set
+    (an expert stack holds E adapters, so it usually wants a lower one),
+    else `rank`."""
+    return expert_rank if group is Group.LORA_EXPERTS and expert_rank else rank
+
+
+def add_lora(model: nn.Module, groups: frozenset[Group], rank: int, alpha: float,
+             seed: int, expert_rank: int = 0) -> list[str]:
+    """Wrap every linear the selected LoRA groups name in a LoRALinear
+    (LoRASwitchLinear for an expert stack) at its own path, A seeded from
+    `seed` in module order (so a resume rebuilds the same step 0) -> the
+    wrapped paths. Every adapter's rank is `group_rank`'s; its scale is
+    alpha / `rank` for all of them, so a lower expert rank shrinks the
+    experts' capacity, not their update's scale. Raises DistillError for a
+    selected group that matches no linear, or a rank below 1. Never wraps a
+    wrapper's base twice."""
+    selected = groups & LORA_GROUPS
+    if not selected:
+        return []
+    if min(rank, group_rank(Group.LORA_EXPERTS, rank, expert_rank)) < 1:
+        raise DistillError(f"LoRA ranks must be at least 1 (got {rank}, experts "
+                           f"{expert_rank or rank})")
+    modules = dict(model.named_modules())
+    targets = sorted(n for n, m in modules.items() if _adaptable(n, m, selected))
+    empty = sorted(g.value for g in selected
+                   if not any(linear_group(n) is g for n in targets))
+    if empty:
+        raise DistillError(f"{', '.join(empty)} match no linear in this model")
+    keys = mx.random.split(mx.random.key(seed), max(len(targets), 2))
+    scale = lora_scale(rank, alpha)
+    adapters = []
+    for i, name in enumerate(targets):
+        parent, attr = name.rsplit(".", 1)
+        cls = LoRASwitchLinear if linear_group(name) is Group.LORA_EXPERTS else LoRALinear
+        wrapper = cls(modules[name], group_rank(linear_group(name), rank, expert_rank),
+                      scale, keys[i])
+        setattr(modules[parent], attr, wrapper)
+        adapters += [wrapper[k] for k in LORA_PARAMS]
+    mx.eval(adapters)       # only the adapters: a lazily loaded base stays unread
+    return targets
+
+
+def artifact_key(path: str) -> str:
+    """A model parameter path as the artifact stores it: a LoRA wrapper's
+    frozen base is the module the artifact names."""
+    return path.replace(f".{LORA_BASE}.", ".")
+
+
+def is_unstored(path: str) -> bool:
+    """A trainable parameter no artifact tensor holds (UNSTORED_PARAMS)."""
+    return path.rsplit(".", 1)[-1] in UNSTORED_PARAMS
 
 
 def _is_decoder_stack(m: nn.Module) -> bool:

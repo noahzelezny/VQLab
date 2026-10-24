@@ -6,6 +6,10 @@ equals the same step in memory: loss, every gradient, every post-Adam param.
 
 Both page stores are checked: resident (the weights stay loaded) and disk
 (every layer paged from the artifact's own shards, verified first). The
+selftest runs it twice: VQ codebooks + scales, and LoRA adapters on the
+attention (B moved off zero so A gets a gradient too; disk mode pages the
+wrapped base under its model name); `--train lora-*` with `--lora-rank`
+checks a real artifact's adapters. The
 check needs the tiny synthetic model and a whole-model reference step
 (pipeline_train.whole_step), neither of which the streaming library may
 import (selftest sits above every stage), so it lives here and the command's
@@ -103,13 +107,36 @@ def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
     return out
 
 
+# the LoRA arm's groups and rank
+LORA_CHECK = frozenset({vq_train.Group.LORA_ATTN})
+LORA_RANK = 4
+
+
+def with_lora(model: nn.Module, groups: frozenset[vq_train.Group], rank: int,
+              moved: bool = False) -> nn.Module:
+    """`model` with the run's adapters (vq_train.add_lora, seed 0) and
+    `groups` unfrozen; `moved`: every B set off zero (seeded), so the
+    adapters' A get a gradient too."""
+    vq_train.add_lora(model, groups, rank, 2.0 * rank, seed=0)
+    for i, (_, m) in enumerate(sorted(model.named_modules(), key=lambda t: t[0])):
+        if moved and type(m).__name__ in vq_train.LORA_CLASSES:
+            m.lora_b = 0.05 * mx.random.normal(m.lora_b.shape, key=mx.random.key(i))
+    vq_train.unfreeze(model, groups)
+    return model
+
+
 def artifact_batch(artifact: Path, targets: Path, rows: int, seq: int, n_micro: int,
-                   groups: frozenset[vq_train.Group]) -> tuple[nn.Module, list[Batch]]:
+                   groups: frozenset[vq_train.Group], lora_rank: int = 0
+                   ) -> tuple[nn.Module, list[Batch]]:
     """A real artifact loaded lazily (nothing read until a layer is paged
-    in) and microbatches from a `fit distill targets` cache."""
+    in) and microbatches from a `fit distill targets` cache; with LoRA
+    groups, their adapters at `lora_rank` (B at zero, as a run starts)."""
     from vqlab.family.model_loader import load_artifact
     model, _ = load_artifact(artifact, lazy=True)
-    vq_train.unfreeze(model, groups)
+    if groups & vq_train.LORA_GROUPS:
+        with_lora(model, groups, lora_rank)
+    else:
+        vq_train.unfreeze(model, groups)
     t = Targets.load(targets, rows, prefix=seq)
     return model, microbatches(t.batch(range(len(t))), n_micro)
 
@@ -123,7 +150,13 @@ def check_tiny(root: Path, log: Callable[..., None] = print) -> dict[str, Parity
 
     def fresh() -> nn.Module:
         return sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)[0]
+
+    def fresh_lora() -> nn.Module:
+        return with_lora(fresh(), LORA_CHECK, LORA_RANK, moved=True)
     res = compare_both(fresh, micro, base, root / "stream-pages", 2.0, 1e-3, log=log)
+    lora = compare_both(fresh_lora, micro, base, root / "stream-pages-lora", 2.0, 1e-3,
+                        log=log)
+    res.update({f"lora-{mode}": r for mode, r in lora.items()})
     for mode, r in res.items():
         if not r.exact:
             raise vq_train.DistillError(f"the {mode} streamed step differs from the "
@@ -142,6 +175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seq", type=int, default=256)
     ap.add_argument("--micro", type=int, default=1, help="microbatches per step")
     ap.add_argument("--train", default="codebooks,scales", help="trainable groups")
+    ap.add_argument("--lora-rank", type=int, default=16,
+                    help="the adapters' rank when --train names a lora-* group")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--temperature", type=float, default=2.0)
     ap.add_argument("--cpu-stream-load", action="store_true",
@@ -154,8 +189,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.selftest:
         with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
             check_tiny(Path(d))
-        print("PASS: the layer-streamed step (resident and disk) equals the step in "
-              "memory bit for bit")
+        print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
+              "the step in memory bit for bit")
         return 0
     if not (a.artifact and a.targets):
         ap.error("--artifact and --targets are required without --selftest")
@@ -163,8 +198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     groups = vq_train.parse_groups(a.train)
 
     def fresh() -> nn.Module:
-        return artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups)[0]
-    micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups)[1]
+        return artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups,
+                              a.lora_rank)[0]
+    micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups,
+                           a.lora_rank)[1]
     with tempfile.TemporaryDirectory(prefix="stream-check-",
                                      dir=config.scratch()) as root:
         res = compare_both(fresh, micro, a.artifact, Path(root), a.temperature, a.lr,

@@ -209,11 +209,15 @@ class DiskPages:
         path = decoder_path(model)
         # per layer: relative key -> (shard path, artifact key)
         self.tensors: list[dict[str, tuple[Path, str]]] = [{} for _ in self.layers]
+        # the model's own name of each stored tensor (a LoRA wrapper moves
+        # its base under `.lora_base`: vq_train.artifact_key)
+        names = [{vq_train.artifact_key(k): k for k, _ in tree_flatten(layer.parameters())}
+                 for layer in self.layers]
         for key, shard in art.index.items():
             i = layer_index(path, key)
             if i is not None and i < len(self.layers):
                 rel = key.split(f".layers.{i}.", 1)[1]
-                self.tensors[i][rel] = (art.dir / shard, key)
+                self.tensors[i][names[i].get(rel, rel)] = (art.dir / shard, key)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _reads(self, i: int) -> dict[str, mx.array]:
@@ -236,7 +240,7 @@ class DiskPages:
         transformed value would train numbers the shards do not hold."""
         for i, layer in enumerate(self.layers):
             loaded = {k: v for k, v in tree_flatten(layer.parameters())
-                      if k.rsplit(".", 1)[-1] != vq_train.LATENT}
+                      if not vq_train.is_unstored(k)}
             reads = self._reads(i)
             if set(loaded) != set(reads):
                 odd = sorted(set(loaded) ^ set(reads))[:3]

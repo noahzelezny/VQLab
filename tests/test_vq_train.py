@@ -891,3 +891,156 @@ def test_latent_layers_band():
     with pytest.raises(vq_train.DistillError, match=r"layers \[9\]"):
         vq_train.init_latents(sm.tiny_vq_student(sm.tiny_lm())[0], vq_train.LatentInit.RECON,
                               layers=frozenset({9}))
+
+
+# ------------------------------------------------------------------ LoRA
+LORA_ALL = frozenset({G.LORA_ATTN, G.LORA_LINEAR_ATTN, G.LORA_MLP, G.LORA_SHARED,
+                      G.LORA_EXPERTS})
+
+
+@pytest.mark.parametrize("path, group", [
+    ("model.layers.0.self_attn.q_proj", G.LORA_ATTN),
+    ("language_model.model.layers.0.linear_attn.in_proj_qkv", G.LORA_LINEAR_ATTN),
+    ("model.layers.3.mlp.gate_proj", G.LORA_MLP),
+    ("model.layers.3.mlp.shared_expert.down_proj", G.LORA_SHARED),
+    ("model.layers.3.mlp.shared_experts.down_proj", G.LORA_SHARED),     # DeepSeek
+    ("model.layers.3.mlp.switch_mlp.up_proj", G.LORA_EXPERTS),
+    ("model.layers.3.mlp.gate", None),                       # the router
+    ("model.layers.3.mlp.shared_expert_gate", None),
+    ("model.layers.0.linear_attn.conv1d", None),
+    ("model.layers.0.linear_attn.norm", None),
+    ("model.layers.0.self_attn.q_norm", None),
+    ("model.layers.0.self_attn.q_proj.lora_base", None),     # never wrapped twice
+    ("lm_head", None),
+    ("model.embed_tokens", None),
+])
+def test_linear_group_by_module_path(path, group):
+    assert vq_train.linear_group(path) is group
+    if group is not None:
+        assert vq_train.key_group(f"{path}.lora_b") is group
+        assert vq_train.key_group(f"{path}.weight") is G.FULL_LINEAR
+    assert vq_train.key_group("model.layers.0.input_layernorm.weight") is G.NORMS
+
+
+def _lora_grads(model, groups, x):
+    vq_train.unfreeze(model, groups)
+    loss = lambda m: (m(x).astype(mx.float32) ** 2).mean()  # noqa: E731
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        return dict(tree_flatten(nn.value_and_grad(model, loss)(model)[1]))
+
+
+@pytest.mark.parametrize("kind", ["plain", "affine", "vq"])
+def test_lora_starts_at_the_base_and_trains_only_its_adapters(kind):
+    teacher = sm.tiny_lm()
+    model = sm.tiny_vq_student(teacher)[0] if kind == "vq" else sm.tiny_lm()
+    if kind == "affine":
+        nn.quantize(model, group_size=32, bits=4,
+                    class_predicate=lambda p, m: ".layers." in p and isinstance(m, nn.Linear))
+    x = mx.array(np.arange(24, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    ref = model(x)
+    groups = frozenset({G.LORA_ATTN, G.LORA_MLP})
+    wrapped = vq_train.add_lora(model, groups, 4, 8.0, seed=1)
+    assert len(wrapped) == 2 * 7                    # q k v o + gate up down, 2 layers
+    assert mx.array_equal(model(x), ref).item()     # B = 0: the base exactly
+    assert vq_train.parity(model, np.array(x), top_k=8)["max_abs_diff"] == 0.0
+    g = _lora_grads(model, groups, x)
+    assert {k.rsplit(".", 1)[-1] for k in g} == {"lora_a", "lora_b"}
+    assert len(g) == 2 * len(wrapped)
+    assert all(float(mx.abs(v).sum()) > 0 for k, v in g.items() if k.endswith("lora_b"))
+    # dA = B^T dY x: zero while B is
+    assert all(float(mx.abs(v).sum()) == 0 for k, v in g.items() if k.endswith("lora_a"))
+
+
+def test_lora_update_is_the_scaled_low_rank_weight():
+    lin = nn.Linear(16, 8, bias=False)
+    w = vq_train.LoRALinear(lin, 2, vq_train.lora_scale(2, 6.0), mx.random.key(0))
+    w.lora_b = mx.random.normal((8, 2), key=mx.random.key(1))
+    x = mx.random.normal((3, 16), key=mx.random.key(2))
+    want = x @ (lin.weight + vq_train.lora_delta(w.lora_a, w.lora_b, 3.0)).T
+    assert mx.allclose(w(x), want, atol=1e-5).item()
+
+
+def test_add_lora_is_seeded_and_refuses_an_empty_group():
+    a, b = sm.tiny_lm(), sm.tiny_lm()
+    for m in (a, b):
+        vq_train.add_lora(m, frozenset({G.LORA_ATTN}), 4, 8.0, seed=3)
+    pa, pb = dict(tree_flatten(a.parameters())), dict(tree_flatten(b.parameters()))
+    assert all(mx.array_equal(pa[k], pb[k]).item() for k in pa if "lora_a" in k)
+    assert "model.layers.0.self_attn.q_proj.lora_base.weight" in pa
+    with pytest.raises(vq_train.DistillError, match="lora-experts match no linear"):
+        vq_train.add_lora(sm.tiny_lm(), frozenset({G.LORA_EXPERTS}), 4, 8.0, seed=0)
+    with pytest.raises(vq_train.DistillError, match="rank"):
+        vq_train.add_lora(sm.tiny_lm(), frozenset({G.LORA_ATTN}), 0, 8.0, seed=0)
+    assert vq_train.artifact_key("x.q_proj.lora_base.weight") == "x.q_proj.weight"
+
+
+def test_unfreeze_refuses_a_base_parameter_inside_a_wrapper():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    vq_train.add_lora(student, frozenset({G.LORA_MLP}), 4, 8.0, seed=0)
+    with pytest.raises(vq_train.DistillError, match="inside a LoRA-wrapped"):
+        vq_train.unfreeze(student, frozenset({G.LORA_MLP, G.SCALES}))
+
+
+def test_full_linear_trains_the_plain_linears_but_not_head_router_or_norms():
+    model = sm.tiny_lm()
+    paths = vq_train.unfreeze(model, frozenset({G.FULL_LINEAR}))
+    assert len(paths) == 2 * 7 and all(p.endswith(".weight") for p in paths)
+    assert not any("lm_head" in p or "norm" in p or "embed" in p for p in paths)
+
+
+def test_lora_on_the_35b_shape_every_group_and_experts_routed():
+    """qwen3_5_moe: attention, linear attention, the shared expert and the
+    routed experts adapted; parity exact through the train graph (chunked
+    gated delta); every adapter gets a gradient once B moves."""
+    model = sm.tiny_hybrid_moe_lm()
+    x = mx.array(np.arange(40, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    ref = model(x)
+    # the chunked scan's own fp32 rounding vs the ops scan, LoRA or not
+    before = vq_train.parity(model, np.array(x), top_k=8)["max_abs_diff"]
+    groups = LORA_ALL - {G.LORA_MLP}
+    wrapped = vq_train.add_lora(model, groups, 4, 8.0, seed=2)
+    assert {vq_train.linear_group(n) for n in wrapped} == groups
+    assert not any(n.endswith((".gate", "shared_expert_gate")) for n in wrapped)
+    assert mx.array_equal(model(x), ref).item()
+    assert vq_train.parity(model, np.array(x), top_k=8)["max_abs_diff"] == before < 1e-5
+    for name, m in model.named_modules():
+        if type(m).__name__ in vq_train.LORA_CLASSES:
+            m.lora_b = mx.random.normal(m.lora_b.shape, key=mx.random.key(len(name))) * 0.1
+    g = _lora_grads(model, groups, x)
+    assert len(g) == 2 * len(wrapped)
+    assert all(float(mx.abs(v).sum()) > 0 for v in g.values())
+    assert all(v.shape[0] == 6 for k, v in g.items() if "switch_mlp" in k)
+
+
+def test_expert_rank_is_its_own_and_the_scale_is_shared():
+    model = sm.tiny_hybrid_moe_lm()
+    vq_train.add_lora(model, frozenset({G.LORA_ATTN, G.LORA_EXPERTS}), 4, 8.0, seed=0,
+                      expert_rank=2)
+    mods = dict(model.named_modules())
+    attn = mods["language_model.model.layers.1.self_attn.q_proj"]
+    experts = mods["language_model.model.layers.1.mlp.switch_mlp.up_proj"]
+    assert attn.lora_a.shape[0] == 4 and experts.lora_a.shape[:2] == (6, 2)
+    assert attn.scale == experts.scale == 2.0
+    with pytest.raises(vq_train.DistillError, match="at least 1"):
+        vq_train.add_lora(sm.tiny_hybrid_moe_lm(), frozenset({G.LORA_EXPERTS}), 4, 8.0,
+                          seed=0, expert_rank=-1)
+
+
+def test_expert_lora_is_each_experts_own_update_and_skips_unrouted_ones():
+    sw = SwitchLinear(16, 8, 4, bias=False)
+    w = vq_train.LoRASwitchLinear(sw, 2, 0.5, mx.random.key(0))
+    w.lora_b = mx.random.normal((4, 8, 2), key=mx.random.key(1))
+    x = mx.random.normal((3, 1, 1, 16), key=mx.random.key(2))
+    idx = mx.array([[0, 2], [3, 3], [1, 0]])
+    got = w(x, idx)
+    full = sw.weight + vq_train.lora_delta(w.lora_a, w.lora_b, 0.5)
+    for t in range(3):
+        for j in range(2):
+            e = int(idx[t, j].item())
+            assert mx.allclose(got[t, j, 0], x[t, 0, 0] @ full[e].T, atol=1e-5).item()
+    w.freeze()
+    w.unfreeze(keys=list(vq_train.LORA_PARAMS), recurse=False)
+    g = dict(tree_flatten(nn.value_and_grad(w, lambda m: (m(x[:1], idx[:1]) ** 2).sum())(w)[1]))
+    routed = mx.abs(g["lora_b"]).sum(axis=(1, 2))
+    assert routed[0].item() > 0 and routed[2].item() > 0
+    assert routed[1].item() == 0 and routed[3].item() == 0

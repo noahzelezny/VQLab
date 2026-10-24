@@ -133,6 +133,16 @@ def test_attn_lr_overrides_affine_lr_for_attention_only():
     assert "attn_lr" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
 
 
+def test_lora_lr_scales_only_the_adapters_and_is_recorded_only_when_set():
+    groups = frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.NORMS})
+    cfg = T.TrainConfig(groups=groups, lr=1e-5, lora_rank=8, lora_alpha=16.0, lora_lr=1e-4)
+    a, b = "m.layers.0.self_attn.q_proj.lora_a", "m.layers.0.self_attn.q_proj.lora_b"
+    norm = "m.layers.0.input_layernorm.weight"
+    assert cfg.lr_scale([a, b, norm]) == {a: pytest.approx(10), b: pytest.approx(10)}
+    assert cfg.as_json()["lora_rank"] == 8
+    assert "lora_rank" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
+
+
 def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
     assert cfg.as_json()["bias_correction"] is True
@@ -525,6 +535,21 @@ def test_write_guard_refuses_disk_paged_latents_on_the_35b():
         T.check_writes(est, T.MAX_WRITE_GB, False)
     rec = T.check_writes(est, T.MAX_WRITE_GB, True)
     assert rec["allow_heavy_writes"] and rec["max_write_gb"] == T.MAX_WRITE_GB
+
+
+def test_write_guard_refuses_disk_paged_expert_lora_on_the_35b():
+    """lora-experts at r16 on the 35B is ~1.28 G fp32 adapter params; disk
+    mode rewrites them and their Adam moments every step (~15 GB), so a
+    200-step run is refused under the default budget; resident is not."""
+    groups = frozenset({vq_train.Group.LORA_EXPERTS})
+    sizes = T.RunSizes(4 * 1_279_500_000, 0, 0, 0)
+    disk = T.write_estimate(T.TrainConfig(groups=groups, stream="disk", lora_rank=16), sizes)
+    assert disk["per_step_bytes"] > 15e9
+    with pytest.raises(DistillError, match="allow-heavy-writes"):
+        T.check_writes(disk, T.MAX_WRITE_GB, False)
+    resident = T.write_estimate(T.TrainConfig(groups=groups, stream="resident", lora_rank=16,
+                                              ckpt_every=200), sizes)
+    T.check_writes(resident, T.MAX_WRITE_GB, False)
 
 
 def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():

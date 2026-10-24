@@ -23,6 +23,7 @@ import struct
 import subprocess
 from collections.abc import Callable, Iterable
 from functools import cached_property
+from typing import NamedTuple
 
 INDEX = "model.safetensors.index.json"
 SINGLE = "model.safetensors"
@@ -54,6 +55,13 @@ def read_header(path, *, with_base: bool = False, metadata: bool = False):
     if not metadata:
         h.pop("__metadata__", None)
     return (h, 8 + n) if with_base else h
+
+
+class StoredLinear(NamedTuple):
+    """A linear as an artifact stores it (`Artifact.linear`)."""
+    kind: str                       # "plain", "affine" or "vq"
+    shape: tuple[int, int, int]     # (experts, out, in); experts 0 for a dense linear
+    stored: list[str]               # the tensors holding its weight
 
 
 class Artifact:
@@ -121,6 +129,37 @@ class Artifact:
 
     def header(self, shard: str) -> dict:
         return read_header(self.dir / shard)
+
+    @cached_property
+    def shapes(self) -> dict:
+        """tensor -> its stored shape, from every shard's header (read once)."""
+        return {k: v["shape"] for s in self.shards for k, v in self.header(s).items()
+                if k in self.index}
+
+    def linear(self, module: str) -> StoredLinear | None:
+        """How the linear `module` is stored: its kind (a VQ config entry;
+        affine: scales, sized by the quantization map's entry, else its
+        top level; plain: a 2-D or 3-D weight), its (experts, out, in)
+        shape (experts 0 for a dense one) and the tensors that hold its
+        weight (all of the module's but a bias); None when it is no linear."""
+        keys = self.modules.get(module, [])
+        stored = sorted(k for k in keys if not k.endswith(".bias"))
+        e = {**self.map("vq_linear"), **self.map("vq_modules")}.get(module)
+        if e:
+            return StoredLinear("vq", (int(e.get("experts", 0)), int(e["out"]), int(e["in"])),
+                                stored)
+        scales, weight = self.shapes.get(f"{module}.scales"), self.shapes.get(f"{module}.weight")
+        if scales is not None:
+            q = self.config.get("quantization") or {}
+            group = (q[module] if isinstance(q.get(module), dict) else q)["group_size"]
+            *lead, out, groups = scales
+            return StoredLinear("affine", ((lead[0] if lead else 0), out, groups * group),
+                                stored)
+        if weight is not None and len(weight) in (2, 3):
+            *lead, out, in_d = weight
+            return StoredLinear("plain", ((lead[0] if lead else 0), out, in_d),
+                                [f"{module}.weight"])
+        return None
 
     def stored_bytes(self, keys: Iterable[str]) -> int:
         """The data bytes `keys` occupy in the shards as stored (packed codes

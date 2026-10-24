@@ -1,6 +1,7 @@
 """fit/pipeline_train.py: stage ownership, the memory cut, that chained
 stages (forward and vjp) equal the whole model on a tiny VQ llama, and the
 two-rank step itself under mlx.launch (selftest/pipeline_check.py)."""
+import os
 import shutil
 import subprocess
 import sys
@@ -81,14 +82,18 @@ def test_chained_stages_equal_whole_model_forward_and_grad():
     assert all(mx.array_equal(got[k], g_ref[k]).item() for k in got)
 
 
-def test_two_rank_pipeline_step_under_mlx_launch():
-    """The whole check, two processes on the CPU: bit-exact or it exits 1."""
+@pytest.mark.parametrize("arm", [[], ["--lora"]])
+def test_two_rank_pipeline_step_under_mlx_launch(arm):
+    """The whole check, two processes on the CPU: bit-exact or it exits 1;
+    VQ groups, and LoRA adapters."""
     launch = Path(sys.executable).with_name("mlx.launch")
     if not launch.exists() and not shutil.which("mlx.launch"):
         pytest.skip("mlx.launch is not installed beside this interpreter")
     proc = subprocess.run(
         [str(launch if launch.exists() else "mlx.launch"), "-n", "2", "--",
-         sys.executable, "-m", "vqlab.selftest.pipeline_check"],
-        capture_output=True, text=True, timeout=300, check=False)
+         sys.executable, "-m", "vqlab.selftest.pipeline_check", *arm],
+        capture_output=True, text=True, timeout=300, check=False,
+        # this tree's vqlab, not whichever one the interpreter has installed
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.count("max rel grad err 0.00e+00") == 2, proc.stdout
