@@ -6,8 +6,10 @@ Two dataset layouts carry the Plus tests, and one carries only the base:
             and `atol`, with `test` the ORIGINAL HumanEval asserts. The
             expected outputs are not stored: they come from running each
             `canonical_solution` over base + plus inputs in code_sandbox,
-            cached in a file beside the dataset (EXPECTED_SUFFIX), keyed by
-            a hash of the solution and inputs so an edited row is recomputed.
+            cached in a file beside the dataset (EXPECTED_SUFFIX; under
+            config scratch when that directory is not writable), keyed by a
+            hash of the solution, inputs and HARNESS so an edited row or
+            harness is recomputed.
   embedded  the Hub's evalplus/humanevalplus: `test` already defines the
             inputs, the precomputed results and EvalPlus's `assertion`.
   base      anything else (e.g. plain HumanEval): only `test`'s asserts run.
@@ -24,9 +26,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from enum import StrEnum
 from pathlib import Path
 
+from vqlab import config
 from vqlab.score import code_sandbox
 from vqlab.util.fs import read_json, write_json_atomic
 
@@ -98,8 +102,19 @@ def _inputs(row: dict) -> list:
 
 
 def _key(row: dict) -> str:
-    doc = json.dumps([row["prompt"], row["canonical_solution"], _inputs(row)])
+    doc = json.dumps([row["prompt"], row["canonical_solution"], _inputs(row), HARNESS])
     return hashlib.sha256(doc.encode()).hexdigest()
+
+
+def cache_path(path: Path) -> Path:
+    """Where `path`'s expected outputs are cached: beside it, or under
+    config scratch (named by a hash of the dataset's real path) when its
+    directory is read-only."""
+    name = path.name + EXPECTED_SUFFIX
+    if os.access(path.parent, os.W_OK):
+        return path.with_name(name)
+    tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:12]
+    return config.scratch() / "humaneval-plus" / f"{tag}-{name}"
 
 
 def _expected_program(row: dict) -> str:
@@ -112,7 +127,7 @@ def _expected_program(row: dict) -> str:
 def expected_outputs(path: Path, rows: list[dict]) -> dict[str, str]:
     """task_id -> the repr of its canonical outputs, for every release row,
     from the cache beside `path` (computed in the sandbox where missing or stale)."""
-    cache_file = path.with_name(path.name + EXPECTED_SUFFIX)
+    cache_file = cache_path(path)
     cache = read_json(cache_file) if cache_file.exists() else {}
     fresh = False
     for row in rows:
