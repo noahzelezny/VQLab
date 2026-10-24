@@ -213,6 +213,20 @@ CHECK_EVERY_STEPS = 32
 # (F217's first fix) left the M3 at ~64 answer tok/s against a ~150 ceiling.
 RECYCLE_AFTER_STEPS = 4096
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
+# mlx-lm releases whose BatchGenerator internals `_prefilling` and `_moved`
+# read were tested (test_selfgen.py's recycle tests); any other is refused
+BATCH_INTERNALS_MLX_LM = ("0.32.",)
+
+
+def check_batch_internals(version: str | None) -> None:
+    """Refuse an mlx-lm (`version`; None: not installed) whose BatchGenerator
+    internals continuous_answers reads were never tested: a moved private
+    attribute would otherwise fail mid-run, or recycle sequences wrongly."""
+    if not (version and version.startswith(BATCH_INTERNALS_MLX_LM)):
+        raise DistillError(f"mlx-lm {version} is untested with continuous_answers' "
+                           f"BatchGenerator internals (tested: "
+                           f"{', '.join(v + 'x' for v in BATCH_INTERNALS_MLX_LM)}); "
+                           f"run the recycle tests in test_selfgen.py on it, then add it")
 KV_DTYPE_BYTES = 2         # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = 4  # mlx-lm keeps the gated-delta state in fp32
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
@@ -408,8 +422,12 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     live sequences move to a fresh generator (its buffer count grows with
     its lifetime). An EOS ends a sequence and is not kept, as batch_generate
     does. `check()` runs every CHECK_EVERY_STEPS decode steps
-    (memory.watchdog: it raises, and the answers already yielded stand)."""
+    (memory.watchdog: it raises, and the answers already yielded stand).
+    An mlx-lm outside BATCH_INTERNALS_MLX_LM is refused first."""
     import mlx.core as mx
+
+    from vqlab.family import version_stamp
+    check_batch_internals(version_stamp.versions()["mlx_lm"])
     todo = collections.deque(range(len(prompts)))
     moving: list[_Live] = []
     while todo or moving:
@@ -474,7 +492,8 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
 def _prefilling(gen) -> bool:
     """A prompt is queued or mid-prefill (it cannot move yet). This and
     `_moved` read mlx-lm BatchGenerator internals (no public API exposes a
-    live sequence's unfed next id); the venv pins mlx-lm, and the recycle
+    live sequence's unfed next id); BATCH_INTERNALS_MLX_LM names the tested
+    mlx-lm releases (continuous_answers refuses any other), and the recycle
     tests in test_selfgen.py fail if those internals move."""
     return bool(gen._unprocessed_sequences) or len(gen._prompt_batch) > 0
 

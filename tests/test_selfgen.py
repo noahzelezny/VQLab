@@ -444,3 +444,21 @@ def test_chat_prompt_unwraps_a_batch_encoding_and_can_omit_the_generation_prompt
     for wrap in (False, True):
         assert selfgen.chat_prompt(Tok(wrap), msgs) == [1, 2, 9]
         assert selfgen.chat_prompt(Tok(wrap), msgs, generation_prompt=False) == [1, 2]
+
+
+def test_continuous_answers_refuses_an_untested_mlx_lm(monkeypatch):
+    """The BatchGenerator internals are pinned to tested mlx-lm releases: any
+    other (or none) is refused before a generator is built."""
+    from vqlab.family import version_stamp
+    for v in ("0.33.0", "0.31.9", None):
+        with pytest.raises(DistillError, match="untested"):
+            selfgen.check_batch_internals(v)
+    selfgen.check_batch_internals("0.32.4")
+    monkeypatch.setattr(version_stamp, "versions", lambda: {"mlx_lm": "9.0.0"})
+    with pytest.raises(DistillError, match="mlx-lm 9.0.0"):
+        next(selfgen.continuous_answers(None, None, [[1]], None, 4, 1))
+
+
+def test_the_installed_mlx_lm_is_a_tested_one():
+    from vqlab.family import version_stamp
+    selfgen.check_batch_internals(version_stamp.versions()["mlx_lm"])
