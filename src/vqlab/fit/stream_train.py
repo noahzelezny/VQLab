@@ -635,6 +635,7 @@ class PageCheckpointer:
     reads (`params_at`, for export)."""
     every_step = True
     code_log_ahead = 1
+    kept_codes = True       # a page has always carried its layer's codes
 
     def __init__(self, run: Path, strategy: Streamed | None = None) -> None:
         self.run, self.strategy = Path(run), strategy

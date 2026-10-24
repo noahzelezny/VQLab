@@ -622,6 +622,10 @@ class Checkpointer(Protocol):
     # runs the kept codes and never re-chooses them, so a record of codes
     # chosen ahead (logged under the next step) must survive the trim
     code_log_ahead: int
+    # whether the checkpoint `resume` read held the codes its next step runs;
+    # False for a latent run's checkpoint written before codes were kept
+    # (pre-eda896c): its next step re-chooses and re-logs them
+    kept_codes: bool
 
     def resume(self) -> State: ...
 
@@ -733,6 +737,7 @@ class WholeCheckpointer:
 
     def __init__(self, run: Path, strategy: Resumable | None = None, keep: int = 2) -> None:
         self.run, self.strategy, self.keep = Path(run), strategy, keep
+        self.kept_codes = True
 
     @property
     def code_log_ahead(self) -> int:
@@ -764,7 +769,10 @@ class WholeCheckpointer:
                                f"checkpoint {f.name} is gone; the run cannot resume, "
                                f"give a new --out")
         tensors = dict(mx.load(str(f)))
-        self.strategy.restore(*unpack_page(tensors), state.step, unpack_codes(tensors))
+        params, opt_state = unpack_page(tensors)
+        codes = unpack_codes(tensors)
+        self.kept_codes = bool(codes) or not any(map(is_latent, params))
+        self.strategy.restore(params, opt_state, state.step, codes)
         return state
 
     def save(self, state: State) -> None:
@@ -830,7 +838,10 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
     _trim_log(run, state.step)
-    _trim_log(run, state.step + ckpt.code_log_ahead, CODE_LOG)
+    if not ckpt.kept_codes:
+        log(f"legacy checkpoint at step {state.step}: it kept no vq-latent codes, so step "
+            f"{state.step + 1} re-chooses them and its code log record is rewritten")
+    _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
     if state.step:
         state.done = False
         log(f"resuming at step {state.step}")

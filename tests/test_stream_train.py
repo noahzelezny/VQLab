@@ -454,6 +454,32 @@ def test_moe_latent_resume_between_reassignments_equals_uninterrupted(tmp_path, 
     assert _equal(_final(run), _final(whole))
 
 
+def test_resident_resume_from_a_checkpoint_without_codes_logs_each_step_once(tmp_path):
+    """A resident checkpoint written before codes were kept (no c: tensors):
+    the resume re-chooses step 3's codes and logs them once, the record the
+    checkpointed step logged ahead trimmed, and ends where an unbroken run
+    does (the codes re-chosen from the same masters)."""
+    fresh, base, tg = _moe_setup(tmp_path)
+    whole, run = tmp_path / "whole", tmp_path / "legacy"
+    _train_latent(fresh, base, tg, whole, "resident", steps=4)
+    calls = {"n": 0}
+
+    def kill_before_step_3():
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _Killed
+    with pytest.raises(_Killed):
+        _train_latent(fresh, base, tg, run, "resident", steps=4,
+                      watchdog=kill_before_step_3)
+    ckpt = run / T.CKPT_DIR / "step_000002.safetensors"
+    kept = {k: v for k, v in mx.load(str(ckpt)).items() if not k.startswith(T.CODES_PREFIX)}
+    mx.save_safetensors(str(ckpt), kept)
+    _train_latent(fresh, base, tg, run, "resident", steps=4)
+    steps = [r["step"] for r in _codes_log(run)]
+    assert steps == sorted(set(steps)) == [r["step"] for r in _codes_log(whole)]
+    assert T.losses(run) == T.losses(whole)
+
+
 class _Killed(Exception):
     pass
 
