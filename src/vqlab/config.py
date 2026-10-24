@@ -181,7 +181,8 @@ def boxes() -> dict:
         teachers  = "/path/to/local/teachers"     # optional: that box's LOCAL teacher copies
         models    = "/path/to/models"             # optional: that box's served-artifacts root
                                                     # (check-release --cluster-peer reads it)
-        hostname  = "box-b"                         # optional: its short hostname, if not NAME or the ssh host
+        hostname  = "box-b"                         # optional: its short hostname, if
+                                                    # neither NAME nor the ssh host
                                                     # (vision-smoke --knurlogic NAME needs it)
 
     `teachers` makes `teachers()` resolve to the box's local copy when
