@@ -1,5 +1,6 @@
 """core/artifacts/artifact.py: the teacher files a build copies verbatim, the
-single-file index, and the replace-some-tensors writer (write_with_tensors)."""
+single-file index, stored tensor bytes, and the replace-some-tensors writer
+(write_with_tensors)."""
 from vqlab.core.artifacts.artifact import copy_config_files, copy_tokenizer_files
 
 
@@ -59,6 +60,26 @@ def test_a_single_file_checkpoint_is_indexed_from_its_header(tmp_path):
     (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\0" * 4)
     assert Artifact(tmp_path).index == {"a.weight": "model.safetensors",
                                         "b.weight": "model.safetensors"}
+
+
+def test_stored_bytes_reads_each_tensor_as_the_shards_store_it(tmp_path):
+    import json
+
+    import mlx.core as mx
+    import pytest
+
+    from vqlab.core.artifacts.artifact import INDEX, Artifact
+    mx.save_safetensors(str(tmp_path / "a.safetensors"),
+                        {"x.codes": mx.zeros((4, 8), mx.uint8),
+                         "x.packed": mx.zeros((3,), mx.uint32)})
+    mx.save_safetensors(str(tmp_path / "b.safetensors"), {"y.codes": mx.zeros((5,), mx.uint16)})
+    (tmp_path / INDEX).write_text(json.dumps({"weight_map": {
+        "x.codes": "a.safetensors", "x.packed": "a.safetensors", "y.codes": "b.safetensors"}}))
+    art = Artifact(tmp_path)
+    assert art.stored_bytes(["x.codes", "x.packed", "y.codes"]) == 32 + 12 + 10
+    assert art.stored_bytes([]) == 0
+    with pytest.raises(KeyError):
+        art.stored_bytes(["z"])
 
 
 def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):

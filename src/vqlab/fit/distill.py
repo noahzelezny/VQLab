@@ -495,14 +495,17 @@ def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
 
 
 def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.RunSizes, int]:
-    """The vq-latent sizes of `art` from its config (before anything loads):
-    every VQ linear's weights (dense out x in, a switch module's experts x
-    out x in; with `layers`, only that band's), their stored codes' bytes
-    and subvector count (params 0: the caller's) -> (those, the largest
-    decoder layer's weights, what disk streaming holds at once)."""
+    """The vq-latent sizes of `art` from its config and shard headers
+    (before anything loads): every VQ linear's weights (dense out x in, a
+    switch module's experts x out x in; with `layers`, only that band's),
+    their codes' bytes as the shards store them (Artifact.stored_bytes:
+    packed at pack_bits, else the codes' own dtype; what a kept file
+    writes) and their subvector count (params 0: the caller's) -> (those,
+    the largest decoder layer's weights, what disk streaming holds at once)."""
     from vqlab.core.artifacts.artifact import layer_of
     by_layer: dict = {}
-    code_bytes = code_count = 0
+    code_count = 0
+    coded = []
     for name, e in {**art.map("vq_linear"), **art.map("vq_modules")}.items():
         li = layer_of(name)
         if layers is not None and li not in layers:
@@ -510,8 +513,9 @@ def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.Run
         w = e.get("experts", 1) * e["out"] * e["in"]
         by_layer[li] = by_layer.get(li, 0) + w
         code_count += w // e["dim"]
-        code_bytes += w // e["dim"] * max(1, (e["k"] - 1).bit_length()) // 8
-    sizes = distill_train.RunSizes(0, sum(by_layer.values()), code_bytes, code_count)
+        coded.append(f"{name}.codes")
+    sizes = distill_train.RunSizes(0, sum(by_layer.values()), art.stored_bytes(coded),
+                                   code_count)
     return sizes, max(by_layer.values(), default=0)
 
 
