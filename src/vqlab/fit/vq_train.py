@@ -132,6 +132,7 @@ from vqlab.fit.kmeans import assign_mx
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime import vq_pack
 from vqlab.runtime.vq_dense import _unpack_rows
+from vqlab.util.ranges import parse_ranges
 
 
 class Group(enum.Enum):
@@ -884,24 +885,23 @@ def bind_codes(m: nn.Module, codes: mx.array | None) -> None:
     object.__setattr__(m, _CODES, codes)
 
 
-def parse_layers(spec: str) -> range | None:
-    """`--latent-layers a-b` (inclusive; "a" alone is one layer) -> the decoder
-    layers that get a latent; "" -> None, every layer."""
+def parse_layers(spec: str) -> frozenset[int] | None:
+    """`--latent-layers` (util.ranges: "a-b" inclusive, "a" alone, "0-3,7")
+    -> the decoder layers that get a latent; "" -> None, every layer."""
     if not spec:
         return None
-    lo, _, hi = spec.partition("-")
     try:
-        a, b = int(lo), int(hi or lo)
+        layers = parse_ranges(spec)
     except ValueError:
-        raise DistillError(f"--latent-layers {spec!r} is not a-b") from None
-    if a < 0 or b < a:
-        raise DistillError(f"--latent-layers {spec!r}: need 0 <= a <= b")
-    return range(a, b + 1)
+        raise DistillError(f"--latent-layers {spec!r} is not a-b[,c...]") from None
+    if not layers:
+        raise DistillError(f"--latent-layers {spec!r}: names no layer")
+    return frozenset(layers)
 
 
 def init_latents(model: nn.Module, init: LatentInit, teacher: Path | None = None,
                  commit: float = 0.0, defer: bool = False, dtype: mx.Dtype = mx.float32,
-                 layers: range | None = None) -> int:
+                 layers: frozenset[int] | None = None) -> int:
     """Give every VQ linear (dense and switch; with `layers`, only those of
     that decoder band, the rest keep their codes frozen) its `vq_latent` in
     `dtype` from `latent_source` and its straight-through state: the codes
@@ -930,7 +930,7 @@ def init_latents(model: nn.Module, init: LatentInit, teacher: Path | None = None
         n += 1
     if not n:
         raise DistillError("vq-latent found no VQ linear in this model"
-                           + (f" in layers {layers.start}-{layers.stop - 1}" if layers else ""))
+                           + (f" in layers {sorted(layers)}" if layers else ""))
     return n
 
 

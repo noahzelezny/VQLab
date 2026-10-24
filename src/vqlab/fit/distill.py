@@ -494,7 +494,7 @@ def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
     return vq_train.latent_source(model, how, teacher, dtype) if deferred else None
 
 
-def _latent_sizes(art, layers: range | None) -> tuple[distill_train.RunSizes, int]:
+def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.RunSizes, int]:
     """The vq-latent sizes of `art` from its config (before anything loads):
     every VQ linear's weights (dense out x in, a switch module's experts x
     out x in; with `layers`, only that band's), their stored codes' bytes
@@ -668,8 +668,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    default="stochastic",
                    help="vq-latent: how an update lands in a bf16 latent")
     r.add_argument("--latent-layers",
-                   help="vq-latent: only decoder layers a-b (inclusive) get latents; the "
-                        "rest keep their codes frozen")
+                   help="vq-latent: only these decoder layers (a-b inclusive, or 0-3,7) get "
+                        "latents; the rest keep their codes frozen")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
                    help="refuse a run estimated to write more than this many GB in "
                         "total (checkpoints, pages, snapshots, final)")
