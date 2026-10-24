@@ -405,10 +405,11 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
     Merged weights go to one `model-merged-LNNN.safetensors` per layer.
     ROUNDING. The sum is stored in a 16-bit dtype, so an update smaller
     than half an ulp of W is rounded away: per module, `retained` =
-    ||stored - W|| / ||delta|| (W in fp32; for a quantized base it also
-    carries W's own rounding), warned below RETAINED_WARN, and an export in
-    which every merged module stores its base's bits exactly is refused
-    (nothing was merged) -> module: {kind, retained}."""
+    ||stored - W'|| / ||delta|| with W' the base weight rounded to the
+    stored dtype (so a VQ decode's or a dequant's own re-rounding is not
+    counted), warned below RETAINED_WARN, and an export in which every
+    merged module stores exactly W' is refused (nothing was merged)
+    -> module: {kind, retained}."""
     lins = {m: _stored_linear(base, m) for m in lora_modules(params)}
     rest = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] not in vq_train.LORA_PARAMS}
     dropped = {k for lin in lins.values() for k in lin.stored}
@@ -430,10 +431,15 @@ def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: fl
                                     params[f"{m}.{vq_train.LORA_B}"], scale)
         w32 = w.astype(mx.float32)
         out = (w32 + delta).astype(w.dtype if lins[m].kind == "plain" else dtype)
+        # W as the export would store it without an adapter: re-rounding a
+        # VQ base's fp16 decode or an affine dequant into the model dtype is
+        # not the adapter's doing
+        ref = w32.astype(out.dtype)
         norm = float(mx.linalg.norm(delta.reshape(-1)).item())
-        moved = float(mx.linalg.norm((out.astype(mx.float32) - w32).reshape(-1)).item())
+        moved = float(mx.linalg.norm((out.astype(mx.float32)
+                                      - ref.astype(mx.float32)).reshape(-1)).item())
         retained[m] = moved / norm if norm else 0.0
-        if lins[m].kind == "plain" and mx.array_equal(out, w).item():
+        if mx.array_equal(out, ref).item():
             identical.add(m)
         return out
     write_rewritten(base, out, {base.index[k] for k in (*dropped, *rest)}, rewrite)

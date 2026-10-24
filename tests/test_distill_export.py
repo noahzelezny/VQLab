@@ -250,6 +250,22 @@ def test_merge_lora_on_vq_experts_reproduces_the_adapted_logits(tmp_path):
     assert np.allclose(np.array(merged(x)), np.array(want), atol=1e-3)
 
 
+def test_merge_lora_refuses_vanished_adapters_on_a_vq_base(tmp_path):
+    """A VQ base's fp16 decode re-rounded to bf16 is not a merged update:
+    adapters that round away are refused there too."""
+    from vqlab.fit import vq_train
+    student, entries = sm.tiny_vq_moe_student(sm.tiny_moe_lm())
+    d = sm.save_tiny_moe_artifact(student, entries, tmp_path / "base")
+    params = _adapt(student, frozenset({vq_train.Group.LORA_EXPERTS}))
+    tiny = {k: v * 1e-12 if k.endswith("lora_b") else v for k, v in params.items()}
+    with pytest.raises(DistillError, match="round away"):
+        distill_export.merge_lora(Artifact.open(d), tmp_path / "out", tiny, 2.0,
+                                  mx.bfloat16, lambda _m: None)
+    got = distill_export.merge_lora(Artifact.open(d), tmp_path / "out2", params, 2.0,
+                                    mx.bfloat16, lambda _m: None)
+    assert all(0.5 < v["retained"] < 1.5 for v in got.values())
+
+
 def test_merge_lora_refuses_a_module_the_base_does_not_store(tmp_path):
     d = sm.save_tiny_artifact(sm.tiny_lm(), tmp_path / "base")
     m = "model.layers.9.self_attn.q_proj"
