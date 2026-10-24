@@ -180,7 +180,11 @@ def _padded(ids: Sequence[int], seq_len: int, pad: int) -> list[int]:
 
 def check_refusals(rows: Rows, what: str) -> None:
     """Log the refused rows by reason; refuse the split when more than
-    MAX_REFUSED_FRAC of its conversations were refused."""
+    MAX_REFUSED_FRAC of its conversations were refused. The denominator is
+    the conversations `build_rows` READ: with `n_rows` set it stops once
+    that many rows are built, so the rate is over that prefix of the file,
+    and the conversations after it are neither counted nor checked (a
+    reader that needs a whole-file rate builds without `n_rows`)."""
     bad = sum(rows.refused.values())
     total = bad + len(rows.spans)
     for why, k in sorted(rows.refused.items()):
