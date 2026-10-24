@@ -283,12 +283,14 @@ def _model_dtype(base: Artifact) -> mx.Dtype:
 
 
 def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
-           args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False) -> Path:
+           args: argparse.Namespace, log: Callable[[str], None], at_init: bool = False,
+           before_write: Callable[[], None] | None = None) -> Path:
     """Write the run's params at `step` (0: final; `at_init`: its step-0
     params, materialized runs only) into the NEW dir `out`; `ap`/`args` are
     the command line the build record keeps. A run that trained a probe
     group is materialized (module docstring). Raises DistillError when the run,
-    the base or `out` forbids it."""
+    the base or `out` forbids it; `before_write` (a write guard) runs once
+    they all pass, before the first byte."""
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
     state = distill_train.State.read(run) or distill_train.State()
@@ -306,6 +308,8 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
         raise DistillError(f"{out} exists; export always writes a NEW dir (give another "
                            f"--out)")
     config.require_storage(out.parent)
+    if before_write is not None:
+        before_write()
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     init = dict(mx.load(str(run / distill_train.INIT)))
     # a disk-streamed vq-latent run's latents, already codes (stream_train)

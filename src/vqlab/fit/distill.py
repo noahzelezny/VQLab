@@ -525,14 +525,15 @@ def _write_guard(cfg: distill_train.TrainConfig, sizes: distill_train.RunSizes, 
 def cmd_export(a) -> int:
     """distill_export.export: the run's tuned params into a NEW artifact,
     priced and refused over --max-write-gb first (the write guard every
-    export takes)."""
-    rec = distill_export.check_export_writes(
-        Path(a.run), 1, a.max_write_gb, a.allow_heavy_writes,
-        advice="Score the snapshot in place (vqlab score kl-snapshots)")
-    over = rec["total_bytes"] > a.max_write_gb * 1e9
-    _log(f"writes: ~{rec['total_bytes'] / 1e9:,.1f} GB (budget {a.max_write_gb:g} GB"
-         f"{', OVERRIDDEN by --allow-heavy-writes' if over else ''})")
-    distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log, a.init)
+    export takes), once the run and base pass export's own checks."""
+    def guard() -> None:
+        rec = distill_export.check_export_writes(
+            Path(a.run), 1, a.max_write_gb, a.allow_heavy_writes,
+            advice="Score the snapshot in place (vqlab score kl-snapshots)")
+        over = rec["total_bytes"] > a.max_write_gb * 1e9
+        _log(f"writes: ~{rec['total_bytes'] / 1e9:,.1f} GB (budget {a.max_write_gb:g} GB"
+             f"{', OVERRIDDEN by --allow-heavy-writes' if over else ''})")
+    distill_export.export(Path(a.run), Path(a.out), a.step, parser(), a, _log, a.init, guard)
     return 0
 
 
