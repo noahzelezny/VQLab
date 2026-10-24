@@ -1,6 +1,7 @@
 # core/box/ — this machine and its services
 
-This machine's memory (available, holders, pressure, the MLX limit) and
+This machine's memory (available, holders, pressure, the MLX limit), its die
+temperature and thermal limits, and
 the operator's alert command, the GPU lease every GPU tenant takes in turn, the exo cluster's API as the
 GPU gate reads it, the Knurlogic HTTP/job client, and the Knurlogic
 architecture finder behind `vqlab.use_knurlogic_arch()`.
@@ -17,3 +18,4 @@ architecture finder behind `vqlab.use_knurlogic_arch()`.
 - `memory.py`: this machine's memory: `available_bytes` (vm_stat / MemAvailable), `top_holders`, `pressure`, `require_bytes` (refuse with `TooLargeForMachine` when larger than this machine's RAM outright, or pause with `MemoryPressure` when it would fit an idle machine), `guard` (a job's preflight: require_bytes then the MLX limit; its record says `limit_applied`; `--force-memory` skips it), `watchdog` and `step_watchdog` (the pressure check a job calls between steps / layers / batches: the swap protection), `apply_limit` (the MLX cap: a last stop, not swap protection), `wait_for_room`; exit 75 (`PAUSED_EXIT`) means paused, resume later; `exit_codes()` turns them into a job's exit (`TooLargeForMachine` a REFUSED line, `MemoryPressure` its report and exit 75), the one place every CLI does it
 - `device.py`: `default_device(name)`, MLX's default device set for a block and restored after it (a command's `--device cpu`, a selftest fixture): never a bare `mx.set_default_device` in code another caller shares a process with
 - `alerts.py`: the `[alerts] command` of vqlab.config, run with the step name and a memory report when a step pauses or fails
+- `thermal.py`: this machine's die temperature (`die_temp`: the PMU tdie sensors over IOKit HID via ctypes, no root; None where unsupported, and every consumer then does nothing), `Limits` (the `[thermal]` table of vqlab.config: `hot_c` 80, `cool_c` 70, `max_pause_s` 600, `poll_s` 15; each box's config file sets its own; why those defaults is in the module), `wait_until_cool`, and `ThermalWatch` (the in-process pause a job's step watchdog runs: sleeps while hot, logs, appends each pause to the job's record as `thermal_pauses`)

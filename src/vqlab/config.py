@@ -170,6 +170,13 @@ def alert_command() -> list[str]:
     return shlex.split(cmd) if cmd else []
 
 
+def thermal() -> dict:
+    """The [thermal] table (hot_c, cool_c, max_pause_s, poll_s); {} when unset.
+    Each machine's config file carries its own, so limits are per box;
+    core/box/thermal.Limits fills in the defaults and says why they are."""
+    return dict(_file_table(str(config_file()), "thermal"))
+
+
 def boxes() -> dict:
     """Other machines a queue may run on (`vqlab queue run --on NAME`).
 

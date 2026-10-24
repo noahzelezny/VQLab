@@ -68,6 +68,14 @@ def _isolated():
     config._file_table.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_thermal_sensor(monkeypatch):
+    """No test reads this machine's die: a hot box would pause a step
+    watchdog mid-test. Tests of the thermal wait give it a fake sensor."""
+    from vqlab.core.box import thermal
+    monkeypatch.setattr(thermal, "die_temp", lambda: None)
+
+
 @pytest.fixture
 def cpu():
     """Run the test on the CPU device (tiny models; deterministic scatter-

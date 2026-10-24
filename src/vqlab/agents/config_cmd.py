@@ -19,7 +19,9 @@ in agents/settings.py, shared with the GUI's Settings view.
 An optional [card] table sets the support block `vqlab card` appends to model
 cards (keys: sponsor_url, contact, blurb, contract; unset = no block). An
 optional [alerts] table's `command` runs when a queue step or supervised
-run pauses for memory or fails (core/box/alerts.py). See
+run pauses for memory or fails (core/box/alerts.py). An optional [thermal]
+table (hot_c, cool_c, max_pause_s, poll_s) sets this box's thermal pause
+(core/box/thermal.py; defaults 80 / 70 C, 600 s). See
 src/vqlab/config.py for examples.
 """
 from __future__ import annotations
