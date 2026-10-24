@@ -117,18 +117,19 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly
     as `export` writes them: scoring a snapshot this way scores what its
-    export would hold without writing the artifact. Refuses another base,
-    a changed one, and runs whose export is not the base's own tensors
-    (probe groups, vq-latent codes) -> what was applied, for the record."""
+    export would hold without writing the artifact. The base is known by
+    its bytes (provenance.fingerprint_matches), not its path, so a `vqlab
+    pin` of it is measured too. Refuses other bytes, and runs whose export
+    is not the base's own tensors (probe groups, vq-latent codes) -> what
+    was applied, for the record."""
     run = Path(run)
     rec = read_json(run / distill_train.RUN_JSON)
     if not scores_in_place(rec):
         raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
                            f"base's own tensors re-valued; export it and score the export")
-    if Path(model_dir).resolve() != Path(rec["artifact"]).resolve():
-        raise DistillError(f"{run} was trained on {rec['artifact']}, not {model_dir}")
     if not provenance.fingerprint_matches(model_dir, rec["artifact_fingerprint"]):
-        raise DistillError(f"{model_dir} changed since {run} trained on it")
+        raise DistillError(f"{model_dir} does not hold the bytes {run} trained on "
+                           f"({rec['artifact']}, as it was)")
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     params = distill_train.tuned_params(run, step, checkpointer(run))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))

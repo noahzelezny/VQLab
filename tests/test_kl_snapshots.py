@@ -171,3 +171,16 @@ def test_a_paused_ladder_exits_paused_and_a_failed_one_fails(monkeypatch, tmp_pa
         with pytest.raises(SystemExit) as e:
             KS.run_ladder(["c=d"], {"step2": tmp_path}, tmp_path, tmp_path / "o.json", {})
         assert e.value.code == want
+
+
+def test_base_scores_the_in_place_steps_on_a_pin(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    pin = tmp_path / "pin"
+    pin.mkdir()
+    for f in (tmp_path / "base").iterdir():
+        (pin / f.name).symlink_to(f.resolve())
+    cache = _caches(tmp_path)
+    calls = _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--base", str(pin))) == 0
+    assert set(calls[0][0].values()) == {pin}

@@ -205,6 +205,10 @@ def parser() -> argparse.ArgumentParser:
                     help="export past --max-write-gb anyway")
     ap.add_argument("--force-memory", action="store_true",
                     help="kl-ladder's cells skip their memory preflight (recorded)")
+    ap.add_argument("--base", metavar="DIR",
+                    help="score the in-place steps on this copy of the run's base (a "
+                         "`vqlab pin`; default: the artifact run.json names); it must "
+                         "hold the bytes the run trained on")
     return ap
 
 
@@ -235,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     if writes["total_bytes"]:
         log.info("exports: %d new, ~%.1f GB (budget %g GB)", writes["exports"],
                  writes["total_bytes"] / 1e9, a.max_write_gb)
-    base = Path(rec["artifact"])
+    base = Path(a.base or rec["artifact"])
     rungs = {rung(s): ensure_export(run, s, ap, a) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
     run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)

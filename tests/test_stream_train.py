@@ -537,7 +537,7 @@ def test_disk_pages_go_to_the_page_dir_and_export_finds_them(tmp_path, monkeypat
 
 def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     """Scoring a snapshot without exporting it: its params on the base equal
-    the export's tensors, and another base is refused."""
+    the export's tensors, a pin of the base is the base, other bytes are refused."""
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     fresh, base, tg, canary = _loop_setup(tmp_path)
     run = tmp_path / "run"
@@ -552,5 +552,10 @@ def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     tuned = T.tuned_params(run, 2)
     assert got["tensors"] == len(tuned)
     assert all(mx.array_equal(params[k], exported[k]).item() for k in tuned)
-    with pytest.raises(DistillError, match="was trained on"):
+    pin = tmp_path / "pin"            # a `vqlab pin`: links to the same bytes
+    pin.mkdir()
+    for f in base.iterdir():
+        (pin / f.name).symlink_to(f.resolve())
+    assert distill_export.apply_tuned(fresh(), pin, run, 2)["tensors"] == len(tuned)
+    with pytest.raises(DistillError, match="does not hold the bytes"):
         distill_export.apply_tuned(fresh(), tmp_path / "targets", run, 2)
