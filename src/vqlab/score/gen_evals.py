@@ -362,14 +362,12 @@ def local_generator(model, tok, how: selfgen.Sampling, batch_size: int,
         model, tok, rows, out, how, batch_size, log.info, check))
 
 
-def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]]) -> dict:
+def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]], tok) -> dict:
     """Refuse a local run before the build loads when its generation peak
-    (selfgen.memory_estimate at the longest templated prompt) does not fit,
-    as `fit distill generate` does (memory.guard) -> the guard's record."""
-    from mlx_lm.utils import load_tokenizer
-
+    (selfgen.memory_estimate at the longest prompt templated by `tok`, the
+    run's one tokenizer) does not fit, as `fit distill generate` does
+    (memory.guard) -> the guard's record."""
     from vqlab.core.artifacts.artifact import Artifact
-    tok = load_tokenizer(Path(a.model))
     convs = [it.messages for fam in items.values() for it in fam]
     longest = max((len(selfgen.chat_prompt(tok, m)) for m in convs), default=0)
     art = Artifact.open(a.model)
@@ -493,16 +491,16 @@ def evaluate(argv: list[str] | None = None) -> int:
             raise SystemExit(f"FAIL: humaneval: {e}") from e
     items = load_items(paths, a.limit)
     how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
+    from mlx_lm.utils import load_tokenizer
+    tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts
     if a.endpoint:
-        from mlx_lm.utils import load_tokenizer
-        tok = load_tokenizer(Path(a.model))
         generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
                                     how, a.concurrency)
         mem, model = None, None
     else:
         from vqlab.family.model_loader import load_artifact
-        mem = guard_memory(a, items)
-        model, tok = load_artifact(a.model)
+        mem = guard_memory(a, items, tok)
+        model, _ = load_artifact(a.model)
         generate = local_generator(model, tok, how, a.batch_size,
                                    memory.step_watchdog("gen-evals generation",
                                                         a.force_memory))
