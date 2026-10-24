@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 import mlx.core as mx
 
 from vqlab.fit import vq_train
-from vqlab.fit.distill_train import adam_step, make_adam, masters
+from vqlab.fit.distill_train import Objective, adam_step, make_adam, masters
 from vqlab.fit.pipeline_train import (
     MxLink,
     owned,
@@ -53,9 +53,9 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
     params = owned(student, stage)
     dtypes = masters(student)[1]
     with vq_train.train_graph(student, checkpoint_layers=False):
-        ref_loss, ref_g = whole_step(student, micro, temperature)
+        ref_loss, ref_g = whole_step(student, micro, Objective(temperature))
         loss, grads = stage_grads(student, stage, rank, MxLink(group), params, dtypes,
-                                  micro, temperature)
+                                  micro, Objective(temperature))
     err = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())
               / max(float(mx.max(mx.abs(ref_g[k])).item()), 1e-30) for k in grads)
     pa = adam_step(params, grads, make_adam(1e-3, params))

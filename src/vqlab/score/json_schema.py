@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
+
 class SchemaError(ValueError):
     """A value that does not satisfy its JSON schema."""
 

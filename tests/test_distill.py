@@ -219,3 +219,84 @@ def test_the_split_identity_covers_the_seeds_file_and_framing(tmp_path, monkeypa
     assert raw["seed_framing"] == "raw" and raw["seeds_n"] == 3 and "seeds" not in raw
     assert _selfgen_identity(tmp_path, monkeypatch, "a\nb\t3\n", "raw") != raw
     assert _selfgen_identity(tmp_path, monkeypatch, "a\nb\t2\n", "raw") == raw
+
+
+def test_targets_student_template_needs_text():
+    with pytest.raises(SystemExit, match="give --text"):
+        distill.main(["targets", "--teacher", "t", "--out", "o", "--student-template", "s",
+                      "--dry-run"])
+
+
+def test_rest_loss_refuses_a_temperature(tmp_path):
+    with pytest.raises(SystemExit, match="--temp 1"):
+        distill.main(["train", "--artifact", str(tmp_path), "--targets", str(tmp_path),
+                      "--out", str(tmp_path / "r"), "--loss", "rest", "--device", "cpu"])
+
+
+@pytest.fixture
+def _cpu():
+    import mlx.core as mx
+    dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    yield
+    mx.set_default_device(dev)
+
+
+@pytest.mark.usefixtures("_cpu")
+def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeypatch):
+    """`targets --text --student-template`: the teacher scores its own rows,
+    the cache holds the student's rows with weights on the answer only,
+    held-out conversations as valid/, the extra-id mass in the meta."""
+    import argparse
+
+    import mlx.core as mx
+    import mlx_lm.utils
+    import numpy as np
+
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import targets
+    from vqlab.selftest import synthetic_model as sm
+
+    class Tok:
+        eos_token_id = 0
+
+        def __init__(self, system):
+            self.system = system
+
+        def get_vocab(self):
+            return {f"t{i}": i for i in range(sm.DISTILL_VOCAB - (0 if self.system else 2))}
+
+        def convert_ids_to_tokens(self, ids):
+            return [f"t{i}" for i in ids]
+
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+            ids = ([1, 2] if self.system else []) + [5 + len(m["content"]) for m in messages]
+            return ids + ([3, 4] if add_generation_prompt else [])
+
+    teacher, student = Tok(True), Tok(False)
+    student_dir = tmp_path / "student"
+    student_dir.mkdir()
+    (student_dir / "tokenizer_config.json").write_text("{}")
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: student)
+    text = tmp_path / "answers.jsonl"
+    recs = []
+    for i, hold in enumerate([False, False, False, True]):
+        msgs = [{"role": "user", "content": "x" * (i + 1)}]
+        prompt = teacher.apply_chat_template(msgs, True, True)
+        recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs,
+                     "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
+    text.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234,
+                           student_template=str(student_dir), force_memory=True)
+    out = tmp_path / "cache"
+    distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
+                         {"forced": True})
+    t = targets.Targets.load(out)
+    assert t.tokens.shape == (3, 12) and t.tokens[0, :6].tolist() == [6, 3, 4, 20, 30, 40]
+    assert t.weights[0].tolist() == [0, 0, 1, 1, 1] + [0] * 7
+    meta = json.loads((out / topk_cache.META).read_text())
+    assert meta["batch_sums"]["answer_positions"] == 9 and meta["loss_weights"] == "answer"
+    assert len(targets.Targets.load(out / targets.VALID)) == 1
+    lp = t.batch(range(1))[2]
+    assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k
+    assert np.all(np.array(lp[0, 5:]) == np.float16(-65504))

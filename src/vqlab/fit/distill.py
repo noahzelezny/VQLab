@@ -77,6 +77,7 @@ from vqlab import config
 from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
 from vqlab.fit import (
+    cross_template,
     distill_export,
     distill_train,
     selfgen,
@@ -198,6 +199,8 @@ def cmd_targets(a) -> int:
     --seed (valid under seed+1), or a `generate` file's rows (--text: every
     full row by default, its held-out conversations as valid/)."""
     text = Path(a.text) if a.text else None
+    if a.student_template and not text:
+        raise DistillError("--student-template re-renders a `generate` file: give --text")
     if a.seeds_file and not text:
         selfgen.read_seeds_file(Path(a.seeds_file))     # refuse a bad file before loading
     tokens = a.tokens if a.tokens is not None else (None if text else SELFGEN_TOKENS)
@@ -236,7 +239,9 @@ def cmd_targets(a) -> int:
     common = {"teacher": a.teacher, "seed": a.seed, "chat_wrapped": bool(text),
               "numerics": version_stamp.build(model_dir=a.teacher, model=model,
                                               variant=None)}
-    if text:
+    if text and a.student_template:
+        _score_cross(a, model, tok, text, out, n_train, common, mem)
+    elif text:
         _score_text(a, model, text, out, n_train, common, mem)
     else:
         _score_selfgen(a, model, tok, out, n_train, n_valid, common, mem)
@@ -267,6 +272,50 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
                                        _forward_progress, _watchdog(a, "the targets pass"),
                                        {"memory": mem}))
+
+
+def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
+                 common: dict, mem: dict) -> None:
+    """targets --text --student-template: each conversation scored by the
+    teacher under its own template and cached on the student's rows
+    (fit/cross_template.py), one conversation per row, prompt and framing
+    masked out, the teacher's extra ids dropped; training rows, then the
+    held-out ones as valid/."""
+    from mlx_lm.utils import load_tokenizer
+    selfgen.warn_unanswered(text, _log)
+    student_dir = Path(a.student_template)
+    stok = load_tokenizer(student_dir)
+    drop = cross_template.extra_ids(tok, stok)
+    _log(f"{len(drop)} teacher ids the student lacks are dropped from the top-k: "
+         f"{drop.tolist()[:10]}")
+    source = {**common, "source": targets.SCORED_TEXT, "text_sha256": sha256_file(text),
+              "text": str(text.resolve()), "gen_seed": a.seed,
+              "student_template": str(student_dir.resolve()),
+              "student_template_sha256": sha256_file(student_dir / "tokenizer_config.json"),
+              "loss_weights": "answer"}
+    recs = selfgen.read_answers(text)
+    for d, holdout in ((out, False), (out / targets.VALID, True)):
+        rows = cross_template.build_rows(
+            (r for r in recs if bool(r.get("holdout")) == holdout), tok, stok, a.seq_len,
+            tok.eos_token_id, stok.eos_token_id, None if holdout else n_train)
+        what = f"{d.name} ({'held-out' if holdout else 'training'})"
+        cross_template.check_refusals(rows, what)
+        if not len(rows.spans):
+            if not holdout:
+                raise DistillError(f"{text} has no conversation that aligns")
+            _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
+            continue
+        _log(f"{d}: {len(rows.spans)} conversations, "
+             f"{int(rows.weights.sum())} answer positions")
+        identity = targets.split_identity(source, targets.VALID if holdout else "train",
+                                          a.seq_len, a.top_k, a.batch_size)
+        student = targets.StudentRows(
+            rows.student, rows.weights, rows.remap(drop),
+            lambda m, w=what: cross_template.check_dropped(m["batch_sums"], w))
+        _report(d, targets.write_split(model, d, identity, len(rows.spans),
+                                       lambda r=rows.teacher: r, _forward_progress,
+                                       _watchdog(a, "the targets pass"), {"memory": mem},
+                                       student))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -320,8 +369,9 @@ def cmd_train(a) -> int:
     cfg = distill_train.TrainConfig(
         groups=vq_train.parse_groups(a.train), steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
-        batch_size=a.batch_size, temperature=a.temp, seed=a.seed, anchor=a.anchor,
-        ckpt_every=a.ckpt_every, eval_every=a.eval_every, canary_rows=a.canary_rows,
+        batch_size=a.batch_size, temperature=a.temp, loss=a.loss, seed=a.seed,
+        anchor=a.anchor, ckpt_every=a.ckpt_every, eval_every=a.eval_every,
+        canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
         snapshot_every=a.snapshot_every, prefix=a.prefix, stream=a.stream or "",
         cpu_stream_load=a.cpu_stream_load, device=a.device, latent_init=a.latent_init,
@@ -343,7 +393,8 @@ def cmd_train(a) -> int:
     latents = _latent_weights(art, per_layer=cfg.stream == "disk") if latent else 0
     mem = _memory_guard(distill_train.memory_estimate(
         art.size(), tokens, cfg.stream,
-        prior.memory.get("step_peak_bytes") if prior else None, latents),
+        prior.memory.get("step_peak_bytes") if prior else None, latents,
+        distill_train.activation_scale(art.config)),
         "this training step", a.force_memory)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
@@ -386,6 +437,9 @@ def cmd_train(a) -> int:
 def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     """The flag combinations a run refuses, before anything loads."""
     latent = vq_train.Group.VQ_LATENT in cfg.groups
+    if cfg.loss == distill_train.Loss.REST and cfg.temperature != 1.0:
+        raise DistillError("--loss rest is a temperature-1 KL (the teacher's rest of the "
+                           "vocabulary cannot be tempered from its top-k); give --temp 1")
     if latent and cfg.stream == "disk" and a.parity_tokens > 0:
         raise DistillError("--stream disk with vq-latent pages the latents a layer at a "
                            "time, so the whole-model parity forward cannot run; give "
@@ -515,6 +569,10 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="score this `generate` file instead of self-generating "
                         "(training rows from its conversations, valid/ from its "
                         "held-out ones)")
+    t.add_argument("--student-template",
+                   help="with --text: a student model dir whose chat template the "
+                        "cache's rows use (the teacher scores under its own; one "
+                        "conversation per row, answer positions only weighted)")
 
 
 def _train_args(r: argparse.ArgumentParser) -> None:
@@ -558,6 +616,11 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="vq-latent: re-choose the codes from the latents every N steps")
     r.add_argument("--batch-size", type=int, default=1)
     r.add_argument("--temp", type=float, default=2.0, help="distillation temperature")
+    r.add_argument("--loss", choices=[x.value for x in distill_train.Loss],
+                   default=distill_train.Loss.TEMPERED.value,
+                   help="tempered = DWQ's KL renormalized over the top-k at --temp; rest = "
+                        "the top-k plus one rest-of-vocabulary bucket (true KL of the "
+                        "lumped distributions, --temp 1 only)"),
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")
     r.add_argument("--anchor", type=float, default=0.0,
                    help="relative-L2 pull toward the base values (0: off)")

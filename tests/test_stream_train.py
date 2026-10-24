@@ -94,11 +94,13 @@ def _loop_setup(root):
     return fresh, base, Targets.load(cache), Targets.load(cache / "valid")
 
 
-def _train(fresh, base, tg, canary, run, stream, steps, batch_size=1, snapshot_every=0):
+def _train(fresh, base, tg, canary, run, stream, steps, batch_size=1, snapshot_every=0,
+           loss="tempered"):
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=steps, lr=1e-3,
                         batch_size=batch_size, ckpt_every=2, eval_every=2,
                         canary_stop=False, stream=stream, snapshot_every=snapshot_every,
-                        grad_checkpoint=False)
+                        grad_checkpoint=False, loss=loss,
+                        temperature=1.0 if loss == "rest" else 2.0)
     run.mkdir(exist_ok=True)
     model = fresh()
     build = S.streamed(model, cfg, run, base) if stream else None
@@ -125,6 +127,32 @@ def test_streamed_loops_equal_the_in_memory_loop(tmp_path):
     assert states["resident"].canary == states[""].canary
     for a, b in zip(states["disk"].canary, states[""].canary, strict=True):
         assert a[0] == b[0] and a[1] == pytest.approx(b[1], rel=1e-6)
+
+
+def test_loss_weights_and_the_rest_loss_stream_like_the_in_memory_loop(tmp_path):
+    """A weighted cache (cross-template targets) under the rest-of-vocab
+    loss: the streamed loops equal the in-memory loop, microbatched rows
+    weighted by their share of the loss weights."""
+    from vqlab.core.source import topk_cache
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    w = np.zeros((6, 32), np.float32)
+    w[:, 5:20] = 1.0
+    w[1] = 0.0                                   # one row contributes nothing
+    w[2, 5:30] = 1.0                             # rows carry different weight sums
+    cache = tmp_path / "targets"
+    topk_cache.write_weights(cache, w)
+    tg = Targets.load(cache)
+    runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
+    for m, r in runs.items():
+        _train(fresh, base, tg, canary, r, m, steps=2, batch_size=2, loss="rest")
+    assert _equal(_final(runs["resident"]), _final(runs["disk"]))
+    # microbatching rows changes the gradient's rounding (as --batch-size
+    # does), so the in-memory batch agrees to rounding, not bit for bit
+    ref, got = _final(runs[""]), _final(runs["resident"])
+    assert all(np.allclose(np.array(got[k]), np.array(ref[k]), rtol=1e-3, atol=1e-6)
+               for k in ref)
+    assert np.allclose([x for _, x in T.losses(runs["resident"])],
+                       [x for _, x in T.losses(runs[""])], rtol=1e-4)
 
 
 def test_streamed_microbatched_rows_resident_equals_disk(tmp_path):
@@ -442,3 +470,24 @@ def test_disk_pages_go_to_the_page_dir_and_export_finds_them(tmp_path, monkeypat
                        len(decoder_stack(model).layers))
     write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
     assert len(S.PageCheckpointer(run).params_at(2)) > 0
+
+
+def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
+    """Scoring a snapshot without exporting it: its params on the base equal
+    the export's tensors, and another base is refused."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    run = tmp_path / "run"
+    _train(fresh, base, tg, canary, run, "", steps=4, snapshot_every=2)
+    _record(fresh, base, tmp_path, run, "")
+    out = tmp_path / "export2"
+    assert distill.main(["export", "--run", str(run), "--out", str(out), "--step", "2"]) == 0
+    exported = dict(mx.load(str(out / "model.safetensors")))
+    model = fresh()
+    got = distill_export.apply_tuned(model, base, run, 2)
+    params = dict(tree_flatten(model.parameters()))
+    tuned = T.tuned_params(run, 2)
+    assert got["tensors"] == len(tuned)
+    assert all(mx.array_equal(params[k], exported[k]).item() for k in tuned)
+    with pytest.raises(DistillError, match="was trained on"):
+        distill_export.apply_tuned(fresh(), tmp_path / "targets", run, 2)

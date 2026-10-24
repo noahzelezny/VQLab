@@ -216,10 +216,35 @@ def cmd_cache(args):
           f"probability; >0.99 means the truncated KL below is tight)")
 
 
+def _weighted_only(kl: mx.array, ag: mx.array, weights: np.ndarray | None
+                   ) -> tuple[mx.array, mx.array]:
+    """A batch's per-position KL and argmax match, flattened to the
+    positions with nonzero loss weight (none: unchanged)."""
+    if weights is None:
+        return kl, ag
+    keep = mx.array(np.flatnonzero(weights.reshape(-1) > 0))
+    return kl.reshape(-1)[keep], ag.reshape(-1)[keep]
+
+
+def _apply_tuned(model, args) -> dict | None:
+    """--tuned RUN[:STEP]: the run's params at STEP loaded onto `model`
+    (fit/distill_export.apply_tuned) -> what was applied, or None."""
+    if not args.tuned:
+        return None
+    from vqlab.fit import distill_export
+    run, _, step = args.tuned.partition(":")
+    tuned = distill_export.apply_tuned(model, Path(args.model), Path(run), int(step or 0))
+    print(f"tuned params applied: {tuned}", flush=True)
+    return tuned
+
+
 # --------------------------------------------------------------------------
 def cmd_score(args):
     cache = Path(args.cache_dir)
     toks, t_idx, t_lp, meta = topk_cache.read(cache)
+    # a weighted cache (cross-template targets) scores only its weighted
+    # positions, in the means and the per-position arrays alike
+    weights = topk_cache.read_weights(cache)
     B = args.batch_size or meta["batch_size"]
 
     print(f"cache: {meta['teacher']}")
@@ -229,6 +254,7 @@ def cmd_score(args):
     print(f"student: {args.model}\n", flush=True)
 
     model, _ = load_direct(args.model, args.allow_unmatched, args.cpu_stream_load)
+    tuned = _apply_tuned(model, args)
     from vqlab.family import version_stamp as numerics
     build = _build(args.model, model)
     build_check = numerics.check_cache(meta, build, allow=args.allow_build_mismatch)
@@ -249,6 +275,7 @@ def cmd_score(args):
             ti, mx.argmax(tl, axis=-1)[..., None], axis=-1)[..., 0]
         ag = (s_top == t_top)
         mx.eval(kl, ag)
+        kl, ag = _weighted_only(kl, ag, None if weights is None else weights[s:e])
         kl_sum += float(mx.sum(kl).item())
         agree += float(mx.sum(ag).item())
         n_tok += kl.size
@@ -269,12 +296,14 @@ def cmd_score(args):
         "mean_kl_millinats": round(mean_kl * 1000, 3),
         "top1_agreement": round(agree / n_tok, 6),
         "tokens_scored": int(n_tok),
+        "loss_weighted": weights is not None,
         "top_k": meta["top_k"],
         "captured_mass": meta.get("captured_mass"),
         "chat_wrapped": meta.get("chat_wrapped"),
         "numerics": build,
         "numerics_check": build_check,
         "cpu_stream_load": args.cpu_stream_load,
+        "tuned": tuned,
     }
     from vqlab.records.provenance import measured
     result["measured"] = measured(args.model)
@@ -333,6 +362,10 @@ def main():
     s.add_argument("--cpu-stream-load", action="store_true",
                    help="read the weights on the CPU stream (a big model on a "
                         "slow volume times the GPU out at load); recorded")
+    s.add_argument("--tuned", default=None, metavar="RUN[:STEP]",
+                   help="a `fit distill train` run of --model: its params at STEP "
+                        "(0/none: final; a snapshot step) loaded onto the model, as "
+                        "its export would hold them, without writing the export")
     s.set_defaults(func=cmd_score)
 
     args = ap.parse_args()

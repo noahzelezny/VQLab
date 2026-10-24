@@ -50,3 +50,54 @@ def test_tempered_objective_ignores_the_tail_and_the_scale():
         assert abs(float(kl.item())) < 1e-6                  # the tail entry is not billed
     off = mx.array([[[0.0, 0.0, 0.0, 0.0]]])
     assert float(topk_cache.topk_kl_tempered(off, idx, t_lp, 2.0).item()) > 0
+
+
+def _lumped_kl(t_lp_full, s_logits, idx):
+    """Reference: KL of the two distributions lumped to top-k + one rest bucket."""
+    p = np.exp(t_lp_full)
+    q = np.exp(s_logits - np.log(np.exp(s_logits).sum(-1, keepdims=True)))
+    out = np.zeros(p.shape[:-1])
+    for pos in np.ndindex(*p.shape[:-1]):
+        m = np.zeros(p.shape[-1], bool)
+        m[idx[pos]] = True
+        a = np.append(p[pos][m], p[pos][~m].sum())
+        b = np.append(q[pos][m], q[pos][~m].sum())
+        out[pos] = (a * np.log(a / b)).sum()
+    return out
+
+
+def test_topk_kl_rest_is_the_kl_of_the_lumped_distributions():
+    rng = np.random.default_rng(3)
+    t = rng.normal(size=(2, 3, 40)) * 2
+    t_lp = t - np.log(np.exp(t).sum(-1, keepdims=True))
+    s = rng.normal(size=(2, 3, 40)) * 2
+    idx = np.argsort(-t_lp, -1)[..., :6].astype(np.int32)
+    top = np.take_along_axis(t_lp, idx, -1)
+    got = topk_cache.topk_kl_rest(mx.array(s, mx.float32), mx.array(idx), mx.array(top))
+    assert np.allclose(np.array(got), _lumped_kl(t_lp, s, idx), atol=1e-4)
+    same = topk_cache.topk_kl_rest(mx.array(t, mx.float32), mx.array(idx), mx.array(top))
+    assert float(mx.max(mx.abs(same))) < 1e-5          # a student equal to its teacher: 0
+
+
+def test_masked_mean_ignores_weight_zero_positions_and_is_the_mean_without_weights():
+    x = mx.array([[1.0, 2.0, 30.0]])
+    assert float(topk_cache.masked_mean(x, mx.array([[1.0, 1.0, 0.0]]))) == 1.5
+    assert mx.array_equal(topk_cache.masked_mean(x, None), mx.mean(x)).item()
+
+
+def test_weights_round_trip_and_a_cache_without_them(tmp_path):
+    assert topk_cache.read_weights(tmp_path) is None
+    w = np.array([[0, 1, 1]], np.float32)
+    topk_cache.write_weights(tmp_path, w)
+    assert np.array_equal(topk_cache.read_weights(tmp_path), w)
+
+
+def test_write_sharded_transform_rewrites_each_batch_and_totals_its_sums(tmp_path):
+    model = sm.tiny_lm()
+    rows = np.random.default_rng(4).integers(0, sm.DISTILL_VOCAB, (3, 8)).astype(np.int32)
+
+    def zero_first(start, idx, lp):
+        return mx.zeros_like(idx), lp, {"rows": float(idx.shape[0]), "start": float(start)}
+    meta = topk_cache.write_sharded(model, rows, 4, 2, tmp_path / "c", {}, transform=zero_first)
+    _, idx, _, _ = topk_cache.read(tmp_path / "c")
+    assert float(mx.max(idx)) == 0 and meta["batch_sums"] == {"rows": 3.0, "start": 2.0}

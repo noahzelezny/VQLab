@@ -26,7 +26,15 @@ import mlx.core as mx
 from mlx import nn
 
 from vqlab.fit import stream_train, vq_train
-from vqlab.fit.distill_train import Batch, TrainConfig, adam_step, make_adam, masters, microbatches
+from vqlab.fit.distill_train import (
+    Batch,
+    Objective,
+    TrainConfig,
+    adam_step,
+    make_adam,
+    masters,
+    microbatches,
+)
 from vqlab.fit.pipeline_train import whole_step
 from vqlab.fit.targets import Targets
 from vqlab.selftest import synthetic_model as sm
@@ -52,7 +60,7 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
     """The in-memory step first (whole_step + one whole-model Adam), then the
     same step streamed through `pages`; the two compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
-        ref_loss, ref_g = whole_step(model, micro, temperature)
+        ref_loss, ref_g = whole_step(model, micro, Objective(temperature))
         mx.eval(ref_g)
         init, dtypes = masters(model)
         ref_p = adam_step(init, ref_g, make_adam(lr, init))
@@ -65,7 +73,7 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         grads: dict[str, mx.array] = {}
         cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr=lr)
         pager = stream_train.Pager(model, pages, cfg, init, dtypes)
-        loss = stream_train.stream_step(pager, micro, temperature, grads)
+        loss = stream_train.stream_step(pager, micro, Objective(temperature), grads)
         pager.step += 1
     stream_peak = mx.get_peak_memory()
     params = pager.params()

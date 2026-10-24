@@ -41,6 +41,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import mlx.core as mx
+from mlx.utils import tree_unflatten
 
 from vqlab import config
 from vqlab.core.artifacts.artifact import (
@@ -71,6 +72,29 @@ def checkpointer(run: Path) -> distill_train.Checkpointer:
     if rec.get("config", {}).get("stream") == "disk":
         return stream_train.PageCheckpointer(run)
     return distill_train.WholeCheckpointer(run)
+
+
+def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
+    """A run's params at `step` (0: final) loaded onto `model`, the run's
+    own base loaded from `model_dir`, cast to their storage dtypes exactly
+    as `export` writes them: scoring a snapshot this way scores what its
+    export would hold without writing the artifact. Refuses another base,
+    a changed one, and runs whose export is not the base's own tensors
+    (probe groups, vq-latent codes) -> what was applied, for the record."""
+    run = Path(run)
+    rec = read_json(run / distill_train.RUN_JSON)
+    groups = set(rec.get("config", {}).get("groups", []))
+    if groups & {g.value for g in (*vq_train.PROBE_GROUPS, vq_train.Group.VQ_LATENT)}:
+        raise DistillError(f"{run} trained {sorted(groups)}: its export is not the base's "
+                           f"own tensors re-valued; export it and score the export")
+    if Path(model_dir).resolve() != Path(rec["artifact"]).resolve():
+        raise DistillError(f"{run} was trained on {rec['artifact']}, not {model_dir}")
+    if provenance.shard_fingerprint(Path(model_dir)) != rec["artifact_fingerprint"]:
+        raise DistillError(f"{model_dir} changed since {run} trained on it")
+    dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
+    params = distill_train.tuned_params(run, step, checkpointer(run))
+    model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
+    return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],

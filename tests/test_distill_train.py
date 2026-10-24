@@ -34,7 +34,7 @@ def test_batch_rows_is_a_pure_function_of_seed_and_step():
 
 
 def test_microbatches_split_rows_and_accumulate_weights_them():
-    batch = tuple(mx.arange(5).reshape(5, 1) for _ in range(3))
+    batch = (*(mx.arange(5).reshape(5, 1) for _ in range(3)), None)
     parts = T.microbatches(batch, 2)
     assert [p[0].shape[0] for p in parts] == [3, 2]
     assert len(T.microbatches(batch, 9)) == 5
@@ -42,6 +42,26 @@ def test_microbatches_split_rows_and_accumulate_weights_them():
     T.accumulate(acc, {"a": mx.array(2.0)}, 0.25)
     T.accumulate(acc, {"a": mx.array(4.0)}, 0.75)
     assert acc["a"].item() == 3.5
+
+
+def test_objective_weights_positions_and_shares_weight_microbatches():
+    rng = np.random.default_rng(1)
+    logits = mx.array(rng.normal(size=(2, 4, 12)).astype(np.float32))
+    idx = mx.array(np.tile(np.arange(5, dtype=np.int32), (2, 4, 1)))
+    lp = mx.array(np.log(np.full((2, 4, 5), 0.19)).astype(np.float16))
+    w = mx.array([[1, 1, 0, 0], [0, 0, 0, 1]], dtype=mx.float32)
+    for loss in T.Loss:
+        obj = T.Objective(1.0, loss)
+        kept = mx.stack([logits[0, 0], logits[0, 1], logits[1, 3]])[None]
+        kidx, klp = idx[:, :3], lp[:, :3]
+        assert float(obj(logits, idx, lp, w)) == pytest.approx(float(obj(kept, kidx, klp)),
+                                                               rel=1e-6)
+    batch = (mx.zeros((2, 4)), idx, lp, w)
+    micro = T.microbatches(batch, 2)
+    assert T.shares(micro) == [2 / 3, 1 / 3]
+    assert T.shares(T.microbatches((*batch[:3], None), 2)) == [0.5, 0.5]
+    assert T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, loss="rest").objective.loss \
+        is T.Loss.REST
 
 
 def test_storage_cast_clamps_fp16():
@@ -295,12 +315,27 @@ def test_a_watchdog_trip_checkpoints_and_the_rerun_resumes_whole(tmp_path):
 
 
 def test_memory_estimate_reproduces_its_seeds_and_prefers_a_measurement():
-    ref = T.ESTIMATE_REF_BYTES
+    ref = int(17.9 * GIB)       # the 35B VQ the seeds were measured on
     assert T.memory_estimate(ref, 1024) / GIB == pytest.approx(29.0, abs=0.3)
     assert T.memory_estimate(ref, 4096) / GIB == pytest.approx(92.2, abs=0.3)
     assert T.memory_estimate(ref, 4096, "resident") / GIB == pytest.approx(45.0, abs=0.3)
     assert T.memory_estimate(ref, 4096, "disk") < T.memory_estimate(ref, 4096, "resident")
     assert T.memory_estimate(ref, 4096, measured_peak=10 * GIB) == int(11 * GIB)
+
+
+def test_memory_estimate_scales_activations_by_shape_not_bytes():
+    """F215: the 8-bit 35B (35.8 GiB, the VQ one's shape) measured 52.8 GiB
+    resident at 4096; the old bytes-scaled slope said 88.5. The estimate
+    stays above the measurement and within 1.2x of it, and a half-width
+    model's activation term halves."""
+    cfg = {"text_config": {"hidden_size": 2048, "num_hidden_layers": 40}}
+    shape = T.activation_scale(cfg)
+    est = T.memory_estimate(int(35.8 * GIB), 4096, "resident", shape=shape) / GIB
+    assert shape == 1.0 and 52.8 < est < 1.2 * 52.8
+    half = T.activation_scale({"hidden_size": 1024, "num_hidden_layers": 40})
+    w = int(10 * GIB)
+    assert (T.memory_estimate(w, 4096, "resident", shape=half) - w) * 2 == pytest.approx(
+        T.memory_estimate(w, 4096, "resident") - w, abs=4)
 
 
 def test_parity_gate_records_the_kl_beside_the_logit_diff():

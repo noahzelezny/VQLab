@@ -2,8 +2,9 @@
 
 Adapted from mlx-lm's DWQ loop (mlx_lm/quant/dwq.py): fp32 master copies of
 the trainable parameters, cast to each tensor's storage dtype for the
-forward; loss = DWQ's tempered top-k KL (`distill_loss`); the canary
-reports the gate's KL (topk_cache.topk_kl, what `score kl` prints); Adam
+forward; loss = `Objective` (DWQ's tempered top-k KL by default, or the
+top-k plus a rest-of-vocabulary bucket; under the cache's loss weights when
+it has them); the canary reports the gate's KL (topk_cache.topk_kl, what `score kl` prints); Adam
 with no weight decay, so a parameter that receives no gradient (an
 unrouted expert's scales) never moves. The teacher is not resident: its
 targets come from the cache (fit/targets.py).
@@ -47,6 +48,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import json
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -91,7 +93,8 @@ FP16_MAX = 65504.0
 LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "affine_lr": 0.0, "codebook_lr": 0.0, "attn_lr": 0.0,
                "bias_correction": False, "latent_init": "teacher", "latent_teacher": "",
-               "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": ""}
+               "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": "",
+               "loss": "tempered"}
 
 
 @dataclass(frozen=True)
@@ -125,12 +128,18 @@ class TrainConfig:
     reassign_every: int = 1          # vq-latent: re-choose the codes every N steps
     latent_lr: float = 0.0           # vq-latent's own lr (0: lr)
     page_dir: str = ""               # disk mode: where the pages live ("": <run>/pages)
+    loss: str = "tempered"           # the objective's KL (Loss)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
         d = dataclasses.asdict(self)
         d["groups"] = sorted(g.value for g in self.groups)
         return {k: v for k, v in d.items() if k not in LATE_FIELDS or v != LATE_FIELDS[k]}
+
+    @property
+    def objective(self) -> Objective:
+        """The loss every strategy's step minimizes."""
+        return Objective(self.temperature, Loss(self.loss))
 
     def adam(self, params: dict[str, mx.array]) -> optim.Adam:
         """This run's optimizer, initialized on `params`."""
@@ -271,11 +280,27 @@ def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
 
 
 # ------------------------------------------------------------------ loss
-def distill_loss(logits: mx.array, t_idx: mx.array, t_lp: mx.array,
-                 temperature: float) -> mx.array:
-    """The objective of every strategy: mean tempered top-k KL
-    (topk_cache.topk_kl_tempered) over a batch's positions."""
-    return mx.mean(topk_cache.topk_kl_tempered(logits, t_idx, t_lp, temperature))
+class Loss(enum.StrEnum):
+    """Which KL the objective takes per position (topk_cache)."""
+    TEMPERED = "tempered"    # DWQ's: both sides renormalized over the top-k, at T
+    REST = "rest"            # the top-k plus a rest-of-vocabulary bucket, at T = 1
+
+
+@dataclass(frozen=True)
+class Objective:
+    """The objective of every strategy: a per-position KL against the
+    teacher's top-k (`loss`), averaged under the batch's loss weights
+    (topk_cache.masked_mean; none: the plain mean)."""
+    temperature: float = 2.0
+    loss: Loss = Loss.TEMPERED
+
+    def __call__(self, logits: mx.array, t_idx: mx.array, t_lp: mx.array,
+                 weights: mx.array | None = None) -> mx.array:
+        if self.loss is Loss.REST:
+            per = topk_cache.topk_kl_rest(logits, t_idx, t_lp)
+        else:
+            per = topk_cache.topk_kl_tempered(logits, t_idx, t_lp, self.temperature)
+        return topk_cache.masked_mean(per, weights)
 
 
 def anchor_penalty(params: dict[str, mx.array], init: dict[str, mx.array]) -> mx.array:
@@ -301,10 +326,24 @@ def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray
 
 def microbatches(batch: Batch, n: int) -> list[Batch]:
     """`batch` split into `n` microbatches of consecutive rows (the last may
-    be short); each is weighted by its share of the rows when accumulated."""
+    be short); each is weighted by `shares` when accumulated."""
     rows = batch[0].shape[0]
     size = max(1, -(-rows // n))
-    return [tuple(t[s:s + size] for t in batch) for s in range(0, rows, size)]
+    return [tuple(None if t is None else t[s:s + size] for t in batch)
+            for s in range(0, rows, size)]
+
+
+def shares(micro: Sequence[Batch]) -> list[float]:
+    """Each microbatch's weight in the batch loss: its share of the loss
+    weights when the batch has them (each microbatch's loss is already a
+    weighted mean, so these make the sum the batch's weighted mean), else
+    its share of the rows."""
+    if micro and micro[0][3] is not None:
+        w = [float(mx.sum(m[3]).item()) for m in micro]
+    else:
+        w = [float(m[0].shape[0]) for m in micro]
+    total = sum(w)
+    return [x / total if total else 0.0 for x in w]
 
 
 def accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> None:
@@ -315,13 +354,14 @@ def accumulate(acc: dict[str, mx.array], g: dict[str, mx.array], w: float) -> No
 
 
 # ---------------------------------------------------------------- canary
-def mean_kl(kls: Iterable[mx.array]) -> float:
-    """The mean over every position of per-batch KL arrays, each evaluated
-    as it comes (one batch's logits alive at a time)."""
+def mean_kl(kls: Iterable[tuple[mx.array, mx.array | None]]) -> float:
+    """The mean over every position of per-batch (KL, loss weights or None)
+    arrays, each evaluated as it comes (one batch's logits alive at a
+    time); weight-0 positions do not count."""
     tot = n = 0.0
-    for kl in kls:
-        tot += float(mx.sum(kl).item())
-        n += kl.size
+    for kl, w in kls:
+        tot += float(mx.sum(kl if w is None else kl * w).item())
+        n += kl.size if w is None else float(mx.sum(w).item())
     return tot / n
 
 
@@ -330,8 +370,8 @@ def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
     canary cache."""
     def kls() -> Iterable[mx.array]:
         for s in range(0, len(t), batch_size):
-            x, idx, lp = t.batch(range(s, min(s + batch_size, len(t))))
-            yield topk_cache.topk_kl(topk_cache.forward_logprobs(model, x), idx, lp)
+            x, idx, lp, w = t.batch(range(s, min(s + batch_size, len(t))))
+            yield topk_cache.topk_kl(topk_cache.forward_logprobs(model, x), idx, lp), w
     return mean_kl(kls())
 
 
@@ -424,10 +464,12 @@ class InMemory:
         self.opt = cfg.adam(self.p)
         self.lr_scale = cfg.lr_scale(self.p)
 
-        def loss_fn(tree, x, t_idx, t_lp):
+        objective = cfg.objective
+
+        def loss_fn(tree, x, t_idx, t_lp, w):
             p = dict(tree_flatten(tree))
             apply_params(model, p, dtypes)
-            loss = distill_loss(model(x), t_idx, t_lp, cfg.temperature)
+            loss = objective(model(x), t_idx, t_lp, w)
             return loss + cfg.anchor * anchor_penalty(p, init) if cfg.anchor else loss
         self.grad_fn = mx.value_and_grad(loss_fn)
 
@@ -633,14 +675,19 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
 # Seeds for memory_estimate, measured on Qwen3.6-35B-A3B VQ (its text
 # shards ~17.9 GiB) on 2026-10-21: in memory 31 GB at 1024 tokens and
 # 99 GB at 4096; --stream resident 45 GiB at 4096. Each mode's peak is
-# (fixed + per_1k * tokens / 1024) times the artifact's bytes, scaled from
-# that reference by size (a proxy: activations really scale with width and
-# depth). A run's own measured step peak replaces the seed once it has one.
-ESTIMATE_REF_BYTES = 17.9 * GIB
-ESTIMATE_COEFFS = {           # mode: (fixed, per 1024 tokens), fractions of the ref
-    "": (0.44, 1.18),          # through (1024, 28.9 GiB) and (4096, 92.2 GiB)
-    "resident": (1.0, 0.38),   # weights held, plus (45 - 17.9) / 4 GiB per 1k
-    "disk": (0.1, 0.38),       # a layer's weights at a time, the resident slope
+# fixed x the artifact's bytes (the weights it holds) plus an activation
+# term per 1024 tokens that scales with the model's SHAPE (hidden size x
+# decoder layers, against the 35B's 2048 x 40), never with its bytes: an
+# 8-bit 35B has twice the VQ one's bytes and the same activations (F215:
+# a bytes-scaled slope estimated 88.5 GiB for a measured 52.8). The slope
+# is the VQ graph's (its decode temporaries included), so an affine base
+# is overstated (8-bit 35B resident at 4096: 62.9 estimated, 52.8
+# measured). A run's own measured step peak replaces the seed once it has one.
+ESTIMATE_REF_SHAPE = 2048 * 40          # hidden_size x num_hidden_layers of the 35B
+ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at the ref shape)
+    "": (0.44, 21.1),          # through (1024, 28.9 GiB) and (4096, 92.2 GiB)
+    "resident": (1.0, 6.78),   # weights held, plus (45 - 17.9) / 4 GiB per 1k
+    "disk": (0.1, 6.78),       # a layer's weights at a time, the resident slope
 }
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
 # a vq-latent weight's resident bytes: the fp32 latent in the model, its fp32
@@ -649,17 +696,26 @@ MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmen
 LATENT_BYTES_PER_WEIGHT = 20
 
 
+def activation_scale(cfg: dict) -> float:
+    """A model's activation bytes per token relative to the estimate's
+    reference shape: hidden size x decoder layers (a VLM's text_config)."""
+    t = cfg.get("text_config", cfg) if "num_hidden_layers" not in cfg else cfg
+    return t["hidden_size"] * t["num_hidden_layers"] / ESTIMATE_REF_SHAPE
+
+
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
-                    measured_peak: int | None = None, latent_weights: int = 0) -> int:
+                    measured_peak: int | None = None, latent_weights: int = 0,
+                    shape: float = 1.0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
-    one row), in mode `stream`, plus `latent_weights` vq-latent weights at
+    one row), in mode `stream`, its activations `shape` x the reference's
+    (`activation_scale`), plus `latent_weights` vq-latent weights at
     LATENT_BYTES_PER_WEIGHT; a run's measured step peak, when given,
     replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
-    return (int(artifact_bytes * (fixed + per_1k * tokens / 1024))
+    return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
             + latent_weights * LATENT_BYTES_PER_WEIGHT)
 
 

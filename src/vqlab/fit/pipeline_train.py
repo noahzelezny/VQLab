@@ -52,11 +52,12 @@ from mlx import nn
 
 from vqlab.fit.distill_train import (
     Batch,
+    Objective,
     accumulate,
     apply_params,
-    distill_loss,
     flat_trainable,
     masters,
+    shares,
 )
 from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack, layer_index
 
@@ -197,13 +198,13 @@ class MxLink:
 # ------------------------------------------------------------------ step
 def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
                 params: dict[str, mx.array], dtypes: dict, micro: Sequence[Batch],
-                temperature: float) -> tuple[float | None, dict[str, mx.array]]:
+                objective: Objective) -> tuple[float | None, dict[str, mx.array]]:
     """One GPipe step of a two-stage pipeline on this rank -> (mean loss on
     the last stage else None, gradients of this stage's `params`, summed
     over microbatches weighted by their share of the batch). The hidden
     state received at the cut is shaped and typed by the embedding of the
     microbatch's tokens (every stage holds the embedding's weights lazily)."""
-    total = sum(m[0].shape[0] for m in micro)
+    weights = shares(micro)
     acc: dict[str, mx.array] = {}
     embed = embedding(model)
 
@@ -213,29 +214,29 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
 
     if stage.first:
         keys = list(params)
-        for tokens, _, _ in micro:
+        for tokens, *_ in micro:
             h = fwd(params, tokens)
             mx.eval(h)
             link.send(h, rank + 1)
-        for tokens, _, _ in micro:
+        for (tokens, *_), w in zip(micro, weights, strict=True):
             ct = link.recv_like(embed(tokens), rank + 1)
             _, g = mx.vjp(
                 lambda *v, t=tokens: [fwd(dict(zip(keys, v, strict=True)), t)],
                 [params[k] for k in keys], [ct])
-            accumulate(acc, dict(zip(keys, g, strict=True)), tokens.shape[0] / total)
+            accumulate(acc, dict(zip(keys, g, strict=True)), w)
         return None, acc
 
-    def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array):
-        return distill_loss(fwd(p, h), t_idx, t_lp, temperature)
+    def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array,
+                lw: mx.array | None):
+        return objective(fwd(p, h), t_idx, t_lp, lw)
 
     vg = mx.value_and_grad(loss_fn, argnums=(0, 1))
     loss = 0.0
-    for tokens, t_idx, t_lp in micro:
+    for (tokens, t_idx, t_lp, lw), w in zip(micro, weights, strict=True):
         h = link.recv_like(embed(tokens), rank - 1)
-        lv, (g, dh) = vg(params, h, t_idx, t_lp)
+        lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
         mx.eval(lv, dh)
         link.send(dh, rank - 1)
-        w = tokens.shape[0] / total
         accumulate(acc, g, w)
         loss += w * float(lv.item())
     return loss, acc
@@ -248,7 +249,7 @@ def owned(model: nn.Module, stage: Stage) -> dict[str, mx.array]:
 
 
 # ----------------------------------------------------------------- check
-def whole_step(model: nn.Module, micro: Sequence[Batch], temperature: float
+def whole_step(model: nn.Module, micro: Sequence[Batch], objective: Objective
                ) -> tuple[float, dict[str, mx.array]]:
     """The same step in one process: loss and grads of every trainable
     param, accumulated over the same microbatches with the same weights
@@ -256,16 +257,14 @@ def whole_step(model: nn.Module, micro: Sequence[Batch], temperature: float
     relative on the tiny llama, exactly as a different --batch-size does;
     the pipeline must not add anything on top)."""
     params, dtypes = masters(model)
-    total = sum(m[0].shape[0] for m in micro)
 
-    def loss_fn(p, x, t_idx, t_lp):
+    def loss_fn(p, x, t_idx, t_lp, lw):
         apply_params(model, p, dtypes)
-        return distill_loss(model(x), t_idx, t_lp, temperature)
+        return objective(model(x), t_idx, t_lp, lw)
     vg = mx.value_and_grad(loss_fn)
     loss, acc = 0.0, {}
-    for x, t_idx, t_lp in micro:
-        w = x.shape[0] / total
-        lv, g = vg(params, x, t_idx, t_lp)
+    for (x, t_idx, t_lp, lw), w in zip(micro, shares(micro), strict=True):
+        lv, g = vg(params, x, t_idx, t_lp, lw)
         accumulate(acc, g, w)
         loss += w * float(lv.item())
     apply_params(model, params, dtypes)

@@ -43,7 +43,8 @@ PARTIAL_IDENTITY = "identity.json"
 # self-generated text (and its record) the split is scored from
 KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SELFGEN_TEXT)).name}
 
-Batch = tuple[mx.array, mx.array, mx.array]     # tokens, teacher indices, logprobs
+# tokens, teacher indices, logprobs, loss weights (None: the cache has none)
+Batch = tuple[mx.array, mx.array, mx.array, mx.array | None]
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class Targets:
     indices: np.ndarray      # mapped [N, S_cache, k] int32
     logprobs: np.ndarray     # mapped [N, S_cache, k] float16
     meta: dict
+    weights: np.ndarray | None = None   # [N, S] float32 loss weights (topk_cache.WEIGHTS)
 
     @classmethod
     def load(cls, cache: Path, rows: int | None = None, prefix: int = 0) -> Targets:
@@ -68,8 +70,10 @@ class Targets:
         n = len(toks) if rows is None else min(rows, len(toks))
         s = toks.shape[1] if not prefix else min(prefix, toks.shape[1])
         top = cache / topk_cache.TOPK
+        w = topk_cache.read_weights(cache)
         return cls(toks[:n, :s], topk_cache.mapped(top, "indices")[:n],
-                   topk_cache.mapped(top, "logprobs")[:n], meta)
+                   topk_cache.mapped(top, "logprobs")[:n], meta,
+                   None if w is None else w[:n, :s])
 
     def __len__(self) -> int:
         return len(self.tokens)
@@ -79,12 +83,13 @@ class Targets:
         return self.tokens.shape[1]
 
     def batch(self, rows: np.ndarray | range) -> Batch:
-        """Rows `rows` (in that order) -> (tokens, indices, logprobs) arrays,
-        read from the map now."""
+        """Rows `rows` (in that order) -> (tokens, indices, logprobs, loss
+        weights or None) arrays, read from the map now."""
         r = np.asarray(rows)
         s = self.seq_len
         return (mx.array(self.tokens[r]), mx.array(np.asarray(self.indices[r, :s])),
-                mx.array(np.asarray(self.logprobs[r, :s])))
+                mx.array(np.asarray(self.logprobs[r, :s])),
+                None if self.weights is None else mx.array(self.weights[r]))
 
     def max_index(self) -> int:
         """The largest teacher token id in row 0 (a vocabulary check)."""
@@ -149,16 +154,30 @@ def split_done(d: Path, identity: dict, n_rows: int) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class StudentRows:
+    """A cross-template split's student side (fit/cross_template.py): the
+    rows the student trains on, their loss weights, and the transform that
+    moves each teacher batch's top-k onto them."""
+    tokens: np.ndarray                  # [N, S] int32
+    weights: np.ndarray                 # [N, S] float32
+    transform: topk_cache.Transform
+    accept: Callable[[dict], object]    # refuses the finished meta before it is renamed in
+
+
 def write_split(model, d: Path, identity: dict, n_rows: int,
                 rows: Callable[[], np.ndarray], progress=None,
                 check: Callable[[], None] | None = None,
-                record: dict | None = None) -> dict | None:
+                record: dict | None = None,
+                student: StudentRows | None = None) -> dict | None:
     """Score one split into `d` unless `split_done` keeps it (-> None):
     `rows()` (called only when the partial does not hold them yet) through
     the teacher, batch by batch, into `d`.partial, renamed to `d` when
     whole -> the meta. `check()` runs before every teacher batch (a kill
     or a pause there keeps the batches done); `record` joins the meta
-    without being identity (e.g. the memory preflight)."""
+    without being identity (e.g. the memory preflight). With `student`,
+    each batch's top-k is moved onto the student's rows as it is scored,
+    and the cache holds the student's tokens and loss weights."""
     if split_done(d, identity, n_rows):
         return None
     part = d.with_name(d.name + PARTIAL)
@@ -179,7 +198,12 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
                                     part, {
         **(record or {}), **identity, "num_samples": len(toks),
         "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
-                      "distinct_3": round(distinct_ngrams(flat, 3), 4)}}, progress, check)
+                      "distinct_3": round(distinct_ngrams(flat, 3), 4)}}, progress, check,
+        None if student is None else student.transform)
+    if student is not None:
+        mx.save_safetensors(str(part / topk_cache.TOKENS), {"tokens": mx.array(student.tokens)})
+        topk_cache.write_weights(part, student.weights)
+        student.accept(meta)
     (part / PARTIAL_IDENTITY).unlink()
     if d.exists():       # split_done allowed only KEPT files here
         for f in part.iterdir():

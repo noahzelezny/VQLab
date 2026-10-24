@@ -9,8 +9,14 @@ dwq_cache_teacher.py (FORMAT): `tokens.safetensors` {tokens int32 [N, S]},
 and train through `topk_kl`, so a training loss and a gate number share one
 definition of the KL.
 
-TWO KLs, defined side by side so no consumer re-derives either: `topk_kl`
-is the gate's number; `topk_kl_tempered` is the distillation objective.
+THREE KLs, defined side by side so no consumer re-derives any: `topk_kl`
+is the gate's number; `topk_kl_tempered` is the default distillation
+objective; `topk_kl_rest` adds the mass outside the top-k as one more bucket.
+
+A cache may carry per-position loss weights (`WEIGHTS`, float32 [N, S],
+position p weighing the KL of its prediction of token p+1): 0 marks a
+position no consumer may score (a prompt, the template's framing, row
+padding). `masked_mean` is how every consumer averages under them.
 
 A long teacher pass can be written as it goes (`write_sharded`): each
 batch's top-k lands in its own file under a work dir, a killed pass keeps
@@ -38,11 +44,17 @@ from vqlab.util.fs import atomic_path, write_json_atomic
 TOKENS = "tokens.safetensors"
 TOPK = "teacher_topk.safetensors"
 META = "meta.json"
+WEIGHTS = "loss_weights.safetensors"   # optional {weights float32 [N, S]}
 FORMAT = "dwq_cache_teacher-compatible"
 POSITION_SLICE = 512     # positions per full-vocab logprob slice (~0.5 GB at 248k vocab)
+REST_FLOOR = 1e-6        # a teacher rest-of-vocab mass below this (fp16 top-k sums) is 0
+MASKED_LOGIT = -1e30     # topk_kl_rest's fill for the top-k when summing the rest
 BATCH_DIR = "batches"    # write_sharded's per-batch files, inside its work dir
 _NP = {"I32": np.int32, "F16": np.float16, "F32": np.float32}
 Progress = Callable[[int, int], None]
+# a teacher batch's top-k rewritten before it is saved: (first row, indices,
+# logprobs) -> (indices, logprobs, per-batch sums the cache meta totals)
+Transform = Callable[[int, mx.array, mx.array], tuple[mx.array, mx.array, dict[str, float]]]
 
 
 @dataclass(frozen=True)
@@ -123,45 +135,62 @@ def _batch_file(work: Path, start: int) -> Path:
 
 def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Path,
                   progress: Progress | None = None,
-                  check: Callable[[], None] | None = None) -> tuple[list[Path], float]:
-    """The teacher pass of `write_sharded`: each batch's top-k saved whole
-    under `work`/batches, a batch already there kept (a killed pass
-    resumes); `check()` runs before each batch computed (a memory
-    watchdog) -> (the batch files in row order, captured mass)."""
+                  check: Callable[[], None] | None = None,
+                  transform: Transform | None = None
+                  ) -> tuple[list[Path], float, dict[str, float]]:
+    """The teacher pass of `write_sharded`: each batch's top-k (rewritten by
+    `transform` when given) saved whole under `work`/batches, a batch
+    already there kept (a killed pass resumes); `check()` runs before each
+    batch computed (a memory watchdog) -> (the batch files in row order,
+    captured mass, the transform's sums over every batch)."""
     (Path(work) / BATCH_DIR).mkdir(parents=True, exist_ok=True)
-    files, mass, n_pos = [], 0.0, 0
+    files, mass, n_pos, sums = [], 0.0, 0, {}
     for s in range(0, len(rows), batch_size):
         f = _batch_file(Path(work), s)
         if not f.exists():
             if check is not None:
                 check()
             idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k)
+            got = transform(s, idx, lp) if transform is not None else (idx, lp, {})
+            idx, lp = got[0], got[1]
+            md = {"mass": repr(m), "positions": str(n),
+                  **{f"sum.{k}": repr(v) for k, v in got[2].items()}}
             tmp = f.with_name(f"{f.stem}.partial.safetensors")   # mlx keeps this suffix
-            mx.save_safetensors(str(tmp), {"indices": idx, "logprobs": lp},
-                                metadata={"mass": repr(m), "positions": str(n)})
+            mx.save_safetensors(str(tmp), {"indices": idx, "logprobs": lp}, metadata=md)
             tmp.replace(f)
             del idx, lp
         md = read_header(f, metadata=True)["__metadata__"]
         mass, n_pos = mass + float(md["mass"]), n_pos + int(md["positions"])
+        for k, v in md.items():
+            if k.startswith("sum."):
+                sums[k[4:]] = sums.get(k[4:], 0.0) + float(v)
         files.append(f)
         if progress is not None:
             progress(min(s + batch_size, len(rows)), len(rows))
-    return files, mass / n_pos
+    return files, mass / n_pos, sums
 
 
 def write_sharded(model, rows: np.ndarray, top_k: int, batch_size: int, out: Path,
                   meta: dict, progress: Progress | None = None,
-                  check: Callable[[], None] | None = None) -> dict:
+                  check: Callable[[], None] | None = None,
+                  transform: Transform | None = None) -> dict:
     """`teacher_topk` + `write`, one batch at a time (`score_batches`), the
     cache file then assembled from the batch files by copying bytes and
-    the batches removed. Returns the meta written."""
+    the batches removed. `transform` rewrites each batch's top-k before it
+    is saved (its sums land in the meta under `batch_sums`); the tokens
+    file is `rows` either way, so a transform that moves positions onto
+    other rows is paired with a caller that rewrites TOKENS after. Returns
+    the meta written."""
     out = Path(out)
-    files, mass = score_batches(model, rows, top_k, batch_size, out, progress, check)
+    files, mass, sums = score_batches(model, rows, top_k, batch_size, out, progress, check,
+                                      transform)
     _concat_safetensors(out / TOPK, files, ("indices", "logprobs"))
     for f in files:
         f.unlink()
     (out / BATCH_DIR).rmdir()
     mx.save_safetensors(str(out / TOKENS), {"tokens": mx.array(rows.astype(np.int32))})
+    if transform is not None:
+        meta = {**meta, "batch_sums": sums}
     return _write_meta(out, meta, list(mapped(out / TOPK, "indices").shape), mass)
 
 
@@ -213,6 +242,26 @@ def read(cache: Path) -> tuple[np.ndarray, mx.array, mx.array, dict]:
     return toks, t["indices"], t["logprobs"], meta
 
 
+def write_weights(out: Path, weights: np.ndarray) -> None:
+    """A cache's per-position loss weights (float32 [N, S])."""
+    mx.save_safetensors(str(Path(out) / WEIGHTS),
+                        {"weights": mx.array(weights.astype(np.float32))})
+
+
+def read_weights(cache: Path) -> np.ndarray | None:
+    """A cache's loss weights, or None when it has none (every position 1)."""
+    f = Path(cache) / WEIGHTS
+    return np.array(mx.load(str(f))["weights"]) if f.exists() else None
+
+
+def masked_mean(per_position: mx.array, weights: mx.array | None) -> mx.array:
+    """The mean of a per-position loss under loss weights (none: the plain
+    mean, bit for bit what an unweighted cache always got)."""
+    if weights is None:
+        return mx.mean(per_position)
+    return mx.sum(per_position * weights) / mx.maximum(mx.sum(weights), 1e-12)
+
+
 def topk_kl(student_logprobs: mx.array, t_idx: mx.array, t_lp: mx.array) -> mx.array:
     """KL(P_teacher || P_student) restricted to the teacher's top-k, per
     position: sum_k p_t (log p_t - log p_s) with the student's FULL-vocab
@@ -236,3 +285,29 @@ def topk_kl_tempered(student_logits: mx.array, t_idx: mx.array, t_lp: mx.array,
     s = s - mx.logsumexp(s, axis=-1, keepdims=True)
     t = t - mx.logsumexp(t, axis=-1, keepdims=True)
     return mx.sum(mx.exp(t) * (t - s), axis=-1)
+
+
+def topk_kl_rest(student_logits: mx.array, t_idx: mx.array, t_lp: mx.array) -> mx.array:
+    """KL over the teacher's top-k PLUS one "rest of the vocabulary" bucket,
+    per position, at temperature 1: the teacher's rest is 1 - sum(top-k),
+    the student's is its true probability outside those indices (one
+    logsumexp over the full vocab). Unlike `topk_kl_tempered` it bills the
+    student for mass it puts where the teacher put little, and unlike
+    `topk_kl` it is a true KL between two distributions, so it is >= 0.
+    A training objective; `topk_kl` stays the gate's number."""
+    z = student_logits.astype(mx.float32)
+    lse = mx.logsumexp(z, axis=-1, keepdims=True)
+    s = mx.take_along_axis(z, t_idx, axis=-1) - lse
+    # masked with a finite fill, not -inf: a top-k that is the whole
+    # vocabulary leaves nothing outside, and a logsumexp over -inf has a NaN
+    # gradient even where the bucket weighs 0
+    outside = mx.put_along_axis(z, t_idx, mx.array(MASKED_LOGIT, dtype=z.dtype), axis=-1)
+    log_rest_s = mx.logsumexp(outside, axis=-1) - lse[..., 0]
+    t = t_lp.astype(mx.float32)
+    pt = mx.exp(t)
+    rest_t = 1.0 - mx.sum(pt, axis=-1)
+    head = mx.sum(pt * (t - s), axis=-1)
+    has_rest = rest_t > REST_FLOOR
+    safe_t = mx.where(has_rest, rest_t, 1.0)
+    tail = mx.where(has_rest, safe_t * (mx.log(safe_t) - log_rest_s), 0.0)
+    return head + tail

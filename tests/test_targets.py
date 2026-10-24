@@ -7,6 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from vqlab.core.source import topk_cache
 from vqlab.fit import targets as T
 from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import synthetic_model as sm
@@ -25,7 +26,7 @@ def test_targets_prefix_keeps_each_rows_first_positions(tmp_path):
     cache = sm.tiny_targets(sm.tiny_lm(), rows, tmp_path / "t")
     whole, head = T.Targets.load(cache), T.Targets.load(cache, prefix=4)
     assert head.tokens.tolist() == whole.tokens[:, :4].tolist()
-    _, _, lp = head.batch(range(2))
+    _, _, lp, _ = head.batch(range(2))
     assert mx.array_equal(lp, whole.batch(range(2))[2][:, :4]).item()
     assert T.Targets.load(cache, prefix=99).seq_len == 16
     assert len(T.Targets.load(cache, rows=1)) == 1
@@ -36,9 +37,9 @@ def test_batch_reads_the_mapped_rows_in_the_order_asked(tmp_path):
     rows = rows.astype(np.int32)
     cache = sm.tiny_targets(sm.tiny_lm(), rows, tmp_path / "t", top_k=5)
     t = T.Targets.load(cache)
-    toks, idx, lp = t.batch(np.array([3, 1]))
+    toks, idx, lp, _ = t.batch(np.array([3, 1]))
     assert toks.tolist() == rows[[3, 1]].tolist() and idx.shape == (2, 8, 5)
-    _, idx_all, _ = t.batch(range(4))
+    _, idx_all, _, _ = t.batch(range(4))
     assert mx.array_equal(idx, idx_all[mx.array([3, 1])]).item()
     assert lp.dtype == mx.float16 and idx.dtype == mx.int32
     assert t.max_index() < sm.DISTILL_VOCAB
@@ -170,3 +171,33 @@ def test_write_split_lands_beside_the_selfgen_text_it_scored(tmp_path):
     (d / "stray").write_text("")
     with pytest.raises(DistillError, match="no cache meta"):
         T.split_done(d, ident, 2)
+
+
+def test_loss_weights_ride_along_each_batch(tmp_path):
+    rows = np.random.default_rng(5).integers(0, sm.DISTILL_VOCAB, (3, 8)).astype(np.int32)
+    cache = sm.tiny_targets(sm.tiny_lm(), rows, tmp_path / "t")
+    assert T.Targets.load(cache).batch(range(2))[3] is None
+    w = np.tile(np.arange(8, dtype=np.float32), (3, 1))
+    topk_cache.write_weights(cache, w)
+    t = T.Targets.load(cache, prefix=4)
+    assert np.array_equal(np.array(t.batch(np.array([2, 0]))[3]), w[[2, 0], :4])
+
+
+def test_write_split_with_a_student_keeps_its_rows_weights_and_refuses_before_rename(tmp_path):
+    rows = np.random.default_rng(6).integers(0, sm.DISTILL_VOCAB, (2, 8)).astype(np.int32)
+    ident = T.split_identity({"source": T.SCORED_TEXT, "gen_seed": 0}, "train", 8, 5, 1)
+    student = T.StudentRows(rows[::-1].copy(), np.ones((2, 8), np.float32),
+                            lambda s, i, lp: (i, lp, {"n": 1.0}), lambda m: None)
+    meta = T.write_split(sm.tiny_lm(), tmp_path / "c", ident, 2, lambda: rows,
+                         student=student)
+    assert meta["batch_sums"] == {"n": 2.0}
+    t = T.Targets.load(tmp_path / "c")
+    assert np.array_equal(t.tokens, rows[::-1]) and t.weights.sum() == 16
+
+    def refuse(_m):
+        raise DistillError("too much extra-id mass")
+    with pytest.raises(DistillError):
+        T.write_split(sm.tiny_lm(), tmp_path / "d", ident, 2, lambda: rows,
+                      student=T.StudentRows(rows, np.ones((2, 8), np.float32),
+                                            student.transform, refuse))
+    assert not (tmp_path / "d").exists()

@@ -169,7 +169,7 @@ def selfgen_text(model, tok, prompts: Sequence[str | list[int]], out: Path, n_to
     if not prompts:
         raise ValueError("no prompts to generate from")
     drop_torn_tail(out)
-    done = _answers(out) if Path(out).exists() else []
+    done = read_answers(out) if Path(out).exists() else []
     n, have = len(done), sum(len(r["tokens"]) for r in done)
     sampler = make_sampler(temp=temp)
     estimate = max(n, -(-n_tokens // max_per_seed))
@@ -472,7 +472,7 @@ def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_token
     return weights_bytes + kv + state + logits
 
 
-def _answers(path: Path) -> list[dict]:
+def read_answers(path: Path) -> list[dict]:
     """A generate file's answers; a torn line is a refusal that says why."""
     try:
         return read_jsonl(path, strict=True)
@@ -499,7 +499,7 @@ def warn_unanswered(path: Path, log: Callable[[str], None]) -> None:
         return
     want = {r["id"] for r in read_jsonl(prompts, strict=True)
             if shard_of(r["id"], rec["shards"]) == rec["shard"]}
-    missing = sorted(want - {r["id"] for r in _answers(path)})
+    missing = sorted(want - {r["id"] for r in read_answers(path)})
     if missing:
         log(f"WARNING: {len(missing)} of {len(want)} prompts are unanswered in {path} "
             f"(e.g. {missing[:3]}); re-run `fit distill generate` to finish them")
@@ -512,7 +512,7 @@ def text_rows(path: Path, seq_len: int, holdout: bool, n_rows: int | None = None
     the tail short of a full row dropped -> ([<= n_rows (all when None),
     seq_len] rows, possibly none, and the number of full rows the file
     holds)."""
-    pool = [t for r in _answers(path) if bool(r.get("holdout")) == holdout
+    pool = [t for r in read_answers(path) if bool(r.get("holdout")) == holdout
             for t in r["tokens"]]
     available = len(pool) // seq_len
     n = available if n_rows is None else min(n_rows, available)

@@ -176,7 +176,9 @@ def save_tiny_artifact(model, d: pathlib.Path) -> pathlib.Path:
     from mlx.utils import tree_flatten
     d.mkdir(parents=True)
     mx.save_safetensors(str(d / "model.safetensors"), dict(tree_flatten(model.parameters())))
-    write_json(d / "config.json", {"model_type": "llama", "vocab_size": DISTILL_VOCAB})
+    write_json(d / "config.json", {"model_type": "llama", "vocab_size": DISTILL_VOCAB,
+                                   "hidden_size": model.args.hidden_size,
+                                   "num_hidden_layers": len(model.layers)})
     (d / "tokenizer.json").write_text("{}")
     return d
 
@@ -205,7 +207,7 @@ def tiny_distill_batch(rows: int, seq: int, n_micro: int, layers: int = 4):
     tokens = np.random.default_rng(5).integers(0, DISTILL_VOCAB, (rows, seq)).astype(np.int32)
     top = topk_cache.teacher_topk(teacher, tokens, top_k=32, batch_size=rows)
     vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
-    return student, microbatches((mx.array(tokens), top.indices, top.logprobs), n_micro)
+    return student, microbatches((mx.array(tokens), top.indices, top.logprobs, None), n_micro)
 
 
 def random_vq(rng, rows: int, in_d: int, k: int, dim: int, group: int):

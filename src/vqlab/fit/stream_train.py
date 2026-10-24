@@ -14,7 +14,7 @@ arch's own masks and norms run):
   forward   for i < n-1: layer i in, h[i+1] = layer_i(h[i]) for every
             microbatch, layer i out. Only the boundary hiddens are kept.
   last      layer n-1 in; loss = the distillation objective on its logits
-            (distill_train.distill_loss), grads of its params and dL/dh.
+            (distill_train.Objective), grads of its params and dL/dh.
   reverse   for i = n-1 .. 0: (layer n-1 is still in) recompute layer i
             from h[i] and take the vjp at dL/dh[i+1] -> its grads and
             dL/dh[i]; Adam on its own params with its own state; keep the
@@ -93,6 +93,7 @@ from vqlab.fit.distill_train import (
     Batch,
     Build,
     Checkpointer,
+    Objective,
     State,
     Strategy,
     TrainConfig,
@@ -101,11 +102,11 @@ from vqlab.fit.distill_train import (
     adam_step,
     apply_params,
     canary_kl,
-    distill_loss,
     mean_kl,
     microbatches,
     pack_page,
     save_tensors,
+    shares,
     unpack_page,
 )
 from vqlab.fit.pipeline_train import Stage, stage_forward
@@ -454,23 +455,23 @@ def _forward_sweep(pager: Pager, tokens: Sequence[mx.array], traced: bool = True
 
 
 def _last_layer(pager: Pager, hs: list[mx.array], micro: Sequence[Batch],
-                temperature: float, grads_out: dict[str, mx.array] | None
+                objective: Objective, grads_out: dict[str, mx.array] | None
                 ) -> tuple[float, list[mx.array]]:
     """The last layer: loss, its own update, and dL/dh at its input ->
     (batch loss, cotangent per microbatch)."""
     i = pager.n - 1
     params, opt, codes = pager.page_in(i, log=True)
-    keys, total = list(params), sum(m[0].shape[0] for m in micro)
+    keys = list(params)
 
-    def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array):
+    def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array,
+                lw: mx.array | None):
         logits = pager.forward(pager.stage(i), keys, *[p[k] for k in keys], h)
-        return distill_loss(logits, t_idx, t_lp, temperature)
+        return objective(logits, t_idx, t_lp, lw)
     vg = mx.value_and_grad(loss_fn, argnums=(0, 1))
     acc: dict[str, mx.array] = {}
     cts, loss = [], 0.0
-    for h, (rows, t_idx, t_lp) in zip(hs, micro, strict=True):
-        lv, (g, dh) = vg(params, h, t_idx, t_lp)
-        w = rows.shape[0] / total
+    for h, (_, t_idx, t_lp, lw), w in zip(hs, micro, shares(micro), strict=True):
+        lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
         accumulate(acc, g, w)
         mx.eval(dh)
         cts.append(dh)
@@ -484,18 +485,17 @@ def _reverse_sweep(pager: Pager, hs: list[list[mx.array]], cts: list[mx.array],
                    grads_out: dict[str, mx.array] | None) -> None:
     """Layers n-2..0: recompute each from its stored input, vjp at the
     incoming cotangent, update, page out; the cotangent walks down."""
-    total = sum(m[0].shape[0] for m in micro)
+    weights = shares(micro)
     for i in range(pager.n - 2, -1, -1):
         params, opt, codes = pager.page_in(i)
         st = pager.stage(i)
         acc: dict[str, mx.array] = {}
         nxt = []
-        for x, ct, (rows, _, _) in zip(hs[i], cts, micro, strict=True):
+        for x, ct, w in zip(hs[i], cts, weights, strict=True):
             keys, g = pager.vjp(st, params, x, ct)
             if not g:
                 continue
-            accumulate(acc, dict(zip(keys, g[:len(keys)], strict=True)),
-                       rows.shape[0] / total)
+            accumulate(acc, dict(zip(keys, g[:len(keys)], strict=True)), w)
             if not st.first:
                 nxt.append(g[-1])
         mx.eval(nxt)
@@ -515,14 +515,14 @@ def _finish(pager: Pager, i: int, params: dict[str, mx.array],
     pager.page_out(i, params, grads, opt, codes)
 
 
-def stream_step(pager: Pager, micro: Sequence[Batch], temperature: float,
+def stream_step(pager: Pager, micro: Sequence[Batch], objective: Objective,
                 grads_out: dict[str, mx.array] | None = None) -> float:
     """One streamed step at pager.step: forward sweep, last layer, reverse
     sweep; every layer's state advanced to step+1 (nothing committed) ->
     the batch loss. `grads_out` collects every gradient (the check's
     evidence; a run leaves it None)."""
     hs = _forward_sweep(pager, [m[0] for m in micro])
-    loss, cts = _last_layer(pager, hs[-1], micro, temperature, grads_out)
+    loss, cts = _last_layer(pager, hs[-1], micro, objective, grads_out)
     _reverse_sweep(pager, hs, cts, micro, grads_out)
     return loss
 
@@ -550,7 +550,7 @@ class Streamed:
     def step(self, batch: Batch) -> float:
         self.pager.code_log = []
         loss = stream_step(self.pager, microbatches(batch, batch[0].shape[0]),
-                           self.cfg.temperature)
+                           self.cfg.objective)
         self.pager.step += 1
         self._log_codes()
         return loss
@@ -602,8 +602,8 @@ def _streamed_canary(pager: Pager, t: Targets, batch_size: int) -> float:
     hs = _forward_sweep(pager, [b[0] for b in batches], traced=False)[-1]
     pager.page_in(pager.n - 1)
     head = functools.partial(stage_forward, pager.model, pager.stage(pager.n - 1))
-    kl = mean_kl(topk_cache.topk_kl(topk_cache.forward_logprobs(head, h), idx, lp)
-                 for h, (_, idx, lp) in zip(hs, batches, strict=True))
+    kl = mean_kl((topk_cache.topk_kl(topk_cache.forward_logprobs(head, h), idx, lp), w)
+                 for h, (_, idx, lp, w) in zip(hs, batches, strict=True))
     pager.pages.weights_out(pager.n - 1)
     return kl
 

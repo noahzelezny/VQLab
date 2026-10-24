@@ -1,0 +1,110 @@
+"""fit/cross_template.py: two templates of one vocabulary, the answer span
+aligned and asserted, the mask, the top-k moved onto the student's rows and
+the teacher's extra ids dropped."""
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from vqlab.fit import cross_template as X
+from vqlab.fit.vq_train import DistillError
+
+VOCAB = {f"t{i}": i for i in range(20)}
+SYS, OPEN = [1, 2], [3, 4]       # the teacher's extra system line; the assistant opener
+
+
+class Tok:
+    """A chat template over a toy vocabulary: [system?] + one id per user
+    turn's length + OPEN when a generation prompt is asked."""
+
+    def __init__(self, system: bool, extra: dict | None = None, opener=OPEN) -> None:
+        self.system, self.vocab, self.opener = system, {**VOCAB, **(extra or {})}, opener
+        self.inv = {i: t for t, i in self.vocab.items()}
+        self.eos_token_id = 0
+
+    def get_vocab(self):
+        return dict(self.vocab)
+
+    def convert_ids_to_tokens(self, ids):
+        return [self.inv.get(i, "<unk>") for i in ids]
+
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+        ids = (SYS if self.system else []) + [5 + len(m["content"]) for m in messages]
+        return ids + (self.opener if add_generation_prompt else [])
+
+
+TEACHER = Tok(system=True, extra={"audio0": 30, "audio1": 31})
+STUDENT = Tok(system=False)
+MSGS = [{"role": "user", "content": "hey"}]
+
+
+def _rec(rid, answer, holdout=False, msgs=MSGS, tok=TEACHER):
+    prompt = tok.apply_chat_template(msgs, True, True)
+    return {"id": rid, "holdout": holdout, "messages": msgs, "prompt_tokens": len(prompt),
+            "tokens": prompt + answer}
+
+
+def test_extra_ids_are_the_teachers_ids_the_student_lacks():
+    assert X.extra_ids(TEACHER, STUDENT).tolist() == [30, 31]
+    assert X.extra_ids(STUDENT, STUDENT).tolist() == []
+
+
+def test_align_keeps_the_answer_ids_and_each_templates_prompt():
+    a = X.align(_rec("a", [10, 11, 12]), TEACHER, STUDENT)
+    assert a.teacher_prompt == [1, 2, 8, 3, 4] and a.student_prompt == [8, 3, 4]
+    assert a.answer == [10, 11, 12]
+
+
+def test_align_refuses_what_does_not_line_up():
+    assert "no messages" in X.align({"id": "x", "tokens": [1]}, TEACHER, STUDENT)
+    bad_prompt = {**_rec("b", [10]), "tokens": [9, 9, 9, 9, 9, 10]}
+    assert "does not reproduce" in X.align(bad_prompt, TEACHER, STUDENT)
+    assert "differ" in X.align(_rec("c", [10, 30]), TEACHER, STUDENT)   # an audio id
+    other = Tok(system=False, opener=[3, 6])
+    assert "assistant turn" in X.align(_rec("d", [10]), TEACHER, other)
+
+
+def test_rows_mask_everything_but_the_answer_and_never_pack():
+    recs = [_rec("a", [10, 11, 12]), _rec("b", [13, 14])]
+    rows = X.build_rows(recs, TEACHER, STUDENT, seq_len=8, pad_teacher=0, pad_student=0)
+    assert rows.student.tolist() == [[8, 3, 4, 10, 11, 12, 0, 0], [8, 3, 4, 13, 14, 0, 0, 0]]
+    assert rows.teacher[0].tolist() == [1, 2, 8, 3, 4, 10, 11, 12]
+    # student position 2 (the opener's last id) predicts the first answer id
+    assert rows.weights.tolist()[0] == [0, 0, 1, 1, 1, 0, 0, 0]
+    assert rows.spans == [(4, 2, 3), (4, 2, 2)]
+
+
+def test_a_long_answer_is_truncated_so_both_rows_hold_its_predictions():
+    rows = X.build_rows([_rec("a", list(range(6, 20)))], TEACHER, STUDENT, seq_len=8,
+                        pad_teacher=0, pad_student=0)
+    t0, _, n = rows.spans[0]
+    assert t0 + n == 8 and n == 4 and rows.weights[0].sum() == 4
+    rows = X.build_rows([_rec("a", [10])], TEACHER, STUDENT, seq_len=4, pad_teacher=0,
+                        pad_student=0)
+    assert rows.refused == {X.PROMPT_FILLS: 1} and len(rows.spans) == 0
+
+
+def test_remap_moves_the_teachers_topk_and_drops_extra_ids():
+    rows = X.build_rows([_rec("a", [10, 11, 12])], TEACHER, STUDENT, seq_len=8,
+                        pad_teacher=0, pad_student=0)
+    k = 2
+    idx = np.zeros((1, 8, k), np.int32)
+    lp = np.full((1, 8, k), np.log(0.5), np.float16)
+    idx[0, 4:7] = [[10, 30], [11, 1], [12, 2]]          # teacher answer positions
+    out_i, out_p, sums = rows.remap(np.array([30]))(0, mx.array(idx), mx.array(lp))
+    out_i, out_p = np.array(out_i), np.array(out_p)
+    assert out_i[0, 2:5].tolist() == [[10, 30], [11, 1], [12, 2]]
+    assert out_p[0, 2, 1] == np.float16(X.FP16_MIN) and out_p[0, 3, 1] == lp[0, 0, 0]
+    assert (out_p[0, :2] == np.float16(X.FP16_MIN)).all()
+    assert sums == {"answer_positions": 3.0, "dropped_mass": pytest.approx(0.5, abs=1e-3)}
+
+
+def test_refusal_and_dropped_mass_thresholds():
+    rows = X.Rows(np.zeros((49, 4)), np.zeros((49, 4)), np.zeros((49, 4)), [(0, 0, 1)] * 49,
+                  {"why": 1})
+    X.check_refusals(rows, "ok")                        # 1 of 50 = 2%
+    rows.refused = {"why": 2}
+    with pytest.raises(DistillError, match="refused"):
+        X.check_refusals(rows, "bad")
+    assert X.check_dropped({"answer_positions": 1e4, "dropped_mass": 1.0}, "ok") == 1e-4
+    with pytest.raises(DistillError, match="lacks"):
+        X.check_dropped({"answer_positions": 10.0, "dropped_mass": 1.0}, "bad")
