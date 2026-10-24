@@ -289,6 +289,24 @@ def test_a_mismatched_run_record_is_refused(tmp_path):
         T.check_run_record(run, other)
 
 
+def test_a_v1_stamped_run_resumes_and_is_restamped(tmp_path):
+    from vqlab.records import provenance
+    student, _ = _student_and_targets(tmp_path)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    rec = T.run_record(base, tmp_path / "targets", [], _cfg(4), T.masters(student)[1])
+    v1 = provenance.shard_fingerprint(base, version=1)
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / T.RUN_JSON).write_text(json.dumps({**rec, "artifact_fingerprint": v1}))
+    assert T.check_run_record(run, rec) is True
+    now = json.loads((run / T.RUN_JSON).read_text())
+    assert now["artifact_fingerprint"] == rec["artifact_fingerprint"]
+    assert now["restamped"] == [{"artifact_fingerprint": v1}]
+    (run / T.RUN_JSON).write_text(json.dumps({**rec, "artifact_fingerprint": "0" * 16}))
+    with pytest.raises(DistillError, match="artifact_fingerprint differ"):
+        T.check_run_record(run, rec)
+
+
 def test_a_watchdog_trip_checkpoints_and_the_rerun_resumes_whole(tmp_path):
     student, tg = _student_and_targets(tmp_path)
     init = T.masters(student)[0]

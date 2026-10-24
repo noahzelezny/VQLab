@@ -127,7 +127,7 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
                            f"base's own tensors re-valued; export it and score the export")
     if Path(model_dir).resolve() != Path(rec["artifact"]).resolve():
         raise DistillError(f"{run} was trained on {rec['artifact']}, not {model_dir}")
-    if provenance.shard_fingerprint(Path(model_dir)) != rec["artifact_fingerprint"]:
+    if not provenance.fingerprint_matches(model_dir, rec["artifact_fingerprint"]):
         raise DistillError(f"{model_dir} changed since {run} trained on it")
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     params = distill_train.tuned_params(run, step, checkpointer(run))
@@ -287,7 +287,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(rec["artifact"])
-    if provenance.shard_fingerprint(base) != rec["artifact_fingerprint"]:
+    if not provenance.fingerprint_matches(base, rec["artifact_fingerprint"]):
         raise DistillError(f"{base} changed since training (shard fingerprint); the "
                            f"tuned params describe the artifact as it was")
     if out.exists() or out.resolve() == base.resolve():

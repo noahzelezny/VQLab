@@ -113,6 +113,21 @@ def test_export_is_opt_in_reused_and_scored_from_the_export(tmp_path, monkeypatc
     assert exported.stat().st_mtime_ns == stamp
 
 
+def test_a_v1_stamped_run_still_exports(tmp_path, monkeypatch):
+    """A run.json written before the v2 fingerprint names the same bytes."""
+    from vqlab.records import provenance
+    from vqlab.util.fs import read_json
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    run = _run(tmp_path)
+    rec = read_json(run / distill_train.RUN_JSON)
+    rec["artifact_fingerprint"] = provenance.shard_fingerprint(tmp_path / "base", version=1)
+    write_json(run / distill_train.RUN_JSON, rec)
+    cache = _caches(tmp_path)
+    _fake_ladder(monkeypatch, cache)
+    assert KS.main(_argv(run, cache, tmp_path, "--export", "2")) == 0
+    assert (KS.export_dir(run, 2) / "model.safetensors").exists()
+
+
 def test_exports_over_the_write_budget_are_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     run = _run(tmp_path)

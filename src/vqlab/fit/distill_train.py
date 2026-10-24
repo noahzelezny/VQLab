@@ -1126,6 +1126,11 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
             "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()}}
 
 
+# run.json keys a resume does not compare as values: the fingerprint is
+# checked in its stamp's own format (a v1 stamp still names the same bytes).
+RESTAMPED = ("artifact_fingerprint",)
+
+
 def check_run_record(run: Path, rec: dict) -> bool:
     """True when `run` already holds this run (a resume); False when it holds
     none. A run.json recording anything else is refused, naming the keys."""
@@ -1133,10 +1138,19 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not f.exists():
         return False
     old = read_json(f)
-    diff = sorted(k for k in rec if old.get(k) != rec[k])
+    diff = sorted(k for k in rec if k not in RESTAMPED and old.get(k) != rec[k])
+    stamp = old.get("artifact_fingerprint", "")
+    if not provenance.fingerprint_matches(rec["artifact"], stamp):
+        diff.append("artifact_fingerprint")
     if diff:
         raise DistillError(f"{run} holds a different run ({', '.join(diff)} differ); give "
                            f"a new --out, or re-run with the settings it records")
+    restamp = {k: rec[k] for k in RESTAMPED if k in rec and old.get(k) != rec[k]}
+    if restamp:
+        # an older run.json (a v1 fingerprint) whose bytes
+        # still match: brought to the current stamp, the old values kept
+        write_json_atomic(f, {**old, **restamp, "restamped": [
+            *old.get("restamped", []), {k: old.get(k) for k in restamp}]})
     return True
 
 
