@@ -128,6 +128,14 @@ def test_a_served_run_records_what_the_server_serves(monkeypatch):
     assert got == {"endpoint": "http://srv", "name": "m", "entry": {"id": "m", "owned_by": "k"}}
 
 
+def test_an_unreachable_server_is_recorded_not_raised(monkeypatch):
+    def down(url):
+        raise OSError("connection refused")
+    monkeypatch.setattr("vqlab.core.box.knurlogic_client.models", down)
+    got = G.served_identity("http://srv", "m")
+    assert got == {"endpoint": "http://srv", "name": "m", "error": "OSError: connection refused"}
+
+
 def test_main_refuses_before_loading_when_memory_does_not_fit(data_dir, monkeypatch):
     def too_large(a, items, tok):
         raise G.memory.TooLargeForMachine("gen-evals generation needs ~999 GiB")

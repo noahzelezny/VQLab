@@ -391,11 +391,16 @@ def served_generator(endpoint: str, served: str, tok, how: selfgen.Sampling,
 
 def served_identity(endpoint: str, served: str) -> dict:
     """What the server says it is serving under `served` (its /v1/models
-    entry; None when it lists no such model)."""
+    entry; None when it lists no such model). An unreachable server is
+    recorded as {"error": ...}: identity is provenance, and losing a run's
+    results to it would cost the whole generation."""
     from vqlab.core.box import knurlogic_client
+    try:
+        listed = knurlogic_client.models(endpoint)
+    except (OSError, ValueError) as e:
+        return {"endpoint": endpoint, "name": served, "error": f"{type(e).__name__}: {e}"}
     return {"endpoint": endpoint, "name": served,
-            "entry": next((m for m in knurlogic_client.models(endpoint)
-                           if m.get("id") == served), None)}
+            "entry": next((m for m in listed if m.get("id") == served), None)}
 
 
 def reproduction(a: argparse.Namespace, paths: dict[str, Path], model) -> dict:
@@ -505,11 +510,13 @@ def evaluate(argv: list[str] | None = None) -> int:
         generate = local_generator(model, tok, how, a.batch_size,
                                    memory.step_watchdog("gen-evals generation",
                                                         a.force_memory))
+    # provenance BEFORE the generation: a server gone or a dataset moved by
+    # the time it finishes must not cost the results
+    made = reproduction(a, paths, model)
     results = run(items, generate, lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
-        "batch_size": a.batch_size, "memory": mem, **reproduction(a, paths, model),
-        "families": results})
+        "batch_size": a.batch_size, "memory": mem, **made, "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
     return 0
