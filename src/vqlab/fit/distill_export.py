@@ -29,6 +29,18 @@ A snapshot, best or final already keeps each latent as those codes
 (`<module>.codes`, vq_train.latents_as_codes); they pass through. Only a
 retained checkpoint (`export --step` without a snapshot) carries latents.
 
+LORA. A run that trained LoRA adapters is MERGED (`merge_lora`): each
+adapted module's weight becomes W + (alpha/r) B A, computed in fp32 on the
+weight the base computes with (`dense_weight`: a plain weight as stored, an
+affine one dequantized, a VQ one decoded). A plain module keeps its dtype;
+an affine or VQ module cannot hold the sum in its format, so it is written
+DEQUANTIZED in the model's dtype and its quantization / VQ config entry is
+dropped (re-quantizing the merged model is a separate build, never done
+here: it is a new rung to fit and gate). One `model-merged-LNNN.safetensors`
+per layer, a layer at a time. The build record's `lora` block names the
+rank, alpha and the dequantized modules. `--tuned` scores a LoRA snapshot
+unmerged, by wrapping the scorer's model (`apply_tuned`).
+
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
 dir without one, and a rerun after a kill removes the stale partial and
@@ -40,8 +52,9 @@ import argparse
 import logging
 import math
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 import mlx.core as mx
 from mlx.utils import tree_unflatten
@@ -71,6 +84,8 @@ VQ_TENSORS = ("codes", "codebook", "vq_scales")
 # what a materialized artifact keeps its decoded weights in, one file per
 # layer: mlx-lm loads only `model*.safetensors`, whatever the index says
 MATERIALIZED = "model-materialized-L{:03d}.safetensors"
+# ...and a LoRA export its merged weights
+MERGED = "model-merged-L{:03d}.safetensors"
 
 
 def checkpointer(run: Path) -> distill_train.Checkpointer:
@@ -91,10 +106,23 @@ def materialized(rec: dict) -> bool:
     return bool(_groups(rec) & {g.value for g in vq_train.PROBE_GROUPS})
 
 
+def lora_run(rec: dict) -> bool:
+    """Whether a run (its run.json record) trained LoRA adapters."""
+    return bool(rec.get("config", {}).get("lora_rank"))
+
+
+def lora_scale(rec: dict) -> float:
+    """A LoRA run's update multiplier, alpha / r."""
+    return vq_train.lora_scale(rec["config"]["lora_rank"], rec["config"]["lora_alpha"])
+
+
 def scores_in_place(rec: dict) -> bool:
     """Whether a run's params can be scored loaded onto its base
     (`apply_tuned`): its export is the base's own tensors re-valued, not
-    materialized weights or re-chosen vq-latent codes."""
+    materialized weights or re-chosen vq-latent codes. A LoRA run is: its
+    adapters run beside the base's own forward, unmerged (the merged
+    export rounds W + scale*B*A to the model dtype once, so the two differ
+    by that rounding only)."""
     return not materialized(rec) and vq_train.Group.VQ_LATENT.value not in _groups(rec)
 
 
@@ -111,6 +139,13 @@ def export_write_bytes(run: Path, base: Path | None = None) -> int:
         keys = {f"{m}.{t}" for m in mods for t in VQ_TENSORS}
         dense = sum(e.get("experts", 1) * e["out"] * e["in"] for e in mods.values()) \
             * _model_dtype(base).size
+    elif lora_run(rec):
+        # every adapted module's stored tensors are dropped, its merged weight
+        # written whole (at most the model dtype's size)
+        mods = lora_modules(rec["dtypes"])
+        keys = {k for m in mods for k in base.modules.get(m, [])} | set(rec["dtypes"])
+        shapes = [base.linear_shape(m) or (0, 0, 0) for m in mods]
+        dense = sum(max(e, 1) * o * i for e, o, i in shapes) * _model_dtype(base).size
     else:
         # a vq-latent's export writes its module's codes
         keys = {f"{k.rsplit('.', 1)[0]}.codes" if k.endswith(f".{vq_train.LATENT}") else k
@@ -162,6 +197,10 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
                            f"({rec['artifact']}, as it was)")
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     params = distill_train.tuned_params(run, step, checkpointer(run))
+    if lora_run(rec):
+        cfg = rec["config"]
+        vq_train.add_lora(model, frozenset(map(vq_train.Group, cfg["groups"])),
+                          cfg["lora_rank"], cfg["lora_alpha"], cfg.get("seed", 0))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
     return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
 
@@ -209,10 +248,19 @@ def tuned_bytes(model_dir: Path, spec: str | None) -> int:
 
 
 def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[str],
-            at_init: bool, plain: bool) -> dict:
-    """The build record's method block."""
+            at_init: bool, plain: bool, merged: dict[str, str] | None = None) -> dict:
+    """The build record's method block (`merged`: a LoRA export's module ->
+    kind, merge_lora's)."""
     tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
-    return {"recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
+    lora = None if merged is None else {
+        "rank": rec["config"]["lora_rank"], "alpha": rec["config"]["lora_alpha"],
+        "merge": "W + (alpha/r) B A in fp32, into the weight the base computes with",
+        "modules": len(merged),
+        "dequantized": sorted(m for m, k in merged.items() if k != "plain"),
+        "requantize": "a quantized module is written dequantized in the model dtype; "
+                      "re-quantizing the merged model is a separate build"}
+    return {**({"lora": lora} if lora else {}),
+            "recipe": "output-level distillation (DWQ-style): whole-model top-k KL "
                       "against the teacher, geometry frozen",
             "calibration": "text scored by the teacher (fit distill targets): its own "
                            "generations or a prompt file's answers; house corpora held out",
@@ -239,6 +287,46 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "naming": "v3 is a build/release name only, never a runtime profile value"}
 
 
+def _vq_weight(base: Artifact, m: str, e: dict, params: dict[str, mx.array]) -> mx.array:
+    """VQ module `m`'s (config entry `e`) whole fp16 weight as the training
+    graph decodes it (`vq_train.decode_weight`), from `params` where they
+    name its tensor (codebook, vq_scales, vq_offsets, expert_codebooks: the
+    last replacing the shared codebook) and the base's otherwise."""
+    src = {t: params.get(f"{m}.{t}") for t in (*VQ_TENSORS, *vq_train.PROBE_PARAMS)}
+    if src[vq_train.EXPERT_CODEBOOKS] is not None:
+        src["codebook"] = src[vq_train.EXPERT_CODEBOOKS]
+    for t in VQ_TENSORS:
+        if src[t] is None:
+            src[t] = _base_tensor(base, f"{m}.{t}")
+    spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"], int(e.get("pack_bits", 0)))
+    return vq_train.decode_weight(src["codes"], src["codebook"].astype(mx.float16),
+                                  src["vq_scales"].astype(mx.float16), spec,
+                                  None if src[vq_train.OFFSETS] is None
+                                  else src[vq_train.OFFSETS].astype(mx.float16))
+
+
+def _write_layers(out: Path, modules: Iterable[str], weight: Callable[[str], mx.array],
+                  name_fmt: str, weight_map: dict, log: Callable[[str], None]) -> None:
+    """One `name_fmt` file per decoder layer in `out` holding each module's
+    `<module>.weight` = weight(module), evaluated as it is made and the layer
+    freed before the next (a 35B's experts never sit in memory whole);
+    `weight_map` gains them."""
+    by_layer: dict[int, list[str]] = {}
+    for m in sorted(modules):
+        by_layer.setdefault(layer_of(m), []).append(m)
+    for layer, names in sorted(by_layer.items()):
+        tensors = {}
+        for m in names:
+            tensors[f"{m}.weight"] = weight(m)
+            mx.eval(tensors[f"{m}.weight"])
+        name = name_fmt.format(layer)
+        mx.save_safetensors(str(out / name), tensors, metadata={"format": "mlx"})
+        weight_map.update(dict.fromkeys(tensors, name))
+        del tensors
+        mx.clear_cache()
+        log(f"wrote layer {layer}: {len(names)} modules")
+
+
 def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: mx.Dtype,
                 log: Callable[[str], None]) -> None:
     """Write the NEW dir `out`: `base` with every VQ module as a plain
@@ -254,38 +342,105 @@ def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: m
     write_rewritten(base, out, {base.index[k] for k in stored},
                     lambda tens: {k: v for k, v in tens.items() if k not in stored})
     weight_map = {k: f for k, f in base.index.items() if k not in stored}
-    by_layer: dict[int, list[str]] = {}
-    for m in sorted(mods):
-        by_layer.setdefault(layer_of(m), []).append(m)
-    for layer, names in sorted(by_layer.items()):
-        tensors = {}
-        for m in names:
-            e = mods[m]
-            src = {t: params.get(f"{m}.{t}")
-                   for t in (*VQ_TENSORS, *vq_train.PROBE_PARAMS)}
-            if src[vq_train.EXPERT_CODEBOOKS] is not None:
-                src["codebook"] = src[vq_train.EXPERT_CODEBOOKS]
-            for t in VQ_TENSORS:
-                if src[t] is None:
-                    with mx.stream(mx.cpu):
-                        src[t] = mx.load(str(base.dir / base.index[f"{m}.{t}"]))[f"{m}.{t}"]
-            spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"],
-                                   int(e.get("pack_bits", 0)))
-            w = vq_train.decode_weight(src["codes"], src["codebook"].astype(mx.float16),
-                                       src["vq_scales"].astype(mx.float16), spec,
-                                       None if src[vq_train.OFFSETS] is None
-                                       else src[vq_train.OFFSETS].astype(mx.float16))
-            tensors[f"{m}.weight"] = w.astype(dtype)
-            mx.eval(tensors[f"{m}.weight"])
-        name = MATERIALIZED.format(layer)
-        mx.save_safetensors(str(out / name), tensors, metadata={"format": "mlx"})
-        weight_map.update(dict.fromkeys(tensors, name))
-        del tensors
-        mx.clear_cache()
-        log(f"materialized layer {layer}: {len(names)} modules")
+    _write_layers(out, mods, lambda m: _vq_weight(base, m, mods[m], params).astype(dtype),
+                  MATERIALIZED, weight_map, log)
     cfg = dict(base.config, vq_modules={})
     write_config(out, cfg)
     write_index(out, weight_map)
+
+
+def lora_modules(params: Iterable[str]) -> list[str]:
+    """The modules `params` (tensor names) hold a LoRA adapter for."""
+    return sorted({k.rsplit(".", 1)[0] for k in params
+                   if k.rsplit(".", 1)[-1] in vq_train.LORA_PARAMS})
+
+
+class Linear(NamedTuple):
+    """How the base stores one linear: its kind and the tensors a merged
+    weight replaces."""
+    kind: str            # "plain", "affine" or "vq"
+    stored: list[str]
+
+
+def stored_linear(base: Artifact, m: str) -> Linear:
+    """How `base` stores linear `m`. Raises DistillError when it stores none
+    under that path (a loader that renames or fuses it, e.g. a fused HF
+    expert stack): an adapter on it could not be merged."""
+    keys = set(base.modules.get(m, []))
+    if m in {**base.map("vq_linear"), **base.map("vq_modules")}:
+        return Linear("vq", [f"{m}.{t}" for t in VQ_TENSORS])
+    if f"{m}.scales" in keys:
+        return Linear("affine", [k for k in (f"{m}.weight", f"{m}.scales", f"{m}.biases")
+                                 if k in keys])
+    if f"{m}.weight" in keys:
+        return Linear("plain", [f"{m}.weight"])
+    raise DistillError(f"{m}: the base stores no linear under this path (its loader renames "
+                       f"or fuses it); the adapter cannot be merged")
+
+
+def dense_weight(base: Artifact, m: str, lin: Linear) -> mx.array:
+    """Linear `m`'s weight as the base computes with it ([out, in], or
+    [E, out, in]): a plain one as stored, an affine one dequantized (its
+    quantization-map entry, else the map's top level), a VQ one decoded."""
+    if lin.kind == "vq":
+        return _vq_weight(base, m, {**base.map("vq_linear"), **base.map("vq_modules")}[m], {})
+    t = {k.rsplit(".", 1)[-1]: _base_tensor(base, k) for k in lin.stored}
+    if lin.kind == "plain":
+        return t["weight"]
+    q = base.config.get("quantization") or {}
+    own = q[m] if isinstance(q.get(m), dict) else q
+    return mx.dequantize(t["weight"], t["scales"], t.get("biases"), own["group_size"],
+                         own["bits"], mode=own.get("mode", "affine"))
+
+
+def merge_lora(base: Artifact, out: Path, params: dict[str, mx.array], scale: float,
+               dtype: mx.Dtype, log: Callable[[str], None]) -> dict[str, str]:
+    """Write the NEW dir `out`: `base` with every LoRA-adapted module's
+    weight merged, W + scale * B A (`vq_train.lora_delta`) in fp32 on the
+    weight the base computes with (`dense_weight`), and `params`' other
+    tensors replaced in place. A plain module keeps its own dtype; an
+    affine or VQ one cannot hold the sum in its format, so it is written
+    DEQUANTIZED in `dtype` (the model's) and its quantization / VQ config
+    entry dropped: re-quantizing the merged model is a separate build.
+    Merged weights go to one `model-merged-LNNN.safetensors` per layer ->
+    module: kind."""
+    lins = {m: stored_linear(base, m) for m in lora_modules(params)}
+    rest = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] not in vq_train.LORA_PARAMS}
+    dropped = {k for lin in lins.values() for k in lin.stored}
+
+    def rewrite(tens: dict) -> dict:
+        kept = {k: v for k, v in tens.items() if k not in dropped}
+        for k in set(kept) & set(rest):
+            if (rest[k].shape, rest[k].dtype) != (kept[k].shape, kept[k].dtype):
+                raise DistillError(f"{k}: a tuned tensor's shape or dtype differs from the "
+                                   f"base's")
+            kept[k] = rest[k]
+        return kept
+
+    def merged(m: str) -> mx.array:
+        w = dense_weight(base, m, lins[m])
+        delta = vq_train.lora_delta(params[f"{m}.{vq_train.LORA_A}"],
+                                    params[f"{m}.{vq_train.LORA_B}"], scale)
+        return (w.astype(mx.float32) + delta).astype(w.dtype if lins[m].kind == "plain"
+                                                     else dtype)
+    write_rewritten(base, out, {base.index[k] for k in (*dropped, *rest)}, rewrite)
+    weight_map = {k: f for k, f in base.index.items() if k not in dropped}
+    _write_layers(out, lins, merged, MERGED, weight_map, log)
+    kinds = {m: lin.kind for m, lin in lins.items()}
+    log(f"merged {len(kinds)} LoRA modules ({sum(k != 'plain' for k in kinds.values())} "
+        f"written dequantized)")
+    cfg = dict(base.config)
+    for name in ("vq_modules", "vq_linear"):
+        if cfg.get(name):
+            cfg[name] = {k: v for k, v in cfg[name].items() if kinds.get(k) != "vq"}
+    for name in ("quantization", "quantization_config"):
+        if isinstance(cfg.get(name), dict):
+            cfg[name] = {**cfg[name], **{m: False for m, k in kinds.items() if k == "affine"}}
+    write_config(out, cfg)
+    write_index(out, weight_map)
+    return kinds
+
+
 
 
 def _base_tensor(base: Artifact, key: str) -> mx.array:
@@ -391,14 +546,18 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     if part.exists():
         log(f"removing a stale {part.name} (an earlier export was interrupted)")
         shutil.rmtree(part)
+    merged = None
     if plain:
         materialize(Artifact.open(base), part, new, _model_dtype(Artifact.open(base)), log)
+    elif lora_modules(new):
+        merged = merge_lora(Artifact.open(base), part, new, lora_scale(rec),
+                            _model_dtype(Artifact.open(base)), log)
     else:
         write_with_tensors(Artifact.open(base), part, new)
     try:
         provenance.write_build_record(
             part, tool="distill", script=__file__, ap=ap, args=args,
-            method=_method(rec, state, step, unchanged, at_init, plain),
+            method=_method(rec, state, step, unchanged, at_init, plain, merged),
             inputs=[("base", base), ("targets", Path(rec["targets"])), ("run", run)],
             modules=modules)
     except BaseException:

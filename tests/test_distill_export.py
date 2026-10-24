@@ -1,5 +1,6 @@
 """fit/distill_export.py: the materialized export (VQ modules decoded to plain
-weights, the vq-offsets probe's only way out)."""
+weights, the vq-offsets probe's only way out) and the LoRA merge (plain,
+affine and VQ bases)."""
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -180,3 +181,79 @@ def test_a_v1_identity_is_checked_in_v1_and_says_it_is_weaker(tmp_path, caplog):
         assert not caplog.records
         assert distill_export.trained_on(base, {"artifact_fingerprint": v1}, tmp_path)
     assert "v1 shard fingerprint" in caplog.text
+
+
+# ------------------------------------------------------------- merge_lora
+def _adapt(model, groups, seed=0):
+    """`model` LoRA-wrapped (rank 4, alpha 8) with random B -> its adapter params."""
+    from mlx.utils import tree_flatten
+
+    from vqlab.fit import vq_train
+    vq_train.add_lora(model, groups, 4, 8.0, seed=seed)
+    for name, m in model.named_modules():
+        if type(m).__name__ in vq_train.LORA_CLASSES:
+            m.lora_b = 0.05 * mx.random.normal(m.lora_b.shape, key=mx.random.key(len(name)))
+    return {k: v for k, v in tree_flatten(model.parameters())
+            if k.rsplit(".", 1)[-1] in vq_train.LORA_PARAMS}
+
+
+def _merged_model(make, out):
+    m = make()
+    m.load_weights([(k, v) for f in sorted(out.glob("model*.safetensors"))
+                    for k, v in mx.load(str(f)).items()])
+    return m
+
+
+def test_merge_lora_dequantizes_an_affine_base_and_reproduces_its_logits(tmp_path):
+    """An affine base cannot hold W + scale*B*A in its format: the merged
+    modules are written dequantized in the model dtype, their quantization
+    switched off in the config, and the merged model computes what the
+    adapted quantized one did."""
+    from mlx import nn
+
+    from vqlab.fit import vq_train
+    G = vq_train.Group
+    model = sm.tiny_lm()
+    nn.quantize(model, group_size=32, bits=4,
+                class_predicate=lambda p, m: ".layers." in p and isinstance(m, nn.Linear))
+    d = sm.save_tiny_artifact(model, tmp_path / "base")
+    cfg = read_json(d / "config.json")
+    write_json(d / "config.json", {**cfg, "quantization": {"group_size": 32, "bits": 4}})
+    params = _adapt(model, frozenset({G.LORA_ATTN, G.LORA_MLP}))
+    out = tmp_path / "out"
+    kinds = distill_export.merge_lora(Artifact.open(d), out, params, 2.0, mx.float32,
+                                      lambda _m: None)
+    assert set(kinds.values()) == {"affine"} and len(kinds) == 14
+    q = read_json(out / "config.json")["quantization"]
+    assert q["model.layers.0.self_attn.q_proj"] is False
+    merged = _merged_model(sm.tiny_lm, out)
+    x = mx.array(np.arange(20, dtype=np.int32)[None])
+    assert np.allclose(np.array(merged(x)), np.array(model(x)), atol=1e-4)
+
+
+def test_merge_lora_on_vq_experts_reproduces_the_adapted_logits(tmp_path):
+    """The 35B's escalation: adapters on VQ expert stacks, merged into each
+    expert's decoded weight (its VQ config entry dropped)."""
+    from vqlab.fit import vq_train
+    student, entries = sm.tiny_vq_moe_student(sm.tiny_moe_lm())
+    d = sm.save_tiny_moe_artifact(student, entries, tmp_path / "base")
+    params = _adapt(student, frozenset({vq_train.Group.LORA_EXPERTS}))
+    x = mx.array(np.arange(20, dtype=np.int32)[None])
+    with vq_train.train_graph(student, checkpoint_layers=False):
+        want = student(x)
+    out = tmp_path / "out"
+    kinds = distill_export.merge_lora(Artifact.open(d), out, params, 2.0, mx.float32,
+                                      lambda _m: None)
+    assert set(kinds.values()) == {"vq"} and len(kinds) == len(entries)
+    assert read_json(out / "config.json")["vq_modules"] == {}
+    merged = _merged_model(sm.tiny_moe_lm, out)
+    assert np.allclose(np.array(merged(x)), np.array(want), atol=1e-3)
+
+
+def test_merge_lora_refuses_a_module_the_base_does_not_store(tmp_path):
+    d = sm.save_tiny_artifact(sm.tiny_lm(), tmp_path / "base")
+    m = "model.layers.9.self_attn.q_proj"
+    params = {f"{m}.lora_a": mx.zeros((4, 64)), f"{m}.lora_b": mx.zeros((64, 4))}
+    with pytest.raises(DistillError, match="stores no linear"):
+        distill_export.merge_lora(Artifact.open(d), tmp_path / "out", params, 2.0,
+                                  mx.float32, lambda _m: None)

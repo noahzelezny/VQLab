@@ -3,7 +3,8 @@ step bit for bit in both page stores (the check is selftest/stream_check.py),
 the disk store pages the artifact's own shards and refuses a transformed
 tensor, and the streamed training loop (resident and disk) equals the
 in-memory loop, survives a crash between a page write and its commit,
-resumes exactly and exports in every mode."""
+resumes exactly and exports in every mode, LoRA runs (merged on export)
+included."""
 import json
 
 import mlx.core as mx
@@ -583,3 +584,73 @@ def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     assert distill_export.apply_tuned(fresh(), pin, run, 2)["tensors"] == len(tuned)
     with pytest.raises(DistillError, match="does not hold the bytes"):
         distill_export.apply_tuned(fresh(), tmp_path / "targets", run, 2)
+
+
+# ------------------------------------------------------------- LoRA
+LORA = frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.LORA_MLP})
+
+
+def _lora_setup(root):
+    """A plain (fp32) tiny llama base, its teacher's targets, a factory of
+    fresh LoRA-wrapped copies, and the run config."""
+    teacher = sm.tiny_lm(layers=4)
+    base = sm.save_tiny_artifact(sm.tiny_lm(seed=1, layers=4), root / "base")
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (6, 32)).astype(np.int32)
+    cache = sm.tiny_targets(teacher, rows, root / "targets")
+
+    def fresh(wrap=True):
+        m = sm.tiny_lm(layers=4)
+        m.load_weights(str(base / "model.safetensors"))
+        if wrap:
+            vq_train.add_lora(m, LORA, 4, 8.0, seed=1234)
+            vq_train.unfreeze(m, LORA)
+        return m
+    return fresh, base, Targets.load(cache)
+
+
+def _train_lora(fresh, base, tg, run, stream, steps):
+    cfg = T.TrainConfig(groups=LORA, steps=steps, lr=1e-3, lora_rank=4, lora_alpha=8.0,
+                        lora_lr=1e-2, ckpt_every=2, stream=stream, grad_checkpoint=False)
+    run.mkdir(exist_ok=True)
+    model = fresh()
+    build = S.streamed(model, cfg, run, base) if stream else None
+    T.train(model, tg, run, cfg, [], lambda *_: None, build)
+    return cfg, model
+
+
+def test_lora_loops_stream_resume_and_export_merged(tmp_path, monkeypatch):
+    """LoRA through the one loop: resident and disk (which pages the base
+    from the shards under its wrapped name) equal the in-memory loop, a
+    resume equals an uninterrupted run, B has moved, and the export merges
+    the adapters into plain weights whose logits are the adapted model's;
+    scoring in place (apply_tuned) wraps the scorer's model the same way."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg = _lora_setup(tmp_path)
+    runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
+    for m, r in runs.items():
+        cfg, _ = _train_lora(fresh, base, tg, r, m, steps=4)
+    ref = _final(runs[""])
+    assert {k.rsplit(".", 1)[-1] for k in ref} == {"lora_a", "lora_b"}
+    assert any(float(mx.abs(v).sum()) > 0 for k, v in ref.items() if k.endswith("lora_b"))
+    assert _equal(_final(runs["resident"]), ref) and _equal(_final(runs["disk"]), ref)
+    split = tmp_path / "split"
+    _train_lora(fresh, base, tg, split, "", steps=2)
+    _train_lora(fresh, base, tg, split, "", steps=4)
+    assert _equal(_final(split), ref)
+
+    run = runs[""]
+    model = fresh()
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(model)[1])
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+    assert distill_export.export_write_bytes(run) > 0
+    out = tmp_path / "merged"
+    assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    assert provenance.load(out)["method"]["lora"]["rank"] == 4
+    plain = sm.tiny_lm(layers=4)
+    plain.load_weights([(k, v) for f in sorted(out.glob("model*.safetensors"))
+                        for k, v in mx.load(str(f)).items()])
+    adapted = fresh(wrap=False)
+    assert distill_export.apply_tuned(adapted, base, run, 0)["tensors"] == len(ref)
+    x = mx.array(np.arange(32, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    assert np.allclose(np.array(plain(x)), np.array(adapted(x)), atol=1e-4)
+    assert not np.allclose(np.array(fresh(wrap=False)(x)), np.array(adapted(x)), atol=1e-4)
