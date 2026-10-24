@@ -25,8 +25,9 @@ training graph's own re-assignment), stored as the base stores codes
 the result is an ordinary VQ artifact on the base's runtime. A dense
 module's latent is [out, in], a switch module's [E, out, in] (its codes
 packed per expert, `vq_pack` over [E, out, nsub], as fit-moe packs them).
-A disk-streamed run already keeps each latent as those codes
-(`<module>.codes`, stream_train.Pager.params); they pass through.
+A snapshot, best or final already keeps each latent as those codes
+(`<module>.codes`, vq_train.latents_as_codes); they pass through. Only a
+retained checkpoint (`export --step` without a snapshot) carries latents.
 
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
@@ -252,8 +253,9 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     # a disk-streamed vq-latent run's latents, already codes (stream_train)
     coded = {k: final.pop(k) for k in list(final) if k not in dtypes}
     new = distill_train.storage_cast(final, dtypes)
-    # a deferred latent has no initial value on record (init holds it empty)
-    kept = {k: v for k, v in final.items() if init[k].shape == v.shape}
+    # a latent has no initial value on record (`distill_train.initial`; a run
+    # recorded before that held a deferred one empty)
+    kept = {k: v for k, v in final.items() if k in init and init[k].shape == v.shape}
     drift = distill_train.rel_delta(kept, init)
     modules = {k: {"rel_delta": drift[k], "dtype": rec["dtypes"][k],
                    "max_abs_init": float(mx.max(mx.abs(init[k])).item()),

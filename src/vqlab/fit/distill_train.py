@@ -37,6 +37,12 @@ reruns, the rerun resumes). An MLX allocation failure inside a step
 propagates unsaved (a half-taken step is never checkpointed); the CLI
 reports it as the same pause, resumed from the last checkpoint.
 
+WRITES. `write_estimate` sizes what a run will write (checkpoints, disk
+pages every step, snapshots/best/final) and `check_writes` refuses one over
+the budget unless --allow-heavy-writes: drive life, not space. A latent is
+written whole only in a checkpoint; init holds none, and a snapshot, best
+and final keep it as its codes (`Strategy.kept`).
+
 RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
 written, each whole (temp + rename). Re-running the same command resumes
 from the latest checkpoint; the data order is a pure function of (seed,
@@ -51,6 +57,7 @@ import dataclasses
 import enum
 import json
 import time
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,7 +101,16 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "affine_lr": 0.0, "codebook_lr": 0.0, "attn_lr": 0.0,
                "bias_correction": False, "latent_init": "teacher", "latent_teacher": "",
                "commit": 0.0, "reassign_every": 1, "latent_lr": 0.0, "page_dir": "",
-               "loss": "tempered"}
+               "loss": "tempered",
+               "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
+               "latent_layers": ""}
+# vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
+# weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
+LATENT_OPTS = ("adam", "sgd", "sign")
+# how an update lands in a bf16 latent (`--latent-rounding`): stochastic
+# rounding keeps an update below half a bf16 ulp (~2^-9 relative) alive in
+# expectation; nearest drops it
+LATENT_ROUNDINGS = ("stochastic", "nearest")
 
 
 @dataclass(frozen=True)
@@ -129,6 +145,10 @@ class TrainConfig:
     latent_lr: float = 0.0           # vq-latent's own lr (0: lr)
     page_dir: str = ""               # disk mode: where the pages live ("": <run>/pages)
     loss: str = "tempered"           # the objective's KL (Loss)
+    latent_dtype: str = "fp32"       # vq-latent storage (vq_train.LATENT_DTYPES)
+    latent_opt: str = "adam"         # vq-latent's optimizer (LATENT_OPTS)
+    latent_rounding: str = "stochastic"  # a bf16 latent's update rounding (LATENT_ROUNDINGS)
+    latent_layers: str = ""          # vq-latent's decoder band "a-b" ("": every layer)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -142,8 +162,16 @@ class TrainConfig:
         return Objective(self.temperature, Loss(self.loss))
 
     def adam(self, params: dict[str, mx.array]) -> optim.Adam:
-        """This run's optimizer, initialized on `params`."""
-        return make_adam(self.lr, params, self.bias_correction)
+        """This run's Adam, initialized on the `params` it updates
+        (`adam_keys`): its moments take each param's dtype."""
+        return make_adam(self.lr, {k: params[k] for k in self.adam_keys(params)},
+                         self.bias_correction)
+
+    def adam_keys(self, keys: Iterable[str]) -> list[str]:
+        """The keys Adam updates: every one, but a latent only under
+        `--latent-opt adam` (sgd and sign keep no state)."""
+        return [k for k in keys if self.latent_opt == "adam"
+                or vq_train.key_group(k) is not vq_train.Group.VQ_LATENT]
 
     def lr_scale(self, keys: Iterable[str]) -> dict[str, float]:
         """Each of `keys`' lr as a multiple of the run's lr (`adam_step`): the
@@ -177,6 +205,7 @@ class State:
     stopped: str | None = None
     done: bool = False
     memory: dict = field(default_factory=dict)     # estimate, forced, step_peak_bytes
+    writes: dict = field(default_factory=dict)     # write_estimate + check_writes' limit
 
     @classmethod
     def read(cls, run: Path) -> State | None:
@@ -224,10 +253,17 @@ def flat_trainable(model: nn.Module) -> dict[str, mx.array]:
     return dict(tree_flatten(model.trainable_parameters()))
 
 
+def is_latent(key: str) -> bool:
+    """A vq-latent parameter path."""
+    return key.rsplit(".", 1)[-1] == vq_train.LATENT
+
+
 def masters(model: nn.Module) -> tuple[dict[str, mx.array], dict]:
-    """The trainable parameters as fp32 masters, and each one's storage dtype."""
+    """The trainable parameters as fp32 masters (a latent is its own master,
+    in its `--latent-dtype`: a bf16 copy would double it), and each one's
+    storage dtype."""
     flat = flat_trainable(model)
-    return ({k: v.astype(mx.float32) for k, v in flat.items()},
+    return ({k: v if is_latent(k) else v.astype(mx.float32) for k, v in flat.items()},
             {k: v.dtype for k, v in flat.items()})
 
 
@@ -244,12 +280,15 @@ def storage_cast(params: dict[str, mx.array], dtypes: dict) -> dict[str, mx.arra
 
 
 def rel_delta(params: dict[str, mx.array], init: dict[str, mx.array]) -> dict[str, float]:
-    """Per-tensor ||p - p0|| / ||p0||: the trust-region log (E27/E28 moved
-    weights far before collapsing)."""
+    """Per-tensor ||p - p0|| / ||p0|| over the tensors `init` holds (never
+    a latent: `initial`): the trust-region log (E27/E28 moved weights far
+    before collapsing)."""
     out = {}
-    for k, v in params.items():
-        n0 = float(mx.sqrt(mx.sum(init[k] * init[k])).item()) or 1.0
-        out[k] = float(mx.sqrt(mx.sum((v - init[k]) ** 2)).item()) / n0
+    for k, v0 in init.items():
+        if k not in params:
+            continue
+        n0 = float(mx.sqrt(mx.sum(v0 * v0)).item()) or 1.0
+        out[k] = float(mx.sqrt(mx.sum((params[k] - v0) ** 2)).item()) / n0
     return out
 
 
@@ -279,6 +318,50 @@ def adam_step(params: dict[str, mx.array], grads: dict[str, mx.array],
     return out
 
 
+def to_storage(x: mx.array, dtype: mx.Dtype, rounding: str, key: mx.array) -> mx.array:
+    """An fp32 update result in its param's `dtype`: a bf16 one rounded
+    stochastically (`rounding`): the fp32 bits plus 16 random low bits,
+    truncated, so P(round up) is the distance to the lower bf16 value in
+    ulps and the rounding is unbiased; else (or nearest) a plain cast."""
+    if dtype != mx.bfloat16 or x.dtype != mx.float32 or rounding != "stochastic":
+        return x.astype(dtype)
+    noise = mx.random.randint(0, 1 << 16, x.shape, mx.uint32, key=key)
+    bits = (mx.view(x, mx.uint32) + noise) & mx.array(0xFFFF0000, mx.uint32)
+    return mx.view(bits, mx.float32).astype(dtype)
+
+
+def rounding_key(seed: int, step: int, key: str) -> mx.array:
+    """The stochastic rounding's PRNG key for parameter `key` at `step`: a
+    pure function of them, so a resumed or streamed run rounds the same."""
+    return mx.random.key(zlib.crc32(f"{seed}/{step}/{key}".encode()))
+
+
+def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
+                   opt: optim.Optimizer, cfg: TrainConfig, step: int) -> dict[str, mx.array]:
+    """One update of `params` at (1-based) `step`: Adam on cfg.adam_keys at
+    each key's lr_scale, a stateless latent (`--latent-opt`) by
+    p - lr * g (sgd) or p - lr * sign(g) (sign) at the latent lr; the
+    update is taken in fp32 and lands in each param's own dtype
+    (`to_storage`), one tensor at a time, so a bf16 latent never has an fp32
+    copy beside it for longer than its own update."""
+    adam = cfg.adam_keys(params)
+    out = dict(params)
+    if adam:
+        out.update(adam_step({k: params[k].astype(mx.float32) for k in adam},
+                             {k: grads[k] for k in adam}, opt, cfg.lr_scale(adam)))
+    lr, sign = cfg.latent_lr or cfg.lr, cfg.latent_opt == "sign"
+    for k in set(params) - set(adam):
+        g = grads[k].astype(mx.float32)
+        out[k] = params[k].astype(mx.float32) - lr * (mx.sign(g) if sign else g)
+    for k, v in params.items():
+        if out[k].dtype != v.dtype:
+            out[k] = to_storage(out[k], v.dtype, cfg.latent_rounding,
+                                rounding_key(cfg.seed, step, k))
+            mx.eval(out[k])
+    mx.eval(out)
+    return out
+
+
 # ------------------------------------------------------------------ loss
 class Loss(enum.StrEnum):
     """Which KL the objective takes per position (topk_cache)."""
@@ -304,9 +387,10 @@ class Objective:
 
 
 def anchor_penalty(params: dict[str, mx.array], init: dict[str, mx.array]) -> mx.array:
-    """Sum over tensors of ||p - p0||^2 / ||p0||^2 (scaled by --anchor)."""
-    return sum(mx.sum((v - init[k]) ** 2) / mx.maximum(mx.sum(init[k] ** 2), 1e-12)
-               for k, v in params.items())
+    """Sum over `init`'s tensors (never a latent) of ||p - p0||^2 / ||p0||^2
+    (scaled by --anchor)."""
+    return sum(mx.sum((params[k] - v0) ** 2) / mx.maximum(mx.sum(v0 ** 2), 1e-12)
+               for k, v0 in init.items())
 
 
 # ------------------------------------------------------------------ data
@@ -417,13 +501,17 @@ def unpack_page(tensors: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict
 # ------------------------------------------------------------ strategies
 class Strategy(Protocol):
     """How one optimizer step is taken, and where the fp32 masters and the
-    optimizer state live between steps."""
+    optimizer state live between steps. `params` is the resumable state
+    (latents whole), `kept` what a snapshot, best and final keep (a latent
+    as its exportable codes, vq_train.latents_as_codes)."""
 
     def graph(self) -> contextlib.AbstractContextManager[None]: ...
 
     def step(self, batch: Batch) -> float: ...
 
     def params(self) -> dict[str, mx.array]: ...
+
+    def kept(self) -> dict[str, mx.array]: ...
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]: ...
 
@@ -460,9 +548,10 @@ class InMemory:
         self.model, self.cfg, self.dtypes = model, cfg, dtypes
         self.run, self.assigned = run, False
         self.latent = vq_train.Group.VQ_LATENT in cfg.groups
-        self.p, self.step_no = dict(init), 0
+        # init never holds a latent (`initial`): it starts as the model's own
+        self.p = {**init, **vq_train.latent_params(model)}
+        self.step_no = 0
         self.opt = cfg.adam(self.p)
-        self.lr_scale = cfg.lr_scale(self.p)
 
         objective = cfg.objective
 
@@ -498,11 +587,18 @@ class InMemory:
             self._reassign()
         self.step_no += 1
         loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
-        self.p = adam_step(self.p, dict(tree_flatten(grads)), self.opt, self.lr_scale)
+        self.p = optimizer_step(self.p, dict(tree_flatten(grads)), self.opt, self.cfg,
+                                self.step_no)
         return float(loss.item())
 
     def params(self) -> dict[str, mx.array]:
         return self.p
+
+    def kept(self) -> dict[str, mx.array]:
+        if not self.latent:
+            return self.p
+        apply_params(self.model, self.p, self.dtypes)
+        return vq_train.latents_as_codes(self.model, self.p)
 
     def opt_state(self) -> dict:
         return self.opt.state
@@ -569,10 +665,14 @@ class WholeCheckpointer:
 
 def initial(model: nn.Module, run: Path) -> tuple[dict[str, mx.array], dict]:
     """The run's fp32 initial values (init.safetensors, written on the first
-    call) and the storage dtypes of the model's trainable parameters."""
+    call) and the storage dtypes of the model's trainable parameters. A
+    latent is in neither the file nor the dict: its start is recomputed
+    from its source every process (vq_train.latent_source), and holding or
+    writing it would cost its whole size again (the 35B's: ~64 GB bf16)."""
     params, dtypes = masters(model)
     if (run / INIT).exists():
-        return dict(mx.load(str(run / INIT))), dtypes
+        return {k: v for k, v in mx.load(str(run / INIT)).items() if not is_latent(k)}, dtypes
+    params = {k: v for k, v in params.items() if not is_latent(k)}
     save_tensors(run / INIT, params)
     return params, dtypes
 
@@ -592,14 +692,15 @@ def in_memory(model: nn.Module, cfg: TrainConfig, run: Path) -> Build:
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
-          memory_record: dict | None = None) -> State:
+          memory_record: dict | None = None, write_record: dict | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` into `run`, resuming from its latest checkpoint, with the
     strategy and checkpointer `build` makes (default `in_memory`); write
     final.safetensors (fp32, the params export reads) and return the final
     state. `watchdog()` runs before every step and raises
     memory.MemoryPressure to pause the run (checkpointed first);
-    `memory_record` (the preflight's estimate) joins state.memory."""
+    `memory_record` (the preflight's estimate) joins state.memory and
+    `write_record` (check_writes') state.writes."""
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
@@ -612,6 +713,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
         state.done = False
         log(f"resuming at step {state.step}")
     state.memory.update(memory_record or {})
+    state.writes.update(write_record or {})
     log(f"{len(init)} trainable tensors, {sum(v.size for v in init.values()) / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[tuple[int, float]] = []
@@ -620,7 +722,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
         if not state.canary and canaries:
             state.canary.append([0, strategy.evaluate(canaries, cfg.batch_size)])
             state.best_canary = sum(state.canary[0][1])
-            save_tensors(run / BEST, strategy.params())
+            save_tensors(run / BEST, strategy.kept())
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
         t0, first = time.time(), state.step
         while state.step < cfg.steps and state.stopped is None:
@@ -640,17 +742,17 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),
-                             strategy.params(), init, run, cfg, log)
+                             strategy, init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
-                save_tensors(snapshot(run, state.step), strategy.params())
+                save_tensors(snapshot(run, state.step), strategy.kept())
             if (ckpt.every_step or state.step % cfg.ckpt_every == 0 or last
                     or state.stopped is not None):
                 _append_losses(run, pending)
                 pending.clear()
                 ckpt.save(state)
     save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped
-                 else strategy.params())
+                 else strategy.kept())
     state.done = True
     state.write(run)
     log(f"TRAIN-DONE at step {state.step}"
@@ -690,10 +792,26 @@ ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at t
     "disk": (0.1, 6.78),       # a layer's weights at a time, the resident slope
 }
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
-# a vq-latent weight's resident bytes: the fp32 latent in the model, its fp32
-# master, Adam's two moments, its gradient and dW (Qwen3.5-2B d4-K256, 0.92 G
-# latent weights: 24.2 GiB peak against 5.8 GiB without them, 2026-10-23)
-LATENT_BYTES_PER_WEIGHT = 20
+# a vq-latent weight's resident bytes, by part. Calibrated on Qwen3.5-2B
+# d4-K256 (0.92 G latent weights): fp32 + Adam in memory peaked at 24.2 GiB
+# against 5.8 GiB without latents (2026-10-23), ~20 B/weight while the
+# initial values still held a copy and every module a second code array.
+LATENT_CODE_BYTES = 0.5   # the uint16 code per d4 subvector the forward runs
+LATENT_SIZES = {"fp32": 4, "bf16": 2}
+
+
+def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str = "") -> float:
+    """What one vq-latent weight holds resident during a step: the latent
+    (its own master), its codes, Adam's two moments (in its dtype; none for
+    sgd/sign), and in memory the whole model's gradient (streamed: one
+    layer's, inside the activation term) plus, for a bf16 latent under Adam,
+    the fp32 view its update is taken in (adam_step evaluates the tree at
+    once; a stateless update goes a tensor at a time)."""
+    s = LATENT_SIZES[dtype]
+    held = s + LATENT_CODE_BYTES + (2 * s if opt == "adam" else 0)
+    if not stream:
+        held += s + (4 if opt == "adam" and s < 4 else 0)
+    return held
 
 
 def activation_scale(cfg: dict) -> float:
@@ -704,30 +822,88 @@ def activation_scale(cfg: dict) -> float:
 
 
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
-                    measured_peak: int | None = None, latent_weights: int = 0,
+                    measured_peak: int | None = None, latent_bytes: int = 0,
                     shape: float = 1.0) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
     one row), in mode `stream`, its activations `shape` x the reference's
-    (`activation_scale`), plus `latent_weights` vq-latent weights at
-    LATENT_BYTES_PER_WEIGHT; a run's measured step peak, when given,
-    replaces the seeded model."""
+    (`activation_scale`), plus `latent_bytes` of vq-latent state
+    (latent_bytes_per_weight x the latent weights held at once); a run's
+    measured step peak, when given, replaces the seeded model."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
     return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
-            + latent_weights * LATENT_BYTES_PER_WEIGHT)
+            + latent_bytes)
 
 
-def _canary_step(state: State, kls: list[float], params: dict, init: dict, run: Path,
+# ---------------------------------------------------------------- writes
+# A run's default write budget (`--max-write-gb`): drive life, not space.
+# Disk-paged vq-latent on the 35B rewrote ~400 GB of latents and moments a
+# step (~400 TB a run); a run over this is refused unless --allow-heavy-writes.
+MAX_WRITE_GB = 50.0
+
+
+@dataclass(frozen=True)
+class RunSizes:
+    """The bytes a run's files are made of (`write_estimate`)."""
+    params: int          # the non-latent trainables as fp32 masters
+    latent_weights: int  # every latent weight (the band's, with --latent-layers)
+    code_bytes: int      # those latents' codes in the artifact's stored form
+    code_count: int      # their subvector count (a page's c: tensors, uint16)
+
+
+def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
+    """Bytes the run will write: init (once), every checkpoint (disk mode:
+    every layer's page every step, the pages being the checkpoint), every
+    snapshot, best (at most once per canary) and final, latents kept as
+    their codes in all but a checkpoint. `per_step_bytes` is the most one
+    step writes; `total_bytes` the run. Exports are not counted (their own
+    command)."""
+    latents = sizes.latent_weights * LATENT_SIZES[cfg.latent_dtype]
+    adam = 2 * sizes.params + (2 * latents if cfg.latent_opt == "adam" else 0)
+    ckpt = sizes.params + latents + adam
+    kept = sizes.params + sizes.code_bytes
+    if cfg.stream == "disk":
+        ckpt += 2 * sizes.code_count
+        n_ckpt = cfg.steps
+    else:
+        n_ckpt = cfg.steps // cfg.ckpt_every + (1 if cfg.steps % cfg.ckpt_every else 0)
+    n_snap = cfg.steps // cfg.snapshot_every if cfg.snapshot_every else 0
+    n_best = cfg.steps // cfg.eval_every + 1 if cfg.eval_every else 0
+    total = sizes.params + n_ckpt * ckpt + (n_snap + n_best + 1) * kept
+    return {"checkpoint_bytes": ckpt, "checkpoints": n_ckpt, "kept_bytes": kept,
+            "kept_files": n_snap + n_best + 1,
+            "per_step_bytes": ckpt + kept,      # a step that checkpoints and snapshots
+            "total_bytes": total}
+
+
+def check_writes(est: dict, max_gb: float, allow: bool) -> dict:
+    """The write guard: refuse a run estimated to write over `max_gb` GB in
+    total unless `allow` (--allow-heavy-writes); -> the record state.json
+    keeps (the estimate, the limit and whether it was overridden)."""
+    rec = {**est, "max_write_gb": max_gb, "allow_heavy_writes": allow}
+    if est["total_bytes"] > max_gb * 1e9 and not allow:
+        raise DistillError(
+            f"this run would write ~{est['total_bytes'] / 1e9:,.0f} GB "
+            f"({est['checkpoints']} checkpoint(s) of {est['checkpoint_bytes'] / 1e9:,.1f} GB, "
+            f"{est['kept_files']} kept file(s) of {est['kept_bytes'] / 1e9:,.2f} GB; up to "
+            f"{est['per_step_bytes'] / 1e9:,.1f} GB in one step), over the "
+            f"{max_gb:g} GB budget. Raise --ckpt-every / --snapshot-every, keep the "
+            f"latents in memory (not --stream disk), use --latent-opt sign and "
+            f"--latent-dtype bf16, or pass --allow-heavy-writes (recorded)")
+    return rec
+
+
+def _canary_step(state: State, kls: list[float], strategy: Strategy, init: dict, run: Path,
                  cfg: TrainConfig, log: Callable[..., None]) -> None:
     """Record a canary; keep the best params; stop when it rises above step 0."""
     state.canary.append([state.step, kls])
     total = sum(kls)
     if state.best_canary is None or total < state.best_canary:
         state.best_canary, state.best_step = total, state.step
-        save_tensors(run / BEST, params)
-    drift = rel_delta(params, init)
+        save_tensors(run / BEST, strategy.kept())
+    drift = rel_delta(strategy.params(), init)
     log(f"canary step {state.step}: {_fmt(kls)}; max rel delta "
         f"{max(drift.values()):.2e} ({max(drift, key=drift.get)})")
     if cfg.canary_stop and total > sum(state.canary[0][1]):

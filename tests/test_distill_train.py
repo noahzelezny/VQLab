@@ -1,11 +1,13 @@
 """fit/distill_train.py: data order, the tempered loss, storage casts, the
 state file and loss log, the checkpointer's refusals, tuned_params, and the
 end-to-end train / resume / export round trip on a tiny llama."""
+import dataclasses
 import json
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from vqlab.core.box import memory
 from vqlab.fit import distill_train as T
@@ -349,13 +351,13 @@ def test_parity_gate_records_the_kl_beside_the_logit_diff():
 
 def test_latent_lr_and_memory_cover_the_latents():
     """--latent-lr scales only the vq-latent weights; the memory estimate
-    adds LATENT_BYTES_PER_WEIGHT per latent weight."""
+    adds the latents' bytes."""
     groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
     cfg = T.TrainConfig(groups=groups, lr=1e-5, latent_lr=1e-4)
     keys = ["m.layers.0.mlp.up_proj.vq_latent", "m.layers.0.mlp.up_proj.vq_scales"]
     assert cfg.lr_scale(keys) == {keys[0]: pytest.approx(10)}
-    assert T.memory_estimate(GIB, 1024, latent_weights=10) - T.memory_estimate(GIB, 1024) \
-        == 10 * T.LATENT_BYTES_PER_WEIGHT
+    with_latents = T.memory_estimate(GIB, 1024, latent_bytes=10)
+    assert with_latents - T.memory_estimate(GIB, 1024) == 10
 
 
 @pytest.mark.parametrize("every", [1, 2])
@@ -363,7 +365,8 @@ def test_latent_run_logs_its_code_switches_and_exports_codes(tmp_path, every):
     """A vq-latent run (from the reconstruction) re-assigns on its first
     step and every `every` steps, logging the switched fraction per
     re-assignment (0 on the first: the reconstruction names the base's
-    codes); its final params carry the latents, not codes."""
+    codes); its final params carry codes (the latents' exportable form), not
+    the latents."""
     rng = np.random.default_rng(5)
     teacher = sm.tiny_lm()
     student, names = sm.tiny_vq_student(teacher)
@@ -381,5 +384,104 @@ def test_latent_run_logs_its_code_switches_and_exports_codes(tmp_path, every):
     assert [r["step"] for r in log] == list(range(1, 5, every))
     assert log[0]["changed_vs_base"] == 0
     final = T.tuned_params(run, 0)
-    assert {k.rsplit(".", 1)[-1] for k in final} == {vq_train.LATENT, "vq_scales"}
+    assert {k.rsplit(".", 1)[-1] for k in final} == {"codes", "vq_scales"}
     assert len(final) == 2 * len(names)
+
+
+def test_stochastic_rounding_keeps_sub_ulp_updates_and_is_keyed():
+    """A bf16 latent stepped 100 times by 1e-4 (an eighth of its ulp at 1.0)
+    moves by ~0.01 under stochastic rounding and not at all under nearest;
+    the rounding is a pure function of (seed, step, key)."""
+    def walk(rounding):
+        y = mx.ones((20000,), mx.bfloat16)
+        for step in range(100):
+            y = T.to_storage(y.astype(mx.float32) + 1e-4, mx.bfloat16, rounding,
+                             T.rounding_key(1234, step, "k"))
+        return y
+    mean = walk("stochastic").astype(mx.float32).mean().item()
+    assert mean == pytest.approx(1.01, abs=2e-3)
+    assert mx.array_equal(walk("nearest"), mx.ones((20000,), mx.bfloat16)).item()
+    x = mx.random.normal((64,))
+    a, b = (T.to_storage(x, mx.bfloat16, "stochastic", T.rounding_key(1, 2, "k"))
+            for _ in range(2))
+    assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("opt", ["sgd", "sign"])
+def test_stateless_latent_opt_keeps_no_moments(opt):
+    """--latent-opt sgd/sign: a latent moves by lr*g or lr*sign(g) at the
+    latent lr, keeps its dtype, and Adam holds state only for the rest."""
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    cfg = T.TrainConfig(groups=groups, lr=1e-3, latent_lr=0.5, latent_opt=opt,
+                        latent_dtype="bf16", latent_rounding="nearest")
+    lat, sc = "m.layers.0.mlp.up_proj.vq_latent", "m.layers.0.mlp.up_proj.vq_scales"
+    params = {lat: mx.array([1.0, 1.0, 1.0], mx.bfloat16), sc: mx.ones((2,))}
+    grads = {lat: mx.array([0.25, -2.0, 0.0], mx.bfloat16), sc: mx.ones((2,))}
+    adam = cfg.adam(params)
+    assert cfg.adam_keys(params) == [sc]
+    new = T.optimizer_step(params, grads, adam, cfg, 1)
+    want = [0.875, 2.0, 1.0] if opt == "sgd" else [0.5, 1.5, 1.0]
+    assert new[lat].dtype == mx.bfloat16
+    assert new[lat].astype(mx.float32).tolist() == want
+    assert all(lat not in k for k in dict(tree_flatten(adam.state)))
+    assert new[sc].dtype == mx.float32 and mx.all(new[sc] < 1).item()
+
+
+def test_latent_bytes_per_weight_by_mode():
+    """bf16 + a stateless optimizer holds a latent and its codes; Adam adds
+    two moments, in memory the gradient tree (and Adam's fp32 view of a
+    bf16 latent)."""
+    assert T.latent_bytes_per_weight("bf16", "sign", "resident") == 2.5
+    assert T.latent_bytes_per_weight("bf16", "adam", "resident") == 6.5
+    assert T.latent_bytes_per_weight("fp32", "adam", "") == 16.5
+    assert T.latent_bytes_per_weight("bf16", "sign", "") == 4.5
+    assert T.latent_bytes_per_weight("bf16", "adam", "") == 12.5
+
+
+# the 35B's vq-latent at 2-bit d4-K256: ~32.2 G expert weights, 40 layers
+Q35 = T.RunSizes(params=4 * 10**8, latent_weights=32_200_000_000,
+                 code_bytes=32_200_000_000 // 4, code_count=32_200_000_000 // 4)
+
+
+def test_write_guard_refuses_disk_paged_latents_on_the_35b():
+    """Disk mode rewrites every page every step: the 35B's bf16 latents and
+    Adam moments are ~200 GB a step, refused under the default budget;
+    --allow-heavy-writes runs it, recorded."""
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    cfg = T.TrainConfig(groups=groups, steps=1000, stream="disk", latent_dtype="bf16")
+    est = T.write_estimate(cfg, Q35)
+    assert est["checkpoints"] == 1000 and est["per_step_bytes"] > 190e9
+    with pytest.raises(DistillError, match="allow-heavy-writes"):
+        T.check_writes(est, T.MAX_WRITE_GB, False)
+    rec = T.check_writes(est, T.MAX_WRITE_GB, True)
+    assert rec["allow_heavy_writes"] and rec["max_write_gb"] == T.MAX_WRITE_GB
+
+
+def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():
+    """Resident bf16 + sign on the 35B checkpointed once (at the end) and
+    snapshotted as codes every 200 steps writes one 64 GB checkpoint and six
+    8 GB code files: over 50 GB, under a 150 GB budget; checkpointing every
+    50 steps is refused at that budget too."""
+    groups = frozenset({vq_train.Group.VQ_LATENT, vq_train.Group.SCALES})
+    cfg = T.TrainConfig(groups=groups, steps=1000, stream="resident", latent_dtype="bf16",
+                        latent_opt="sign", ckpt_every=1000, snapshot_every=200)
+    est = T.write_estimate(cfg, Q35)
+    assert est["checkpoints"] == 1 and est["kept_files"] == 6
+    assert 100e9 < est["total_bytes"] < 130e9
+    T.check_writes(est, 150, False)
+    often = T.write_estimate(dataclasses.replace(cfg, ckpt_every=50), Q35)
+    with pytest.raises(DistillError):
+        T.check_writes(often, 150, False)
+
+
+def test_the_35b_in_memory_latent_estimate():
+    """The 35B at 2-bit d4-K256 (~11 GiB: 8.05 GB of codes plus the 3.4bpw
+    rung's 3.5 GiB of everything else), --stream resident, bf16 latents,
+    sign: ~100 GB at 1024 tokens, ~121 GB at 4096: over a 96 GB box, under a
+    128 GB one; half the layers (--latent-layers) fit the 96 GB box (~81 GB)."""
+    art = 11 * GIB
+    per_weight = T.latent_bytes_per_weight("bf16", "sign", "resident")
+    def est(tokens, weights):
+        return T.memory_estimate(art, tokens, "resident", latent_bytes=int(weights * per_weight))
+    at_1k, at_4k, half = est(1024, 32.2e9), est(4096, 32.2e9), est(4096, 16.1e9)
+    assert 96e9 < at_1k < at_4k < 125e9 and half < 85e9

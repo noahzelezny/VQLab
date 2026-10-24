@@ -868,6 +868,30 @@ def test_deferred_latents_hold_nothing_until_bound():
                for _, m in vq_train.latent_modules(wrap))
     start = vq_train.latent_source(wrap, vq_train.LatentInit.RECON)
     wrap.a.vq_latent = start("a")
-    vq_train.bind_codes(wrap.a, mx.zeros((1,)), None)
+    vq_train.bind_codes(wrap.a, mx.zeros((1,)))
     vq_train.release_latents(wrap)
     assert wrap.a.vq_latent.size == 0 and vq_train.bound_codes(wrap.a) is None
+
+
+def test_latent_layers_band():
+    """--latent-layers a-b: only that band's VQ modules get latents (in the
+    asked dtype) and unfreeze; the rest keep frozen codes."""
+    assert vq_train.parse_layers("") is None
+    assert vq_train.parse_layers("1-2") == range(1, 3)
+    assert vq_train.parse_layers("3") == range(3, 4)
+    for bad in ("2-1", "a-b", "-1"):
+        with pytest.raises(vq_train.DistillError):
+            vq_train.parse_layers(bad)
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    path = vq_train.decoder_path(student)
+    n = vq_train.init_latents(student, vq_train.LatentInit.RECON, dtype=mx.bfloat16,
+                              layers=range(1, 2))
+    got = vq_train.latent_params(student)
+    assert n == len(got) > 0
+    assert all(vq_train.layer_index(path, k) == 1 and v.dtype == mx.bfloat16
+               for k, v in got.items())
+    paths = vq_train.unfreeze(student, frozenset({vq_train.Group.VQ_LATENT}))
+    assert sorted(got) == paths
+    with pytest.raises(vq_train.DistillError, match="layers 9-9"):
+        vq_train.init_latents(sm.tiny_vq_student(sm.tiny_lm())[0], vq_train.LatentInit.RECON,
+                              layers=range(9, 10))

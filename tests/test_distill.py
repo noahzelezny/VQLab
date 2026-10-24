@@ -305,3 +305,27 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     lp = t.batch(range(1))[2]
     assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k
     assert np.all(np.array(lp[0, 5:]) == np.float16(-65504))
+
+
+def test_latent_flags_need_vq_latent(tmp_path):
+    with pytest.raises(SystemExit, match="REFUSED: --latent-dtype / --latent-opt"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--latent-opt", "sign"])
+
+
+def test_latent_sizes_count_the_band_and_the_stored_codes():
+    """_latent_sizes from the config alone: weights per layer, stored code
+    bytes (K256 -> one byte a subvector), the band only with --latent-layers."""
+    class Art:
+        def map(self, name):
+            if name == "vq_modules":
+                return {f"model.layers.{i}.mlp.experts.up_proj":
+                        {"experts": 4, "out": 8, "in": 16, "k": 256, "dim": 4}
+                        for i in range(3)}
+            return {"model.layers.0.self_attn.q_proj": {"out": 8, "in": 8, "k": 16, "dim": 4}}
+    sizes, largest = distill._latent_sizes(Art(), None)
+    assert (sizes.latent_weights, largest) == (3 * 512 + 64, 512 + 64)
+    assert sizes.code_count == (3 * 512 + 64) // 4
+    assert sizes.code_bytes == 3 * 128 + 16 * 4 // 8
+    band, _ = distill._latent_sizes(Art(), range(1, 3))
+    assert band.latent_weights == 2 * 512

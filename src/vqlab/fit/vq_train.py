@@ -52,13 +52,14 @@ TRAINABLE GROUPS (`--train`, Group):
              `codebooks` on switch modules (dense VQ linears keep theirs).
              Materialized export only, no `--stream`; its own `--codebook-lr`.
   vq-latent  QUANTIZATION-AWARE CODE SWITCHING (straight-through): each
-             VQ linear gets a trainable full-precision latent weight
-             `vq_latent` ([out, in] dense, [E, out, in] for a switch
-             module's expert stack; from the bf16 teacher by default,
-             `init_latents`), and its CODES follow the latent: every
-             `--reassign-every` steps each d-subvector of latent / scale
-             takes its nearest codebook entry (`nearest_codes`, the
-             fitters' `kmeans.assign_mx`), the forward runs that
+             VQ linear (or, with `--latent-layers`, one decoder band's)
+             gets a trainable fp32 or bf16 latent weight `vq_latent`
+             ([out, in] dense, [E, out, in] for a switch module's expert
+             stack; from the bf16 teacher by default, `init_latents`), and
+             its CODES follow the latent: every `--reassign-every` steps
+             each d-subvector of latent / scale takes its nearest codebook
+             entry (`nearest_codes`, the fitters' `kmeans.assign_mx`), the
+             forward runs that
              W_q = scale * codebook[codes], and the backward passes dL/dW_q
              to the latent unchanged (STE), optionally plus a commitment
              pull 2*beta*(latent - W_q)/numel (`--commit`). Scales (and the
@@ -68,8 +69,10 @@ TRAINABLE GROUPS (`--train`, Group):
              module's latent gets dW only for the experts a batch routes to
              (the switch backward's own per-expert dW, `_switch_backward`),
              and its commitment pull likewise covers the routed experts.
-             Streamed (stream_train) the latents live in each layer's page,
-             never all at once (`init_latents(defer=True)` + `latent_source`).
+             Streamed (stream_train) the latents live in each layer's page;
+             disk mode never holds them all at once (`init_latents(defer=True)`
+             + `latent_source`). A snapshot, best or final keeps a latent as
+             its codes (`latents_as_codes`), never the latent.
   affine     scales/biases of affine-quantized NON-expert linears below
              8 bits: affine-attn + affine-mlp, what mlx-lm's DWQ tunes
              minus the lm_head and the expert stacks. Embeddings, the
@@ -167,8 +170,12 @@ EXPERT_CODEBOOKS = "expert_codebooks"
 # export turns it into codes, so it is no artifact tensor either
 LATENT = "vq_latent"
 # a latent module's training-graph state (instance attributes, never
-# parameters): the codes the forward runs, the artifact's own codes, beta
-_CODES, _CODES0, _COMMIT = "_ste_codes", "_ste_codes0", "_ste_commit"
+# parameters): the codes the forward runs and beta (the artifact's own codes
+# are re-read from its packed `codes` when needed, never held twice)
+_CODES, _COMMIT = "_ste_codes", "_ste_commit"
+# a latent's storage dtype (`--latent-dtype`): bf16 halves it, and a teacher
+# start is the teacher's own bf16 weight, exactly
+LATENT_DTYPES = {"fp32": mx.float32, "bf16": mx.bfloat16}
 # parameters no artifact carries: a run training one exports materialized
 PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
 PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
@@ -256,8 +263,8 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
     cls = type(module).__name__
     keys = []
     if cls in ("VQLinear", "VQSwitchLinear"):
-        if Group.VQ_LATENT in groups:
-            keys.append(LATENT)
+        if Group.VQ_LATENT in groups and LATENT in module:
+            keys.append(LATENT)    # only the modules init_latents gave one
         per_expert = cls == "VQSwitchLinear" and Group.CODEBOOKS_PER_EXPERT in groups
         if per_expert:
             keys.append(EXPERT_CODEBOOKS)
@@ -307,8 +314,6 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         keys = module_keys(name, m, groups)
         if OFFSETS in keys and OFFSETS not in m:
             setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
-        if LATENT in keys and LATENT not in m:
-            raise DistillError(f"{name} has no latent: call init_latents before unfreeze")
         if EXPERT_CODEBOOKS in keys and EXPERT_CODEBOOKS not in m:
             setattr(m, EXPERT_CODEBOOKS,
                     mx.repeat(m.codebook[None], int(m.codes.shape[0]), axis=0))
@@ -317,6 +322,9 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
             paths += [f"{name}.{k}" if name else k for k in keys]
     if not paths:
         raise DistillError("the selected groups match no parameter in this model")
+    if Group.VQ_LATENT in groups and not any(p.endswith(f".{LATENT}") for p in paths):
+        raise DistillError("vq-latent is selected but no module has a latent: call "
+                           "init_latents before unfreeze")
     return sorted(paths)
 
 
@@ -690,8 +698,9 @@ def _switch_latent_call(self, x: mx.array, sel: mx.array, rhs: mx.array, pairs: 
         if beta:
             w_q = decode_weight(s[2][sel], s[0], s[1][sel], spec).astype(mx.float32)
             d_w = d_w + (2.0 * beta / latent.size) * (latent[sel].astype(mx.float32) - w_q)
-        d_lat = mx.zeros(latent.shape, mx.float32).at[sel].add(d_w)
-        return (*grads, d_lat.astype(latent.dtype))
+        # in the latent's dtype: an fp32 stack would be twice a bf16 latent
+        d_lat = mx.zeros(latent.shape, latent.dtype).at[sel].add(d_w.astype(latent.dtype))
+        return (*grads, d_lat)
     fn = mx.custom_function(lambda *a: _detached(
         _switch_forward(*a[:6], spec, sorted_indices)))
     fn.vjp(backward)
@@ -841,9 +850,9 @@ def is_vq_module(m: nn.Module) -> bool:
     return type(m).__name__ in GRAPH_CALLS
 
 
-def latent_source(model: nn.Module, init: LatentInit,
-                  teacher: Path | None = None) -> Callable[[str], mx.array]:
-    """module path -> that VQ module's initial latent, float32 (`init`: its
+def latent_source(model: nn.Module, init: LatentInit, teacher: Path | None = None,
+                  dtype: mx.Dtype = mx.float32) -> Callable[[str], mx.array]:
+    """module path -> that VQ module's initial latent in `dtype` (`init`: its
     teacher weight, or the reconstruction of the codes it holds NOW, so a
     streamed layer reads it once its weights are paged in). The one place a
     latent's start is computed, whole or a layer at a time."""
@@ -855,9 +864,11 @@ def latent_source(model: nn.Module, init: LatentInit,
         spec = module_spec(m)
         switch = type(m).__name__ == "VQSwitchLinear"
         if init is LatentInit.TEACHER:
-            return teacher_weight(teacher, index, name, spec,
-                                  int(m.codes.shape[0]) if switch else None)
-        w = reconstruction(unpacked_codes(m.codes, spec), m.codebook, m.vq_scales, spec)
+            w = teacher_weight(teacher, index, name, spec,
+                               int(m.codes.shape[0]) if switch else None)
+        else:
+            w = reconstruction(unpacked_codes(m.codes, spec), m.codebook, m.vq_scales, spec)
+        w = w.astype(dtype)
         mx.eval(w)
         return w
     return start
@@ -868,40 +879,58 @@ def latent_source(model: nn.Module, init: LatentInit,
 DEFERRED = (0,)
 
 
-def bind_codes(m: nn.Module, codes: mx.array | None, base: mx.array | None) -> None:
-    """Set a latent module's straight-through state: the codes its forward
-    runs and the artifact's own codes (the changed-vs-base reference)."""
+def bind_codes(m: nn.Module, codes: mx.array | None) -> None:
+    """Set the codes a latent module's forward runs (None: unbound)."""
     object.__setattr__(m, _CODES, codes)
-    object.__setattr__(m, _CODES0, base)
+
+
+def parse_layers(spec: str) -> range | None:
+    """`--latent-layers a-b` (inclusive; "a" alone is one layer) -> the decoder
+    layers that get a latent; "" -> None, every layer."""
+    if not spec:
+        return None
+    lo, _, hi = spec.partition("-")
+    try:
+        a, b = int(lo), int(hi or lo)
+    except ValueError:
+        raise DistillError(f"--latent-layers {spec!r} is not a-b") from None
+    if a < 0 or b < a:
+        raise DistillError(f"--latent-layers {spec!r}: need 0 <= a <= b")
+    return range(a, b + 1)
 
 
 def init_latents(model: nn.Module, init: LatentInit, teacher: Path | None = None,
-                 commit: float = 0.0, defer: bool = False) -> int:
-    """Give every VQ linear (dense and switch) its `vq_latent` from
-    `latent_source` and its straight-through state: the codes its forward
-    runs (the artifact's, until the first `reassign_codes`), those codes
-    again as the changed-vs-base reference, and the commitment beta.
-    `defer` (a disk-streamed run, whose latents never fit at once) leaves
-    every latent DEFERRED and the codes unbound: the streamed pager fills
-    a layer's from `latent_source` and binds its codes as it pages it in.
-    Returns the module count."""
-    start = None if defer else latent_source(model, init, teacher)
+                 commit: float = 0.0, defer: bool = False, dtype: mx.Dtype = mx.float32,
+                 layers: range | None = None) -> int:
+    """Give every VQ linear (dense and switch; with `layers`, only those of
+    that decoder band, the rest keep their codes frozen) its `vq_latent` in
+    `dtype` from `latent_source` and its straight-through state: the codes
+    its forward runs (the artifact's, until the first `reassign_codes`) and
+    the commitment beta. `defer` (a disk-streamed run, whose latents never
+    fit at once) leaves every latent DEFERRED and the codes unbound: the
+    streamed pager fills a layer's from `latent_source` and binds its codes
+    as it pages it in. Returns the module count."""
+    start = None if defer else latent_source(model, init, teacher, dtype)
+    path = decoder_path(model) if layers is not None else ""
     n = 0
     for name, m in model.named_modules():
         if not is_vq_module(m):
             continue
+        if layers is not None and layer_index(path, f"{name}.") not in layers:
+            continue
         if defer:
-            setattr(m, LATENT, mx.zeros(DEFERRED, mx.float32))
-            bind_codes(m, None, None)
+            setattr(m, LATENT, mx.zeros(DEFERRED, dtype))
+            bind_codes(m, None)
         else:
             setattr(m, LATENT, start(name))
             codes = unpacked_codes(m.codes, module_spec(m))
             mx.eval(codes)
-            bind_codes(m, codes, codes)
+            bind_codes(m, codes)
         object.__setattr__(m, _COMMIT, float(commit))
         n += 1
     if not n:
-        raise DistillError("vq-latent found no VQ linear in this model")
+        raise DistillError("vq-latent found no VQ linear in this model"
+                           + (f" in layers {layers.start}-{layers.stop - 1}" if layers else ""))
     return n
 
 
@@ -910,6 +939,12 @@ def latent_modules(root: nn.Module) -> Iterator[tuple[str, nn.Module]]:
     for name, m in root.named_modules():
         if LATENT in m:
             yield name, m
+
+
+def latent_params(root: nn.Module) -> dict[str, mx.array]:
+    """Every latent under `root` by its parameter path (the model's own
+    arrays, not copies)."""
+    return {f"{name}.{LATENT}": m[LATENT] for name, m in latent_modules(root)}
 
 
 def bound_codes(m: nn.Module) -> mx.array | None:
@@ -921,8 +956,8 @@ def release_latents(root: nn.Module) -> None:
     """A streamed layer paged out: its latents back to DEFERRED and its codes
     unbound, so nothing of it stays resident."""
     for _, m in latent_modules(root):
-        setattr(m, LATENT, mx.zeros(DEFERRED, mx.float32))
-        bind_codes(m, None, None)
+        setattr(m, LATENT, mx.zeros(DEFERRED, m[LATENT].dtype))
+        bind_codes(m, None)
 
 
 def reassign_codes(root: nn.Module) -> dict:
@@ -933,14 +968,37 @@ def reassign_codes(root: nn.Module) -> dict:
     total = vs_base = vs_prev = 0
     for _, m in latent_modules(root):
         prev = bound_codes(m)
-        new = nearest_codes(m[LATENT], m.codebook, m.vq_scales, module_spec(m), prev)
-        a, b = mx.sum(new != getattr(m, _CODES0)), mx.sum(new != prev)
+        spec = module_spec(m)
+        new = nearest_codes(m[LATENT], m.codebook, m.vq_scales, spec, prev)
+        a, b = mx.sum(new != unpacked_codes(m.codes, spec)), mx.sum(new != prev)
         mx.eval(a, b)
         object.__setattr__(m, _CODES, new)
         total += new.size
         vs_base += int(a.item())
         vs_prev += int(b.item())
     return code_record(total, vs_base, vs_prev)
+
+
+def latents_as_codes(root: nn.Module, params: dict[str, mx.array], prefix: str = ""
+                     ) -> dict[str, mx.array]:
+    """`params` with every latent of `root`'s modules (keys `prefix` + path)
+    replaced by its exportable form: the argmin codes of latent / scale
+    (`nearest_codes`, zero-scale groups the base's), stored as the base
+    stores codes, under `<module>.codes`. `root` must hold the params' scales
+    and codebooks (applied). What a snapshot, best and final keep: a fraction
+    of the latent's bytes, and what export writes anyway. One module at a
+    time, so only one latent's fp32 view is alive."""
+    out = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] != LATENT}
+    for name, m in latent_modules(root):
+        key = f"{prefix}{name}.{LATENT}"
+        if key not in params:
+            continue
+        spec = module_spec(m)
+        new = nearest_codes(params[key], m.codebook, m.vq_scales, spec,
+                            unpacked_codes(m.codes, spec))
+        out[f"{prefix}{name}.codes"] = stored_codes(new, spec, m.codes)
+        mx.eval(out[f"{prefix}{name}.codes"])
+    return out
 
 
 def code_record(total: int, vs_base: int, vs_prev: int) -> dict:

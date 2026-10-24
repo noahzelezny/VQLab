@@ -316,22 +316,26 @@ def _moe_setup(root, pack_bits=0):
     rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (6, 16)).astype(np.int32)
     cache = sm.tiny_targets(teacher, rows, root / "targets")
 
-    def fresh(stream=""):
+    def fresh(stream="", dtype=mx.float32):
         m, _ = sm.tiny_vq_moe_student(teacher, pack_bits=pack_bits)
         m.load_weights(str(base / "model.safetensors"))
-        vq_train.init_latents(m, vq_train.LatentInit.TEACHER, tdir, defer=stream == "disk")
+        vq_train.init_latents(m, vq_train.LatentInit.TEACHER, tdir, defer=stream == "disk",
+                              dtype=dtype)
         vq_train.unfreeze(m, LATENT_GROUPS)
-        start = vq_train.latent_source(m, vq_train.LatentInit.TEACHER, tdir)
+        start = vq_train.latent_source(m, vq_train.LatentInit.TEACHER, tdir, dtype)
         return m, (start if stream == "disk" else None)
     return fresh, base, Targets.load(cache)
 
 
-def _train_latent(fresh, base, tg, run, stream, steps, reassign_every=1, snapshot_every=0):
-    cfg = T.TrainConfig(groups=LATENT_GROUPS, steps=steps, lr=1e-3, latent_lr=3e-2,
+def _train_latent(fresh, base, tg, run, stream, steps, reassign_every=1, snapshot_every=0,
+                  latent_dtype="fp32", latent_opt="adam"):
+    cfg = T.TrainConfig(groups=LATENT_GROUPS, steps=steps, lr=1e-3,
+                        latent_lr=3e-2 if latent_opt == "adam" else 3e-3,
                         ckpt_every=2, stream=stream, reassign_every=reassign_every,
-                        snapshot_every=snapshot_every, grad_checkpoint=False)
+                        snapshot_every=snapshot_every, grad_checkpoint=False,
+                        latent_dtype=latent_dtype, latent_opt=latent_opt)
     run.mkdir(exist_ok=True)
-    model, start = fresh(stream)
+    model, start = fresh(stream, vq_train.LATENT_DTYPES[latent_dtype])
     build = S.streamed(model, cfg, run, base, start) if stream else None
     return T.train(model, tg, run, cfg, [], lambda *_: None, build)
 
@@ -352,22 +356,27 @@ def _final_codes(run, base):
                                        coded)[0]
 
 
-@pytest.mark.parametrize("reassign_every", [1, 2])
-def test_moe_latent_streamed_equals_in_memory(tmp_path, reassign_every):
+@pytest.mark.parametrize(("reassign_every", "dtype", "opt"),
+                         [(1, "fp32", "adam"), (2, "fp32", "adam"), (1, "bf16", "sign"),
+                          (1, "bf16", "adam"), (1, "fp32", "sgd")])
+def test_moe_latent_streamed_equals_in_memory(tmp_path, reassign_every, dtype, opt):
     """vq-latent on expert stacks: the in-memory, resident and disk loops take
     the same steps (losses equal, the same codes switched at the same steps)
-    and end at the same artifact (scales bit-equal, codes equal); disk keeps
-    its latents as codes in final.safetensors."""
+    and end at the same artifact (scales bit-equal, codes equal), for every
+    latent dtype and optimizer (bf16's stochastic rounding keyed by step and
+    tensor, so all three round alike); every mode keeps its latents as codes
+    in final.safetensors."""
     fresh, base, tg = _moe_setup(tmp_path, pack_bits=4)
     runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
     for m, r in runs.items():
-        _train_latent(fresh, base, tg, r, m, steps=4, reassign_every=reassign_every)
+        _train_latent(fresh, base, tg, r, m, steps=4, reassign_every=reassign_every,
+                      latent_dtype=dtype, latent_opt=opt)
     assert T.losses(runs["resident"]) == T.losses(runs[""]) == T.losses(runs["disk"])
     logs = {m: _codes_log(r) for m, r in runs.items()}
     strip = [{k: v for k, v in rec.items() if k != "reassign_s"} for rec in logs[""]]
     assert logs["resident"] == strip == logs["disk"]
     assert logs[""][-1]["changed_vs_base"] > 0
-    assert not any(k.endswith(".vq_latent") for k in _final(runs["disk"]))
+    assert not any(k.endswith(".vq_latent") for r in runs.values() for k in _final(r))
     ref = _final_codes(runs[""], base)
     assert _equal(_final_codes(runs["resident"], base), ref)
     assert _equal(_final_codes(runs["disk"], base), ref)

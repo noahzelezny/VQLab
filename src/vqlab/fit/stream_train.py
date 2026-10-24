@@ -60,7 +60,10 @@ page-in fills a layer's from `vq_train.latent_source`, page-out empties
 it again, the forward sweep reads only the codes (a latent is not an input
 of the forward, so its lazy read is never evaluated there), and a
 snapshot keeps each latent as its exportable form, the argmin codes stored
-as the base stores them (`Pager.params`), never the fp32 latent.
+as the base stores them (`Pager.params`, in every mode), never the latent.
+A stateless `--latent-opt` keeps no moments in the page, and
+distill_train's write guard refuses disk mode's per-step page rewrite once
+it exceeds the run's write budget.
 
 THE LOOP is distill_train's: `Streamed` is its Strategy, `streamed` the
 Build `fit distill train --stream {resident,disk}` hands it. Canaries,
@@ -99,11 +102,11 @@ from vqlab.fit.distill_train import (
     TrainConfig,
     WholeCheckpointer,
     accumulate,
-    adam_step,
     apply_params,
     canary_kl,
     mean_kl,
     microbatches,
+    optimizer_step,
     pack_page,
     save_tensors,
     shares,
@@ -123,7 +126,8 @@ from vqlab.util.fs import read_json
 
 STREAM_MODES = ("resident", "disk")
 PAGE_DIR = "pages"
-# fp32 masters, Adam state tree, the codes each latent module's forward runs
+# masters (fp32; a latent in its own dtype), Adam state tree, the codes each
+# latent module's forward runs
 LayerState = tuple[dict[str, mx.array], dict, dict[str, mx.array]]
 CODES_PREFIX = "c:"     # a page's codes tensors, beside pack_page's p: and o:
 
@@ -278,14 +282,17 @@ class DiskPages:
 class Pager:
     """Pages one layer stage in and out of `Pages`: weights, fp32 masters,
     Adam state, a latent module's codes; fresh masters from the run's
-    initial values when a layer has no state yet at step 0 (a deferred
-    latent's from `latent_start`, module path -> its initial latent)."""
+    initial values when a layer has no state yet at step 0 (a latent, which
+    the initial values never hold, from `latent_start`, module path -> its
+    initial latent: the model's own latent unless deferred)."""
 
     def __init__(self, model: nn.Module, pages: Pages, cfg: TrainConfig,
                  init: dict[str, mx.array], dtypes: dict,
                  latent_start: Callable[[str], mx.array] | None = None) -> None:
         self.model, self.pages, self.cfg, self.step = model, pages, cfg, 0
-        self.init, self.dtypes, self.latent_start = init, dtypes, latent_start
+        self.init, self.dtypes = init, dtypes
+        modules = dict(model.named_modules())
+        self.latent_start = latent_start or (lambda name: modules[name][vq_train.LATENT])
         # (1-based step the codes serve, code_record) per re-assignment this step
         self.code_log: list[tuple[int, dict]] = []
         self.layers = decoder_stack(model).layers
@@ -312,10 +319,8 @@ class Pager:
         if self.step:
             raise DistillError(f"layer {i} has no page at step {self.step}; the run "
                                f"dir is not at the step its state.json records")
-        params = {k: self.init[k] for k in self.keys[i]}
-        for k, v in params.items():
-            if k.rsplit(".", 1)[-1] == vq_train.LATENT and v.size == 0:
-                params[k] = self.latent_start(k.rsplit(".", 1)[0])
+        params = {k: self.init[k] if k in self.init else self.latent_start(k.rsplit(".", 1)[0])
+                  for k in self.keys[i]}
         return params, self.cfg.adam(params), {}
 
     def _latents(self, i: int) -> list[tuple[str, nn.Module]]:
@@ -329,8 +334,11 @@ class Pager:
         0, a resumed resident run), logged under this step when `log`."""
         out = {}
         for path, m in self._latents(i):
-            base = vq_train.unpacked_codes(m.codes, vq_train.module_spec(m))
-            vq_train.bind_codes(m, codes.get(path, base), base)
+            if path in codes:
+                vq_train.bind_codes(m, codes[path])
+            else:
+                base = vq_train.unpacked_codes(m.codes, vq_train.module_spec(m))
+                vq_train.bind_codes(m, base)
             out[path] = codes.get(path)
         if any(v is None for v in out.values()):
             rec = vq_train.reassign_codes(self.layers[i])
@@ -356,7 +364,7 @@ class Pager:
         """Adam on layer i's params, the result kept for step+1 with the codes
         step+1 runs (re-chosen from the new masters on a re-assignment
         step, else these), the layer's weights out."""
-        new = adam_step(params, grads, opt, self.cfg.lr_scale(params)) if params else params
+        new = optimizer_step(params, grads, opt, self.cfg, self.step + 1) if params else params
         if codes and (self.step + 1) % max(1, self.cfg.reassign_every) == 0:
             apply_params(self.model, new, self.dtypes)
             rec = vq_train.reassign_codes(self.layers[i])
@@ -367,33 +375,25 @@ class Pager:
         self.pages.weights_out(i)
 
     def _coded(self, i: int, params: dict[str, mx.array]) -> dict[str, mx.array]:
-        """Layer i's params with each latent as its exportable form: the
-        argmin codes of latent / scale (`vq_train.nearest_codes`, kept codes
-        the base's, as export's), stored as the base stores codes, under
-        `<module>.codes`."""
+        """Layer i's params with each latent as its exportable form
+        (vq_train.latents_as_codes)."""
         self.pages.weights_in(i)
         apply_params(self.model, params, self.dtypes)
-        out = {k: v for k, v in params.items() if k.rsplit(".", 1)[-1] != vq_train.LATENT}
-        for path, m in self._latents(i):
-            spec = vq_train.module_spec(m)
-            base = vq_train.unpacked_codes(m.codes, spec)
-            new = vq_train.nearest_codes(params[f"{path}.{vq_train.LATENT}"], m.codebook,
-                                         m.vq_scales, spec, base)
-            out[f"{path}.codes"] = vq_train.stored_codes(new, spec, m.codes)
+        out = vq_train.latents_as_codes(self.layers[i], params, f"{self.path}.layers.{i}.")
         mx.eval(out)
         self.pages.weights_out(i)
         return out
 
-    def params(self) -> dict[str, mx.array]:
-        """Every layer's fp32 masters at this step; in disk mode a latent is
-        given as its codes (`_coded`), so no more than one layer's latents
-        are ever held."""
+    def params(self, coded: bool = False) -> dict[str, mx.array]:
+        """Every layer's masters at this step; with `coded`, and always in
+        disk mode, a latent is given as its codes (`_coded`), so no more
+        than one layer's latents are ever held."""
         out = {}
         for i in range(self.n):
             params = self.state(i)[0]
             latent = any(k.rsplit(".", 1)[-1] == vq_train.LATENT for k in params)
-            out.update(self._coded(i, params) if latent and not self.pages.resident
-                       else params)
+            out.update(self._coded(i, params)
+                       if latent and (coded or not self.pages.resident) else params)
         return out
 
     def forward(self, st: Stage, keys: list[str], *v: mx.array) -> mx.array:
@@ -571,6 +571,9 @@ class Streamed:
 
     def params(self) -> dict[str, mx.array]:
         return self.pager.params()
+
+    def kept(self) -> dict[str, mx.array]:
+        return self.pager.params(coded=True)
 
     def opt_state(self) -> dict:
         flat: dict[str, mx.array] = {}
