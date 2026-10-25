@@ -1226,21 +1226,24 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
-# the row lengths the seeded slopes were fitted through (ESTIMATE_COEFFS):
-# a linear fit through two lengths already holds a quadratic term's chord
-# between them, so only the part beyond it is extra
-SEED_FIT_SEQS = (1024, 4096)
+# the row lengths each mode's seeded slope was fitted through
+# (ESTIMATE_COEFFS): in memory through two measurements, 1024 and 4096;
+# streamed from the weights alone (0 tokens) to 4096. A linear fit through
+# two lengths already holds a quadratic term's chord between them, so only
+# the part beyond it is extra
+SEED_FIT_SEQS = {"": (1024, 4096), "resident": (0, 4096), "disk": (0, 4096)}
 
 
 def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     """The materialized attention scores (mem_estimate.attention_scores_bytes)
     the linear seeds miss at `seq`: a quadratic b x seq^2 over its chord
-    through SEED_FIT_SEQS is b (seq - s1)(seq - s2), counted past s2 only.
+    through the mode's SEED_FIT_SEQS is b (seq - s1)(seq - s2), counted
+    past s2 only (streamed: b seq (seq - 4096)).
     Live at once: one row streamed (one layer at a time), the batch in
     memory over one layer under gradient checkpointing, else every
-    full-attention layer. At 18432 tokens on the 35B (16 heads) that is
-    ~48 GB a row the seeds alone would not see."""
-    s1, s2 = SEED_FIT_SEQS
+    full-attention layer. At 18432 tokens on the 35B (16 heads, streamed)
+    that is ~51 GB a row the seeds alone would not see."""
+    s1, s2 = SEED_FIT_SEQS[cfg.stream]
     if seq <= s2:
         return 0
     rows = 1 if cfg.stream else cfg.batch_size

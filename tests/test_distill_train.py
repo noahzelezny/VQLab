@@ -786,8 +786,8 @@ def test_the_attention_excess_prices_long_rows_quadratically():
              "full_attention_interval": 4}
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident", batch_size=8)
     assert T.attention_excess_bytes(res, cfg35, 4096) == 0
-    per_row = 3 * 16 * 4 * (18432 - 1024) * (18432 - 4096)
-    assert T.attention_excess_bytes(res, cfg35, 18432) == per_row       # ~48 GB, one row
+    per_row = 3 * 16 * 4 * 18432 * (18432 - 4096)      # the resident chord is from 0
+    assert T.attention_excess_bytes(res, cfg35, 18432) == per_row       # ~51 GB, one row
     mem = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2)
     assert T.attention_excess_bytes(mem, cfg35, 8192) == 2 * 3 * 16 * 4 * 7168 * 4096
     flat = dataclasses.replace(mem, grad_checkpoint=False)
