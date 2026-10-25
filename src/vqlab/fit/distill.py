@@ -453,6 +453,8 @@ def cmd_train(a) -> int:
     from vqlab.family.model_loader import load_artifact, vocab_size
     tg = targets.open_targets(cache, prefix=cfg.prefix)
     sched = distill_train.schedule(tg, cfg.batch_size)
+    for w in distill_train.schedule_warnings(sched) if sched else []:
+        _log(f"WARNING: {w}")
     steps = distill_train.step_shapes(tg, sched, cfg.batch_size)
     prior = distill_train.State.read(run) if run.exists() else None
     art = Artifact.open(artifact)

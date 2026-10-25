@@ -801,3 +801,10 @@ def test_the_attention_excess_prices_long_rows_quadratically():
                              extra=T.extra_bytes(dataclasses.replace(res, batch_size=r),
                                                  cfg35, s, 10)) for s, r in shapes]
     assert est[1] > est[0] + 40 * 10**9
+
+
+def test_schedule_warnings_name_a_thin_long_bucket_and_a_wide_gap():
+    assert T.schedule_warnings(T.BucketSchedule.plan([8, 16], [4, 4], 8)) == []
+    w = T.schedule_warnings(T.BucketSchedule.plan([8, 32], [4, 4], 8))
+    assert len(w) == 2 and "2 row(s)" in w[0] and "4.0x" in w[1]
+    assert T.BucketSchedule.plan([8], [4], 2).as_json()["weighting"] == "conversation-uniform"

@@ -490,8 +490,11 @@ class BucketSchedule:
 
     ROWS. `batch_size` is rows at the SHORTEST bucket; bucket b takes
     max(1, batch_size x shortest // size_b), so every step holds about the
-    same padded tokens: a step's memory and gradient noise do not swing
-    with its bucket, and one --lr serves them all. ORDER. An epoch is
+    same PADDED tokens (until the floor of one row). That is all it holds:
+    a long bucket's step averages fewer conversations, so its gradient
+    noise is larger, and the memory of a long row is more than linear in
+    its length (attention_excess_bytes). `schedule_warnings` names the
+    shapes where this bites. ORDER. An epoch is
     ceil(n_b / rows_b) steps of each bucket, shuffled under seed + epoch:
     each bucket gets steps in proportion to its padded token mass
     n_b x size_b (up to the ceiling), so every row is drawn about once an
@@ -535,9 +538,32 @@ class BucketSchedule:
         return {"order": "length buckets", "sizes": list(self.sizes),
                 "n_rows": list(self.n_rows), "rows_per_step": list(self.rows),
                 "steps_per_epoch": list(self.steps),
+                # every conversation drawn about once an epoch, whatever its length
+                "weighting": "conversation-uniform",
                 "rule": "rows = max(1, batch_size x shortest // size); an epoch is "
                         "ceil(n / rows) steps of each bucket shuffled under seed + epoch; "
                         "rows within a bucket by its own seeded permutations"}
+
+
+MIN_LONG_ROWS = 4         # rows a step of the longest bucket should still average
+MAX_BUCKET_RATIO = 2.0    # adjacent buckets' length ratio past which padding grows
+
+
+def schedule_warnings(sched: BucketSchedule) -> list[str]:
+    """What a bucket set does badly: a longest bucket whose step averages
+    under MIN_LONG_ROWS conversations (its gradient is that much noisier
+    than a short bucket's), and adjacent buckets more than
+    MAX_BUCKET_RATIO apart (a row just past the smaller pads to nearly
+    twice its length)."""
+    out = []
+    if sched.rows[-1] < MIN_LONG_ROWS:
+        out.append(f"the {sched.sizes[-1]}-token bucket takes {sched.rows[-1]} row(s) a step "
+                   f"against {sched.rows[0]} at {sched.sizes[0]}: its steps are noisier "
+                   f"(raise --batch-size, or add buckets)")
+    out += [f"buckets {a} and {b} are {b / a:.1f}x apart: rows just over {a} pad to {b}"
+            for a, b in zip(sched.sizes[:-1], sched.sizes[1:], strict=True)
+            if b / a > MAX_BUCKET_RATIO]
+    return out
 
 
 def schedule(targets: Targets | Bucketed, batch_size: int) -> BucketSchedule | None:
