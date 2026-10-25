@@ -334,7 +334,12 @@ def test_start_from_loads_a_finished_run_and_records_its_identity(tmp_path):
     assert start["a.weight"].dtype == mx.float32 and mx.array_equal(start["a.weight"], w)
     assert rec == {"run": str(run.resolve()), "step": 0, "groups": ["norms"],
                    "params_sha256": distill_export.params_sha256(start),
-                   "targets_meta_sha256": "t" * 8, "trainable": ["a.weight"]}
+                   "targets_meta_sha256": "t" * 8, "trainable": ["a.weight"],
+                   "source_config": {"groups": ["norms"]}, "source_init_from": None}
+    chained = read_json(run / "run.json") | {"init_from": rec}
+    write_json(run / "run.json", chained)
+    _, hop = distill_export.start_from(str(run), base, _cfg("norms"), {"a.weight": w})
+    assert hop["source_init_from"] == rec
     assert distill_export.params_sha256({"a.weight": w + 1}) != rec["params_sha256"]
 
 

@@ -299,7 +299,11 @@ def start_from(spec: str, artifact: Path, cfg: distill_train.TrainConfig,
     return params, {"run": str(run.resolve()), "step": step,
                     "params_sha256": params_sha256(params),
                     "targets_meta_sha256": rec["targets_meta_sha256"],
-                    "groups": sorted(src), "trainable": sorted(params)}
+                    "groups": sorted(src), "trainable": sorted(params),
+                    # the source's own settings and start, so a chain of runs
+                    # stays traceable after a source dir is deleted
+                    "source_config": rec["config"],
+                    "source_init_from": rec.get("init_from")}
 
 
 def tuned_bytes(model_dir: Path, spec: str | None) -> int:
