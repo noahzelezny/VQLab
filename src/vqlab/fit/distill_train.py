@@ -510,9 +510,16 @@ class BucketSchedule:
                    tuple(-(-n // r) for n, r in zip(n_rows, rows, strict=True)))
 
     def order(self, seed: int, epoch: int) -> np.ndarray:
-        """Epoch `epoch`'s bucket index per step."""
+        """Epoch `epoch`'s bucket index per step. Step 0 of the run is on
+        the LONGEST bucket (epoch 0's first longest step is moved to the
+        front), so the measured step peak a resume prices its step at is
+        the dearest one, taken before any other."""
         labels = np.repeat(np.arange(len(self.sizes)), self.steps)
-        return np.random.default_rng(seed + epoch).permutation(labels)
+        order = np.random.default_rng(seed + epoch).permutation(labels)
+        if epoch == 0:
+            i = int(np.argmax(order == len(self.sizes) - 1))
+            order = np.concatenate([order[i:i + 1], order[:i], order[i + 1:]])
+        return order
 
     def at(self, seed: int, step: int) -> tuple[int, np.ndarray]:
         """Step `step`'s (bucket index, row ids in that bucket)."""
@@ -1168,11 +1175,37 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     --loss rest's vocabulary arrays (over one row streamed, the batch in
     memory), a streamed run's kept boundary hiddens, and the LoRA adapters'
     fp32 input upcasts over one layer (`lora_width`: TrainedSizes'
-    upcast_width; the step holds one layer's graph at a time)."""
+    upcast_width; the step holds one layer's graph at a time), and the
+    materialized attention's growth past the seeds' calibration
+    (`attention_excess_bytes`)."""
     tokens = seq * (1 if cfg.stream else cfg.batch_size)
     out = rest_loss_bytes(tokens, vocab) if Loss(cfg.loss) is Loss.REST else 0
     out += tokens * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
+    out += attention_excess_bytes(cfg, model_cfg, seq)
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
+
+
+# the row lengths the seeded slopes were fitted through (ESTIMATE_COEFFS):
+# a linear fit through two lengths already holds a quadratic term's chord
+# between them, so only the part beyond it is extra
+SEED_FIT_SEQS = (1024, 4096)
+
+
+def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
+    """The materialized attention scores (mem_estimate.attention_scores_bytes)
+    the linear seeds miss at `seq`: a quadratic b x seq^2 over its chord
+    through SEED_FIT_SEQS is b (seq - s1)(seq - s2), counted past s2 only.
+    Live at once: one row streamed (one layer at a time), the batch in
+    memory over one layer under gradient checkpointing, else every
+    full-attention layer. At 18432 tokens on the 35B (16 heads) that is
+    ~48 GB a row the seeds alone would not see."""
+    s1, s2 = SEED_FIT_SEQS
+    if seq <= s2:
+        return 0
+    rows = 1 if cfg.stream else cfg.batch_size
+    live = (1 if cfg.stream or cfg.grad_checkpoint
+            else mem_estimate.full_attention_layers(model_cfg))
+    return mem_estimate.attention_scores_bytes(model_cfg, rows, 1, live) * (seq - s1) * (seq - s2)
 
 
 class TrainedSizes(NamedTuple):

@@ -54,6 +54,22 @@ def topk_forward_bytes(weights_bytes: int, batch_size: int, seq_len: int, vocab:
                            copies=TOPK_SLICE_COPIES))
 
 
+# fp32 [heads, T, T] arrays one full-attention layer holds under a gradient
+# transform, where mx.fast sdpa falls back to the materialized path
+# (vq_train.traced_forward): the scores, their softmax, and its gradient
+ATTN_SCORE_COPIES = 3
+
+
+def attention_scores_bytes(cfg: dict, rows: int, seq: int, layers_live: int = 1,
+                           copies: int = ATTN_SCORE_COPIES) -> int:
+    """The materialized attention of `layers_live` full-attention layers
+    over `rows` rows of `seq` positions: rows x heads x seq^2 fp32,
+    `copies` times. Quadratic in seq: past a few thousand tokens it is the
+    largest single term of a training step."""
+    heads = text_config(cfg)["num_attention_heads"]
+    return copies * layers_live * rows * heads * seq * seq * FP32_BYTES
+
+
 def full_attention_layers(cfg: dict) -> int:
     """Decoder layers holding a KV cache that grows with the sequence: all of
     them, except a hybrid's linear-attention layers (`layer_types`, or every

@@ -770,3 +770,34 @@ def test_a_bucketed_valid_canary_gates_on_the_pool_through_a_run(tmp_path):
     assert len(step0[1]) == 1 and len(step0[2]) == 2       # one pooled canary, two buckets
     assert min(step0[2]) <= step0[1][0] <= max(step0[2])
     assert st.best_canary == min(sum(e[1]) for e in st.canary) and last[0] == 2
+
+
+def test_a_bucketed_run_takes_its_first_step_on_the_longest_bucket():
+    for seed in range(20):
+        s = T.BucketSchedule.plan([8, 16, 32], [40, 6, 3], 4)
+        assert s.at(seed, 0)[0] == 2
+        epoch = [s.at(seed, k)[0] for k in range(sum(s.steps))]
+        assert [epoch.count(b) for b in range(3)] == list(s.steps)
+
+
+def test_the_attention_excess_prices_long_rows_quadratically():
+    from vqlab.core.source import mem_estimate
+    cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+             "full_attention_interval": 4}
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident", batch_size=8)
+    assert T.attention_excess_bytes(res, cfg35, 4096) == 0
+    per_row = 3 * 16 * 4 * (18432 - 1024) * (18432 - 4096)
+    assert T.attention_excess_bytes(res, cfg35, 18432) == per_row       # ~48 GB, one row
+    mem = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2)
+    assert T.attention_excess_bytes(mem, cfg35, 8192) == 2 * 3 * 16 * 4 * 7168 * 4096
+    flat = dataclasses.replace(mem, grad_checkpoint=False)
+    assert (T.attention_excess_bytes(flat, cfg35, 8192)
+            == mem_estimate.full_attention_layers(cfg35) * T.attention_excess_bytes(
+                mem, cfg35, 8192))
+    assert T.extra_bytes(res, cfg35, 18432, 10) >= per_row
+    # the guard's dearest shape is the long bucket, though it has fewer rows
+    shapes = [(2048, 16), (18432, 1)]
+    est = [T.memory_estimate(GIB, s, "resident",
+                             extra=T.extra_bytes(dataclasses.replace(res, batch_size=r),
+                                                 cfg35, s, 10)) for s, r in shapes]
+    assert est[1] > est[0] + 40 * 10**9

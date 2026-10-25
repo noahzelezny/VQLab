@@ -39,3 +39,9 @@ def test_adam_param_bytes_count_master_moments_update_gradient_and_copy():
     assert mem_estimate.adam_param_bytes(10, 2, in_weights=True) == 10 * (16 + 2)
     # a new fp32 adapter also holds itself
     assert mem_estimate.adam_param_bytes(10, 4, in_weights=False) == 10 * (16 + 4 + 4)
+
+
+def test_attention_scores_bytes_is_quadratic_in_the_row():
+    cfg = {"hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 2}
+    assert mem_estimate.attention_scores_bytes(cfg, 1, 10) == 3 * 2 * 100 * 4
+    assert mem_estimate.attention_scores_bytes(cfg, 2, 20, layers_live=3) == 3 * 3 * 2 * 2 * 400 * 4
