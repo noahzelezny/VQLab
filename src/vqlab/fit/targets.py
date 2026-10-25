@@ -18,11 +18,22 @@ when the identity matches (a partial of any other identity is discarded).
 READING. `Targets` maps the top-k file and reads only the rows a batch
 asks for: a 602 x 4096 x top-256 cache is ~3.8 GB of logprobs and ~7.6 GB
 of indices, which a run must not hold resident next to the model.
+
+LENGTH BUCKETS (`targets --buckets`, one conversation per row). A single
+cache pads every row to its longest: F217's answers ran to ~16.4k tokens
+while most are ~2k, so one [N, 16384] cache costs ~8x the memory and
+compute for nothing. A bucketed split is a directory of ordinary caches,
+one per row length (`b<size>/`, each with its own identity carrying the
+bucket), each conversation whole in the smallest bucket that holds it, one
+longer than the largest dropped and counted, never clipped; `buckets.json`
+(BUCKETS, written last) names the buckets, the rule, the counts and each
+bucket meta's sha256. The valid split is bucketed the same way under
+`valid/`. `open_targets` reads either layout; `Bucketed` is the set.
 """
 from __future__ import annotations
 
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +44,7 @@ from vqlab.core.source import topk_cache
 from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
 from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 VALID = "valid"          # the held-out split's subdirectory (the canary)
 SELFGEN = "teacher_selfgen"
@@ -46,6 +58,11 @@ PARTIAL_ROWS = "teacher_rows.safetensors"
 # what a split dir may hold before its cache lands: the valid split, and the
 # self-generated text (and its record) the split is scored from
 KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SELFGEN_TEXT)).name}
+
+BUCKETS = "buckets.json"     # a bucketed split's manifest
+BUCKET_RULE = ("each conversation whole in the smallest bucket whose row holds its "
+               "prompt + answer under both templates; longer than the largest: dropped "
+               "and counted, never clipped")
 
 # tokens, teacher indices, logprobs, loss weights (None: the cache has none)
 Batch = tuple[mx.array, mx.array, mx.array, mx.array | None]
@@ -100,10 +117,123 @@ class Targets:
         return int(np.asarray(self.indices[0, :self.seq_len]).max())
 
 
+def parse_buckets(spec: str) -> tuple[int, ...]:
+    """`--buckets 4096,8192,16384` -> the row lengths, ascending; refuses a
+    repeated, non-positive or unparsable one."""
+    try:
+        sizes = [int(x) for x in spec.split(",") if x.strip()]
+    except ValueError as e:
+        raise DistillError(f"--buckets {spec!r}: give row lengths like 4096,8192") from e
+    if not sizes or min(sizes) <= 0 or len(set(sizes)) != len(sizes):
+        raise DistillError(f"--buckets {spec!r}: give distinct positive row lengths")
+    return tuple(sorted(sizes))
+
+
+def bucket_dir(size: int) -> str:
+    """A bucket's cache directory under its split."""
+    return f"b{size}"
+
+
+def is_bucketed(path: Path) -> bool:
+    return (Path(path) / BUCKETS).exists()
+
+
+def meta_file(path: Path) -> Path:
+    """The file that says what a targets split IS: a cache's meta, or a
+    bucketed split's manifest (which carries every bucket meta's sha256)."""
+    return Path(path) / (BUCKETS if is_bucketed(path) else topk_cache.META)
+
+
+def read_meta(path: Path) -> dict:
+    """A split's meta: a cache's own, or a bucketed split's source identity
+    with its buckets (what an export's build record names)."""
+    if not is_bucketed(path):
+        return read_json(Path(path) / topk_cache.META)
+    m = read_json(Path(path) / BUCKETS)
+    return {**m["identity"], "buckets": m["buckets"]}
+
+
+def cache_dirs(path: Path) -> list[Path]:
+    """The caches a split is made of: itself, or a bucketed split's
+    non-empty buckets, shortest first."""
+    path = Path(path)
+    if not is_bucketed(path):
+        return [path]
+    m = read_json(path / BUCKETS)
+    return [path / m["caches"][str(b)] for b in m["buckets"] if str(b) in m["caches"]]
+
+
+def write_manifest(d: Path, identity: dict, buckets: Sequence[int], rows: Mapping[int, int],
+                   dropped: int, longest_dropped: int, refused: Mapping[str, int]) -> dict:
+    """A bucketed split's buckets.json, written once every bucket cache is
+    in place (`rows`: bucket -> conversations; an empty bucket has no
+    cache): the source identity, the rule, the counts, each meta's sha256."""
+    caches = {str(b): bucket_dir(b) for b in buckets if rows.get(b)}
+    m = {"identity": identity, "buckets": sorted(buckets), "rule": BUCKET_RULE,
+         "rows": {str(b): rows.get(b, 0) for b in buckets},
+         "dropped_too_long": dropped, "longest_dropped": longest_dropped,
+         "refused": dict(refused), "caches": caches,
+         "meta_sha256": {b: sha256_file(Path(d) / c / topk_cache.META)
+                         for b, c in caches.items()}}
+    write_json_atomic(Path(d) / BUCKETS, m)
+    return m
+
+
+def cache_disk_bytes(rows: int, seq_len: int, top_k: int) -> int:
+    """What one cache's files hold: its tokens and loss weights (4 bytes a
+    position each) and its top-k (int32 indices, fp16 logprobs)."""
+    return rows * seq_len * (8 + top_k * 6)
+
+
 def valid_split(cache: Path) -> list[Path]:
-    """The cache's held-out split, if it has one."""
+    """The split's held-out split, if it has one (a cache or bucketed)."""
     v = Path(cache) / VALID
-    return [v] if (v / topk_cache.META).exists() else []
+    return [v] if (v / topk_cache.META).exists() or is_bucketed(v) else []
+
+
+@dataclass(frozen=True)
+class Bucketed:
+    """A bucketed split opened for training or a canary: one `Targets` per
+    non-empty bucket, shortest first. A batch is drawn from ONE bucket, so
+    its rows share a padded length (distill_train.BucketSchedule)."""
+    caches: tuple[Targets, ...]
+    manifest: dict
+
+    @classmethod
+    def load(cls, path: Path, rows: int | None = None) -> Bucketed:
+        """`rows` caps each bucket's row count."""
+        return cls(tuple(Targets.load(c, rows) for c in cache_dirs(path)),
+                   read_json(Path(path) / BUCKETS))
+
+    @property
+    def sizes(self) -> list[int]:
+        return [t.seq_len for t in self.caches]
+
+    @property
+    def seq_len(self) -> int:
+        """The longest row (what a step is priced at)."""
+        return self.sizes[-1]
+
+    @property
+    def meta(self) -> dict:
+        return self.caches[0].meta
+
+    def __len__(self) -> int:
+        return sum(len(t) for t in self.caches)
+
+    def max_index(self) -> int:
+        return max(t.max_index() for t in self.caches)
+
+
+def open_targets(path: Path, rows: int | None = None, prefix: int = 0
+                 ) -> Targets | Bucketed:
+    """A split as a run reads it: one cache, or a bucketed set (`prefix`
+    would clip a bucket's rows, so it is refused there)."""
+    if not is_bucketed(path):
+        return Targets.load(path, rows, prefix)
+    if prefix:
+        raise DistillError(f"{path} is length-bucketed: --prefix would clip its rows")
+    return Bucketed.load(path, rows)
 
 
 def distinct_ngrams(ids: list[int], n: int) -> float:

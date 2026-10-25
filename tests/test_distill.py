@@ -367,23 +367,7 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     from vqlab.fit import targets
     from vqlab.selftest import synthetic_model as sm
 
-    class Tok:
-        eos_token_id = 0
-
-        def __init__(self, system):
-            self.system = system
-
-        def get_vocab(self):
-            return {f"t{i}": i for i in range(sm.DISTILL_VOCAB - (0 if self.system else 2))}
-
-        def convert_ids_to_tokens(self, ids):
-            return [f"t{i}" for i in ids]
-
-        def apply_chat_template(self, messages, add_generation_prompt, tokenize):
-            ids = ([1, 2] if self.system else []) + [5 + len(m["content"]) for m in messages]
-            return ids + ([3, 4] if add_generation_prompt else [])
-
-    teacher, student = Tok(True), Tok(False)
+    teacher, student = _ChatTok(True), _ChatTok(False)
     student_dir = tmp_path / "student"
     student_dir.mkdir()
     (student_dir / "tokenizer_config.json").write_text("{}")
@@ -586,3 +570,80 @@ def test_init_from_through_the_command(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="init_from differ"):
         distill.main([*new, "--init-from", f"{source}:2"])
     assert distill.main(["export", "--run", str(run), "--out", str(tmp_path / "merged")]) == 0
+
+
+class _ChatTok:
+    """A toy chat template over the synthetic vocabulary (the teacher's has
+    a system line and two ids the student lacks)."""
+    eos_token_id = 0
+
+    def __init__(self, system):
+        self.system = system
+
+    def get_vocab(self):
+        from vqlab.selftest import synthetic_model as sm
+        return {f"t{i}": i for i in range(sm.DISTILL_VOCAB - (0 if self.system else 2))}
+
+    def convert_ids_to_tokens(self, ids):
+        return [f"t{i}" for i in ids]
+
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+        ids = ([1, 2] if self.system else []) + [5 + len(m["content"]) for m in messages]
+        return ids + ([3, 4] if add_generation_prompt else [])
+
+
+def test_bucketed_cross_template_targets_keep_every_conversation_whole(tmp_path, monkeypatch):
+    """`targets --buckets 8,12`: each conversation whole in the smallest
+    bucket that holds it, the longest dropped and counted, valid/ bucketed
+    the same way, every bucket a cache of its own identity."""
+    import argparse
+
+    import mlx_lm.utils
+
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import targets
+    from vqlab.selftest import synthetic_model as sm
+    teacher, student = _ChatTok(True), _ChatTok(False)
+    student_dir = tmp_path / "student"
+    student_dir.mkdir()
+    (student_dir / "tokenizer_config.json").write_text("{}")
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: student)
+    text = tmp_path / "answers.jsonl"
+    recs = []
+    # the teacher's prompt is 5 ids, so a row needs 4 + answer positions
+    for i, (n, hold) in enumerate([(3, False), (6, False), (9, False), (2, True)]):
+        msgs = [{"role": "user", "content": "x"}]
+        prompt = teacher.apply_chat_template(msgs, True, True)
+        recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs,
+                     "prompt_tokens": len(prompt), "tokens": [*prompt, *range(20, 20 + n)]})
+    text.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    a = argparse.Namespace(seq_len=1024, top_k=8, batch_size=2, seed=1234,
+                           student_template=str(student_dir), force_memory=True,
+                           drop_ids=None)
+    out = tmp_path / "cache"
+    distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
+                         {"forced": True}, (8, 12))
+    m = json.loads((out / targets.BUCKETS).read_text())
+    assert m["rows"] == {"8": 1, "12": 1} and m["dropped_too_long"] == 1
+    assert m["longest_dropped"] == 13 and m["rule"] == targets.BUCKET_RULE
+    t = targets.open_targets(out)
+    assert t.sizes == [8, 12]
+    short, long_ = t.caches
+    assert long_.weights[0].sum() == 6                     # the whole answer, not clipped
+    for c, size in ((short, 8), (long_, 12)):
+        meta = c.meta
+        assert meta["seq_len"] == size and meta["buckets"] == [8, 12]
+    v = targets.open_targets(out / targets.VALID)
+    assert v.sizes == [8] and len(v) == 1
+    assert json.loads((out / targets.VALID / targets.BUCKETS).read_text())["rows"] == {
+        "8": 1, "12": 0}
+    assert not (out / targets.VALID / targets.bucket_dir(12) / topk_cache.META).exists()
+
+
+def test_targets_buckets_need_one_conversation_per_row_and_no_token_cap():
+    with pytest.raises(SystemExit, match="--student-template"):
+        distill.main(["targets", "--teacher", "t", "--out", "o", "--text", "f",
+                      "--buckets", "8,16"])
+    with pytest.raises(SystemExit, match="--tokens"):
+        distill.main(["targets", "--teacher", "t", "--out", "o", "--text", "f",
+                      "--student-template", "s", "--buckets", "8,16", "--tokens", "64"])

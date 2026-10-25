@@ -230,6 +230,12 @@ def cmd_targets(a) -> int:
         raise DistillError("--student-template re-renders a `generate` file: give --text")
     if a.seeds_file and not text:
         selfgen.read_seeds_file(Path(a.seeds_file))     # refuse a bad file before loading
+    buckets = targets.parse_buckets(a.buckets) if a.buckets else ()
+    if buckets and not a.student_template:
+        raise DistillError("--buckets holds one conversation per row: give --text and "
+                           "--student-template (the teacher's own dir for one template)")
+    if buckets and a.tokens is not None:
+        raise DistillError("--buckets keeps every conversation that fits: drop --tokens")
     tokens = a.tokens if a.tokens is not None else (None if text else SELFGEN_TOKENS)
     n_train = None if tokens is None else tokens // a.seq_len
     n_valid = (max(1, round(tokens * a.valid_frac / a.seq_len))
@@ -239,6 +245,10 @@ def cmd_targets(a) -> int:
             "seq_len": a.seq_len, "top_k": a.top_k, "seeds": a.seeds_file or a.seeds,
             "seed_framing": a.seed_framing, "temp": a.temp,
             "gen_seed": a.seed, "text": a.text}
+    if buckets:
+        plan.update(seq_len=None, buckets=list(buckets), bucket_rule=targets.BUCKET_RULE,
+                    max_cache_bytes_per_row={b: targets.cache_disk_bytes(1, b, a.top_k)
+                                             for b in buckets})
     if a.dry_run:
         print("DRY RUN -- nothing loaded, nothing written. Plan:")
         print(json.dumps(plan, indent=1))
@@ -251,7 +261,9 @@ def cmd_targets(a) -> int:
     from vqlab.family import version_stamp
     from vqlab.family.model_loader import load_artifact, vocab_size
     teacher = Artifact.open(a.teacher)
-    mem = memory.guard(mem_estimate.topk_forward_bytes(teacher.size(), a.batch_size, a.seq_len,
+    # a bucketed pass is priced at its longest rows
+    mem = memory.guard(mem_estimate.topk_forward_bytes(teacher.size(), a.batch_size,
+                                                       buckets[-1] if buckets else a.seq_len,
                                                        vocab_size(teacher.config)),
                        "the targets pass", a.force_memory, _log)
     import mlx.core as mx
@@ -266,7 +278,7 @@ def cmd_targets(a) -> int:
               "numerics": version_stamp.build(model_dir=a.teacher, model=model,
                                               variant=None)}
     if text and a.student_template:
-        _score_cross(a, model, tok, text, out, n_train, common, mem)
+        _score_cross(a, model, tok, text, out, n_train, common, mem, buckets)
     elif text:
         _score_text(a, model, text, out, n_train, common, mem)
     else:
@@ -300,12 +312,14 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
 
 
 def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
-                 common: dict, mem: dict) -> None:
+                 common: dict, mem: dict, buckets: tuple[int, ...] = ()) -> None:
     """targets --text --student-template: each conversation scored by the
     teacher under its own template and cached on the student's rows
     (fit/cross_template.py), one conversation per row, prompt and framing
     masked out, the teacher's extra ids dropped; training rows, then the
-    held-out ones as valid/."""
+    held-out ones as valid/. With `buckets` each split is length-bucketed
+    (targets.py: one cache per bucket, every conversation whole or
+    dropped, then the split's buckets.json)."""
     from mlx_lm.utils import load_tokenizer
     selfgen.warn_unanswered(text, _log)
     student_dir = Path(a.student_template)
@@ -319,28 +333,48 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                   student_dir / "chat_template.jinja", student_dir / "tokenizer_config.json")
                   if f.exists()},
               "loss_weights": "answer", "drop_ids": drop.tolist()}
+    if buckets:
+        source["buckets"] = list(buckets)
     recs = selfgen.read_answers(text)
     for d, holdout in ((out, False), (out / targets.VALID, True)):
-        rows = cross_template.build_rows(
-            (r for r in recs if bool(r.get("holdout")) == holdout), tok, stok, a.seq_len,
-            tok.eos_token_id, stok.eos_token_id, None if holdout else n_train)
         what = f"{d.name} ({'held-out' if holdout else 'training'})"
+        split = targets.VALID if holdout else "train"
+        mine = (r for r in recs if bool(r.get("holdout")) == holdout)
+        if buckets:
+            rows = cross_template.bucket_rows(mine, tok, stok, buckets, tok.eos_token_id,
+                                              stok.eos_token_id)
+            parts = [(d / targets.bucket_dir(b), b, r) for b, r in rows.rows.items()]
+        else:
+            rows = cross_template.build_rows(mine, tok, stok, a.seq_len, tok.eos_token_id,
+                                             stok.eos_token_id, None if holdout else n_train)
+            parts = [(d, a.seq_len, rows)]
         cross_template.check_refusals(rows, what)
         if not len(rows.spans):
             if not holdout:
-                raise DistillError(f"{text} has no conversation that aligns")
+                raise DistillError(f"{text} has no conversation that aligns"
+                                   + (" and fits the largest bucket" if buckets else ""))
             _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
             continue
-        _log(f"{d}: {len(rows.spans)} conversations, "
-             f"{int(rows.weights.sum())} answer positions")
-        identity = targets.split_identity(source, targets.VALID if holdout else "train",
-                                          a.seq_len, a.top_k, a.batch_size)
-        student = targets.StudentRows(
-            rows.student, rows.weights, rows.remap(drop),
-            lambda m, w=what: cross_template.check_dropped(m["batch_sums"], w))
-        _report(d, targets.write_split(model, d, identity, len(rows.spans),
-                                       lambda r=rows.teacher: r, _forward_progress,
-                                       *_split_watch(a, mem), student))
+        for part, seq, r in parts:
+            if not r.spans:
+                continue
+            _log(f"{part}: {len(r.spans)} conversations, "
+                 f"{int(r.weights.sum())} answer positions, cache "
+                 f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
+            identity = targets.split_identity(source, split, seq, a.top_k, a.batch_size)
+            student = targets.StudentRows(
+                r.student, r.weights, r.remap(drop),
+                lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
+                    m["batch_sums"], w))
+            _report(part, targets.write_split(model, part, identity, len(r.spans),
+                                              lambda r=r: r.teacher, _forward_progress,
+                                              *_split_watch(a, mem), student))
+        if buckets:
+            m = targets.write_manifest(d, source, buckets,
+                                       {b: len(r.spans) for b, r in rows.rows.items()},
+                                       rows.too_long, rows.longest_dropped, rows.refused)
+            _log(f"{d}: rows per bucket {m['rows']}; {rows.too_long} conversations longer "
+                 f"than {buckets[-1]} dropped whole (longest {rows.longest_dropped})")
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -740,6 +774,11 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="score this `generate` file instead of self-generating "
                         "(training rows from its conversations, valid/ from its "
                         "held-out ones)")
+    t.add_argument("--buckets", default=None, metavar="S1,S2,...",
+                   help="with --student-template: length-bucketed caches, one per row "
+                        "length (replaces --seq-len); each conversation whole in the "
+                        "smallest that holds it, longer than the largest dropped and "
+                        "counted, never clipped")
     t.add_argument("--student-template",
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "

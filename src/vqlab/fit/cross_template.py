@@ -15,8 +15,11 @@ the student's position predicting it (`Rows.remap`).
 
 MASK. Every other position (the prompt, the template's framing, the row's
 padding) gets loss weight 0 (topk_cache.WEIGHTS). One conversation per row,
-truncated to the row length, never packed with another, so no position
-sees a second conversation through its context.
+never packed with another, so no position sees a second conversation
+through its context. At one row length (`build_rows`) a long answer is
+truncated to it; under length buckets (`bucket_rows`, `targets --buckets`)
+each conversation goes whole into the smallest bucket that holds it, and
+one longer than the largest is dropped and counted, never clipped.
 
 EXTRA IDS. Ids the teacher's tokenizer has that the student's spells
 differently or lacks, plus any named (`drop_ids`; Qwen3.8's seven audio
@@ -29,7 +32,7 @@ MAX_DROPPED_MASS is refused.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -129,38 +132,95 @@ class Rows:
         return transform
 
 
-def build_rows(recs: Iterable[dict], teacher_tok, student_tok, seq_len: int,
-               pad_teacher: int, pad_student: int, n_rows: int | None = None) -> Rows:
-    """One row per aligned conversation (in file order, up to `n_rows`),
-    its answer truncated so both prompts and it fit `seq_len`. A
-    conversation whose prompt alone fills the row is refused."""
-    teacher, student, weights, spans = [], [], [], []
-    refused: dict[str, int] = {}
+def row_need(a: Aligned) -> int:
+    """Row positions `a` needs whole: both prompts' predicting positions up
+    to the longer one, then one per answer token (position p predicts
+    token p+1, so the last token needs no position of its own)."""
+    return max(len(a.teacher_prompt), len(a.student_prompt)) - 1 + len(a.answer)
+
+
+def _aligned(recs: Iterable[dict], teacher_tok, student_tok, refused: dict[str, int]
+             ) -> Iterator[Aligned]:
+    """The records that align, in file order; the others counted by reason."""
     for rec in recs:
-        if n_rows is not None and len(teacher) >= n_rows:
-            break
         a = align(rec, teacher_tok, student_tok)
         if isinstance(a, str):
             refused[a] = refused.get(a, 0) + 1
             continue
+        yield a
+
+
+def _rows(kept: list[tuple[Aligned, int]], seq_len: int, pad_teacher: int,
+          pad_student: int, refused: dict[str, int]) -> Rows:
+    """Rows of `seq_len` from (conversation, answer tokens kept) pairs."""
+    teacher, student, weights, spans = [], [], [], []
+    for a, n in kept:
         # position p predicts token p+1: answer token i (row position
-        # len(prompt) + i) is predicted at len(prompt) - 1 + i, so a row
-        # holds predictions of its first seq_len - (len(prompt) - 1)
+        # len(prompt) + i) is predicted at len(prompt) - 1 + i
         t0, s0 = len(a.teacher_prompt) - 1, len(a.student_prompt) - 1
-        n = min(len(a.answer), seq_len - max(t0, s0))
-        if n <= 0:
-            refused[PROMPT_FILLS] = refused.get(PROMPT_FILLS, 0) + 1
-            continue
-        t = _padded(a.teacher_prompt + a.answer[:n], seq_len, pad_teacher)
-        s = _padded(a.student_prompt + a.answer[:n], seq_len, pad_student)
+        teacher.append(_padded(a.teacher_prompt + a.answer[:n], seq_len, pad_teacher))
+        student.append(_padded(a.student_prompt + a.answer[:n], seq_len, pad_student))
         w = np.zeros(seq_len, np.float32)
         w[s0:s0 + n] = 1.0
-        teacher.append(t)
-        student.append(s)
         weights.append(w)
         spans.append((t0, s0, n))
     return Rows(_stack(teacher, seq_len, np.int32), _stack(student, seq_len, np.int32),
                 _stack(weights, seq_len, np.float32), spans, refused)
+
+
+def build_rows(recs: Iterable[dict], teacher_tok, student_tok, seq_len: int,
+               pad_teacher: int, pad_student: int, n_rows: int | None = None) -> Rows:
+    """One row per aligned conversation (in file order, up to `n_rows`),
+    its answer truncated so both prompts and it fit `seq_len`. A
+    conversation whose prompt alone fills the row is refused. (`bucket_rows`
+    never truncates: it drops what does not fit.)"""
+    refused: dict[str, int] = {}
+    kept: list[tuple[Aligned, int]] = []
+    for a in _aligned(recs, teacher_tok, student_tok, refused):
+        n = min(len(a.answer), seq_len - (row_need(a) - len(a.answer)))
+        if n <= 0:
+            refused[PROMPT_FILLS] = refused.get(PROMPT_FILLS, 0) + 1
+            continue
+        kept.append((a, n))
+        if n_rows is not None and len(kept) >= n_rows:
+            break
+    return _rows(kept, seq_len, pad_teacher, pad_student, refused)
+
+
+@dataclass
+class BucketedRows:
+    """`bucket_rows`' result: each bucket's rows (every bucket, possibly
+    empty), the refusals (misaligned: `check_refusals` rates them) and the
+    conversations dropped whole for being longer than the largest bucket
+    (the rule, not a refusal: never clipped, never rated)."""
+    rows: dict[int, Rows]
+    refused: dict[str, int]
+    too_long: int
+    longest_dropped: int        # the longest dropped conversation's row_need (0: none)
+
+    @property
+    def spans(self) -> list[tuple[int, int, int]]:
+        return [s for r in self.rows.values() for s in r.spans]
+
+
+def bucket_rows(recs: Iterable[dict], teacher_tok, student_tok, buckets: Sequence[int],
+                pad_teacher: int, pad_student: int) -> BucketedRows:
+    """Each aligned conversation (in file order) WHOLE in the smallest of
+    `buckets` (ascending row lengths) that holds it (`row_need`); one
+    longer than the largest is dropped and counted, never truncated."""
+    refused: dict[str, int] = {}
+    kept: dict[int, list[tuple[Aligned, int]]] = {b: [] for b in buckets}
+    too_long = longest = 0
+    for a in _aligned(recs, teacher_tok, student_tok, refused):
+        need = row_need(a)
+        fit = next((b for b in buckets if need <= b), None)
+        if fit is None:
+            too_long += 1
+            longest = max(longest, need)
+            continue
+        kept[fit].append((a, len(a.answer)))
+    return BucketedRows({b: _rows(k, b, pad_teacher, pad_student, {})
+                         for b, k in kept.items()}, refused, too_long, longest)
 
 
 def _stack(rows: list, seq_len: int, dtype) -> np.ndarray:

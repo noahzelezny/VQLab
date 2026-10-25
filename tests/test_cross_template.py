@@ -109,3 +109,23 @@ def test_refusal_and_dropped_mass_thresholds():
     assert X.check_dropped({"answer_positions": 1e4, "dropped_mass": 1.0}, "ok") == 1e-4
     with pytest.raises(DistillError, match="lacks"):
         X.check_dropped({"answer_positions": 10.0, "dropped_mass": 1.0}, "bad")
+
+
+def test_bucket_rows_put_each_conversation_whole_in_the_smallest_bucket_that_holds_it():
+    # the teacher's prompt is 5 ids: a conversation needs 4 + len(answer) positions
+    recs = [_rec("a", [10] * 3), _rec("b", [10] * 4), _rec("c", [10] * 5),
+            _rec("d", [10] * 12), _rec("e", [10] * 13), _rec("f", [10, 30])]
+    b = X.bucket_rows(recs, TEACHER, STUDENT, (8, 16), 0, 0)
+    assert [len(b.rows[8].spans), len(b.rows[16].spans)] == [2, 2]
+    assert b.rows[8].student.shape == (2, 8) and b.rows[16].student.shape == (2, 16)
+    assert [n for _, _, n in b.rows[16].spans] == [5, 12]     # whole, never clipped
+    assert b.too_long == 1 and b.longest_dropped == 17
+    assert sum(b.refused.values()) == 1 and len(b.spans) == 4  # the audio id: refused
+
+
+def test_a_conversation_exactly_filling_a_bucket_is_kept_whole():
+    a = X.align(_rec("a", [10] * 4), TEACHER, STUDENT)
+    assert X.row_need(a) == 8
+    b = X.bucket_rows([_rec("a", [10] * 4)], TEACHER, STUDENT, (8,), 0, 0)
+    t0, _, n = b.rows[8].spans[0]
+    assert n == 4 and t0 + n == 8 and b.too_long == 0

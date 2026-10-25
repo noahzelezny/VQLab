@@ -244,3 +244,43 @@ def test_a_partial_without_its_teacher_rows_is_discarded(tmp_path):
     T.write_split(model, tmp_path / "c", ident, 2, lambda: rows)
     toks = np.array(mx.load(str(tmp_path / "c" / "tokens.safetensors"))["tokens"])
     assert (toks == rows).all()
+
+
+def test_parse_buckets_sorts_and_refuses_bad_specs():
+    assert T.parse_buckets("16384,4096, 8192") == (4096, 8192, 16384)
+    for bad in ("", "4096,4096", "0,8", "4k"):
+        with pytest.raises(DistillError):
+            T.parse_buckets(bad)
+
+
+def _bucketed(tmp_path, sizes=(8, 16), rows=(3, 2)):
+    """A bucketed split by hand: one tiny cache per bucket, then the manifest."""
+    teacher = sm.tiny_lm()
+    root = tmp_path / "set"
+    for s, n in zip(sizes, rows, strict=True):
+        sm.tiny_targets(teacher, np.full((n, s), s % 7, dtype=np.int32),
+                        root / T.bucket_dir(s))
+    T.write_manifest(root, {"teacher": "t", "source": T.SCORED_TEXT}, sizes,
+                     dict(zip(sizes, rows, strict=True)), 1, 40, {})
+    return root
+
+
+def test_a_bucketed_split_opens_as_its_buckets_shortest_first(tmp_path):
+    root = _bucketed(tmp_path, (16, 8), (2, 3))
+    t = T.open_targets(root)
+    assert isinstance(t, T.Bucketed) and t.sizes == [8, 16] and len(t) == 5
+    assert t.seq_len == 16 and T.read_meta(root)["buckets"] == [8, 16]
+    m = json.loads((root / T.BUCKETS).read_text())
+    assert m["rows"] == {"8": 3, "16": 2} and m["dropped_too_long"] == 1
+    assert set(m["meta_sha256"]) == {"8", "16"} and T.meta_file(root).name == T.BUCKETS
+    with pytest.raises(DistillError, match="clip"):
+        T.open_targets(root, prefix=4)
+    single = T.open_targets(root / T.bucket_dir(8))         # one cache: unchanged
+    assert isinstance(single, T.Targets) and single.seq_len == 8
+
+
+def test_an_empty_bucket_has_no_cache_and_a_bucketed_valid_split_is_found(tmp_path):
+    root = _bucketed(tmp_path)
+    T.write_manifest(root / T.VALID, {"teacher": "t"}, (8, 16), {8: 0, 16: 0}, 0, 0, {})
+    assert T.valid_split(root) == [root / T.VALID]
+    assert T.cache_dirs(root / T.VALID) == []
