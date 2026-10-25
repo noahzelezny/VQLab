@@ -171,9 +171,11 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
                   for r in todo)
     batch = min(a.batch_size, len(todo))
     budget = _kv_budget(a, art.size(), art.config, batch, longest)
-    mem = memory.guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
-                                               a.max_tokens, budget),
-                       "generation", a.force_memory, _log)
+    need = selfgen.memory_estimate(art.size(), art.config, batch, longest, a.max_tokens,
+                                   budget)
+    _log(f"generation estimate {need / GIB:.1f} GiB against the GPU's working set of "
+         f"{memory.gpu_working_set_bytes() / GIB:.1f} GiB")
+    mem = memory.guard(need, "generation", a.force_memory, _log)
     admission = selfgen.Admission(art.config, budget,
                                   selfgen.ADMIT_GAP_STEPS if budget is not None else 0)
     run = {"memory": mem, "batch_size": a.batch_size, "longest_prompt": longest,

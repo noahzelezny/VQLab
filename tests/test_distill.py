@@ -75,7 +75,7 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
     monkeypatch.setattr(loader, "load_artifact", refuse)
     monkeypatch.setattr(memory, "require_bytes", require)
-    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 9)
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 12)
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
@@ -182,7 +182,7 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
     monkeypatch.setattr(loader, "load_artifact", lambda _p: (None, None))
     monkeypatch.setattr(memory, "guard", lambda need, *_a: guarded.append(need) or {})
-    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 9)
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 12)
     monkeypatch.setattr(selfgen, "generate_local", generate_local)
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")

@@ -681,17 +681,29 @@ def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_token
             + mem_estimate.logits_bytes(batch_size, t["vocab_size"], copies=2))
 
 
+# What the default KV budget leaves unspent below the room it is given,
+# beyond ONE SEQUENCE's cache peak at the run's shape: memory the estimate
+# does not price (the decode step's activations, a prefill chunk, sampling
+# and mask buffers, the buffer cache between clears). NOT MEASURED: no clean
+# peak of a long generate run exists yet (the batch-6 run that held ~26%
+# of 96 GiB free predates the moved-cache release); replace it with the
+# measured residue once a run records one.
+UNPRICED_BYTES = 2 * GIB
+
+
 def default_kv_budget(room: int, weights_bytes: int, cfg: dict, batch_size: int,
                       prompt_tokens: int, max_tokens: int) -> int:
     """`--kv-budget` when none is given: the `room` a job may use here
-    (memory.usable_bytes) less the weights and the logits, never less than
-    one sequence of the longest prompt (a box too small then pauses at the
-    guard instead of admitting nothing) nor more than the whole batch
-    needs."""
+    (memory.usable_bytes) less the weights and the logits (kv_room) and a
+    slack of one sequence's cache peak plus UNPRICED_BYTES, so the budget
+    never spends to the guard's headroom; never less than one sequence of
+    the longest prompt (a box too small then pauses at the guard instead of
+    admitting nothing) nor more than the whole batch needs."""
     t = text_config(cfg)
     one = cache_peak_bytes(t, [prompt_tokens + max_tokens])
     whole = cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
-    return max(one, min(whole, kv_room(room, weights_bytes, t, batch_size)))
+    spare = kv_room(room, weights_bytes, t, batch_size) - one - UNPRICED_BYTES
+    return max(one, min(whole, spare))
 
 
 def kv_room(room: int, weights_bytes: int, cfg: dict, batch_size: int) -> int:

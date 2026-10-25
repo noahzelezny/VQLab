@@ -498,7 +498,7 @@ def test_the_default_kv_budget_is_the_room_beside_the_weights():
     one = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384])
     whole = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384] * 12)
     logits = mem_estimate.logits_bytes(12, 248320, copies=2)
-    room = WEIGHTS_27B + logits + 5 * one + 1
+    room = WEIGHTS_27B + logits + 6 * one + selfgen.UNPRICED_BYTES + 1
     assert selfgen.default_kv_budget(room, WEIGHTS_27B, QWEN_27B, 12, 400, 16384) == 5 * one + 1
     assert selfgen.budget_slots(5 * one + 1, QWEN_27B, 12, 400, 16384) == 5
     # never more than the batch needs, never less than one sequence
