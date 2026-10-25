@@ -843,13 +843,13 @@ def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
     return finished, jobs
 
 
-def finished_answers(path: Path) -> tuple[list[dict], int]:
-    """An answer file's answers that did not stop at their cap (stop_of,
-    against the file record's --max-tokens; one nothing says the stop of is
-    kept), and how many did."""
+def finished_answers(path: Path) -> tuple[list[dict], list[dict]]:
+    """An answer file's answers -> (the ones that did not stop at their cap,
+    the ones that did), by stop_of against the file record's --max-tokens
+    (one nothing says the stop of is kept)."""
     cap, recs = file_cap(path), read_answers(path)
-    kept = [r for r in recs if stop_of(r, cap) != STOP_LENGTH]
-    return kept, len(recs) - len(kept)
+    capped = [r for r in recs if stop_of(r, cap) == STOP_LENGTH]
+    return [r for r in recs if stop_of(r, cap) != STOP_LENGTH], capped
 
 
 def file_cap(path: Path) -> int | None:

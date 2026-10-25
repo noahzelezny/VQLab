@@ -461,6 +461,8 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
                            student_template=str(student_dir), force_memory=True,
                            drop_ids="21", include_capped=False)
     out = tmp_path / "cache"
+    said: list[str] = []
+    monkeypatch.setattr(distill, "_log", said.append)
     distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
                          {"forced": True})
     t = targets.Targets.load(out)
@@ -473,6 +475,8 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     assert not np.isin(np.array(t.batch(range(3))[1]), [21, 94, 95])[
         np.array(t.batch(range(3))[2]) > -60000].any()
     assert len(targets.Targets.load(out / targets.VALID)) == 1
+    assert any("3 conversations" in m and "(1 stopped at their cap skipped" in m
+               for m in said)
     lp = t.batch(range(1))[2]
     assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k
     assert np.all(np.array(lp[0, 5:]) == np.float16(-65504))

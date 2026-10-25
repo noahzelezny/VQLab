@@ -360,13 +360,11 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                   if f.exists()},
               "loss_weights": "answer", "drop_ids": drop.tolist()}
     if a.include_capped:
-        recs, capped = selfgen.read_answers(text), 0
+        recs, capped = selfgen.read_answers(text), []
     else:
         recs, capped = selfgen.finished_answers(text)
     if capped:      # in the identity only when some were left out: older caches still match
-        source["capped_answers_skipped"] = capped
-        _log(f"{capped} answers of {text} stopped at their cap: skipped "
-             f"(--include-capped keeps them)")
+        source["capped_answers_skipped"] = len(capped)
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         rows = cross_template.build_rows(
             (r for r in recs if bool(r.get("holdout")) == holdout), tok, stok, a.seq_len,
@@ -378,8 +376,10 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                 raise DistillError(f"{text} has no conversation that aligns")
             _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
             continue
+        skipped = sum(bool(r.get("holdout")) == holdout for r in capped)
         _log(f"{d}: {len(rows.spans)} conversations, "
-             f"{int(rows.weights.sum())} answer positions")
+             f"{int(rows.weights.sum())} answer positions ({skipped} stopped at their cap "
+             f"skipped{'' if a.include_capped else '; --include-capped keeps them'})")
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
                                           a.seq_len, a.top_k, a.batch_size)
         student = targets.StudentRows(
@@ -806,7 +806,10 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                         "conversation per row, answer positions only weighted)")
     t.add_argument("--include-capped", action="store_true",
                    help="with --student-template: keep answers that stopped at their cap "
-                        "(stop 'length'; skipped and counted by default)")
+                        "(stop 'length'; skipped and counted by default, since a whole "
+                        "conversation per row makes a capped answer an unfinished one; "
+                        "without --student-template rows are --seq-len slices of the "
+                        "packed text, which truncate answers anyway, and nothing is skipped)")
     t.add_argument("--drop-ids", default=None,
                    help="with --student-template: teacher ids (e.g. 248070-248076) to drop "
                         "from its top-k besides the ones the student's vocabulary lacks "
