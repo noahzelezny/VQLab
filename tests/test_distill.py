@@ -47,7 +47,8 @@ def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
     from vqlab.fit import selfgen
     monkeypatch.setattr(config, "require_storage", lambda _p: None)
     src, prompts, out = tmp_path / "a.jsonl", tmp_path / "p.jsonl", tmp_path / "b.jsonl"
-    prompts.write_text("")
+    prompts.write_text("".join(json.dumps({"id": i, "messages": []}) + "\n"
+                               for i in ("done", "cut")))
     recs = [{"id": i, "messages": [], "tokens": [1] * (1 + n), "prompt_tokens": 1}
             for i, n in (("done", 1), ("cut", 4), ("cut2", 4))]
     src.write_text("".join(json.dumps(r) + "\n" for r in recs))
@@ -61,6 +62,11 @@ def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
     argv = ["generate", "--model", str(tmp_path), "--prompts", str(prompts), "--out",
             str(out), "--continue-capped", str(src), "--max-tokens", "16"]
     a = distill.parser().parse_args(argv)
+    with pytest.raises(DistillError, match="answer no prompt"):     # cut2 is not asked
+        distill.cmd_generate(a)
+    with prompts.open("a") as f:
+        f.write(json.dumps({"id": "cut2", "messages": []}) + "\n")
+    assert not selfgen.answer_record_path(out).exists()     # refused before any write
     assert distill.cmd_generate(a) == 0
     assert ran == [(["cut", "cut2"], 1, 16)]
     rec = json.loads(selfgen.answer_record_path(out).read_text())

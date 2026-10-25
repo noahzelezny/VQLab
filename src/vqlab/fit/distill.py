@@ -140,11 +140,12 @@ def cmd_generate(a) -> int:
             raise DistillError("--continue-capped decodes here: it cannot use --endpoint")
         src = Path(a.continue_capped)
         record["continued_from"] = {"file": str(src.resolve()), "sha256": sha256_file(src)}
+        finished, jobs = _capped_source(a)
     selfgen.check_answer_record(out, record)
     selfgen.drop_torn_tail(out)
     done = {r["id"] for r in read_jsonl(out)}
     if a.continue_capped:
-        return _continue_capped(a, out, how, done)
+        return _continue_capped(a, out, how, done, finished, jobs)
     todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
             if r["id"] not in done and selfgen.shard_of(r["id"], a.shards) == a.shard]
     _log(f"{len(done)} answered already, {len(todo)} to go "
@@ -162,11 +163,23 @@ def cmd_generate(a) -> int:
     return 0
 
 
-def _continue_capped(a, out: Path, how: selfgen.Sampling, done: set[str]) -> int:
-    """generate --continue-capped: this shard's finished answers not yet in
-    --out copied over, then its capped ones continued here
-    (selfgen.continuation), resuming by id."""
+def _capped_source(a) -> tuple[list[dict], list[selfgen.Job]]:
+    """--continue-capped's file split (selfgen.continuation), refused before
+    --out's record is written when an answer's id is not in --prompts."""
     finished, jobs = selfgen.continuation(Path(a.continue_capped), a.max_tokens)
+    asked = {r["id"] for r in read_jsonl(Path(a.prompts), strict=True)}
+    stray = sorted(({r["id"] for r in finished} | {j.row["id"] for j in jobs}) - asked)
+    if stray:
+        raise DistillError(f"{len(stray)} answers of {a.continue_capped} answer no prompt "
+                           f"of {a.prompts} (e.g. {stray[:3]}): give the prompt file it "
+                           f"was written from")
+    return finished, jobs
+
+
+def _continue_capped(a, out: Path, how: selfgen.Sampling, done: set[str],
+                     finished: list[dict], jobs: list[selfgen.Job]) -> int:
+    """generate --continue-capped: this shard's finished answers not yet in
+    --out copied over, then its capped ones continued here, resuming by id."""
 
     def mine(i: str) -> bool:
         return i not in done and selfgen.shard_of(i, a.shards) == a.shard
@@ -717,7 +730,10 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
     g.add_argument("--continue-capped", metavar="ANSWERS.jsonl",
                    help="continue this answer file's answers that hit their cap (stop "
                         "'length') from their own ids until EOS or a whole answer of "
-                        "--max-tokens; its finished answers are copied as they are")
+                        "--max-tokens; its finished answers are copied as they are. The "
+                        "file must be finished (no run still writing it): --out records its "
+                        "sha256 and a resume against a changed file is refused. --prompts "
+                        "must be the prompt file it answers")
     g.add_argument("--batch-size", type=int, default=32,
                    help="the most sequences decoded at once (refilled as each finishes)")
     g.add_argument("--kv-budget", type=float, default=None, metavar="GIB",
