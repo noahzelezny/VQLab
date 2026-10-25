@@ -20,7 +20,9 @@ generation over
 
 and reports per family the score, the mean thinking length (tokens inside
 <think>...</think>), a refusal-phrase rate and the truncated-thinking count
-(a reply whose think block never closed: no answer, a fail), as a JSON
+(a reply whose think block never closed: no answer, a fail; on IFEval
+the item and every checker-covered instruction fail, ids without a checker
+stay unscored), as a JSON
 file and a table. Code runs only under macOS sandbox-exec (code_sandbox);
 elsewhere the humaneval family is refused.
 
@@ -271,11 +273,15 @@ GRADERS: dict[str, Callable[[Item, str], dict]] = {
 # -------------------------------------------------------------- harness
 def grade_split(family: str, item: Item, split: Split) -> dict:
     """The family's grade of an answer; a truncated think block is a fail
-    with nothing to grade (on IFEval, every one of its instructions fails)."""
+    with nothing to grade (on IFEval the item fails and so does every
+    instruction a checker covers; the rest stay unscored, as on any reply)."""
     if split.truncated:
         fail = {"pass": False, "error": "thinking never closed"}
         if family == "ifeval":
-            fail |= {"instructions": dict.fromkeys(item.gold["ids"], False), "unscored": []}
+            ids = item.gold["ids"]
+            fail |= {"instructions": {i: False if i in ifeval_checks.CHECKERS else None
+                                      for i in ids},
+                     "unscored": [i for i in ids if i not in ifeval_checks.CHECKERS]}
         return fail
     return GRADERS[family](item, split.answer)
 
@@ -300,7 +306,8 @@ def run_family(family: str, items: Sequence[Item], generate: Generate,
 
 def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict:
     """Score over the scored items, mean thinking tokens, refusal rate and
-    truncated-thinking count; HumanEval names the tests `items` ran (its
+    truncated-thinking count (a truncated item is scored a fail, never
+    skipped; an IFEval one fails each checker-covered instruction); HumanEval names the tests `items` ran (its
     `metric`), IFEval adds instruction-level accuracy, the unscored ids and
     whether its checkers are the official ones."""
     scored = [r["pass"] for r in rows if r["pass"] is not None]

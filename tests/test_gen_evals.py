@@ -281,3 +281,19 @@ def test_a_truncated_ifeval_reply_fails_every_instruction():
     row = {"id": item.id, **g, "think_tokens": 2, "refusal": False, "truncated_thinking": True}
     summ = G.summarize("ifeval", [row], [item])
     assert (summ["score"], summ["instruction_score"], summ["truncated_thinking"]) == (0.0, 0.0, 1)
+    assert g["unscored"] == [] and summ["unscored_ids"] == []
+
+
+def test_a_truncated_ifeval_reply_leaves_uncovered_ids_unscored():
+    """An id no checker covers stays unscored on a truncated reply too; the
+    item still fails (the all-fail rule) and the summary names the id."""
+    assert "made:up" not in G.ifeval_checks.CHECKERS
+    item = G.Item("ifeval", "ifeval/2", [], {"ids": ["punctuation:no_comma", "made:up"],
+                                             "kwargs": [{}, {}]})
+    g = G.grade_split("ifeval", item, G.Split("never closed", "", truncated=True))
+    assert g["pass"] is False and g["unscored"] == ["made:up"]
+    assert g["instructions"] == {"punctuation:no_comma": False, "made:up": None}
+    row = {"id": item.id, **g, "think_tokens": 2, "refusal": False, "truncated_thinking": True}
+    summ = G.summarize("ifeval", [row], [item])
+    assert (summ["score"], summ["instruction_score"]) == (0.0, 0.0)
+    assert summ["unscored_ids"] == ["made:up"]
