@@ -28,8 +28,8 @@ from vqlab.core.artifacts.artifact import (
     INDEX,
     Artifact,
     read_header,
+    routed_experts,
     tensor_class,
-    text_config,
 )
 
 # dtype -> bytes/element, as safetensors spells them
@@ -116,19 +116,6 @@ def _component(name: str) -> tuple[str, str]:
     return "other", DENSE
 
 
-def _routing(cfg: dict) -> tuple[int | None, int | None]:
-    """(routed expert count, experts per token) from config.json.
-
-    Families spell the count three ways: `num_experts` (Qwen),
-    `num_local_experts` (Mixtral-style), `n_routed_experts` (GLM/DeepSeek).
-    Missing the last one billed every GLM expert dense (108-254 GB/token).
-    """
-    text = text_config(cfg)
-    n_exp = (text.get("num_experts") or text.get("num_local_experts")
-             or text.get("n_routed_experts"))
-    return n_exp, text.get("num_experts_per_tok")
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="weight bytes read per decode token, by component")
@@ -148,7 +135,7 @@ def main() -> int:
 
     art = Path(a.artifact)
     cfg = json.loads((art / "config.json").read_text())
-    n_exp, top_k = _routing(cfg)
+    n_exp, top_k = routed_experts(cfg)
     if not n_exp or not top_k:
         print("note: no MoE routing in config; treating every tensor as dense",
               file=sys.stderr)

@@ -399,6 +399,49 @@ def text_config(cfg: dict) -> dict:
     return cfg.get("text_config") or cfg
 
 
+def routed_experts(cfg: dict) -> tuple[int | None, int | None]:
+    """(routed expert count, experts per token) from config.json, (None,
+    None) for a dense model. Families spell the count three ways:
+    `num_experts` (Qwen), `num_local_experts` (Mixtral-style),
+    `n_routed_experts` (GLM/DeepSeek). Missing the last one once billed
+    every GLM expert dense (108-254 GB/token, bench/active_bytes)."""
+    text = text_config(cfg)
+    n_exp = (text.get("num_experts") or text.get("num_local_experts")
+             or text.get("n_routed_experts"))
+    return n_exp, text.get("num_experts_per_tok")
+
+
+class MoeLayout(NamedTuple):
+    """A MoE layer's per-token shape: experts, how many route a token, each
+    one's width, and the always-on shared experts' total width (0: none)."""
+    experts: int
+    top_k: int
+    intermediate: int
+    shared_intermediate: int
+
+
+def moe_layout(cfg: dict) -> MoeLayout | None:
+    """The MoE layout of a config.json dict (None: dense), every family's
+    spelling: routed counts as `routed_experts`; an expert's width
+    `moe_intermediate_size` (Mixtral-style: `intermediate_size`); the
+    shared experts as `shared_expert_intermediate_size` (Qwen) or
+    `n_shared_experts` x the expert width (GLM/DeepSeek). A MoE whose
+    per-token routing or expert width it cannot read raises ValueError
+    rather than pricing it as something else."""
+    t = text_config(cfg)
+    experts, top_k = routed_experts(t)
+    if not experts:
+        return None
+    width = t.get("moe_intermediate_size") or (
+        t.get("intermediate_size") if t.get("num_local_experts") else None)
+    if not top_k or not width:
+        raise ValueError(f"an unknown MoE layout: {experts} experts, top-k {top_k}, "
+                         f"expert width {width}")
+    shared = (t.get("shared_expert_intermediate_size")
+              or (t.get("n_shared_experts") or 0) * width)
+    return MoeLayout(experts, top_k, width, shared)
+
+
 def text_layer_bytes(path, skip: Callable[[str], bool] | None = None) -> dict[int, int]:
     """Text-weight bytes per decoder layer (-1: the top-level tensors, the
     embedding, final norm and head): what a layer-streamed pass holds is

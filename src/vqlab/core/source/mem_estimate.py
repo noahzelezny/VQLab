@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from vqlab.core.artifacts.artifact import text_config
+from vqlab.core.artifacts.artifact import moe_layout, text_config
 from vqlab.core.source import topk_cache
 
 FP32_BYTES = 4
@@ -118,12 +118,13 @@ def mlp_bytes_per_token(cfg: dict) -> int:
     projections, or each of the top-k experts' plus the shared expert's)."""
     t = text_config(cfg)
     h = t["hidden_size"]
-    if t.get("num_experts"):
-        width = t["num_experts_per_tok"] * (h + 3 * t["moe_intermediate_size"])
-        if t.get("shared_expert_intermediate_size"):
-            width += h + 3 * t["shared_expert_intermediate_size"]
-    else:
+    moe = moe_layout(t)
+    if moe is None:
         width = h + 3 * t["intermediate_size"]
+    else:
+        width = moe.top_k * (h + 3 * moe.intermediate)
+        if moe.shared_intermediate:
+            width += h + 3 * moe.shared_intermediate
     return MLP_SAVED_COPIES * width * FP32_BYTES
 
 
