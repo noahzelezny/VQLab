@@ -279,9 +279,8 @@ def attention_rounding_only(r: Parity) -> bool:
 
 
 def chunk_rounding_only(r: Parity) -> bool:
-    """A chunked step off its whole step by summation order alone."""
-    return (r.grad_err <= CHUNK_ROUNDING and r.param_diff <= CHUNK_ROUNDING
-            and abs(r.loss - r.ref_loss) <= CHUNK_ROUNDING * abs(r.ref_loss))
+    """A chunked step off its whole step by fp32 summation order alone."""
+    return rounding_only(r, CHUNK_ROUNDING)
 
 
 # the segmented scan's check: 160-token rows (two whole recurrence chunks of
