@@ -745,3 +745,54 @@ def test_a_reserve_and_isolated_runaways_keep_greedy_answers(tiny, cpu, monkeypa
     assert rec["isolations"] > 0 and rec["admissions"] == len(PROMPTS)
     assert (rec["kv_reserve_tokens"], rec["isolate_tokens"]) == (2, 6)
     assert admission.held == []             # every one set apart ran
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_live_caches_past_the_budget_force_a_recycle_and_keep_greedy_answers(
+        tiny, cpu, monkeypatch, hybrid):
+    """The budget is a hard cap: priced token by token (KV_STEP 1), a reserve
+    of 2 admits rows that then outgrow a budget of two 10-token rows; each
+    over-budget step forces a recycle that sets the longest apart, the held
+    ones run in budgeted batches, and greedy answers equal the plain run's,
+    recycling on, on both tiny models."""
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(mem_estimate, "KV_STEP", 1)
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 100)    # every recycle forced
+    admission = selfgen.Admission(TINY_LLAMA, selfgen.cache_peak_bytes(TINY_LLAMA, [10] * 2),
+                                  0, reserve_tokens=2)
+    got = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
+                                          admission=admission))
+    assert got == want
+    rec = admission.record()
+    assert rec["forced_recycles"] > 0 and rec["isolations"] > 0
+    assert rec["over_budget_steps"] >= rec["forced_recycles"]
+
+
+def test_a_held_batch_takes_what_fits_at_the_whole_cap_at_the_27b_shape():
+    """Ten held 32k runaways under a budget of four whole answers: the held
+    batch takes four (each at prompt + cap, the insert's copy priced), not
+    --batch-size; one that fits nowhere still runs alone."""
+    final = 1000 + 32768
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [final] * 4)
+    admission = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    assert admission.held_batch([final] * 4, 16) == 4
+    # the six left held are priced too, so ten at once take fewer than four
+    assert admission.held_batch([final] * 10, 16) < 4
+    assert selfgen.Admission(QWEN_27B, 1).held_batch([final] * 3, 16) == 1
+
+
+def test_the_longest_live_rows_are_set_apart_until_the_rest_fits_at_the_27b_shape():
+    """Sixteen live rows that grew past the budget: the longest leave the
+    batch (held unpadded) until the rest, at its current lengths, fits."""
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [12000] * 8)
+    admission = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    lengths = [3000] * 12 + [30000, 28000, 26000, 24000]
+    moving = [selfgen._Live(k, [0] * (n - 1), []) for k, n in enumerate(lengths)]
+    stay, apart = selfgen._set_apart(moving, lambda m: len(m.answer) + 1, admission, True)
+    assert max(len(m.answer) + 1 for m in apart) == 30000
+    assert all(len(m.answer) + 1 == 3000 for m in stay)
+    admission.held = [len(m.answer) + 1 for m in apart]
+    assert admission.fits([3000] * len(stay))
+    assert [m.index for m in stay] == sorted(m.index for m in stay)   # order kept

@@ -252,27 +252,33 @@ class Admission:
     projection: mlx-lm pads every row of the batch cache to the longest, so
     the oldest live sequence sets every row's length. But answers are
     heavy-tailed (the 27B's mostly end at 1-9k under a 32k cap), so pricing
-    every one at its cap runs half the slots that fit. A reserve prices
-    what the batch can grow by before it is checked again: every step the
-    live caches at their CURRENT lengths are priced, and once they exceed
-    the budget (`over_budget_steps`) no prompt starts until finishes bring
-    them back under, since every projection is at least the current length.
-    What a reserve cannot do is shrink a batch already admitted: live
-    sequences keep growing until they end, so the overshoot past the budget
-    is bounded by their growth beyond the reserve, and the memory watchdog
-    (it pauses the run; finished answers stand) is the backstop for it.
-    Size the reserve from the run's answer lengths (a high quantile, e.g.
-    p90) and keep the budget's slack (default_kv_budget) for the tail.
-    `isolate_tokens` (`--isolate-tokens`): at a recycle, a live sequence
-    longer than this leaves the batch and waits apart (its cache held, and
-    priced), so the short answers stop attending over its padded rows; the
-    held ones run together, a batch of their own, once nothing else is
-    left. `gap_steps` staggers starts (0: every free slot at once, the
-    unbudgeted path). `--batch-size` stays the upper bound on live
-    sequences. Prompts start in file order: when the head of the queue does
-    not fit, it waits and no shorter prompt behind it is let past (the
-    order stays the file's, and a long prompt is never starved). None of
-    this changes an answer, only the schedule: greedy text is the same."""
+    every one at its cap runs half the slots that fit.
+
+    A reserve alone cannot shrink a batch already admitted, and survivors
+    are exactly the long answers, so the budget is a HARD cap, enforced
+    every step: when the live caches at their CURRENT lengths price past it
+    (`over`, counted in `over_budget_steps`), the generator recycles at
+    once (forced_recycles) and continuous_answers sets the longest live
+    sequences apart until the rest fits, which also ends the rest's padding
+    to their length. The memory watchdog is NOT this backstop (a pressure
+    level can arrive after Metal's working set is already exceeded).
+    `isolate_tokens` (`--isolate-tokens`): at any recycle, live sequences
+    longer than this are set apart too. A set-apart sequence waits with its
+    cache held (priced unpadded); the held ones run as batches of their own,
+    each taken in order while it fits priced at prompt + its whole cap
+    (`held_batch`), as soon as nothing is live, no prompt is left, or the
+    held ones alone fill the budget.
+
+    `gap_steps` staggers starts (0: every free slot at once, the unbudgeted
+    path). `--batch-size` stays the upper bound on live sequences. Prompts
+    start in file order: when the head of the queue does not fit, it waits
+    and no shorter prompt behind it is let past. None of this changes what
+    a sequence is conditioned on, only the schedule; tiny CPU models give
+    the same greedy text under every schedule (test_selfgen.py), but a
+    sequence's batch neighbours and a moved cache's re-insertion can change
+    its float rounding on a real model (F87: batch composition shifts
+    loglikelihoods), so greedy text at 27B is the same recipe, not
+    guaranteed the same ids."""
     cfg: dict | None = None             # the arch config pricing the budget
     budget_bytes: int | None = None     # None: --batch-size alone decides
     gap_steps: int = 0
@@ -284,6 +290,7 @@ class Admission:
     admissions: int = 0                 # prompts started
     isolations: int = 0                 # sequences moved apart at a recycle
     over_budget_steps: int = 0          # steps whose live caches priced past the budget
+    forced_recycles: int = 0            # recycles an over-budget step forced
 
     def project(self, current: int, final: int) -> int:
         """The length a sequence now `current` long, capped at `final`, is
@@ -302,13 +309,30 @@ class Admission:
         return self.budget_bytes is None or self.priced(projected) <= self.budget_bytes
 
     def note(self, live_tokens: int, live_sequences: int,
-             current: Sequence[int] = ()) -> None:
-        """Keep the peaks one decode step reached; count the step when its
-        live sequences, at their `current` lengths, priced past the budget."""
+             current: Sequence[int] = ()) -> bool:
+        """Keep the peaks one decode step reached -> whether its live
+        sequences, at their `current` lengths, priced past the budget
+        (counted; the generator then recycles)."""
         self.peak_live_tokens = max(self.peak_live_tokens, live_tokens)
         self.peak_live_sequences = max(self.peak_live_sequences, live_sequences)
-        if current and not self.fits(current):
-            self.over_budget_steps += 1
+        over = bool(current) and not self.fits(current)
+        self.over_budget_steps += over
+        return over
+
+    def held_batch(self, finals: Sequence[int], batch_size: int) -> int:
+        """How many of the held sequences (their whole `finals`, prompt +
+        cap, in order) the next held batch takes: while the batch at its
+        finals plus the rest still held fits, at most `batch_size`, and at
+        least one (a sequence that fits nowhere still has to finish)."""
+        n = 1
+        while n < min(len(finals), batch_size):
+            rest, self.held = self.held, list(finals[n + 1:])
+            ok = self.fits(finals[:n + 1])
+            self.held = rest
+            if not ok:
+                break
+            n += 1
+        return n
 
     def record(self) -> dict:
         """A run entry's admission facts (note_answer_run)."""
@@ -319,7 +343,8 @@ class Admission:
                 "peak_live_tokens": self.peak_live_tokens,
                 "peak_live_sequences": self.peak_live_sequences,
                 "admissions": self.admissions, "isolations": self.isolations,
-                "over_budget_steps": self.over_budget_steps}
+                "over_budget_steps": self.over_budget_steps,
+                "forced_recycles": self.forced_recycles}
 
 
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
@@ -565,19 +590,48 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
 
     def length(m: _Live) -> int:
         return len(prompts[m.index]) + len(m.answer)
+
+    def final(m: _Live) -> int:
+        return len(prompts[m.index]) + caps[m.index]
     while todo or moving or held:
-        if not todo and not moving:         # only the ones set apart are left
-            moving, held = held[:batch_size], held[batch_size:]
+        queue = todo
+        if held:
+            fills = admission.held_batch([final(m) for m in held], batch_size) < len(held)
+            if not moving or not todo or fills:     # a held batch, no prompt joins it
+                held += moving
+                n = admission.held_batch([final(m) for m in held], batch_size)
+                moving, held, queue = held[:n], held[n:], collections.deque()
         admission.held = [length(m) for m in held]
-        moving = yield from _one_generator(model, tokenizer, prompts, todo, moving, sampler,
+        moving = yield from _one_generator(model, tokenizer, prompts, queue, moving, sampler,
                                            caps, batch_size, check, admission)
-        iso = admission.isolate_tokens
-        long = [m for m in moving if iso is not None and length(m) > iso]
-        if long and (todo or len(long) < len(moving)):  # else they are the batch already
-            moving = [m for m in moving if length(m) <= iso]
-            held += long
-            admission.isolations += len(long)
+        moving, apart = _set_apart(moving, length, admission, bool(todo or held))
+        held += apart
         mx.clear_cache()
+
+
+def _set_apart(moving: list[_Live], length: Callable[[_Live], int], admission: Admission,
+               others: bool) -> tuple[list[_Live], list[_Live]]:
+    """A recycle's live sequences -> (the ones that stay in the batch, the
+    ones set apart): longer than `admission.isolate_tokens` (when `others`
+    are waiting or some stay; else they ARE the batch), then the longest
+    until the rest at its current lengths fits the budget beside the held
+    caches (the hard cap; one always stays)."""
+    iso = admission.isolate_tokens
+    out = {k for k, m in enumerate(moving) if iso is not None and length(m) > iso}
+    if out and not (others or len(out) < len(moving)):
+        out = set()
+    stay = sorted((k for k in range(len(moving)) if k not in out),
+                  key=lambda k: length(moving[k]))
+    held = list(admission.held)
+    while len(stay) > 1:
+        admission.held = held + [length(moving[k]) for k in out]
+        if admission.fits([length(moving[k]) for k in stay]):
+            break
+        out.add(stay.pop())
+    admission.held = held
+    admission.isolations += len(out)
+    return ([m for k, m in enumerate(moving) if k not in out],
+            [m for k, m in enumerate(moving) if k in out])
 
 
 def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
@@ -636,11 +690,13 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
                     yield i, [int(t) for t in prompts[i]] + got.pop(r.uid)
             steps += 1
             current = [len(prompts[i]) + len(got[u]) for u, i in index.items()]
-            admission.note(sum(current), len(index), current)
+            over = admission.note(sum(current), len(index), current) and len(index) > 1
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
-            admit(steps)
-            if steps >= RECYCLE_AFTER_STEPS and not _prefilling(gen):
+            if not over:
+                admit(steps)
+            if (steps >= RECYCLE_AFTER_STEPS or over) and not _prefilling(gen):
+                admission.forced_recycles += over and steps < RECYCLE_AFTER_STEPS
                 done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), caps)
                 for i, answer in done:
                     yield i, [int(t) for t in prompts[i]] + answer
