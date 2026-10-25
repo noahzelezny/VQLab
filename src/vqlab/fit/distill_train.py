@@ -934,6 +934,8 @@ class InMemory:
         (split_head_grads): the decoder up to its last layer's output as
         the body, the final norm and head (pipeline_train.head_stage) on
         each chunk; the anchor, a function of the params alone, added."""
+        # local: pipeline_train imports this module (its step reuses the loop's
+        # Objective, accumulate and Adam), so a top-level import would be a cycle
         from vqlab.fit.pipeline_train import Stage, head_stage, stage_forward
         model, keys = self.model, list(self.p)
         n, path = len(vq_train.decoder_stack(model).layers), vq_train.decoder_path(model)
