@@ -193,11 +193,12 @@ def run(root: Path | None = None) -> Path:
     out = check_train_export(root)
     stream_check.check_tiny(root, log=lambda *_a: None)
     stream_check.check_chunked(root, log=lambda *_a: None)
+    stream_check.check_attention(root, log=lambda *_a: None)
     print(f"SELFTEST OK ({time.time() - t0:.1f}s): decode gradients match their closed "
           f"form; the MoE graph matches the runtime and leaves unrouted experts "
           f"untouched; fused kernels are refused in train mode; parity, canary, resume "
           f"and export round-trip hold; a layer-streamed step equals the step in memory "
-          f"and a chunked head the whole row "
+          f"and a chunked head and chunked attention the whole row "
           f"-> {out}")
     return out
 

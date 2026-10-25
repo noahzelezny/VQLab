@@ -66,10 +66,11 @@ class Parity:
 
 def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
             pages: stream_train.Pages, log: Callable[..., None] = print,
-            chunk: int = 0) -> Parity:
+            chunk: int = 0, attn_chunk: int = 0) -> Parity:
     """The in-memory step first (whole_step + one whole-model Adam), then the
     same step streamed through `pages`, its head over position chunks of
-    `chunk` when set; the two compared."""
+    `chunk` and its attention over query chunks of `attn_chunk` when set;
+    the two compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
         ref_loss, ref_g = whole_step(model, micro, Objective(temperature))
         mx.eval(ref_g)
@@ -81,6 +82,7 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         gc.collect()
         mx.clear_cache()
         mx.reset_peak_memory()
+    with vq_train.train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk):
         grads: dict[str, mx.array] = {}
         cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr=lr)
         pager = stream_train.Pager(model, pages, cfg, init, dtypes)
@@ -109,37 +111,87 @@ def grad_err(grads: dict[str, mx.array], ref: dict[str, mx.array]) -> float:
 def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
                  artifact: Path, root: Path, temperature: float, lr: float,
                  cpu_stream: bool = False, log: Callable[..., None] = print,
-                 chunk: int = 0) -> dict[str, Parity]:
+                 chunk: int = 0, attn_chunk: int = 0) -> dict[str, Parity]:
     """`compare` in resident mode and in disk mode (pages under `root`, the
     weights from `artifact`), each on a fresh model from `model_of`."""
     held = stream_train.HeldPages()
-    out = {"resident": compare(model_of(), micro, temperature, lr, held, log, chunk)}
+    out = {"resident": compare(model_of(), micro, temperature, lr, held, log, chunk,
+                               attn_chunk)}
     model = model_of()
     pages = stream_train.DiskPages(model, artifact, root, cpu_stream)
-    out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk)
+    out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk, attn_chunk)
     return out
 
 
 def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk: int,
-                      log: Callable[..., None] = print) -> Parity:
+                      log: Callable[..., None] = print, attn_chunk: int = 0) -> Parity:
     """The in-memory strategy's step with its head over position chunks of
-    `chunk` (InMemory._chunked_grads) against its whole-row step (no Adam:
-    the grads and the loss)."""
+    `chunk` (InMemory._chunked_grads) and its attention over query chunks
+    of `attn_chunk` (the graph's `chunked_attention`) against its whole-row
+    step in the plain graph (no Adam: the grads and the loss)."""
     init, dtypes = masters(model)
     cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, temperature=temperature,
-                      loss_chunk=chunk)
+                      loss_chunk=chunk, attn_chunk=attn_chunk)
     strategy = InMemory(model, cfg, init, dtypes)
+    tree = tree_unflatten(list(strategy.p.items()))
+    with vq_train.train_graph(model, cfg.grad_checkpoint):
+        ref_loss, ref = strategy.grad_fn(tree, *batch)
+        mx.eval(ref_loss, ref)
     with strategy.graph():
-        ref_loss, ref = strategy.grad_fn(tree_unflatten(list(strategy.p.items())), *batch)
-        loss, grads = strategy._chunked_grads(*batch)
+        if cfg.objective.chunked(batch[0].shape[1]):
+            loss, grads = strategy._chunked_grads(*batch)
+        else:
+            loss, got = strategy.grad_fn(tree, *batch)
+            grads = dict(tree_flatten(got))
     err = grad_err(grads, dict(tree_flatten(ref)))
-    log(f"in memory, chunk {chunk}: loss {float(loss.item()):.8f} vs "
-        f"{float(ref_loss.item()):.8f} whole; max rel grad err {err:.2e}")
+    log(f"in memory, chunk {chunk}, attention chunk {attn_chunk}: loss "
+        f"{float(loss.item()):.8f} vs {float(ref_loss.item()):.8f} whole; max rel grad "
+        f"err {err:.2e}")
     return Parity(float(loss.item()), float(ref_loss.item()), err, 0.0)
 
 
 # the chunked head's check: positions per chunk on the tiny models' 32-token rows
 CHUNK_CHECK = 8
+# the chunked attention's: query rows per chunk, a divisor of the 32-token
+# rows and one that is not (a short last chunk)
+ATTN_CHECKS = (8, 5)
+
+
+def check_attention(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
+    """Full attention over query chunks (`--attn-chunk`) equals the
+    whole-row step up to summation order (only the key/value gradients sum
+    over chunks) on the tiny models, at a dividing and a non-dividing
+    chunk: in memory, resident, disk and LoRA on the 4-layer VQ llama, in
+    memory and resident on the tiny qwen3_5_moe (its full-attention layer
+    chunked, its linear-attention layer untouched); and with the chunked
+    head on top."""
+    def fresh() -> nn.Module:
+        return sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)[0]
+    _, micro = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)
+    base = sm.save_tiny_artifact(fresh(), root / "attn-base")
+    moe_micro = hybrid_batch(rows=2, seq=32, n_micro=1)
+
+    def fresh_moe() -> nn.Module:
+        return with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True)
+    out: dict[str, Parity] = {}
+    for a in ATTN_CHECKS:
+        out[f"in-memory-{a}"] = compare_in_memory(fresh(), micro[0], 2.0, 0, log, a)
+        for mode, r in compare_both(fresh, micro, base, root / f"attn-pages-{a}", 2.0, 1e-3,
+                                    log=log, attn_chunk=a).items():
+            out[f"{mode}-{a}"] = r
+        out[f"lora-resident-{a}"] = compare(
+            with_lora(fresh(), LORA_CHECK, LORA_RANK, moved=True), micro, 2.0, 1e-3,
+            stream_train.HeldPages(), log, attn_chunk=a)
+        out[f"moe-in-memory-{a}"] = compare_in_memory(fresh_moe(), moe_micro[0], 2.0, 0,
+                                                      log, a)
+        out[f"moe-resident-{a}"] = compare(fresh_moe(), moe_micro, 2.0, 1e-3,
+                                           stream_train.HeldPages(), log, attn_chunk=a)
+    out["both-in-memory"] = compare_in_memory(fresh(), micro[0], 2.0, CHUNK_CHECK, log, 8)
+    for mode, r in out.items():
+        if not (r.exact or attention_rounding_only(r)):
+            raise vq_train.DistillError(f"the {mode} chunked-attention step differs from "
+                                        f"the whole step: {r}")
+    return out
 
 
 def check_chunked(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
@@ -183,6 +235,21 @@ def check_chunked(root: Path, log: Callable[..., None] = print) -> dict[str, Par
 # changes (measured 1.1e-7 relative on the tiny llama). Every other
 # gradient is the whole step's bit for bit; LoRA and the MoE arms are exact.
 CHUNK_ROUNDING = 1e-6
+
+
+# chunked attention's key/value gradients are 16-bit sums over the query
+# chunks, taken in another order than the whole call's kernel takes them:
+# off by under one fp16 ulp (2^-10) relative to the tensor's largest
+# gradient (measured 1.6e-4 on the fp16 tiny llama, 9.5e-7 on the qwen3_5_moe;
+# an fp32 accumulation across chunks did not close it: the whole call's own
+# order is the kernel's). Its forward, and dL/dq, are the whole call's.
+ATTN_ROUNDING = 2.0 ** -10
+
+
+def attention_rounding_only(r: Parity) -> bool:
+    """A chunked-attention step off its whole step by 16-bit summation order."""
+    return (r.grad_err <= ATTN_ROUNDING and r.param_diff <= ATTN_ROUNDING
+            and abs(r.loss - r.ref_loss) <= ATTN_ROUNDING * abs(r.ref_loss))
 
 
 def chunk_rounding_only(r: Parity) -> bool:
@@ -288,9 +355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
             check_tiny(Path(d))
             check_chunked(Path(d))
+            check_attention(Path(d))
         print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
               "the step in memory bit for bit, and the head over position chunks "
-              "(--loss-chunk) equals the whole row up to summation order")
+              "(--loss-chunk) and attention over query chunks (--attn-chunk) equal "
+              "the whole row up to summation order")
         return 0
     if not (a.artifact and a.targets):
         ap.error("--artifact and --targets are required without --selftest")

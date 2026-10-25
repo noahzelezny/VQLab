@@ -1044,3 +1044,64 @@ def test_expert_lora_is_each_experts_own_update_and_skips_unrouted_ones():
     routed = mx.abs(g["lora_b"]).sum(axis=(1, 2))
     assert routed[0].item() > 0 and routed[2].item() > 0
     assert routed[1].item() == 0 and routed[3].item() == 0
+
+
+def _sdpa(q, k, v, cache, scale, mask, sinks=None):
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+
+
+@pytest.mark.parametrize("chunk", [8, 5, 1])
+def test_chunked_attention_is_the_whole_call_row_for_row_at_any_chunk(chunk):
+    """The loss and every gradient equal the whole call's up to summation
+    order (each query row's softmax is its own; dL/dk, dL/dv sum over the
+    chunks). Causal (the chunk mask made explicit,
+    its keys cut at its last row), an array mask with padded key columns,
+    and none."""
+    mx.random.seed(4)
+    q = mx.random.normal((2, 4, 21, 8))
+    k, v = mx.random.normal((2, 2, 21, 8)), mx.random.normal((2, 2, 21, 8))
+    pad = mx.arange(21)[None, None, None] < mx.array([21, 15])[:, None, None, None]
+    causal = mx.arange(21)[:, None] >= mx.arange(21)[None]
+    chunked = vq_train.chunked_attention(_sdpa, chunk)
+    for mask in ("causal", causal & pad, None):
+        def loss(q, k, v, f, mask=mask):
+            return mx.sum(f(q, k, v, None, 0.3, mask) ** 2)
+        whole = mx.value_and_grad(lambda *a: loss(*a, _sdpa), argnums=(0, 1, 2))(q, k, v)
+        got = mx.value_and_grad(lambda *a: loss(*a, chunked), argnums=(0, 1, 2))(q, k, v)
+        assert abs(got[0].item() - whole[0].item()) <= 1e-6 * whole[0].item()
+        assert mx.allclose(got[1][0], whole[1][0], rtol=1e-5, atol=1e-6).item()
+        # outside one, the whole call takes the fused kernel: equal to rounding
+        assert mx.allclose(chunked(q, k, v, None, 0.3, mask),
+                           _sdpa(q, k, v, None, 0.3, mask), atol=1e-5).item()
+        for a, b in zip(got[1][1:], whole[1][1:], strict=True):
+            assert mx.allclose(a, b, rtol=1e-5, atol=1e-5).item()
+
+
+def test_chunked_attention_leaves_short_calls_sinks_and_quantized_caches_alone():
+    calls = []
+
+    def sdpa(*a, **k):
+        calls.append(k)
+        return mx.zeros((1, 1, 4, 2))
+    f = vq_train.chunked_attention(sdpa, 8)
+    q = mx.zeros((1, 1, 4, 2))
+    f(q, q, q, None, scale=1.0, mask="causal")
+    f(mx.zeros((1, 1, 16, 2)), q, q, None, scale=1.0, mask=None, sinks=mx.zeros(1))
+
+    class Quant:
+        bits = 8
+    f(mx.zeros((1, 1, 16, 2)), q, q, Quant(), scale=1.0, mask=None)
+    assert len(calls) == 3
+
+
+def test_train_graph_chunks_every_full_attention_namespace_and_restores_it():
+    model = sm.tiny_hybrid_moe_lm()
+    spaces = vq_train._attention_namespaces(model)
+    assert spaces and all(callable(g[vq_train.ATTENTION_ENTRY]) for g in spaces)
+    before = [g[vq_train.ATTENTION_ENTRY] for g in spaces]
+    with vq_train.train_graph(model, attn_chunk=8):
+        assert all(g[vq_train.ATTENTION_ENTRY] is not f for g, f in zip(spaces, before,
+                                                                         strict=True))
+    assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
+    with vq_train.train_graph(model):
+        assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before

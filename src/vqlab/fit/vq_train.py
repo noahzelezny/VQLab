@@ -234,6 +234,8 @@ FUSED_ENTRIES = ("_fused", "_prefill", "_dense_fused", "_resolve_kernel", "wdec_
 # body (knurlogic's `from knurlogic.engine.gated_delta import recurrence`)
 RECURRENCE_CALLERS = ("gated_delta_update", "gated_delta")
 RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
+# full attention's entry, as mlx-lm's arch modules import it from base
+ATTENTION_ENTRY = "scaled_dot_product_attention"
 
 
 # a gate that underflowed to 0.0 has log -inf, whose decay ratios are NaN;
@@ -1293,6 +1295,75 @@ def _recurrence_namespaces(model: nn.Module) -> list[dict]:
     return [g for g in found.values() if str(g.get("__name__", "")).endswith("gated_delta")]
 
 
+def _graph_swaps(model: nn.Module, attn_chunk: int
+                 ) -> list[tuple[dict, str, Callable[[Callable], Callable]]]:
+    """(namespace, name, wrapper) for every function the training graph
+    replaces in the model's code: linear attention's per-token scans by
+    the chunked recurrence, and with `attn_chunk` full attention by its
+    query-chunked form."""
+    out = [(g, name, chunked_scan) for g in _recurrence_namespaces(model)
+           for name in RECURRENCE_OPS if callable(g.get(name))]
+    if attn_chunk:
+        out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
+                for g in _attention_namespaces(model)]
+    return out
+
+
+def _attention_namespaces(model: nn.Module) -> list[dict]:
+    """The globals of every module class on the model whose code calls the
+    attention entry by name (mlx-lm's `from .base import
+    scaled_dot_product_attention`), once each."""
+    return list({id(g): g for g in (type(m).__call__.__globals__
+                                    for _, m in model.named_modules())
+                 if callable(g.get(ATTENTION_ENTRY))}.values())
+
+
+def _chunk_mask(mask, p: int, c: int, keys: int):
+    """Query rows [p, p + c)'s mask over `keys` key positions: a "causal"
+    mask made explicit (the fused path aligns a short query block to the
+    END of the keys, which a chunk is not), an array sliced on its query
+    axis, None kept."""
+    if mask is None:
+        return None
+    if isinstance(mask, str):
+        return mx.arange(p, p + c)[:, None] >= mx.arange(keys)[None]
+    return mask[..., p:p + c, :keys]
+
+
+def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[..., mx.array]:
+    """`sdpa` (mlx-lm's scaled_dot_product_attention: queries [B, H, L, D],
+    keys / values [B, Hkv, T, D], cache, scale, mask, sinks) over query
+    chunks of `chunk` rows, each under mx.checkpoint so its backward
+    recomputes its own scores: one chunk's [B, H, chunk, T] scores alive,
+    not [B, H, L, T]. A query row's softmax is its own, so the result is
+    the whole call's up to summation order: the key/value gradients sum
+    over chunks, and a chunk's kernel reduces in its own order (within one
+    16-bit ulp on the tiny models; stream-check's check_attention).
+    Under a causal mask a chunk sees only the keys up to its last row
+    (later keys are masked to exactly 0). A quantized
+    cache, attention sinks and a call no longer than one chunk go to
+    `sdpa` unchanged."""
+    def attend(q: mx.array, k: mx.array, v: mx.array, mask, scale: float) -> mx.array:
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+
+    def call(queries, keys, values, cache, scale, mask, sinks=None):
+        n_q = queries.shape[2]
+        if n_q <= chunk or sinks is not None or hasattr(cache, "bits"):
+            return sdpa(queries, keys, values, cache, scale=scale, mask=mask, sinks=sinks)
+        causal = isinstance(mask, str)
+        prefix = keys.shape[2] - n_q        # a cached prefix's keys (none in training)
+        out = []
+        for p in range(0, n_q, chunk):
+            c = min(chunk, n_q - p)
+            # a causal chunk's keys end at its last row
+            t = prefix + p + c if causal else keys.shape[2]
+            m = _chunk_mask(mask, prefix + p if causal else p, c, t)
+            out.append(mx.checkpoint(lambda q, k, v, m=m: attend(q, k, v, m, scale))(
+                queries[:, :, p:p + c], keys[:, :, :t], values[:, :, :t]))
+        return mx.concatenate(out, axis=2)
+    return call
+
+
 def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
                  ) -> Callable[..., tuple[mx.array, mx.array]]:
     """`per_token` (gated_delta_ops' signature: q, k [B, T, Hk, Dk], v
@@ -1318,10 +1389,13 @@ _OPEN: set[int] = set()     # models with a train_graph block open
 
 
 @contextlib.contextmanager
-def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[None]:
+def train_graph(model: nn.Module, checkpoint_layers: bool = True,
+                attn_chunk: int = 0) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
-    the chunked recurrence instead, the VQ classes run their graph calls, every fused
+    the chunked recurrence instead, full attention runs over query chunks of
+    `attn_chunk` when set (`chunked_attention`), the VQ classes run their
+    graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
     decoder layer is a gradient boundary (`eager_layer`): its activations
     are recomputed in backward and nothing it made outlives it. Classes are
@@ -1340,11 +1414,9 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True) -> Iterator[No
             if name in g:
                 entries.append((g, name, g[name]))
                 g[name] = _refuse(name)
-    for g in _recurrence_namespaces(model):
-        for name in RECURRENCE_OPS:
-            if callable(g.get(name)):
-                entries.append((g, name, g[name]))
-                g[name] = chunked_scan(g[name])
+    for g, name, swap in _graph_swaps(model, attn_chunk):
+        entries.append((g, name, g[name]))
+        g[name] = swap(g[name])
     was_training = model.training
     model.train(True)
     for cls in classes:

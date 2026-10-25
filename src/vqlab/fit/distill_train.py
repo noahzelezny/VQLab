@@ -107,7 +107,8 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "loss": "tempered",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
-               "lora_rank_experts": 0, "loss_chunk": 0}
+               "lora_rank_experts": 0, "loss_chunk": 0,
+               "attn_chunk": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -158,6 +159,7 @@ class TrainConfig:
     lora_alpha: float = 0.0          # their update's alpha (scale alpha / lora_rank)
     lora_lr: float = 0.0             # their own lr (0: lr)
     loss_chunk: int = 0              # head + loss over position chunks of N (0: whole rows)
+    attn_chunk: int = 0              # full attention over query chunks of N (0: whole rows)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -893,7 +895,8 @@ class InMemory:
         self.grad_fn = mx.value_and_grad(loss_fn)
 
     def graph(self) -> contextlib.AbstractContextManager[None]:
-        return vq_train.train_graph(self.model, self.cfg.grad_checkpoint)
+        return vq_train.train_graph(self.model, self.cfg.grad_checkpoint,
+                                    self.cfg.attn_chunk)
 
     def _reassign(self) -> None:
         """vq-latent: the codes re-chosen from the params about to step (on
@@ -1353,14 +1356,20 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     Live at once: one row streamed (one layer at a time), the batch in
     memory over one layer under gradient checkpointing, else every
     full-attention layer. At 18432 tokens on the 35B (16 heads, streamed)
-    that is ~51 GB a row the seeds alone would not see."""
+    that is ~51 GB a row the seeds alone would not see. Under `--attn-chunk`
+    one query chunk's scores are alive (chunk x seq, recomputed per chunk
+    in backward), so the term is that against the same chord: negative
+    once a chunk is under the fitted length, a correction to the slope."""
     s1, s2 = SEED_FIT_SEQS[cfg.stream]
-    if seq <= s2:
+    chunked = 0 < cfg.attn_chunk < seq
+    if seq <= s2 and not chunked:
         return 0
     rows = 1 if cfg.stream else cfg.batch_size
     live = (1 if cfg.stream or cfg.grad_checkpoint
             else mem_estimate.full_attention_layers(model_cfg))
-    return mem_estimate.attention_scores_bytes(model_cfg, rows, 1, live) * (seq - s1) * (seq - s2)
+    b = mem_estimate.attention_scores_bytes(model_cfg, rows, 1, live)
+    real = b * seq * (cfg.attn_chunk if chunked else seq)
+    return real - b * ((s1 + s2) * seq - s1 * s2)
 
 
 class TrainedSizes(NamedTuple):

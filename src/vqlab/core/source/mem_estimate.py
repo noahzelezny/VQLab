@@ -65,13 +65,14 @@ ATTN_SCORE_COPIES = 3
 
 
 def attention_scores_bytes(cfg: dict, rows: int, seq: int, layers_live: int = 1,
-                           copies: int = ATTN_SCORE_COPIES) -> int:
+                           copies: int = ATTN_SCORE_COPIES, queries: int = 0) -> int:
     """The materialized attention of `layers_live` full-attention layers
-    over `rows` rows of `seq` positions: rows x heads x seq^2 fp32,
-    `copies` times. Quadratic in seq: past a few thousand tokens it is the
-    largest single term of a training step."""
+    over `rows` rows of `seq` positions: rows x heads x queries x seq fp32,
+    `copies` times, `queries` the query rows alive at once (0: all seq of
+    them; a query chunk under `--attn-chunk`). Quadratic in seq when whole:
+    past a few thousand tokens it is the largest single term of a step."""
     heads = text_config(cfg)["num_attention_heads"]
-    return copies * layers_live * rows * heads * seq * seq * FP32_BYTES
+    return copies * layers_live * rows * heads * (queries or seq) * seq * FP32_BYTES
 
 
 def full_attention_layers(cfg: dict) -> int:

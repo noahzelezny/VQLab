@@ -449,7 +449,7 @@ def cmd_train(a) -> int:
         lora_rank_experts=(a.lora_rank_experts or 0) if rank else 0,
         codebook_lr=a.codebook_lr, attn_lr=a.attn_lr,
         batch_size=a.batch_size, temperature=a.temp, loss=a.loss, seed=a.seed,
-        loss_chunk=a.loss_chunk,
+        loss_chunk=a.loss_chunk, attn_chunk=a.attn_chunk,
         anchor=a.anchor, ckpt_every=a.ckpt_every, eval_every=a.eval_every,
         canary_rows=a.canary_rows,
         canary_stop=not a.no_canary_stop, grad_checkpoint=not a.no_grad_checkpoint,
@@ -906,6 +906,11 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--reassign-every", type=int, default=1,
                    help="vq-latent: re-choose the codes from the latents every N steps")
     r.add_argument("--batch-size", type=int, default=1)
+    r.add_argument("--attn-chunk", type=int, default=0, metavar="N",
+                   help="run full attention over query chunks of N rows (e.g. 2048), "
+                        "each recomputed in backward: one chunk's scores alive, not the "
+                        "row's T x T; equal to the whole row up to summation order "
+                        "(0: whole rows)")
     r.add_argument("--loss-chunk", type=int, default=0, metavar="N",
                    help="take the head and loss over chunks of N positions (e.g. 2048) "
                         "when a row is longer: one chunk's logits alive, not the row's; "

@@ -43,6 +43,14 @@ def test_a_chunked_head_equals_the_whole_row_in_every_strategy(tmp_path):
     assert not stream_check.chunk_rounding_only(stream_check.Parity(1.0, 1.0, 1e-3, 0.0))
 
 
+def test_chunked_attention_equals_the_whole_row_in_every_strategy(tmp_path):
+    res = stream_check.check_attention(tmp_path, log=lambda *_: None)
+    assert {"in-memory-5", "resident-5", "disk-5", "lora-resident-5", "moe-in-memory-5",
+            "moe-resident-5", "both-in-memory"} <= set(res)
+    assert all(stream_check.attention_rounding_only(r) for r in res.values())
+    assert not stream_check.attention_rounding_only(stream_check.Parity(1.0, 1.0, 1e-2, 0.0))
+
+
 def test_disk_pages_read_the_shards_and_release(tmp_path):
     model, _ = sm.tiny_distill_batch(rows=2, seq=8, n_micro=1, layers=2)
     base = sm.save_tiny_artifact(model, tmp_path / "base")

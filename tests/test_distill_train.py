@@ -873,3 +873,22 @@ def test_a_chunked_head_takes_back_the_rows_logits_from_the_estimate():
             - T.extra_bytes(rest, cfg35, 18432, vocab)
             == saved + T.rest_loss_bytes(16384, vocab))
     assert "loss_chunk" not in whole.as_json() and chunked.as_json()["loss_chunk"] == 2048
+
+
+def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
+    from vqlab.core.source import mem_estimate
+    cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+             "full_attention_interval": 4}
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    b = 3 * 16 * 4
+    chunked = dataclasses.replace(res, attn_chunk=2048)
+    # resident chord from 0 to 4096: a 2048-row chunk is under it
+    assert T.attention_excess_bytes(chunked, cfg35, 18432) == b * 18432 * (2048 - 4096)
+    assert T.attention_excess_bytes(res, cfg35, 18432) == b * 18432 * (18432 - 4096)
+    assert T.attention_excess_bytes(dataclasses.replace(res, attn_chunk=32768), cfg35,
+                                    18432) == T.attention_excess_bytes(res, cfg35, 18432)
+    mem = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2, attn_chunk=1024)
+    assert (T.attention_excess_bytes(mem, cfg35, 8192)
+            == 2 * b * (8192 * 1024 - (5120 * 8192 - 1024 * 4096)))
+    assert mem_estimate.attention_scores_bytes(cfg35, 1, 18432, queries=2048) == b * 2048 * 18432
+    assert "attn_chunk" not in res.as_json() and chunked.as_json()["attn_chunk"] == 2048
