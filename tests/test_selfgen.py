@@ -502,6 +502,22 @@ def test_starts_are_staggered_by_the_gap(tiny, cpu, monkeypatch):
     assert len(got) == len(PROMPTS) and set(inserted) == {1}
 
 
+@pytest.mark.parametrize(("batch", "budget_gib", "fits", "near_gib"),
+                         [(12, None, False, None), (10, 25, True, 77), (8, 20, True, 72)])
+def test_realistic_27b_prompts_under_a_budget(monkeypatch, batch, budget_gib, fits, near_gib):
+    """~1400-token prompts at 16384 on the 96 GiB box (83.2 GiB available):
+    12 unbudgeted is refused; 10 under --kv-budget 25 and 8 under 20 fit."""
+    from vqlab.core.box import memory
+    monkeypatch.setattr(memory, "available_bytes", lambda: int(83.2 * GIB))
+    budget = None if budget_gib is None else budget_gib * GIB
+    if budget is not None:
+        assert selfgen.budget_slots(budget, QWEN_27B, 12, 1400, 16384) == batch
+    need = selfgen.memory_estimate(WEIGHTS_27B, QWEN_27B, batch, 1400, 16384, budget)
+    assert memory.check_bytes(need)[0] is fits
+    if near_gib is not None:
+        assert need / GIB == pytest.approx(near_gib, abs=0.5)
+
+
 def test_the_default_kv_budget_is_the_room_beside_the_weights():
     one = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384])
     whole = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384] * 12)

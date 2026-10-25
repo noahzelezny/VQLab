@@ -204,7 +204,7 @@ def _kv_budget(a, weights: int, cfg: dict, batch: int, longest: int) -> int | No
                                f"{room / GIB:.1f} GiB usable now beside the weights; "
                                f"lower it, or free memory")
         if not selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens):
-            one = selfgen.cache_peak_bytes(text_config(cfg), [longest + a.max_tokens])
+            one = selfgen.cache_peak_bytes(cfg, [longest + a.max_tokens])
             raise DistillError(f"--kv-budget {a.kv_budget} GiB cannot hold one sequence of "
                                f"the longest prompt ({longest} + {a.max_tokens} tokens: "
                                f"{one / GIB:.2f} GiB)")

@@ -251,7 +251,10 @@ class Admission:
     overtaken as they grow; the memory watchdog is the backstop for an
     estimate that missed, not the plan. `gap_steps` staggers starts (0:
     every free slot at once, the unbudgeted path). `--batch-size` stays the
-    upper bound on live sequences."""
+    upper bound on live sequences. Prompts start in file order: when the
+    head of the queue does not fit, it waits and no shorter prompt behind
+    it is let past (the order stays the file's, and a long prompt is never
+    starved)."""
     cfg: dict | None = None             # the arch config pricing the budget
     budget_bytes: int | None = None     # None: --batch-size alone decides
     gap_steps: int = 0

@@ -237,8 +237,10 @@ def usable_bytes() -> int:
 def gpu_working_set_bytes() -> int:
     """What the GPU may keep resident (Metal's recommended working set; past
     it a command buffer fails with "Insufficient Memory"), or this machine's
-    RAM where MLX reports none. A limit above it never trips: MLX would only
-    free its buffer cache once the GPU had already run out."""
+    RAM where MLX reports none (no MLX, no Metal device, or no such key).
+    A limit above it never trips: MLX would only free its buffer cache once
+    the GPU had already run out. The first call initialises MLX's Metal
+    device in this process."""
     try:
         import mlx.core as mx
         info = mx.device_info()

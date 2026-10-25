@@ -101,10 +101,38 @@ def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
     assert M.guard(10 * GIB, "x", False, lambda _m: None)["limit_gib"] == 40.0
 
 
+def test_gpu_working_set_falls_back_to_ram(monkeypatch):
+    import builtins
+    import sys
+    import types
+    monkeypatch.setattr(M, "ram_bytes", lambda: 96 * GIB)
+    fake = types.ModuleType("mlx.core")
+    fake.device_info = lambda: {"max_recommended_working_set_size": 84 * GIB}
+    monkeypatch.setitem(sys.modules, "mlx.core", fake)
+    monkeypatch.setitem(sys.modules, "mlx", types.ModuleType("mlx"))
+    sys.modules["mlx"].core = fake
+    assert M.gpu_working_set_bytes() == 84 * GIB
+    fake.device_info = dict                       # a device that reports no working set
+    assert M.gpu_working_set_bytes() == 96 * GIB
+
+    def no_device():
+        raise RuntimeError("no Metal device")
+    fake.device_info = no_device
+    assert M.gpu_working_set_bytes() == 96 * GIB
+    real_import = builtins.__import__
+
+    def no_mlx(name, *a, **k):
+        if name.startswith("mlx"):
+            raise ImportError(name)
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_mlx)
+    assert M.gpu_working_set_bytes() == 96 * GIB
+
+
 def test_a_job_past_the_gpu_working_set_is_too_large_even_with_memory_free(monkeypatch):
     _machine(monkeypatch, 96, 90)
     monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 70 * GIB)
-    with pytest.raises(M.TooLargeForMachine, match="GPU keeps at most 70.0 GiB"):
+    with pytest.raises(M.TooLargeForMachine, match=r"GPU keeps at most 70\.0 GiB"):
         M.require_bytes(75 * GIB, "x")
     M.require_bytes(60 * GIB, "x")
 

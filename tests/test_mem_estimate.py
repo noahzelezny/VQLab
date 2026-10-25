@@ -20,6 +20,11 @@ def test_cache_bytes_is_kv_over_the_tokens_plus_recurrent_state():
     assert mem_estimate.cache_bytes(cfg, 3, 5) == 3 * 5 * per
 
 
+def test_kv_step_is_mlx_lms_batch_cache_step():
+    from mlx_lm.models.cache import BatchKVCache
+    assert BatchKVCache.step == mem_estimate.KV_STEP
+
+
 def test_a_batch_cache_pads_every_row_to_the_longest_in_kv_steps():
     cfg = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32}
     per = mem_estimate.kv_bytes_per_token(cfg)
