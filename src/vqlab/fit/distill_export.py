@@ -266,6 +266,9 @@ def start_from(spec: str, artifact: Path, cfg: distill_train.TrainConfig,
     source is refused: a snapshot keeps its latents as codes, and a
     latent's start is recomputed from its teacher (distill_train.initial)."""
     run, step = parse_tuned_spec(spec)
+    if not (run / distill_train.RUN_JSON).exists():
+        raise DistillError(f"--init-from {spec}: {run} holds no run record "
+                           f"({distill_train.RUN_JSON}); is the source run gone?")
     rec = read_json(run / distill_train.RUN_JSON)
     if not trained_on(artifact, rec, run):
         raise DistillError(f"--init-from {spec}: {run} trained on {rec['artifact']}, not "

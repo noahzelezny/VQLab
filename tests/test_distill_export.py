@@ -354,6 +354,9 @@ def test_start_from_refuses_what_it_cannot_continue(tmp_path):
     (run / T.STATE).unlink()
     with pytest.raises(DistillError, match="not finished"):
         distill_export.start_from(str(run), base, _cfg("norms"), w)
+    gone = tmp_path / "gone"
+    with pytest.raises(DistillError, match=rf"{gone} holds no run record"):
+        distill_export.start_from(f"{gone}:2", base, _cfg("norms"), w)
 
 
 def test_start_from_refuses_other_adapters_and_vq_latent(tmp_path):
