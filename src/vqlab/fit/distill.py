@@ -3,6 +3,7 @@
 
     vqlab fit distill generate --model M --prompts P.jsonl --out TEXT.jsonl
     vqlab fit distill targets --teacher T --out CACHE [--text TEXT.jsonl] [--tokens N]
+        [--student-template DIR [--buckets 4096,8192,16384]]
     vqlab fit distill train --artifact A --targets CACHE --out RUN [--train +affine]
     vqlab fit distill export --run RUN --out NEW [--step N | --init]
     vqlab fit distill selftest                CPU synthetic check, no model
