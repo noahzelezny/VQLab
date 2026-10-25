@@ -1493,7 +1493,8 @@ def traced_forward(fn: Callable[[list[mx.array], mx.array], mx.array],
     return out
 
 
-def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K) -> dict:
+def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K,
+           attn_chunk: int = 0, scan_chunk: int = 0) -> dict:
     """Training-graph logits vs the runtime's on `tokens` [B, S]: the tuned
     parameters are only worth exporting if the graph they were tuned in
     computes what the runtime computes. The graph's logits are taken under
@@ -1502,7 +1503,8 @@ def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K) -> d
     |diff|, that relative to max |logit|, argmax agreement, and the mean
     top-k KL(runtime || graph) in mnats over the runtime's own top `top_k`
     (`topk_cache.topk_kl`, the gate's measure, so the gap reads in the
-    gate's units)."""
+    gate's units). The graph runs with the step's attention and scan
+    chunking (`train_graph`), so the parity covers the path that trains."""
     x = mx.array(tokens)
     ref = model(x).astype(mx.float32)
     mx.eval(ref)
@@ -1513,7 +1515,8 @@ def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K) -> d
         if v:
             model.update(tree_unflatten(list(zip(names, v, strict=True))))
         return model(x)
-    with train_graph(model, checkpoint_layers=False):
+    with train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
+                     scan_chunk=scan_chunk):
         got = traced_forward(fwd, [v for _, v in flat], x).astype(mx.float32)
         mx.eval(got)
     model.update(tree_unflatten(flat))     # the values, not the transform's tracers

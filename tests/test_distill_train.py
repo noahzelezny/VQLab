@@ -918,3 +918,21 @@ def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estima
     assert T.scan_saving_bytes(seg, {"hidden_size": 64, "num_hidden_layers": 2,
                                      "num_attention_heads": 2}, 18432) == 0
     assert "scan_chunk" not in res.as_json() and seg.as_json()["scan_chunk"] == 2048
+
+
+def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    tokens = np.zeros((1, 64), np.int32)
+    seen = []
+    real = vq_train.parity
+    monkeypatch.setattr(vq_train, "parity",
+                        lambda m, t, k, a=0, s=0: seen.append((t.shape[1], a, s))
+                        or real(m, t, k, a, s))
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
+    rep = T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None, cfg)
+    assert seen == [(21, 8, 20)] and rep["tokens"] == 21 and rep["max_rel_diff"] <= 1e-2
+    T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
+                  dataclasses.replace(cfg, attn_chunk=200, scan_chunk=0))
+    assert seen[-1] == (64, 200, 0)                  # capped at the row
+    T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None)
+    assert seen[-1] == (4, 0, 0)

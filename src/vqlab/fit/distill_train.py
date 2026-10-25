@@ -1643,17 +1643,25 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
 
 
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
-                top_k: int, log: Callable[..., None]) -> dict:
+                top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None) -> dict:
     """vq_train.parity on the first n_tokens of the first row, its KL over
     the targets' `top_k`; refuse above tol (the max |diff| relative to max
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
     records a skip, for a CPU run where the runtime's Metal kernels cannot
-    execute."""
+    execute. Under `cfg`'s attention or scan chunking the graph runs
+    chunked, and n_tokens is raised past the larger chunk (as far as the
+    row goes) so the chunked path is what is compared; the chunked head
+    (loss_chunk) changes the loss's arithmetic, not the logits, so it does
+    not enter (check_chunked covers it)."""
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
-    rep = vq_train.parity(model, tokens[:1, :n_tokens], top_k)
-    rep["tol"] = tol
+    attn, scan = (cfg.attn_chunk, cfg.scan_chunk) if cfg else (0, 0)
+    n = min(tokens.shape[1], max(n_tokens, max(attn, scan) + 1 if attn or scan else 0))
+    if n > n_tokens:
+        log(f"parity on {n} tokens (past the attention / scan chunk {max(attn, scan)})")
+    rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan)
+    rep.update(tol=tol, tokens=n)
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
         f"{rep['argmax_agreement']:.4f}")

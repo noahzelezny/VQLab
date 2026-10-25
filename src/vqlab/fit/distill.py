@@ -506,7 +506,8 @@ def cmd_train(a) -> int:
             raise DistillError("the targets index tokens beyond the student's "
                                "vocabulary (a different tokenizer?)")
         rec["parity"] = distill_train.parity_gate(model, heads[0].tokens, a.parity_tokens,
-                                                  a.parity_tol, heads[0].meta["top_k"], _log)
+                                                  a.parity_tol, heads[0].meta["top_k"], _log,
+                                                  cfg)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
     _log(f"{len(tg)} target rows x {tg.seq_len}"
