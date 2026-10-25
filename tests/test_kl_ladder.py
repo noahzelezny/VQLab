@@ -78,3 +78,16 @@ def test_tuned_must_name_a_rung(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="names no --rung: x"):
         KL.main(["--cache", "prose=c", "--rung", "base=/b", "--tuned", "x=/run:2",
                  "--per-pos-dir", str(tmp_path)])
+
+
+def test_a_preflight_drops_the_later_rungs_tuned_with_them(tmp_path, monkeypatch):
+    """--preflight keeps the first cache x first rung; a --tuned naming a later
+    rung is no error there (and a misnamed one still is)."""
+    cells, _ = _ladder(monkeypatch)
+    KL.main(["--cache", "prose=c", "--cache", "code=d", "--rung", "base=/b",
+             "--rung", "s2=/b", "--tuned", "s2=/run:2", "--per-pos-dir",
+             str(tmp_path), "--force-memory", "--preflight"])
+    assert cells == [("/b", ["--force-memory"])]
+    with pytest.raises(SystemExit, match="names no --rung: x"):
+        KL.main(["--cache", "prose=c", "--rung", "base=/b", "--rung", "s2=/b",
+                 "--tuned", "x=/run:2", "--per-pos-dir", str(tmp_path), "--preflight"])

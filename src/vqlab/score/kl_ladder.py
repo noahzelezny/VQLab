@@ -239,14 +239,15 @@ def main(argv=None):
     ap.add_argument("--force-memory", action="store_true",
                     help="each cell skips its memory preflight and watchdog (recorded)")
     a = ap.parse_args(argv)
-    if a.preflight:
-        a.cache, a.rung = a.cache[:1], a.rung[:1]
-        print(f"PREFLIGHT: {a.cache[0]} x {a.rung[0]} only", flush=True)
-
-    caches, rungs = _kv(a.cache, "cache"), _kv(a.rung, "rung")
-    tuned = _kv(a.tuned, "tuned")
+    rungs, tuned = _kv(a.rung, "rung"), _kv(a.tuned, "tuned")
     if unknown := sorted(set(tuned) - set(rungs)):
         raise SystemExit(f"FAIL: --tuned names no --rung: {', '.join(unknown)}")
+    if a.preflight:      # checked whole above; the later rungs' --tuned go with them
+        a.cache, a.rung = a.cache[:1], a.rung[:1]
+        rungs = _kv(a.rung, "rung")
+        tuned = {k: v for k, v in tuned.items() if k in rungs}
+        print(f"PREFLIGHT: {a.cache[0]} x {a.rung[0]} only", flush=True)
+    caches = _kv(a.cache, "cache")
     meta = read_caches(caches)
 
     # A pinned rung (vqlab pin) must have passed its smoke; checked for EVERY
