@@ -1329,15 +1329,18 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
-def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int) -> int:
+def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int,
+                      dtype_bytes: int = mem_estimate.BF16_BYTES) -> int:
     """What a chunked head does not hold of what the seeds bill: the head's
-    logits and their gradient (mem_estimate.HEAD_LOGIT_COPIES, the model
-    dtype) over every position but one chunk's (0 unchunked)."""
+    logits and their gradient (mem_estimate.HEAD_LOGIT_COPIES arrays of
+    `dtype_bytes` a value, the model's activation dtype; bf16 for every
+    family the seeds were measured on) over every position but one chunk's
+    (0 unchunked)."""
     if not cfg.objective.chunked(seq):
         return 0
     rows = 1 if cfg.stream else cfg.batch_size
-    return mem_estimate.logits_bytes(rows * (seq - cfg.loss_chunk), vocab,
-                                     mem_estimate.BF16_BYTES, mem_estimate.HEAD_LOGIT_COPIES)
+    return mem_estimate.logits_bytes(rows * (seq - cfg.loss_chunk), vocab, dtype_bytes,
+                                     mem_estimate.HEAD_LOGIT_COPIES)
 
 
 # the row lengths each mode's seeded slope was fitted through

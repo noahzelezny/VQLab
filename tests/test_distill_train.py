@@ -866,6 +866,7 @@ def test_a_chunked_head_takes_back_the_rows_logits_from_the_estimate():
     assert T.head_saving_bytes(chunked, 2048, vocab) == 0          # one chunk: unchunked
     saved = T.head_saving_bytes(chunked, 18432, vocab)
     assert saved == 16384 * vocab * 2 * 2                           # ~16 GB at 18432
+    assert T.head_saving_bytes(chunked, 18432, vocab, 4) == 2 * saved     # an fp32 model
     assert (T.extra_bytes(whole, cfg35, 18432, vocab)
             - T.extra_bytes(chunked, cfg35, 18432, vocab)) == saved
     rest = dataclasses.replace(chunked, loss="rest", temperature=1.0)
