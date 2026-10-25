@@ -58,12 +58,12 @@ def test_remote_queue_not_judged_by_local_pid(tmp_path):
 
 
 def test_written_paths_are_outputs():
-    """stream-score --kl-per-position and runtime-equiv --keep-dir WRITE their
-    path: the queue must not demand it exists. (--save-topk is the top-k COUNT;
+    """stream-score --kl-per-position, kl score --per-position and
+    runtime-equiv --keep-dir WRITE their path: the queue must not demand it exists. (--save-topk is the top-k COUNT;
     the cache dir is --out.)"""
     from vqlab.queue import steps
     assert "--save-topk" not in steps.OUT_FLAGS
-    for f in ("--kl-per-position", "--keep-dir"):
+    for f in ("--kl-per-position", "--per-position", "--keep-dir"):
         assert f in steps.OUT_FLAGS
 
 

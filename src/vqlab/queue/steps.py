@@ -24,7 +24,7 @@ SCORING = {"score", "kl", "kl-ladder", "kl-pair", "tasks", "decode-timeline",
 # Flags whose value is an OUTPUT path: it need not exist yet, its parent must.
 OUT_FLAGS = {"--out", "--out-dir", "--output", "-o", "--per-pos-dir",
              "--parts", "--parts-dir", "--out-parts", "--save", "--log", "--json-out", "--cache-out",
-             "--kl-per-position", "--keep-dir"}
+             "--kl-per-position", "--per-position", "--keep-dir"}
 # ...except where a command READS that flag: kl-pair pairs the per-position
 # arrays two earlier kl-ladder runs wrote, so its --per-pos-dir must exist.
 INPUT_FLAGS = {"kl-pair": {"--per-pos-dir"}}
