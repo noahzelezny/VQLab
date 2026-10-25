@@ -108,7 +108,8 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
-               "attn_chunk": 0, "scan_chunk": 0}
+               "attn_chunk": 0, "scan_chunk": 0,
+               "mlp_chunk": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -161,6 +162,7 @@ class TrainConfig:
     loss_chunk: int = 0              # head + loss over position chunks of N (0: whole rows)
     attn_chunk: int = 0              # full attention over query chunks of N (0: whole rows)
     scan_chunk: int = 0              # linear attention's scan over segments of N (0: whole rows)
+    mlp_chunk: int = 0               # each layer's MLP / MoE over position chunks of N (0: whole)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -897,7 +899,8 @@ class InMemory:
 
     def graph(self) -> contextlib.AbstractContextManager[None]:
         return vq_train.train_graph(self.model, self.cfg.grad_checkpoint,
-                                    self.cfg.attn_chunk, self.cfg.scan_chunk)
+                                    self.cfg.attn_chunk, self.cfg.scan_chunk,
+                                    self.cfg.mlp_chunk)
 
     def _reassign(self) -> None:
         """vq-latent: the codes re-chosen from the params about to step (on
@@ -1329,7 +1332,7 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
            else 0)
     out += rows * seq * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
     out += attention_excess_bytes(cfg, model_cfg, seq) - head_saving_bytes(cfg, seq, vocab)
-    out -= scan_saving_bytes(cfg, model_cfg, seq)
+    out -= scan_saving_bytes(cfg, model_cfg, seq) + mlp_saving_bytes(cfg, model_cfg, seq)
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
 
 
@@ -1346,6 +1349,19 @@ def scan_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
               - mem_estimate.full_attention_layers(model_cfg))
     live = min(linear, 1 if cfg.stream or cfg.grad_checkpoint else linear)
     return live * rows * (seq - cfg.scan_chunk) * mem_estimate.scan_bytes_per_token(model_cfg)
+
+
+def mlp_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
+    """What a position-chunked MLP / MoE (`--mlp-chunk`) does not hold of
+    what the seeds bill: mem_estimate.mlp_bytes_per_token over every
+    position but one chunk's, for the layers a step holds at once (one
+    streamed or checkpointed; 0 without --mlp-chunk or a shorter row)."""
+    if not 0 < cfg.mlp_chunk < seq:
+        return 0
+    rows = 1 if cfg.stream else cfg.batch_size
+    layers = text_config(model_cfg)["num_hidden_layers"]
+    live = 1 if cfg.stream or cfg.grad_checkpoint else layers
+    return live * rows * (seq - cfg.mlp_chunk) * mem_estimate.mlp_bytes_per_token(model_cfg)
 
 
 def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int,
@@ -1648,7 +1664,7 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     the targets' `top_k`; refuse above tol (the max |diff| relative to max
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
     records a skip, for a CPU run where the runtime's Metal kernels cannot
-    execute. Under `cfg`'s attention or scan chunking the graph runs
+    execute. Under `cfg`'s attention, scan or MLP chunking the graph runs
     chunked, and n_tokens is raised past the larger chunk (as far as the
     row goes) so the chunked path is what is compared; the chunked head
     (loss_chunk) changes the loss's arithmetic, not the logits, so it does
@@ -1656,11 +1672,12 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
-    attn, scan = (cfg.attn_chunk, cfg.scan_chunk) if cfg else (0, 0)
-    n = min(tokens.shape[1], max(n_tokens, max(attn, scan) + 1 if attn or scan else 0))
+    attn, scan, mlp = (cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else (0, 0, 0)
+    widest = max(attn, scan, mlp)
+    n = min(tokens.shape[1], max(n_tokens, widest + 1 if widest else 0))
     if n > n_tokens:
-        log(f"parity on {n} tokens (past the attention / scan chunk {max(attn, scan)})")
-    rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan)
+        log(f"parity on {n} tokens (past the attention / scan / MLP chunk {widest})")
+    rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
     rep.update(tol=tol, tokens=n)
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "

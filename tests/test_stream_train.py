@@ -764,3 +764,10 @@ def test_a_segmented_scan_equals_the_whole_scan_up_to_summation_order():
     assert set(res) == {"moe-in-memory", "moe-lora-resident", "llama-in-memory"}
     assert all(stream_check.chunk_rounding_only(r) for r in res.values())
     assert res["llama-in-memory"].exact          # no linear attention: nothing changes
+
+
+def test_a_chunked_mlp_equals_the_whole_row_up_to_summation_order(tmp_path):
+    res = stream_check.check_mlp(tmp_path, log=lambda *_: None)
+    assert {"in-memory-5", "resident-5", "disk-5", "moe-in-memory-5", "moe-resident-5"} <= set(res)
+    assert all(stream_check.rounding_only(r, stream_check.MLP_ROUNDING) for r in res.values())
+    assert all(r.loss == r.ref_loss for k, r in res.items() if not k.startswith("moe"))

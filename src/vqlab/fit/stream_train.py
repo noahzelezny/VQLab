@@ -581,7 +581,8 @@ class Streamed:
     def graph(self) -> contextlib.AbstractContextManager[None]:
         """Each layer stage is already a recompute unit: no layer checkpoints."""
         return train_graph(self.model, checkpoint_layers=False,
-                           attn_chunk=self.cfg.attn_chunk, scan_chunk=self.cfg.scan_chunk)
+                           attn_chunk=self.cfg.attn_chunk, scan_chunk=self.cfg.scan_chunk,
+                           mlp_chunk=self.cfg.mlp_chunk)
 
     def step(self, batch: Batch) -> float:
         self.pager.code_log, self.pager.moved = [], [0, 0]

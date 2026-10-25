@@ -1246,6 +1246,45 @@ def _layer_classes(model: nn.Module) -> list[type]:
     return list(dict.fromkeys(type(layer) for layer in layers))
 
 
+def _mlp_classes(model: nn.Module) -> list[type]:
+    """Every distinct class of the decoder layers' `mlp` (a dense MLP or a
+    sparse MoE block: position-wise in every arch, routing included)."""
+    try:
+        layers = decoder_stack(model).layers
+    except DistillError:
+        return []
+    return list(dict.fromkeys(type(layer.mlp) for layer in layers if hasattr(layer, "mlp")))
+
+
+def chunked_mlp(cls: type, chunk: int) -> Callable:
+    """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) run over
+    position chunks of `chunk`, each under mx.checkpoint with the module's
+    trainable parameters as ARGUMENTS (a checkpoint differentiates its
+    arguments only), so a chunk's activations (the routed pairs' gathered
+    inputs and expert outputs, the shared expert's) are recomputed in
+    backward and one chunk's are alive, not the row's. Routing is per
+    position, so each position's output is the whole call's; the
+    parameters' gradients sum over chunks in another order."""
+    fn = cls.__call__
+
+    def call(module, x, *args, **kwargs):
+        if x.ndim != 3 or x.shape[1] <= chunk:
+            return fn(module, x, *args, **kwargs)
+        flat = tree_flatten(module.trainable_parameters())
+        names, values = [n for n, _ in flat], [v for _, v in flat]
+
+        def part(xc, *params):
+            if names:
+                module.update(tree_unflatten(list(zip(names, params, strict=True))))
+            return fn(module, xc, *args, **kwargs)
+        out = [mx.checkpoint(part)(x[:, p:p + chunk], *values)
+               for p in range(0, x.shape[1], chunk)]
+        if names:
+            module.update(tree_unflatten(flat))
+        return mx.concatenate(out, axis=1)
+    return call
+
+
 def eager_layer(cls: type) -> None:
     """Make every instance of decoder-layer class `cls` a gradient boundary:
     its forward output and, in backward, its input and parameter gradients are
@@ -1427,12 +1466,14 @@ _OPEN: set[int] = set()     # models with a train_graph block open
 
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True,
-                attn_chunk: int = 0, scan_chunk: int = 0) -> Iterator[None]:
+                attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
     the chunked recurrence instead (over segments of `scan_chunk`
     positions when set, `segmented_scan`), full attention runs over query chunks of
-    `attn_chunk` when set (`chunked_attention`), the VQ classes run their
+    `attn_chunk` when set (`chunked_attention`), each layer's MLP / MoE
+    block over position chunks of `mlp_chunk` when set (`chunked_mlp`),
+    the VQ classes run their
     graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
     decoder layer is a gradient boundary (`eager_layer`): its activations
@@ -1464,6 +1505,9 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
         for cls in classes:
             calls.append((cls, cls.__call__))
             cls.__call__ = GRAPH_CALLS[cls.__name__]
+        for cls in _mlp_classes(model) if mlp_chunk else []:
+            calls.append((cls, cls.__call__))
+            cls.__call__ = chunked_mlp(cls, mlp_chunk)
         for cls in _layer_classes(model) if checkpoint_layers else []:
             calls.append((cls, cls.__call__))
             eager_layer(cls)
@@ -1499,7 +1543,7 @@ def traced_forward(fn: Callable[[list[mx.array], mx.array], mx.array],
 
 
 def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K,
-           attn_chunk: int = 0, scan_chunk: int = 0) -> dict:
+           attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0) -> dict:
     """Training-graph logits vs the runtime's on `tokens` [B, S]: the tuned
     parameters are only worth exporting if the graph they were tuned in
     computes what the runtime computes. The graph's logits are taken under
@@ -1508,7 +1552,7 @@ def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K,
     |diff|, that relative to max |logit|, argmax agreement, and the mean
     top-k KL(runtime || graph) in mnats over the runtime's own top `top_k`
     (`topk_cache.topk_kl`, the gate's measure, so the gap reads in the
-    gate's units). The graph runs with the step's attention and scan
+    gate's units). The graph runs with the step's attention, scan and MLP
     chunking (`train_graph`), so the parity covers the path that trains."""
     x = mx.array(tokens)
     ref = model(x).astype(mx.float32)
@@ -1521,7 +1565,7 @@ def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K,
             model.update(tree_unflatten(list(zip(names, v, strict=True))))
         return model(x)
     with train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
-                     scan_chunk=scan_chunk):
+                     scan_chunk=scan_chunk, mlp_chunk=mlp_chunk):
         got = traced_forward(fwd, [v for _, v in flat], x).astype(mx.float32)
         mx.eval(got)
     model.update(tree_unflatten(flat))     # the values, not the transform's tracers

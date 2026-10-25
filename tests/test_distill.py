@@ -25,7 +25,7 @@ def test_parser_defaults():
     assert (a.train, a.seed, a.temp, a.parity_tokens) == ("codebooks,scales", 1234, 2.0,
                                                           16)
     assert a.stream is None and a.eval_every == 0
-    assert a.loss_chunk == a.attn_chunk == a.scan_chunk == 0
+    assert a.loss_chunk == a.attn_chunk == a.scan_chunk == a.mlp_chunk == 0
     train = ["train", "--artifact", "a", "--targets", "t", "--out", "o"]
     assert p.parse_args([*train, "--stream"]).stream == "resident"
     assert p.parse_args([*train, "--stream", "disk"]).stream == "disk"
@@ -752,7 +752,8 @@ def test_targets_buckets_refuse_an_explicit_seq_len():
                       "--student-template", "s", "--buckets", "8,16", "--seq-len", "8"])
 
 
-@pytest.mark.parametrize("flag", ["--loss-chunk", "--attn-chunk", "--scan-chunk"])
+@pytest.mark.parametrize("flag", ["--loss-chunk", "--attn-chunk", "--scan-chunk",
+                                  "--mlp-chunk"])
 def test_a_negative_chunk_is_refused(tmp_path, flag):
     with pytest.raises(SystemExit, match=f"REFUSED: {flag} -1"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",

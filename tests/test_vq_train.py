@@ -1192,3 +1192,22 @@ def test_a_failed_swap_restores_what_train_graph_had_swapped(monkeypatch):
     monkeypatch.setattr(vq_train, "_graph_swaps", real)
     with vq_train.train_graph(model):           # not left open
         pass
+
+
+def test_train_graph_chunks_every_mlp_class_and_leaves_short_rows_whole(monkeypatch):
+    model = sm.tiny_hybrid_moe_lm()
+    classes = vq_train._mlp_classes(model)
+    assert {c.__name__ for c in classes} == {"SparseMoeBlock"}
+    before = [c.__call__ for c in classes]
+    seen = []
+    real = mx.checkpoint
+    monkeypatch.setattr(mx, "checkpoint", lambda f: seen.append(1) or real(f))
+    x = mx.array(np.arange(20, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    with vq_train.train_graph(model, mlp_chunk=8):
+        assert all(c.__call__ is not f for c, f in zip(classes, before, strict=True))
+        mx.eval(model(x))
+    assert len(seen) == 2 * 3                 # two layers' MoE, 3 chunks of 20 positions
+    with vq_train.train_graph(model, mlp_chunk=64):
+        mx.eval(model(x))
+    assert len(seen) == 6 and [c.__call__ for c in classes] == before
+    assert vq_train._mlp_classes(nn.Linear(2, 2)) == []

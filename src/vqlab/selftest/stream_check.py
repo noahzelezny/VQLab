@@ -66,12 +66,13 @@ class Parity:
 
 def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
             pages: stream_train.Pages, log: Callable[..., None] = print,
-            chunk: int = 0, attn_chunk: int = 0, scan_chunk: int = 0) -> Parity:
+            chunk: int = 0, attn_chunk: int = 0, scan_chunk: int = 0,
+            mlp_chunk: int = 0) -> Parity:
     """The in-memory step first (whole_step + one whole-model Adam), then the
     same step streamed through `pages`, its head over position chunks of
     `chunk`, its attention over query chunks of `attn_chunk` and its linear
-    attention's scan over segments of `scan_chunk` when set; the two
-    compared."""
+    attention's scan over segments of `scan_chunk` and its MLP / MoE over
+    position chunks of `mlp_chunk` when set; the two compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
         ref_loss, ref_g = whole_step(model, micro, Objective(temperature))
         mx.eval(ref_g)
@@ -84,7 +85,7 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         mx.clear_cache()
         mx.reset_peak_memory()
     with vq_train.train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
-                              scan_chunk=scan_chunk):
+                              scan_chunk=scan_chunk, mlp_chunk=mlp_chunk):
         grads: dict[str, mx.array] = {}
         cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr=lr)
         pager = stream_train.Pager(model, pages, cfg, init, dtypes)
@@ -118,28 +119,31 @@ def param_diff(a: dict[str, mx.array], b: dict[str, mx.array]) -> float:
 def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
                  artifact: Path, root: Path, temperature: float, lr: float,
                  cpu_stream: bool = False, log: Callable[..., None] = print,
-                 chunk: int = 0, attn_chunk: int = 0) -> dict[str, Parity]:
+                 chunk: int = 0, attn_chunk: int = 0, mlp_chunk: int = 0
+                 ) -> dict[str, Parity]:
     """`compare` in resident mode and in disk mode (pages under `root`, the
     weights from `artifact`), each on a fresh model from `model_of`."""
     held = stream_train.HeldPages()
     out = {"resident": compare(model_of(), micro, temperature, lr, held, log, chunk,
-                               attn_chunk)}
+                               attn_chunk, mlp_chunk=mlp_chunk)}
     model = model_of()
     pages = stream_train.DiskPages(model, artifact, root, cpu_stream)
-    out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk, attn_chunk)
+    out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk, attn_chunk,
+                          mlp_chunk=mlp_chunk)
     return out
 
 
 def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk: int,
                       log: Callable[..., None] = print, attn_chunk: int = 0,
-                      scan_chunk: int = 0) -> Parity:
+                      scan_chunk: int = 0, mlp_chunk: int = 0) -> Parity:
     """The in-memory strategy's step with its head over position chunks of
     `chunk` (InMemory._chunked_grads) and its attention over query chunks
     of `attn_chunk` (the graph's `chunked_attention`) against its whole-row
     step in the plain graph (no Adam: the grads and the loss)."""
     init, dtypes = masters(model)
     cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, temperature=temperature,
-                      loss_chunk=chunk, attn_chunk=attn_chunk, scan_chunk=scan_chunk)
+                      loss_chunk=chunk, attn_chunk=attn_chunk, scan_chunk=scan_chunk,
+                      mlp_chunk=mlp_chunk)
     strategy = InMemory(model, cfg, init, dtypes)
     tree = tree_unflatten(list(strategy.p.items()))
     with vq_train.train_graph(model, cfg.grad_checkpoint):
@@ -152,7 +156,8 @@ def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk:
             loss, got = strategy.grad_fn(tree, *batch)
             grads = dict(tree_flatten(got))
     err = grad_err(grads, dict(tree_flatten(ref)))
-    log(f"in memory, chunk {chunk}, attention chunk {attn_chunk}, scan chunk {scan_chunk}: loss "
+    log(f"in memory, chunks: loss {chunk}, attention {attn_chunk}, scan {scan_chunk}, "
+        f"MLP {mlp_chunk}: loss "
         f"{float(loss.item()):.8f} vs {float(ref_loss.item()):.8f} whole; max rel grad "
         f"err {err:.2e}")
     return Parity(float(loss.item()), float(ref_loss.item()), err, 0.0)
@@ -254,10 +259,23 @@ CHUNK_ROUNDING = 1e-6
 ATTN_ROUNDING = 2.0 ** -10
 
 
+# a chunked MLP's parameter gradients are 16-bit sums over every position of
+# the row, split per chunk: the fp16 VQ llama's codebook gradient lands two
+# ulps (2^-9) off at most (measured 1.02e-3 relative at chunk 8); its loss
+# and every activation gradient are the whole row's
+MLP_ROUNDING = 2.0 ** -9
+
+
+def rounding_only(r: Parity, tol: float) -> bool:
+    """A chunked step off its whole step by summation order: every gradient
+    within `tol` of its tensor's largest, the update and the loss too."""
+    return (r.grad_err <= tol and r.param_diff <= tol
+            and abs(r.loss - r.ref_loss) <= tol * abs(r.ref_loss))
+
+
 def attention_rounding_only(r: Parity) -> bool:
     """A chunked-attention step off its whole step by 16-bit summation order."""
-    return (r.grad_err <= ATTN_ROUNDING and r.param_diff <= ATTN_ROUNDING
-            and abs(r.loss - r.ref_loss) <= ATTN_ROUNDING * abs(r.ref_loss))
+    return rounding_only(r, ATTN_ROUNDING)
 
 
 def chunk_rounding_only(r: Parity) -> bool:
@@ -290,6 +308,42 @@ def check_scan(log: Callable[..., None] = print) -> dict[str, Parity]:
     for mode, r in out.items():
         if not (r.exact or chunk_rounding_only(r)):
             raise vq_train.DistillError(f"the {mode} segmented-scan step differs from the "
+                                        f"whole step: {r}")
+    return out
+
+
+# the position-chunked MLP's check: query rows per chunk on 32-token rows
+MLP_CHECKS = (8, 5)
+
+
+def check_mlp(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
+    """Each layer's MLP / MoE over position chunks (`--mlp-chunk`) equals
+    the whole row up to summation order (routing is per position; the
+    parameters' gradients sum over chunks): in memory, resident and disk
+    on the VQ llama's dense MLP, in memory and resident with LoRA on the
+    routed experts on the tiny qwen3_5_moe (its shared expert included),
+    at a dividing and a non-dividing chunk."""
+    def fresh() -> nn.Module:
+        return sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)[0]
+    _, micro = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)
+    base = sm.save_tiny_artifact(fresh(), root / "mlp-base")
+    moe_micro = hybrid_batch(rows=2, seq=32, n_micro=1)
+
+    def fresh_moe() -> nn.Module:
+        return with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True)
+    out: dict[str, Parity] = {}
+    for c in MLP_CHECKS:
+        out[f"in-memory-{c}"] = compare_in_memory(fresh(), micro[0], 2.0, 0, log, mlp_chunk=c)
+        for mode, r in compare_both(fresh, micro, base, root / f"mlp-pages-{c}", 2.0, 1e-3,
+                                    log=log, mlp_chunk=c).items():
+            out[f"{mode}-{c}"] = r
+        out[f"moe-in-memory-{c}"] = compare_in_memory(fresh_moe(), moe_micro[0], 2.0, 0, log,
+                                                      mlp_chunk=c)
+        out[f"moe-resident-{c}"] = compare(fresh_moe(), moe_micro, 2.0, 1e-3,
+                                           stream_train.HeldPages(), log, mlp_chunk=c)
+    for mode, r in out.items():
+        if not (r.exact or rounding_only(r, MLP_ROUNDING)):
+            raise vq_train.DistillError(f"the {mode} chunked-MLP step differs from the "
                                         f"whole step: {r}")
     return out
 
@@ -392,7 +446,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_tiny(Path(d))
             check_chunked(Path(d))
             check_attention(Path(d))
-        check_scan()
+            check_scan()
+            check_mlp(Path(d))
         print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
               "the step in memory bit for bit, and the head over position chunks "
               "(--loss-chunk) and attention over query chunks (--attn-chunk) equal "

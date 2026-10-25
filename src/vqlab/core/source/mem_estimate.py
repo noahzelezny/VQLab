@@ -96,6 +96,32 @@ def scan_bytes_per_token(cfg: dict) -> int:
     return SCAN_SAVED_COPIES * width * FP32_BYTES
 
 
+# fp32 [per-token MLP width] arrays per token a whole-row MLP / MoE's
+# backward keeps that a position-chunked one (fit/vq_train.chunked_mlp)
+# does not, the width being every routed expert's input and three
+# projections plus the shared expert's: measured on the CPU, a 35B-shaped
+# MoE block (top-8 of 512-wide experts, a 512-wide shared expert, random
+# fp32 weights) under the training graph, 449 KiB a token whole and 214
+# chunked at 128 (2026-10-25): 235 KiB = ~2 copies of its 126 KiB width.
+# A GPU A/B on a real artifact is owed before it is trusted
+MLP_SAVED_COPIES = 2
+
+
+def mlp_bytes_per_token(cfg: dict) -> int:
+    """Bytes per token per layer that chunking the MLP / MoE saves
+    (MLP_SAVED_COPIES of its per-token width: a dense MLP's input and three
+    projections, or each of the top-k experts' plus the shared expert's)."""
+    t = text_config(cfg)
+    h = t["hidden_size"]
+    if t.get("num_experts"):
+        width = t["num_experts_per_tok"] * (h + 3 * t["moe_intermediate_size"])
+        if t.get("shared_expert_intermediate_size"):
+            width += h + 3 * t["shared_expert_intermediate_size"]
+    else:
+        width = h + 3 * t["intermediate_size"]
+    return MLP_SAVED_COPIES * width * FP32_BYTES
+
+
 def full_attention_layers(cfg: dict) -> int:
     """Decoder layers holding a KV cache that grows with the sequence: all of
     them, except a hybrid's linear-attention layers (`layer_types`, or every
