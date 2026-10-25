@@ -92,7 +92,7 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
     stream_peak = mx.get_peak_memory()
     params = pager.params()
     gerr = grad_err(grads, ref_g)
-    perr = max(float(mx.max(mx.abs(params[k] - ref_p[k])).item()) for k in ref_p)
+    perr = param_diff(params, ref_p)
     log(f"{len(ref_g)} trainable tensors; loss {loss:.8f} streamed vs {ref_loss:.8f} "
         f"whole; max rel grad err {gerr:.2e}; max post-Adam param diff {perr:.2e}; "
         f"peak {stream_peak / GIB:.2f} GiB streamed vs {whole_peak / GIB:.2f} GiB "
@@ -106,6 +106,11 @@ def grad_err(grads: dict[str, mx.array], ref: dict[str, mx.array]) -> float:
         raise vq_train.DistillError(f"{len(grads)} grads against {len(ref)} whole")
     return max(float(mx.max(mx.abs(grads[k] - ref[k])).item())
                / max(float(mx.max(mx.abs(ref[k])).item()), 1e-30) for k in ref)
+
+
+def param_diff(a: dict[str, mx.array], b: dict[str, mx.array]) -> float:
+    """max over `b`'s tensors of max |a - b| (post-Adam params)."""
+    return max(float(mx.max(mx.abs(a[k] - b[k])).item()) for k in b)
 
 
 def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],

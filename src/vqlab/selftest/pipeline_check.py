@@ -28,7 +28,13 @@ from vqlab.fit.pipeline_train import (
     whole_step,
 )
 from vqlab.selftest import synthetic_model as sm
-from vqlab.selftest.stream_check import LORA_CHECK, LORA_RANK, with_lora
+from vqlab.selftest.stream_check import (
+    LORA_CHECK,
+    LORA_RANK,
+    grad_err,
+    param_diff,
+    with_lora,
+)
 
 
 def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
@@ -61,11 +67,10 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
         ref_loss, ref_g = whole_step(student, micro, Objective(temperature))
         loss, grads = stage_grads(student, stage, rank, MxLink(group), params, dtypes,
                                   micro, Objective(temperature))
-    err = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())
-              / max(float(mx.max(mx.abs(ref_g[k])).item()), 1e-30) for k in grads)
+    err = grad_err(grads, {k: ref_g[k] for k in grads})
     pa = adam_step(params, grads, make_adam(1e-3, params))
     pb = adam_step(params, {k: ref_g[k] for k in params}, make_adam(1e-3, params))
-    perr = max(float(mx.max(mx.abs(pa[k] - pb[k])).item()) for k in pa)
+    perr = param_diff(pa, pb)
     log(f"rank {rank} stage [{stage.lo},{stage.hi}): {len(grads)} params, "
         f"max rel grad err {err:.2e}, max post-Adam param diff {perr:.2e}"
         + (f", loss {loss:.6f} vs whole {ref_loss:.6f}" if loss is not None else ""))
