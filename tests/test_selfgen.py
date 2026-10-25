@@ -466,9 +466,17 @@ def test_a_kv_budget_and_staggered_starts_keep_greedy_answers(tiny, cpu, monkeyp
     model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
     want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
     monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    moved, real = [], selfgen._moved
+
+    def counted(*a):
+        done, live = real(*a)
+        moved.append(len(live))
+        return done, live
+    monkeypatch.setattr(selfgen, "_moved", counted)
     admission = _budgeted(2)
     assert dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
                                            admission=admission)) == want
+    assert sum(moved) >= 2                  # sequences changed generators under the budget
     assert admission.peak_live_sequences == 2       # the budget, not --batch-size, bound it
     assert 0 < admission.peak_live_tokens <= 2 * (max(map(len, PROMPTS)) + 12)
     assert admission.record()["admit_gap_steps"] == 2
