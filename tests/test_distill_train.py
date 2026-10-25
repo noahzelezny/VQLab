@@ -896,3 +896,25 @@ def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
             == 2 * b * (8192 * 1024 - (5120 * 8192 - 1024 * 4096)))
     assert mem_estimate.attention_scores_bytes(cfg35, 1, 18432, queries=2048) == b * 2048 * 18432
     assert "attn_chunk" not in res.as_json() and chunked.as_json()["attn_chunk"] == 2048
+
+
+def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estimate():
+    from vqlab.core.source import mem_estimate
+    cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+             "full_attention_interval": 4, "linear_num_value_heads": 32,
+             "linear_key_head_dim": 128, "linear_value_head_dim": 128}
+    per = mem_estimate.scan_bytes_per_token(cfg35)
+    assert per == 10 * 32 * 256 * 4                                # ~320 KiB a token
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    seg = dataclasses.replace(res, scan_chunk=2048)
+    assert T.scan_saving_bytes(res, cfg35, 18432) == 0
+    assert T.scan_saving_bytes(seg, cfg35, 2048) == 0
+    assert T.scan_saving_bytes(seg, cfg35, 18432) == 16384 * per    # one layer streamed
+    flat = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2, scan_chunk=2048,
+                         grad_checkpoint=False)
+    assert T.scan_saving_bytes(flat, cfg35, 18432) == 30 * 2 * 16384 * per
+    assert (T.extra_bytes(res, cfg35, 18432, 10) - T.extra_bytes(seg, cfg35, 18432, 10)
+            == 16384 * per)
+    assert T.scan_saving_bytes(seg, {"hidden_size": 64, "num_hidden_layers": 2,
+                                     "num_attention_heads": 2}, 18432) == 0
+    assert "scan_chunk" not in res.as_json() and seg.as_json()["scan_chunk"] == 2048

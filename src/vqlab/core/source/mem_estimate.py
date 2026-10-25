@@ -76,6 +76,26 @@ def attention_scores_bytes(cfg: dict, rows: int, seq: int, layers_live: int = 1,
     return copies * layers_live * rows * heads * (queries or seq) * seq * FP32_BYTES
 
 
+# fp32 [Hv, Dk + Dv] arrays per token a whole-sequence gated-delta scan's
+# backward keeps that a segmented one (fit/vq_train.segmented_scan) does
+# not: measured on the CPU, a 35B-shaped linear-attention layer (Hv 32,
+# Dk = Dv = 128, random fp32 weights) under the training graph, 834 KiB a
+# token whole and 511 segmented at 128 (2026-10-25): 323 KiB = ~10 copies.
+# A GPU A/B on a real artifact is owed before it is trusted
+SCAN_SAVED_COPIES = 10
+
+
+def scan_bytes_per_token(cfg: dict) -> int:
+    """Bytes per token per linear-attention layer that segmenting the scan
+    saves (SCAN_SAVED_COPIES); 0 for a model without linear attention."""
+    t = text_config(cfg)
+    if "linear_num_value_heads" not in t:
+        return 0
+    width = t["linear_num_value_heads"] * (t["linear_key_head_dim"]
+                                           + t["linear_value_head_dim"])
+    return SCAN_SAVED_COPIES * width * FP32_BYTES
+
+
 def full_attention_layers(cfg: dict) -> int:
     """Decoder layers holding a KV cache that grows with the sequence: all of
     them, except a hybrid's linear-attention layers (`layer_types`, or every

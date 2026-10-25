@@ -66,11 +66,12 @@ class Parity:
 
 def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
             pages: stream_train.Pages, log: Callable[..., None] = print,
-            chunk: int = 0, attn_chunk: int = 0) -> Parity:
+            chunk: int = 0, attn_chunk: int = 0, scan_chunk: int = 0) -> Parity:
     """The in-memory step first (whole_step + one whole-model Adam), then the
     same step streamed through `pages`, its head over position chunks of
-    `chunk` and its attention over query chunks of `attn_chunk` when set;
-    the two compared."""
+    `chunk`, its attention over query chunks of `attn_chunk` and its linear
+    attention's scan over segments of `scan_chunk` when set; the two
+    compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
         ref_loss, ref_g = whole_step(model, micro, Objective(temperature))
         mx.eval(ref_g)
@@ -82,7 +83,8 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         gc.collect()
         mx.clear_cache()
         mx.reset_peak_memory()
-    with vq_train.train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk):
+    with vq_train.train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
+                              scan_chunk=scan_chunk):
         grads: dict[str, mx.array] = {}
         cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr=lr)
         pager = stream_train.Pager(model, pages, cfg, init, dtypes)
@@ -129,14 +131,15 @@ def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
 
 
 def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk: int,
-                      log: Callable[..., None] = print, attn_chunk: int = 0) -> Parity:
+                      log: Callable[..., None] = print, attn_chunk: int = 0,
+                      scan_chunk: int = 0) -> Parity:
     """The in-memory strategy's step with its head over position chunks of
     `chunk` (InMemory._chunked_grads) and its attention over query chunks
     of `attn_chunk` (the graph's `chunked_attention`) against its whole-row
     step in the plain graph (no Adam: the grads and the loss)."""
     init, dtypes = masters(model)
     cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, temperature=temperature,
-                      loss_chunk=chunk, attn_chunk=attn_chunk)
+                      loss_chunk=chunk, attn_chunk=attn_chunk, scan_chunk=scan_chunk)
     strategy = InMemory(model, cfg, init, dtypes)
     tree = tree_unflatten(list(strategy.p.items()))
     with vq_train.train_graph(model, cfg.grad_checkpoint):
@@ -149,7 +152,7 @@ def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk:
             loss, got = strategy.grad_fn(tree, *batch)
             grads = dict(tree_flatten(got))
     err = grad_err(grads, dict(tree_flatten(ref)))
-    log(f"in memory, chunk {chunk}, attention chunk {attn_chunk}: loss "
+    log(f"in memory, chunk {chunk}, attention chunk {attn_chunk}, scan chunk {scan_chunk}: loss "
         f"{float(loss.item()):.8f} vs {float(ref_loss.item()):.8f} whole; max rel grad "
         f"err {err:.2e}")
     return Parity(float(loss.item()), float(ref_loss.item()), err, 0.0)
@@ -263,6 +266,34 @@ def chunk_rounding_only(r: Parity) -> bool:
             and abs(r.loss - r.ref_loss) <= CHUNK_ROUNDING * abs(r.ref_loss))
 
 
+# the segmented scan's check: 160-token rows (two whole recurrence chunks of
+# 64 and a padded third) scanned in segments of one chunk
+SCAN_CHECK_SEQ, SCAN_CHECK = 160, 64
+
+
+def check_scan(log: Callable[..., None] = print) -> dict[str, Parity]:
+    """Linear attention's scan over segments (`--scan-chunk`) equals the
+    whole scan up to fp32 summation order (`chunk_rounding_only`; its
+    forward bit for bit): a segment boundary is a recurrence-chunk boundary
+    and the state is carried exactly. The tiny qwen3_5_moe (its
+    linear-attention layer) in memory, and resident with LoRA on attention
+    and the routed experts; the tiny llama, which has none, unchanged."""
+    micro = hybrid_batch(rows=2, seq=SCAN_CHECK_SEQ, n_micro=1)
+    out = {"moe-in-memory": compare_in_memory(sm.tiny_hybrid_moe_lm(), micro[0], 2.0, 0, log,
+                                              scan_chunk=SCAN_CHECK),
+           "moe-lora-resident": compare(
+               with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True),
+               micro, 2.0, 1e-3, stream_train.HeldPages(), log, scan_chunk=SCAN_CHECK)}
+    model, llama = sm.tiny_distill_batch(rows=2, seq=SCAN_CHECK_SEQ, n_micro=1)
+    out["llama-in-memory"] = compare_in_memory(model, llama[0], 2.0, 0, log,
+                                               scan_chunk=SCAN_CHECK)
+    for mode, r in out.items():
+        if not (r.exact or chunk_rounding_only(r)):
+            raise vq_train.DistillError(f"the {mode} segmented-scan step differs from the "
+                                        f"whole step: {r}")
+    return out
+
+
 # the hybrid MoE's LoRA arm: attention and the routed experts
 LORA_MOE_CHECK = frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.LORA_EXPERTS})
 
@@ -361,10 +392,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_tiny(Path(d))
             check_chunked(Path(d))
             check_attention(Path(d))
+        check_scan()
         print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
               "the step in memory bit for bit, and the head over position chunks "
               "(--loss-chunk) and attention over query chunks (--attn-chunk) equal "
-              "the whole row up to summation order")
+              "the whole row up to summation order, as does the segmented scan "
+              "(--scan-chunk)")
         return 0
     if not (a.artifact and a.targets):
         ap.error("--artifact and --targets are required without --selftest")

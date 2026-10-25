@@ -108,7 +108,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
-               "attn_chunk": 0}
+               "attn_chunk": 0, "scan_chunk": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -160,6 +160,7 @@ class TrainConfig:
     lora_lr: float = 0.0             # their own lr (0: lr)
     loss_chunk: int = 0              # head + loss over position chunks of N (0: whole rows)
     attn_chunk: int = 0              # full attention over query chunks of N (0: whole rows)
+    scan_chunk: int = 0              # linear attention's scan over segments of N (0: whole rows)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -896,7 +897,7 @@ class InMemory:
 
     def graph(self) -> contextlib.AbstractContextManager[None]:
         return vq_train.train_graph(self.model, self.cfg.grad_checkpoint,
-                                    self.cfg.attn_chunk)
+                                    self.cfg.attn_chunk, self.cfg.scan_chunk)
 
     def _reassign(self) -> None:
         """vq-latent: the codes re-chosen from the params about to step (on
@@ -1328,7 +1329,23 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
            else 0)
     out += rows * seq * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
     out += attention_excess_bytes(cfg, model_cfg, seq) - head_saving_bytes(cfg, seq, vocab)
+    out -= scan_saving_bytes(cfg, model_cfg, seq)
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
+
+
+def scan_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
+    """What a segmented linear-attention scan (`--scan-chunk`) does not hold
+    of what the seeds bill: mem_estimate.scan_bytes_per_token over every
+    position but one segment's, for the linear-attention layers a step
+    holds at once (one streamed or checkpointed; 0 without --scan-chunk,
+    a shorter row, or no linear attention)."""
+    if not 0 < cfg.scan_chunk < seq:
+        return 0
+    rows = 1 if cfg.stream else cfg.batch_size
+    linear = (text_config(model_cfg)["num_hidden_layers"]
+              - mem_estimate.full_attention_layers(model_cfg))
+    live = min(linear, 1 if cfg.stream or cfg.grad_checkpoint else linear)
+    return live * rows * (seq - cfg.scan_chunk) * mem_estimate.scan_bytes_per_token(model_cfg)
 
 
 def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int,

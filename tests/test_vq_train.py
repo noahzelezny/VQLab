@@ -1105,3 +1105,55 @@ def test_train_graph_chunks_every_full_attention_namespace_and_restores_it():
     assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
     with vq_train.train_graph(model):
         assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
+
+
+@pytest.mark.parametrize("segment", [64, 100, 129])
+def test_a_segmented_scan_is_the_whole_scan(segment):
+    """Segments are rounded down to whole recurrence chunks and the state at
+    each boundary is carried exactly, so the output and final state are the
+    whole scan's bit for bit, masked or not; the gradients are equal up to
+    fp32 summation order (splitting the graph at chunk boundaries alone
+    moves them ~1e-7 relative, checkpoint or not). q and k are unit
+    vectors, as the arch's l2 norm makes them."""
+    from vqlab.runtime import gated_delta_chunked as gdn
+    mx.random.seed(8)
+    B, T, H, D = 2, 200, 2, 8
+    unit = lambda x: x / mx.linalg.norm(x, axis=-1, keepdims=True)    # noqa: E731
+    q, k = unit(mx.random.normal((B, T, H, D))), unit(mx.random.normal((B, T, H, D)))
+    v = mx.random.normal((B, T, H, D))
+    lg = -mx.abs(mx.random.normal((B, T, H))) * 0.1
+    beta = mx.sigmoid(mx.random.normal((B, T, H)))
+    state = mx.random.normal((B, H, D, D))
+    mask = mx.arange(T)[None] < mx.array([[T], [150]])
+    for m in (None, mask):
+        def loss(q, k, v, state, f, m=m):
+            y, s = f(q, k, v, lg, beta, state, m)
+            return mx.sum(y ** 2) + mx.sum(s)
+        def segmented(*b):
+            return vq_train.segmented_scan(*b, segment)
+        whole = mx.value_and_grad(lambda *a, loss=loss: loss(*a, gdn.gated_delta_chunked),
+                                  argnums=(0, 1, 2, 3))(q, k, v, state)
+        got = mx.value_and_grad(lambda *a, loss=loss: loss(*a, segmented),
+                                argnums=(0, 1, 2, 3))(q, k, v, state)
+        y_w, s_w = gdn.gated_delta_chunked(q, k, v, lg, beta, state, m)
+        y_s, s_s = vq_train.segmented_scan(q, k, v, lg, beta, state, m, segment)
+        assert mx.array_equal(y_s, y_w).item() and mx.array_equal(s_s, s_w).item()
+        assert abs(got[0].item() - whole[0].item()) <= 1e-6 * abs(whole[0].item())
+        assert all(mx.allclose(a, b, rtol=1e-5, atol=1e-6).item()
+                   for a, b in zip(got[1], whole[1], strict=True))
+
+
+def test_the_training_graph_segments_the_hybrids_scan_only_when_asked(monkeypatch):
+    calls = []
+    real = vq_train.segmented_scan
+    monkeypatch.setattr(vq_train, "segmented_scan",
+                        lambda *a: calls.append(a[-1]) or real(*a))
+    model = sm.tiny_hybrid_moe_lm()
+    x = mx.array(np.arange(160, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    with vq_train.train_graph(model, scan_chunk=64):
+        mx.eval(model(x))
+    with vq_train.train_graph(model):
+        mx.eval(model(x))
+    with vq_train.train_graph(model, scan_chunk=512):       # longer than the row
+        mx.eval(model(x))
+    assert calls == [64]

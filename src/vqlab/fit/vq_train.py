@@ -1295,13 +1295,14 @@ def _recurrence_namespaces(model: nn.Module) -> list[dict]:
     return [g for g in found.values() if str(g.get("__name__", "")).endswith("gated_delta")]
 
 
-def _graph_swaps(model: nn.Module, attn_chunk: int
+def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
                  ) -> list[tuple[dict, str, Callable[[Callable], Callable]]]:
     """(namespace, name, wrapper) for every function the training graph
     replaces in the model's code: linear attention's per-token scans by
-    the chunked recurrence, and with `attn_chunk` full attention by its
-    query-chunked form."""
-    out = [(g, name, chunked_scan) for g in _recurrence_namespaces(model)
+    the chunked recurrence (segmented by `scan_chunk`), and with
+    `attn_chunk` full attention by its query-chunked form."""
+    out = [(g, name, lambda f: chunked_scan(f, scan_chunk))
+           for g in _recurrence_namespaces(model)
            for name in RECURRENCE_OPS if callable(g.get(name))]
     if attn_chunk:
         out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
@@ -1364,7 +1365,7 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
     return call
 
 
-def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
+def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: int = 0
                  ) -> Callable[..., tuple[mx.array, mx.array]]:
     """`per_token` (gated_delta_ops' signature: q, k [B, T, Hk, Dk], v
     [B, T, Hv, Dv], g, beta [B, T, Hv], state, mask) computed by the
@@ -1372,7 +1373,8 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
     A masked position's y is 0 (the kernel's value; the ops emit a
     throwaway product there, and padding is never scored). Per-Dk gates
     (g [B, T, Hv, Dk]), which the chunked core does not take, and single
-    tokens stay on `per_token`."""
+    tokens stay on `per_token`. With `segment` (`--scan-chunk`), a longer
+    sequence is scanned a segment at a time (`segmented_scan`)."""
     def scan(q, k, v, g, beta, state=None, mask=None):
         if g.shape != beta.shape or q.shape[1] == 1:
             return per_token(q, k, v, g, beta, state, mask)
@@ -1380,9 +1382,41 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]]
             b, _, _, dk = q.shape
             state = mx.zeros((b, *v.shape[-2:], dk), dtype=mx.float32)
         lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
-        y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
+        if 0 < segment < q.shape[1]:
+            y, s = segmented_scan(q, k, v, lg, beta, state, mask, segment)
+        else:
+            y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
         return y.astype(q.dtype), s
     return scan
+
+
+def segmented_scan(q: mx.array, k: mx.array, v: mx.array, lg: mx.array, beta: mx.array,
+                   state: mx.array, mask: mx.array | None, segment: int
+                   ) -> tuple[mx.array, mx.array]:
+    """The chunked recurrence over segments of `segment` positions (rounded
+    down to whole recurrence chunks, at least one), each under
+    mx.checkpoint: the state at each segment boundary is all a backward
+    keeps between segments, and each segment's chunk intermediates are
+    recomputed when its gradient is taken, so one segment's are alive, not
+    the sequence's. The recurrence runs chunk by chunk anyway and a
+    segment boundary is a chunk boundary, so the output and final state
+    are the unsegmented scan's bit for bit (the last segment alone is
+    padded, as before); the gradients are equal up to fp32 summation order
+    (~1e-7 relative: splitting the graph at a chunk boundary moves them,
+    with or without the checkpoint)."""
+    c = gdn_chunked.CHUNK
+    seg = max(c, segment // c * c)
+
+    def part(q, k, v, lg, beta, state, m):
+        return gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, m)
+    ys = []
+    for p in range(0, q.shape[1], seg):
+        cut = slice(p, p + seg)
+        m = None if mask is None else mask[:, cut]
+        y, state = mx.checkpoint(lambda *a, m=m: part(*a, m))(
+            q[:, cut], k[:, cut], v[:, cut], lg[:, cut], beta[:, cut], state)
+        ys.append(y)
+    return mx.concatenate(ys, axis=1), state
 
 
 _OPEN: set[int] = set()     # models with a train_graph block open
@@ -1390,10 +1424,11 @@ _OPEN: set[int] = set()     # models with a train_graph block open
 
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True,
-                attn_chunk: int = 0) -> Iterator[None]:
+                attn_chunk: int = 0, scan_chunk: int = 0) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
-    the chunked recurrence instead, full attention runs over query chunks of
+    the chunked recurrence instead (over segments of `scan_chunk`
+    positions when set, `segmented_scan`), full attention runs over query chunks of
     `attn_chunk` when set (`chunked_attention`), the VQ classes run their
     graph calls, every fused
     entry of their runtime module raises, and (checkpoint_layers) each
@@ -1414,7 +1449,7 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
             if name in g:
                 entries.append((g, name, g[name]))
                 g[name] = _refuse(name)
-    for g, name, swap in _graph_swaps(model, attn_chunk):
+    for g, name, swap in _graph_swaps(model, attn_chunk, scan_chunk):
         entries.append((g, name, g[name]))
         g[name] = swap(g[name])
     was_training = model.training
