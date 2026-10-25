@@ -206,7 +206,8 @@ def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
          f"{memory.gpu_working_set_bytes() / GIB:.1f} GiB")
     mem = memory.guard(need, "generation", a.force_memory, _log)
     admission = selfgen.Admission(art.config, budget,
-                                  selfgen.ADMIT_GAP_STEPS if budget is not None else 0)
+                                  selfgen.ADMIT_GAP_STEPS if budget is not None else 0,
+                                  a.kv_reserve_tokens, a.isolate_tokens)
     run = {"memory": mem, "batch_size": a.batch_size, "longest_prompt": longest,
            **admission.record(), **selfgen.resume_facts(how, answered)}
     selfgen.note_answer_run(out, run)
@@ -714,6 +715,15 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                         "copy included: a prompt starts only when every live sequence at "
                         "its prompt + --max-tokens still fits (default: what memory "
                         "available now leaves beside the weights)")
+    g.add_argument("--kv-reserve-tokens", type=int, default=None, metavar="N",
+                   help="price each live answer at its current length + N tokens (never "
+                        "past its cap) instead of at the whole cap, the live caches checked "
+                        "against the budget every step; size N from the answers' lengths "
+                        "(e.g. their p90). Default: the whole cap")
+    g.add_argument("--isolate-tokens", type=int, default=None, metavar="N",
+                   help="at a recycle, set apart live answers longer than N tokens (prompt "
+                        "included) so the rest stop attending over their padding; they "
+                        "run as their own batch at the end, their held caches priced")
     g.add_argument("--temp", type=float, default=0.7)
     g.add_argument("--seed", type=int, default=1234,
                    help="sampling seed; -1 = unseeded")

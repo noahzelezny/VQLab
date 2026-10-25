@@ -703,3 +703,45 @@ def test_a_continuation_still_capped_is_marked_and_an_unknown_stop_refused(tmp_p
     (got,) = map(json.loads, out.read_text().splitlines())
     assert got["tokens"] == [1, 2, 3, 9, 9] and got["stop"] == selfgen.STOP_LENGTH
     assert got["tokens_before"] == 2 and got["continued_from"]["row"] == 0
+
+
+def test_a_reserve_prices_current_length_plus_headroom_and_held_caches_count():
+    """At a 32k cap the 27B's budget for four whole answers holds eight
+    answers priced at 2k now + an 8k reserve; a held runaway's cache is
+    priced on top; a step over budget is counted."""
+    cap, prompt = 32768, 1000
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [prompt + cap] * 4)
+    whole = selfgen.Admission(QWEN_27B, budget)
+    reserved = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    eight = [reserved.project(prompt + 2000, prompt + cap)] * 8
+    assert eight[0] == prompt + 2000 + 8192
+    assert whole.project(prompt + 2000, prompt + cap) == prompt + cap
+    assert reserved.fits(eight) and not whole.fits([prompt + cap] * 8)
+    assert reserved.project(prompt + 30000, prompt + cap) == prompt + cap   # never past it
+    reserved.held = [30000] * 6
+    assert reserved.priced(eight) == (selfgen.cache_peak_bytes(QWEN_27B, eight)
+                                      + mem_estimate.held_cache_bytes(QWEN_27B, [30000] * 6))
+    assert not reserved.fits(eight)
+    reserved.note(1, 1, [prompt + cap] * 8)
+    assert reserved.record()["over_budget_steps"] == 1
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_a_reserve_and_isolated_runaways_keep_greedy_answers(tiny, cpu, monkeypatch, hybrid):
+    """Pricing at current length + a reserve and setting long answers apart
+    at a recycle (they run as their own batch at the end) change only the
+    schedule: greedy answers equal the plain run's, on the llama and on the
+    qwen3_5-shaped hybrid."""
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    admission = _budgeted(2)
+    admission.reserve_tokens, admission.isolate_tokens = 2, 6
+    got = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
+                                          admission=admission))
+    assert got == want
+    rec = admission.record()
+    assert rec["isolations"] > 0 and rec["admissions"] == len(PROMPTS)
+    assert (rec["kv_reserve_tokens"], rec["isolate_tokens"]) == (2, 6)
+    assert admission.held == []             # every one set apart ran

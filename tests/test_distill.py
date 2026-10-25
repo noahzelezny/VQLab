@@ -109,7 +109,8 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
-                           device="cpu", kv_budget=None)
+                           device="cpu", kv_budget=None,
+                           kv_reserve_tokens=None, isolate_tokens=None)
     todo = selfgen.fresh_jobs(Tok, [{"id": "x", "messages": [{}] * 3},
                                     {"id": "y", "messages": [{}]}])
     with pytest.raises(memory.MemoryPressure):
@@ -171,7 +172,8 @@ def test_generate_records_its_thermal_pauses_in_its_run(tmp_path, monkeypatch):
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=True,
-                           device="cpu", kv_budget=None)
+                           device="cpu", kv_budget=None,
+                           kv_reserve_tokens=None, isolate_tokens=None)
     distill._generate_here(a, [selfgen.Job({"id": "x", "messages": [{}]}, [1])], out,
                            selfgen.Sampling(100, 0.0, 1234), 0)
     (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
@@ -219,7 +221,8 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     selfgen.answer_record_path(out).write_text("{}")
     one = selfgen.cache_peak_bytes(Art.config, [3 + 100])
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
-                           device="cpu", kv_budget=2.5 * one / GIB)
+                           device="cpu", kv_budget=2.5 * one / GIB,
+                           kv_reserve_tokens=None, isolate_tokens=None)
     todo = [selfgen.Job({"id": f"p{i}", "messages": [{}] * 3}, [1] * 3) for i in range(4)]
     distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
     budget = int(2.5 * one)
