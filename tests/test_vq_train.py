@@ -1175,3 +1175,20 @@ def test_chunked_attention_after_a_cached_prefix_is_the_whole_call():
     for a, b in zip(got[1], whole[1], strict=True):
         assert mx.allclose(a, b, rtol=1e-5, atol=1e-6).item()
 
+
+def test_a_failed_swap_restores_what_train_graph_had_swapped(monkeypatch):
+    model = sm.tiny_hybrid_moe_lm()
+    spaces = vq_train._attention_namespaces(model)
+    before = [g[vq_train.ATTENTION_ENTRY] for g in spaces]
+    real = vq_train._graph_swaps
+
+    def half(model, a, s):
+        swaps = real(model, a, s)
+        return [*swaps, (spaces[0], "no_such_entry", lambda f: f)]     # KeyError mid-swap
+    monkeypatch.setattr(vq_train, "_graph_swaps", half)
+    with pytest.raises(KeyError), vq_train.train_graph(model, attn_chunk=8):
+        pass
+    assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
+    monkeypatch.setattr(vq_train, "_graph_swaps", real)
+    with vq_train.train_graph(model):           # not left open
+        pass

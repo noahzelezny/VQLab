@@ -1447,30 +1447,32 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
         raise DistillError("train_graph is already open on this model")
     classes = {type(m) for _, m in model.named_modules() if type(m).__name__ in GRAPH_CALLS}
     calls, entries = [], []
-    for g in {id(c.__call__.__globals__): c.__call__.__globals__ for c in classes}.values():
-        for name in FUSED_ENTRIES:
-            if name in g:
-                entries.append((g, name, g[name]))
-                g[name] = _refuse(name)
-    for g, name, swap in _graph_swaps(model, attn_chunk, scan_chunk):
-        entries.append((g, name, g[name]))
-        g[name] = swap(g[name])
     was_training = model.training
-    model.train(True)
-    for cls in classes:
-        calls.append((cls, cls.__call__))
-        cls.__call__ = GRAPH_CALLS[cls.__name__]
-    for cls in _layer_classes(model) if checkpoint_layers else []:
-        calls.append((cls, cls.__call__))
-        eager_layer(cls)
     _OPEN.add(id(model))
     try:
+        # inside the try: a swap that fails part-way restores those made
+        for g in {id(c.__call__.__globals__): c.__call__.__globals__
+                  for c in classes}.values():
+            for name in FUSED_ENTRIES:
+                if name in g:
+                    entries.append((g, name, g[name]))
+                    g[name] = _refuse(name)
+        for g, name, swap in _graph_swaps(model, attn_chunk, scan_chunk):
+            entries.append((g, name, g[name]))
+            g[name] = swap(g[name])
+        model.train(True)
+        for cls in classes:
+            calls.append((cls, cls.__call__))
+            cls.__call__ = GRAPH_CALLS[cls.__name__]
+        for cls in _layer_classes(model) if checkpoint_layers else []:
+            calls.append((cls, cls.__call__))
+            eager_layer(cls)
         yield
     finally:
         _OPEN.discard(id(model))
         for cls, call in reversed(calls):
             cls.__call__ = call
-        for g, name, val in entries:
+        for g, name, val in reversed(entries):
             g[name] = val
         model.train(was_training)
 
