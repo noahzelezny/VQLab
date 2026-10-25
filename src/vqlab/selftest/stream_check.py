@@ -119,17 +119,17 @@ def param_diff(a: dict[str, mx.array], b: dict[str, mx.array]) -> float:
 def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
                  artifact: Path, root: Path, temperature: float, lr: float,
                  cpu_stream: bool = False, log: Callable[..., None] = print,
-                 chunk: int = 0, attn_chunk: int = 0, mlp_chunk: int = 0
-                 ) -> dict[str, Parity]:
+                 chunk: int = 0, attn_chunk: int = 0, mlp_chunk: int = 0,
+                 scan_chunk: int = 0) -> dict[str, Parity]:
     """`compare` in resident mode and in disk mode (pages under `root`, the
     weights from `artifact`), each on a fresh model from `model_of`."""
     held = stream_train.HeldPages()
     out = {"resident": compare(model_of(), micro, temperature, lr, held, log, chunk,
-                               attn_chunk, mlp_chunk=mlp_chunk)}
+                               attn_chunk, scan_chunk, mlp_chunk)}
     model = model_of()
     pages = stream_train.DiskPages(model, artifact, root, cpu_stream)
     out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk, attn_chunk,
-                          mlp_chunk=mlp_chunk)
+                          scan_chunk, mlp_chunk)
     return out
 
 
@@ -289,19 +289,24 @@ def chunk_rounding_only(r: Parity) -> bool:
 SCAN_CHECK_SEQ, SCAN_CHECK = 160, 64
 
 
-def check_scan(log: Callable[..., None] = print) -> dict[str, Parity]:
+def check_scan(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
     """Linear attention's scan over segments (`--scan-chunk`) equals the
     whole scan up to fp32 summation order (`chunk_rounding_only`; its
     forward bit for bit): a segment boundary is a recurrence-chunk boundary
     and the state is carried exactly. The tiny qwen3_5_moe (its
-    linear-attention layer) in memory, and resident with LoRA on attention
-    and the routed experts; the tiny llama, which has none, unchanged."""
+    linear-attention layer) in memory, and resident and disk with LoRA on
+    attention and the routed experts; the tiny llama, which has none,
+    unchanged."""
     micro = hybrid_batch(rows=2, seq=SCAN_CHECK_SEQ, n_micro=1)
+    base = sm.save_tiny_moe_artifact(sm.tiny_hybrid_moe_lm(), {}, root / "scan-base")
+
+    def fresh_moe() -> nn.Module:
+        return with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True)
     out = {"moe-in-memory": compare_in_memory(sm.tiny_hybrid_moe_lm(), micro[0], 2.0, 0, log,
                                               scan_chunk=SCAN_CHECK),
-           "moe-lora-resident": compare(
-               with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True),
-               micro, 2.0, 1e-3, stream_train.HeldPages(), log, scan_chunk=SCAN_CHECK)}
+           **{f"moe-lora-{mode}": r for mode, r in compare_both(
+               fresh_moe, micro, base, root / "scan-pages", 2.0, 1e-3, log=log,
+               scan_chunk=SCAN_CHECK).items()}}
     model, llama = sm.tiny_distill_batch(rows=2, seq=SCAN_CHECK_SEQ, n_micro=1)
     out["llama-in-memory"] = compare_in_memory(model, llama[0], 2.0, 0, log,
                                                scan_chunk=SCAN_CHECK)
@@ -446,7 +451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_tiny(Path(d))
             check_chunked(Path(d))
             check_attention(Path(d))
-            check_scan()
+            check_scan(Path(d))
             check_mlp(Path(d))
         print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
               "the step in memory bit for bit, and the head over position chunks "

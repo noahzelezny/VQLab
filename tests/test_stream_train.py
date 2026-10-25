@@ -759,9 +759,10 @@ def test_init_from_a_lora_snapshot_streams_like_memory(tmp_path):
     assert _equal(finals["resident"], finals[""]) and _equal(finals["disk"], finals[""])
 
 
-def test_a_segmented_scan_equals_the_whole_scan_up_to_summation_order():
-    res = stream_check.check_scan(log=lambda *_: None)
-    assert set(res) == {"moe-in-memory", "moe-lora-resident", "llama-in-memory"}
+def test_a_segmented_scan_equals_the_whole_scan_up_to_summation_order(tmp_path):
+    res = stream_check.check_scan(tmp_path, log=lambda *_: None)
+    assert set(res) == {"moe-in-memory", "moe-lora-resident", "moe-lora-disk",
+                        "llama-in-memory"}
     assert all(stream_check.chunk_rounding_only(r) for r in res.values())
     assert res["llama-in-memory"].exact          # no linear attention: nothing changes
 
