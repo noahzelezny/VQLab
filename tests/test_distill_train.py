@@ -828,15 +828,18 @@ def test_chunked_head_loss_is_the_weighted_mean_over_the_whole_row():
 
     def head(v, hc):
         return hc @ v[0]
-    for weights in (None, w):
-        obj = T.Objective(2.0, chunk=4)
+    cases = [(weights, T.Objective(2.0, chunk=4), T.Objective(2.0)) for weights in (None, w)]
+    cases += [(weights, T.Objective(1.0, T.Loss.REST, 4), T.Objective(1.0, T.Loss.REST))
+              for weights in (None, w)]
+    for weights, obj, whole in cases:
         loss, (gw,), dh = T.chunked_head_loss(head, [W], h, t_idx, t_lp, weights, obj)
         ref, (rw, rdh) = mx.value_and_grad(
-            lambda v, h, weights=weights: T.Objective(2.0)(head(v, h), t_idx, t_lp, weights),
+            lambda v, h, weights=weights, whole=whole: whole(head(v, h), t_idx, t_lp, weights),
             argnums=(0, 1))([W], h)
-        assert abs(float(loss.item()) - float(ref.item())) < 1e-7
-        assert mx.allclose(gw, rw[0], atol=1e-7).item()
-        assert mx.allclose(dh, rdh, atol=1e-7).item()
+        # equal up to the order of the sums over chunks
+        assert abs(float(loss.item()) - float(ref.item())) <= 1e-6 * abs(float(ref.item()))
+        assert mx.allclose(gw, rw[0], rtol=1e-5, atol=1e-7).item()
+        assert mx.allclose(dh, rdh, rtol=1e-5, atol=1e-7).item()
     assert T.Objective(chunk=4).chunked(5) and not T.Objective(chunk=4).chunked(4)
     assert not T.Objective().chunked(10**6)
 
