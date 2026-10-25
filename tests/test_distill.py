@@ -647,3 +647,47 @@ def test_targets_buckets_need_one_conversation_per_row_and_no_token_cap():
     with pytest.raises(SystemExit, match="--tokens"):
         distill.main(["targets", "--teacher", "t", "--out", "o", "--text", "f",
                       "--student-template", "s", "--buckets", "8,16", "--tokens", "64"])
+
+
+def test_a_bucketed_train_run_through_the_command(tmp_path, monkeypatch):
+    """`fit distill train --targets <bucketed set>`: the dearest bucket's
+    step guards the run, the data order is in run.json, both buckets
+    train, and --prefix (it would clip) is refused."""
+    import numpy as np
+
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import distill_train, targets
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    root = tmp_path / "targets"
+    for size, n in ((8, 4), (32, 2)):
+        sm.tiny_targets(teacher, np.ones((n, size), dtype=np.int32),
+                        root / targets.bucket_dir(size))
+    targets.write_manifest(root, {"teacher": "t"}, (8, 32), {8: 4, 32: 2}, 0, 0, {})
+    # a single-cache valid/ beside the buckets: every bucket and it are canaries
+    sm.tiny_targets(teacher, np.ones((1, 8), dtype=np.int32), root / targets.VALID)
+
+    def load(path, lazy=False):           # the weights, without a tokenizer
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+    seen = []
+    real = distill_train.memory_estimate
+    monkeypatch.setattr(distill_train, "memory_estimate",
+                        lambda *a, **k: seen.append(a[1]) or real(*a, **k))
+    run = tmp_path / "run"
+    argv = ["train", "--artifact", str(base), "--targets", str(root), "--out", str(run),
+            "--train", "lora-attn", "--steps", "4", "--lora-rank", "2", "--lr", "1e-3",
+            "--device", "cpu", "--parity-tokens", "4", "--batch-size", "4",
+            "--eval-every", "4", "--no-canary-stop"]
+    assert distill.main(argv) == 0
+    assert seen == [8 * 4, 32 * 1]                  # each bucket's step tokens priced
+    rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    assert rec["data"]["sizes"] == [8, 32] and rec["data"]["rows_per_step"] == [4, 1]
+    state = json.loads((run / distill_train.STATE).read_text())
+    assert len(state["canary"][0][1]) == 1 and state["done"]
+    with pytest.raises(SystemExit, match="clip"):
+        distill.main([*argv[:6], str(tmp_path / "run2"), "--prefix", "4", *argv[7:]])
+    assert (root / targets.bucket_dir(8) / topk_cache.META).exists()

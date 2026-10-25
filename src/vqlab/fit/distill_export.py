@@ -83,8 +83,7 @@ from vqlab.core.artifacts.artifact import (
     write_rewritten,
     write_with_tensors,
 )
-from vqlab.core.source import topk_cache
-from vqlab.fit import distill_train, stream_train, vq_train
+from vqlab.fit import distill_train, stream_train, targets, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json
@@ -335,7 +334,7 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             at_init: bool, plain: bool, merged: dict[str, dict] | None = None) -> dict:
     """The build record's method block (`merged`: a LoRA export's module ->
     {kind, retained}, merge_lora's)."""
-    tmeta = read_json(Path(rec["targets"]) / topk_cache.META)
+    tmeta = targets.read_meta(Path(rec["targets"]))
     lora = None if merged is None else {
         "rank": rec["config"]["lora_rank"], "alpha": rec["config"]["lora_alpha"],
         "rank_experts": rec["config"].get("lora_rank_experts") or None,

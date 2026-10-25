@@ -76,7 +76,7 @@ from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
 from vqlab.fit import vq_train
-from vqlab.fit.targets import Batch, Targets
+from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import GIB, read_json, write_json_atomic, write_text_atomic
@@ -227,7 +227,7 @@ class State:
         d = read_json(f)
         old = d.pop("loss", None)
         if old and not (Path(run) / LOSS_LOG).exists():
-            _append_losses(Path(run), [(x[0], x[1], None) for x in old])
+            _append_losses(Path(run), [(x[0], x[1], None, None) for x in old])
             d["last_loss"] = old[-1][1]
         return cls(**{k: v for k, v in d.items() if k in {f.name for f in dataclasses.fields(cls)}})
 
@@ -235,17 +235,21 @@ class State:
         write_json_atomic(Path(run) / STATE, dataclasses.asdict(self))
 
 
-Logged = tuple[int, float, float | None]   # (step, loss, latent elements moved / total)
+# (step, loss, latent elements moved / total, the bucket's row length or None)
+Logged = tuple[int, float, float | None, int | None]
 
 
 def _append_losses(run: Path, losses: Iterable[Logged]) -> None:
     """Append loss.jsonl records; a vq-latent step's carries `latent_moved`,
-    the fraction of latent elements its update changed."""
+    the fraction of latent elements its update changed, and a bucketed
+    run's `seq_len`, the row length of the bucket the step drew."""
     with (run / LOSS_LOG).open("a") as f:
-        for step, loss, moved in losses:
+        for step, loss, moved, seq in losses:
             rec = {"step": step, "loss": loss}
             if moved is not None:
                 rec["latent_moved"] = moved
+            if seq is not None:
+                rec["seq_len"] = seq
             f.write(json.dumps(rec) + "\n")
 
 
@@ -470,6 +474,91 @@ def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray
         out += take.tolist()
         pos += len(take)
     return np.array(out)
+
+
+# a bucket's row permutations are seeded seed + BUCKET_SEED_STRIDE x (its
+# index + 1): a prime past any epoch count, so no bucket's permutation shares
+# a seed with another's or with the step order's (seed + epoch)
+BUCKET_SEED_STRIDE = 1_000_003
+
+
+@dataclass(frozen=True)
+class BucketSchedule:
+    """Which bucket of a length-bucketed set (targets.Bucketed) each step
+    draws its batch from, and how many rows: a pure function of (seed,
+    step), so a resume needs no cursor.
+
+    ROWS. `batch_size` is rows at the SHORTEST bucket; bucket b takes
+    max(1, batch_size x shortest // size_b), so every step holds about the
+    same padded tokens: a step's memory and gradient noise do not swing
+    with its bucket, and one --lr serves them all. ORDER. An epoch is
+    ceil(n_b / rows_b) steps of each bucket, shuffled under seed + epoch:
+    each bucket gets steps in proportion to its padded token mass
+    n_b x size_b (up to the ceiling), so every row is drawn about once an
+    epoch whatever its length. Within a bucket, rows follow `batch_rows`
+    over the bucket's own seeded permutations."""
+    sizes: tuple[int, ...]       # row lengths, ascending
+    n_rows: tuple[int, ...]      # rows per bucket
+    rows: tuple[int, ...]        # rows per step per bucket
+    steps: tuple[int, ...]       # steps per epoch per bucket
+
+    @classmethod
+    def plan(cls, sizes: Sequence[int], n_rows: Sequence[int], batch_size: int
+             ) -> BucketSchedule:
+        rows = tuple(max(1, batch_size * sizes[0] // s) for s in sizes)
+        return cls(tuple(sizes), tuple(n_rows), rows,
+                   tuple(-(-n // r) for n, r in zip(n_rows, rows, strict=True)))
+
+    def order(self, seed: int, epoch: int) -> np.ndarray:
+        """Epoch `epoch`'s bucket index per step."""
+        labels = np.repeat(np.arange(len(self.sizes)), self.steps)
+        return np.random.default_rng(seed + epoch).permutation(labels)
+
+    def at(self, seed: int, step: int) -> tuple[int, np.ndarray]:
+        """Step `step`'s (bucket index, row ids in that bucket)."""
+        epoch, off = divmod(step, sum(self.steps))
+        order = self.order(seed, epoch)
+        b = int(order[off])
+        k = epoch * self.steps[b] + int(np.count_nonzero(order[:off] == b))
+        return b, batch_rows(self.n_rows[b], self.rows[b],
+                             seed + BUCKET_SEED_STRIDE * (b + 1), k)
+
+    def as_json(self) -> dict:
+        """The run record's `data`: enough to replay every step's batch."""
+        return {"order": "length buckets", "sizes": list(self.sizes),
+                "n_rows": list(self.n_rows), "rows_per_step": list(self.rows),
+                "steps_per_epoch": list(self.steps),
+                "rule": "rows = max(1, batch_size x shortest // size); an epoch is "
+                        "ceil(n / rows) steps of each bucket shuffled under seed + epoch; "
+                        "rows within a bucket by its own seeded permutations"}
+
+
+def schedule(targets: Targets | Bucketed, batch_size: int) -> BucketSchedule | None:
+    """A bucketed set's schedule (None: one cache, drawn by `batch_rows`)."""
+    if not isinstance(targets, Bucketed):
+        return None
+    return BucketSchedule.plan(targets.sizes, [len(t) for t in targets.caches], batch_size)
+
+
+def step_shapes(targets: Targets | Bucketed, sched: BucketSchedule | None,
+                batch_size: int) -> list[tuple[int, int]]:
+    """Every (row length, rows) a step of this run can take: the memory
+    preflight prices each and guards the dearest (a bucketed run's longest
+    bucket, whose rows can be fewer but never shorter)."""
+    if sched is None:
+        return [(targets.seq_len, batch_size)]
+    return list(zip(sched.sizes, sched.rows, strict=True))
+
+
+def step_batch(targets: Targets | Bucketed, sched: BucketSchedule | None,
+               batch_size: int, seed: int, step: int) -> tuple[Batch, int]:
+    """Step `step`'s batch and its row length: one cache's rows by
+    `batch_rows` (as before buckets), else one bucket's by `sched`."""
+    if sched is None:
+        return (targets.batch(batch_rows(len(targets), batch_size, seed, step)),
+                targets.seq_len)
+    b, rows = sched.at(seed, step)
+    return targets.caches[b].batch(rows), sched.sizes[b]
 
 
 def microbatches(batch: Batch, n: int) -> list[Batch]:
@@ -853,13 +942,27 @@ def _join_memory_record(state: State, record: dict) -> None:
     state.memory.update(record)
 
 
-def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
+def _take_step(strategy: Strategy, targets: Targets | Bucketed,
+               sched: BucketSchedule | None, cfg: TrainConfig, state: State
+               ) -> tuple[float, int]:
+    """Step `state.step` of the data order -> (its loss, its row length).
+    The first step at the longest row length records the peak a resume
+    prices its step at (a shorter bucket's would under-price it)."""
+    batch, seq = step_batch(targets, sched, cfg.batch_size, cfg.seed, state.step)
+    loss = strategy.step(batch)
+    if "step_peak_bytes" not in state.memory and seq == targets.seq_len:
+        state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
+    return loss, seq
+
+
+def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
           memory_record: dict | None = None, write_record: dict | None = None,
           start: Mapping[str, mx.array] | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
-    `targets` into `run`, resuming from its latest checkpoint, with the
+    `targets` (one cache, or a length-bucketed set drawn by its
+    `BucketSchedule`) into `run`, resuming from its latest checkpoint, with the
     strategy and checkpointer `build` makes (default `in_memory`); write
     final.safetensors (fp32, the params export reads) and return the final
     state. `watchdog()` runs before every step and raises
@@ -888,9 +991,13 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[Logged] = []
     canaries = canaries if cfg.eval_every else []
+    sched = schedule(targets, cfg.batch_size)
+    # a bucketed run's canaries batch as its longest bucket does, so no
+    # canary forward holds more than a training step's rows of that length
+    canary_batch = cfg.batch_size if sched is None else sched.rows[-1]
     with strategy.graph():
         if not state.canary and canaries:
-            state.canary.append([0, strategy.evaluate(canaries, cfg.batch_size)])
+            state.canary.append([0, strategy.evaluate(canaries, canary_batch)])
             state.best_canary = sum(state.canary[0][1])
             save_tensors(run / BEST, strategy.kept())
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
@@ -898,14 +1005,11 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
         while state.step < cfg.steps and state.stopped is None:
             if watchdog is not None:
                 _pause_check(watchdog, state, ckpt, pending, run)
-            loss = strategy.step(targets.batch(
-                batch_rows(len(targets), cfg.batch_size, cfg.seed, state.step)))
-            if "step_peak_bytes" not in state.memory:
-                state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
+            loss, seq = _take_step(strategy, targets, sched, cfg, state)
             state.step += 1
             state.last_loss = loss
             moved = strategy.latent_moved()
-            pending.append((state.step, loss, moved))
+            pending.append((state.step, loss, moved, None if sched is None else seq))
             last = state.step == cfg.steps
             if state.step % 10 == 0 or last:
                 log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
@@ -913,7 +1017,7 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
                     + f"({(time.time() - t0) / (state.step - first):.2f}s/step wall, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canaries and (state.step % cfg.eval_every == 0 or last):
-                _canary_step(state, strategy.evaluate(canaries, cfg.batch_size),
+                _canary_step(state, strategy.evaluate(canaries, canary_batch),
                              strategy, init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
@@ -1195,7 +1299,7 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 # ------------------------------------------------------------ run record
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
                dtypes: dict, n_layers: int | None = None,
-               init_from: dict | None = None) -> dict:
+               init_from: dict | None = None, data: dict | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
     inputs by identity, the settings, the vqlab commit and mlx / mlx-lm
     versions that ran it (restamped on resume), and each trainable tensor's storage
@@ -1203,14 +1307,19 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
     records the decoder's `n_layers`: a step's page set is whole only with
     one page per layer. `init_from` (distill_export.start_from's record:
     the source run, its step, a hash of the values) joins the identity of
-    a run started from another run's params."""
+    a run started from another run's params; `data` (a bucketed run's
+    BucketSchedule.as_json) the step-by-step data order. A bucketed
+    targets set is named by its buckets.json, which carries every bucket
+    meta's sha256."""
     extra = {"n_layers": n_layers} if cfg.stream == "disk" else {}
     if init_from is not None:
         extra["init_from"] = init_from
+    if data is not None:
+        extra["data"] = data
     return {**extra, "schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
             "artifact_fingerprint": provenance.shard_fingerprint(artifact),
             "targets": str(targets.resolve()),
-            "targets_meta_sha256": sha256_file(targets / topk_cache.META),
+            "targets_meta_sha256": sha256_file(meta_file(targets)),
             "canary_caches": [str(c.resolve()) for c in canary_caches],
             "config": cfg.as_json(), "trainable": sorted(dtypes),
             "dtypes": {k: str(v).rsplit(".", 1)[-1] for k, v in dtypes.items()},

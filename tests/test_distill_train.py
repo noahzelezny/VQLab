@@ -17,6 +17,7 @@ from vqlab.fit.vq_train import DistillError
 from vqlab.selftest import distill_checks
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import GIB
+from vqlab.util.hashing import sha256_file
 
 pytestmark = pytest.mark.usefixtures("cpu")
 
@@ -635,3 +636,105 @@ def test_initial_takes_a_start_and_keeps_it_for_a_resume(tmp_path):
     assert all(mx.array_equal(init[j], base[j]).item() for j in base if j != k)
     again, _ = T.initial(student, tmp_path)
     assert mx.array_equal(again[k], start[k]).item()
+
+
+# ---------------------------------------------------------- length buckets
+def test_bucket_schedule_holds_tokens_per_step_and_is_a_pure_function_of_seed_and_step():
+    s = T.BucketSchedule.plan([8, 16, 32], [10, 6, 3], 4)
+    assert s.rows == (4, 2, 1) and s.steps == (3, 3, 3)
+    a = [(b, r.tolist()) for b, r in (s.at(1234, k) for k in range(20))]
+    assert a == [(b, r.tolist()) for b, r in (s.at(1234, k) for k in range(20))]
+    assert a != [(b, r.tolist()) for b, r in (s.at(99, k) for k in range(20))]
+    for b, rows in a:
+        assert len(rows) == s.rows[b] and max(rows) < s.n_rows[b]
+
+
+def test_bucket_schedule_gives_each_bucket_steps_in_proportion_to_its_token_mass():
+    s = T.BucketSchedule.plan([8, 32], [40, 10], 4)        # mass 320 vs 320
+    assert s.rows == (4, 1) and s.steps == (10, 10)
+    epoch = [s.at(7, k)[0] for k in range(sum(s.steps))]
+    assert epoch.count(0) == 10 and epoch.count(1) == 10
+    # every row of every bucket is drawn exactly once in the epoch
+    for b in (0, 1):
+        drawn = [r for k in range(20) for r in s.at(7, k)[1].tolist() if s.at(7, k)[0] == b]
+        assert sorted(drawn) == list(range(s.n_rows[b]))
+    assert epoch != [s.at(7, k)[0] for k in range(20, 40)]  # a new order next epoch
+
+
+def _bucketed_targets(tmp_path, sizes=(8, 16), rows=(4, 2)):
+    from vqlab.fit import targets
+    rng = np.random.default_rng(5)
+    teacher = sm.tiny_lm()
+    root = tmp_path / "targets"
+    for s, n in zip(sizes, rows, strict=True):
+        sm.tiny_targets(teacher, rng.integers(0, sm.DISTILL_VOCAB, (n, s)).astype(np.int32),
+                        root / targets.bucket_dir(s))
+    targets.write_manifest(root, {"teacher": "t"}, sizes, dict(zip(sizes, rows, strict=True)),
+                           0, 0, {})
+    return teacher, root
+
+
+def test_a_bucketed_batch_is_rows_of_one_length_and_a_single_cache_is_unchanged(tmp_path):
+    from vqlab.fit import targets
+    _, root = _bucketed_targets(tmp_path)
+    tg = targets.open_targets(root)
+    sched = T.schedule(tg, 2)
+    for step in range(8):
+        (x, idx, lp, _), seq = T.step_batch(tg, sched, 2, 1234, step)
+        assert x.shape[1] == idx.shape[1] == lp.shape[1] == seq
+        assert x.shape[0] == {8: 2, 16: 1}[seq]
+    single = targets.open_targets(root / targets.bucket_dir(8))
+    assert T.schedule(single, 2) is None
+    (x, *_), seq = T.step_batch(single, None, 2, 1234, 3)
+    assert seq == 8 and np.array_equal(np.array(x), single.tokens[T.batch_rows(4, 2, 1234, 3)])
+
+
+def test_step_shapes_price_every_bucket_and_the_longest_is_dearest(tmp_path):
+    from vqlab.fit import targets
+    _, root = _bucketed_targets(tmp_path, (8, 64), (4, 2))
+    tg = targets.open_targets(root)
+    shapes = T.step_shapes(tg, T.schedule(tg, 2), 2)
+    assert shapes == [(8, 2), (64, 1)]
+    est = [T.memory_estimate(GIB, seq * rows) for seq, rows in shapes]
+    assert max(est) == est[-1] > est[0]
+    streamed = [T.memory_estimate(GIB, seq, "resident") for seq, _ in shapes]
+    assert max(streamed) == streamed[-1]
+    one = targets.open_targets(root / targets.bucket_dir(8))
+    assert T.step_shapes(one, None, 2) == [(8, 2)]
+
+
+def test_a_bucketed_run_resumes_bit_exact_across_bucket_switches(tmp_path):
+    from vqlab.fit import targets
+    teacher, root = _bucketed_targets(tmp_path)
+    tg = targets.open_targets(root)
+    student, _ = sm.tiny_vq_student(teacher)
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    init = T.masters(student)[0]
+    whole, run = tmp_path / "whole", tmp_path / "run"
+    whole.mkdir()
+    run.mkdir()
+    T.train(student, tg, whole, _cfg(6, batch_size=2), [], lambda *_a: None)
+    seqs = [json.loads(ln)["seq_len"] for ln in (whole / T.LOSS_LOG).read_text().splitlines()]
+    assert set(seqs) == {8, 16}                     # the run switched buckets
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, run, _cfg(3, batch_size=2), [], lambda *_a: None)
+    T.apply_params(student, init, T.masters(student)[1])    # the resume must not need it
+    st = T.train(student, tg, run, _cfg(6, batch_size=2), [], lambda *_a: None)
+    assert st.step == 6
+    a, b = mx.load(str(whole / T.FINAL)), mx.load(str(run / T.FINAL))
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+    assert T.losses(run) == T.losses(whole)
+
+
+def test_a_bucketed_run_records_its_data_order_and_the_manifest(tmp_path):
+    from vqlab.fit import targets
+    teacher, root = _bucketed_targets(tmp_path)
+    student, _ = sm.tiny_vq_student(teacher)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2)
+    sched = T.schedule(targets.open_targets(root), 2)
+    rec = T.run_record(base, root, [], cfg, T.masters(student)[1], data=sched.as_json())
+    assert rec["data"]["sizes"] == [8, 16] and rec["data"]["rows_per_step"] == [2, 1]
+    assert rec["targets_meta_sha256"] == sha256_file(root / targets.BUCKETS)
+    assert "data" not in T.run_record(base, root / targets.bucket_dir(8), [], cfg,
+                                      T.masters(student)[1])

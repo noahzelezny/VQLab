@@ -450,23 +450,25 @@ def cmd_train(a) -> int:
         config.require_storage(cfg.page_dir)
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact, vocab_size
-    seq = cfg.prefix or read_json(cache / topk_cache.META)["shape"][1]
-    tokens = seq * (1 if cfg.stream else cfg.batch_size)
+    tg = targets.open_targets(cache, prefix=cfg.prefix)
+    sched = distill_train.schedule(tg, cfg.batch_size)
+    steps = distill_train.step_shapes(tg, sched, cfg.batch_size)
     prior = distill_train.State.read(run) if run.exists() else None
     art = Artifact.open(artifact)
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     held = largest if cfg.stream == "disk" else sizes.latent_weights
     trained = _trained_sizes(art, cfg)
-    mem = memory.guard(distill_train.memory_estimate(
-        art.size(), tokens, cfg.stream,
+    # every shape a step can take is priced; the dearest guards the run
+    mem = memory.guard(max(distill_train.memory_estimate(
+        art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
         prior.memory.get("step_peak_bytes") if prior else None,
         int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                          cfg.stream)),
         distill_train.activation_scale(art.config),
-        distill_train.extra_bytes(cfg, art.config, seq, vocab_size(art.config),
-                                  trained.upcast_width),
-        distill_train.trained_bytes(*trained.held(cfg.stream))),
+        distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
+                                  vocab_size(art.config), trained.upcast_width),
+        distill_train.trained_bytes(*trained.held(cfg.stream))) for seq, rows in steps),
         "this training step", a.force_memory, _log)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
@@ -482,23 +484,25 @@ def cmd_train(a) -> int:
                        if a.init_from else (None, None))
     rec = distill_train.run_record(artifact, cache, [Path(c) for c in a.canary_cache],
                                    cfg, dtypes, len(vq_train.decoder_stack(model).layers),
-                                   init_rec)
+                                   init_rec, sched.as_json() if sched else None)
     if not distill_train.check_run_record(run, rec):
         distill_train.check_exportable(artifact, flat, rec["trainable"])
-        head = targets.Targets.load(cache, rows=1, prefix=cfg.prefix)
-        if head.max_index() >= vocab_size(model):
+        heads = [targets.Targets.load(c, rows=1, prefix=cfg.prefix)
+                 for c in targets.cache_dirs(cache)]
+        if max(h.max_index() for h in heads) >= vocab_size(model):
             raise DistillError("the targets index tokens beyond the student's "
                                "vocabulary (a different tokenizer?)")
-        rec["parity"] = distill_train.parity_gate(model, head.tokens, a.parity_tokens,
-                                                  a.parity_tol, head.meta["top_k"], _log)
+        rec["parity"] = distill_train.parity_gate(model, heads[0].tokens, a.parity_tokens,
+                                                  a.parity_tol, heads[0].meta["top_k"], _log)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
-    tg = targets.Targets.load(cache, prefix=cfg.prefix)
-    canaries = [targets.Targets.load(c, cfg.canary_rows, prefix=cfg.prefix)
+    # a bucketed valid split is one canary per bucket
+    canaries = [targets.Targets.load(d, cfg.canary_rows, prefix=cfg.prefix)
                 for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]
-                ] if cfg.eval_every else []
-    _log(f"{len(tg)} target rows x {tg.seq_len}, {len(canaries)} canary caches; "
-         f"teacher {tg.meta.get('teacher')}")
+                for d in targets.cache_dirs(c)] if cfg.eval_every else []
+    _log(f"{len(tg)} target rows x {tg.seq_len}"
+         + (f" (buckets {sched.sizes}, rows per step {sched.rows})" if sched else "")
+         + f", {len(canaries)} canary caches; teacher {tg.meta.get('teacher')}")
     build = (stream_train.streamed(model, cfg, run, artifact, latent_start)
              if cfg.stream else None)
     try:
