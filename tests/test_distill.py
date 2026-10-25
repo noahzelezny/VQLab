@@ -426,10 +426,11 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
         prompt = teacher.apply_chat_template(msgs, True, True)
         recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs,
                      "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
+    recs.append({**recs[0], "id": "cut", "stop": "length"})   # unfinished: skipped
     text.write_text("".join(json.dumps(r) + "\n" for r in recs))
     a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234,
                            student_template=str(student_dir), force_memory=True,
-                           drop_ids="21")
+                           drop_ids="21", include_capped=False)
     out = tmp_path / "cache"
     distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
                          {"forced": True})

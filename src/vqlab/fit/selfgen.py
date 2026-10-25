@@ -698,15 +698,14 @@ def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
     Refused: a record nothing says the stop of, or a cap not above an
     answer's length."""
     src = Path(src)
-    rec_f = answer_record_path(src)
-    src_cap = read_json(rec_f)["sampling"]["max_tokens"] if rec_f.exists() else None
-    sha = sha256_file(src)
+    src_cap, sha = file_cap(src), sha256_file(src)
     finished: list[dict] = []
     jobs: list[Job] = []
     for row, r in enumerate(read_answers(src)):
         stop = stop_of(r, src_cap)
         if stop is None:
-            raise DistillError(f"{src} row {row} has no `stop` and no record ({rec_f}) "
+            raise DistillError(f"{src} row {row} has no `stop` and no record "
+                               f"({answer_record_path(src)}) "
                                f"naming its cap: cannot tell whether it finished")
         before = r["tokens"][r["prompt_tokens"]:]
         if stop == STOP_EOS:
@@ -719,6 +718,21 @@ def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
                 "continued_from": {"file": str(src.resolve()), "sha256": sha, "row": row},
                 "tokens_before": len(before), "seed_rule": CONTINUED_SEED_RULE}))
     return finished, jobs
+
+
+def finished_answers(path: Path) -> tuple[list[dict], int]:
+    """An answer file's answers that did not stop at their cap (stop_of,
+    against the file record's --max-tokens; one nothing says the stop of is
+    kept), and how many did."""
+    cap, recs = file_cap(path), read_answers(path)
+    kept = [r for r in recs if stop_of(r, cap) != STOP_LENGTH]
+    return kept, len(recs) - len(kept)
+
+
+def file_cap(path: Path) -> int | None:
+    """The --max-tokens an answer file's record names (None: no record)."""
+    rec_f = answer_record_path(path)
+    return read_json(rec_f).get("sampling", {}).get("max_tokens") if rec_f.exists() else None
 
 
 def append_answers(out: Path, recs: Sequence[dict]) -> None:

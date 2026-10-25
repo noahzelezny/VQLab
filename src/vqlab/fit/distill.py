@@ -348,7 +348,14 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                   student_dir / "chat_template.jinja", student_dir / "tokenizer_config.json")
                   if f.exists()},
               "loss_weights": "answer", "drop_ids": drop.tolist()}
-    recs = selfgen.read_answers(text)
+    if a.include_capped:
+        recs, capped = selfgen.read_answers(text), 0
+    else:
+        recs, capped = selfgen.finished_answers(text)
+    if capped:      # in the identity only when some were left out: older caches still match
+        source["capped_answers_skipped"] = capped
+        _log(f"{capped} answers of {text} stopped at their cap: skipped "
+             f"(--include-capped keeps them)")
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         rows = cross_template.build_rows(
             (r for r in recs if bool(r.get("holdout")) == holdout), tok, stok, a.seq_len,
@@ -777,6 +784,9 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "
                         "conversation per row, answer positions only weighted)")
+    t.add_argument("--include-capped", action="store_true",
+                   help="with --student-template: keep answers that stopped at their cap "
+                        "(stop 'length'; skipped and counted by default)")
     t.add_argument("--drop-ids", default=None,
                    help="with --student-template: teacher ids (e.g. 248070-248076) to drop "
                         "from its top-k besides the ones the student's vocabulary lacks "
