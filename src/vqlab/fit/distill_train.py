@@ -1679,7 +1679,7 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     if n > n_tokens:
         log(f"parity on {n} tokens (past the attention / scan / MLP chunk {widest})")
     rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
-    rep.update(tol=tol, tokens=n)
+    rep["tol"] = tol          # rep["tokens"] is parity's own count, n
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
         f"{rep['argmax_agreement']:.4f}")
