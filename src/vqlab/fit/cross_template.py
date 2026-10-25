@@ -135,7 +135,9 @@ class Rows:
 def row_need(a: Aligned) -> int:
     """Row positions `a` needs whole: both prompts' predicting positions up
     to the longer one, then one per answer token (position p predicts
-    token p+1, so the last token needs no position of its own)."""
+    token p+1, so the last token needs no position of its own). A row of
+    exactly row_need positions therefore holds the conversation whole: its
+    final answer token is a target, never an input, and is not stored."""
     return max(len(a.teacher_prompt), len(a.student_prompt)) - 1 + len(a.answer)
 
 
@@ -237,7 +239,10 @@ def check_refusals(rows: Rows, what: str) -> None:
     the conversations `build_rows` READ: with `n_rows` set it stops once
     that many rows are built, so the rate is over that prefix of the file,
     and the conversations after it are neither counted nor checked (a
-    reader that needs a whole-file rate builds without `n_rows`)."""
+    reader that needs a whole-file rate builds without `n_rows`). Under
+    length buckets (`BucketedRows`) the conversations dropped for being
+    longer than the largest bucket are in neither count: they aligned, and
+    dropping them is the rule, not a refusal."""
     bad = sum(rows.refused.values())
     total = bad + len(rows.spans)
     for why, k in sorted(rows.refused.items()):

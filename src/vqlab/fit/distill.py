@@ -102,6 +102,7 @@ DEFAULT_LORA_RANK = 16      # the plan's r16-32 range, low end (PLAN-27B-TO-35B 
 DEFAULT_LORA_LR = 1e-4      # the plan's LoRA lr (section 6); B starts at 0, so --lr's 1e-5
                             # (sized for VQ codebooks) would barely move it
 _log = make_log(stamp=True)
+DEFAULT_SEQ_LEN = 1024      # targets' row length without --seq-len or --buckets
 
 
 def _split_watch(a, mem: dict) -> tuple[Callable[[], None], dict]:
@@ -235,6 +236,9 @@ def cmd_targets(a) -> int:
     if buckets and not a.student_template:
         raise DistillError("--buckets holds one conversation per row: give --text and "
                            "--student-template (the teacher's own dir for one template)")
+    if buckets and a.seq_len is not None:
+        raise DistillError("--buckets gives the row lengths: drop --seq-len")
+    a.seq_len = a.seq_len or DEFAULT_SEQ_LEN
     if buckets and a.tokens is not None:
         raise DistillError("--buckets keeps every conversation that fits: drop --tokens")
     tokens = a.tokens if a.tokens is not None else (None if text else SELFGEN_TOKENS)
@@ -774,7 +778,8 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--tokens", type=int, default=None,
                    help=f"training tokens (rows x seq-len): {SELFGEN_TOKENS} when "
                         f"self-generating, every full row of --text")
-    t.add_argument("--seq-len", type=int, default=1024)
+    t.add_argument("--seq-len", type=int, default=None,
+                   help=f"row length (default {DEFAULT_SEQ_LEN}); not with --buckets")
     t.add_argument("--top-k", type=int, default=1024,
                    help="raise until captured_mass > 0.99")
     t.add_argument("--batch-size", type=int, default=1,

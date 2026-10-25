@@ -27,6 +27,8 @@ has already seen (code repeats identifiers) and one that helps it predict
 new text look the same in the corpus mean; the split reports the delta, %
 and t on each subset. The token ids are the cache's own: the sidecar names
 the cache the array was scored on, and its tokens.safetensors holds them.
+A length-bucketed targets split (score kl over `fit distill targets --buckets`)
+has one tokens file per bucket, so `--split copy` cannot place its arrays.
 """
 
 from __future__ import annotations

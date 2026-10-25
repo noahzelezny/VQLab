@@ -636,6 +636,9 @@ def test_bucketed_cross_template_targets_keep_every_conversation_whole(tmp_path,
     assert t.sizes == [8, 12]
     short, long_ = t.caches
     assert long_.weights[0].sum() == 6                     # the whole answer, not clipped
+    # the student's prompt is 3 ids: its last predicts answer token 0
+    assert long_.weights[0].tolist() == [0, 0] + [1] * 6 + [0] * 4
+    assert long_.tokens[0, :9].tolist() == [6, 3, 4, *range(20, 26)]
     for c, size in ((short, 8), (long_, 12)):
         meta = c.meta
         assert meta["seq_len"] == size and meta["buckets"] == [8, 12]
@@ -715,3 +718,34 @@ def test_bucketed_targets_log_their_split_before_scoring_and_name_an_all_too_lon
     assert plan < err.index(targets.bucket_dir(8))           # before the first write
     assert "all 1 of its conversations are longer than the largest bucket (12" in err
     assert not targets.valid_split(out)
+
+
+def test_a_killed_bucketed_targets_run_keeps_finished_buckets_and_writes_the_manifest_last(
+        tmp_path, monkeypatch):
+    from vqlab.fit import targets
+    real = targets.write_split
+    wrote = []
+
+    def dies_at_the_second(model, d, *a, **k):
+        if d.name == targets.bucket_dir(12):
+            raise KeyboardInterrupt
+        wrote.append(d.name)
+        return real(model, d, *a, **k)
+    monkeypatch.setattr(targets, "write_split", dies_at_the_second)
+    answers = [(3, False), (6, False)]
+    with pytest.raises(KeyboardInterrupt):
+        _bucketed_cross(tmp_path, monkeypatch, answers)
+    out = tmp_path / "cache"
+    assert wrote == [targets.bucket_dir(8)] and not (out / targets.BUCKETS).exists()
+    monkeypatch.setattr(targets, "write_split", real)
+    kept = []
+    monkeypatch.setattr(distill, "_report", lambda d, meta: kept.append((d.name, meta is None)))
+    _bucketed_cross(tmp_path, monkeypatch, answers)
+    assert kept == [(targets.bucket_dir(8), True), (targets.bucket_dir(12), False)]
+    assert targets.open_targets(out).sizes == [8, 12]
+
+
+def test_targets_buckets_refuse_an_explicit_seq_len():
+    with pytest.raises(SystemExit, match="drop --seq-len"):
+        distill.main(["targets", "--teacher", "t", "--out", "o", "--text", "f",
+                      "--student-template", "s", "--buckets", "8,16", "--seq-len", "8"])
