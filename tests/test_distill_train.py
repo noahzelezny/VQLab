@@ -944,10 +944,10 @@ def test_a_chunked_mlp_takes_back_its_whole_row_activations_from_the_estimate():
              "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
              "shared_expert_intermediate_size": 512}
     per = mem_estimate.mlp_bytes_per_token(cfg35)
-    assert per == 2 * (8 * (2048 + 1536) + 2048 + 1536) * 4       # ~252 KiB a token
+    assert per == 3 * (8 * (2048 + 1536) + 2048 + 1536) * 4       # ~378 KiB a token
     dense = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
              "intermediate_size": 128}
-    assert mem_estimate.mlp_bytes_per_token(dense) == 2 * (64 + 384) * 4
+    assert mem_estimate.mlp_bytes_per_token(dense) == 3 * (64 + 384) * 4
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
     chunked = dataclasses.replace(res, mlp_chunk=2048)
     assert T.mlp_saving_bytes(res, cfg35, 18432) == 0

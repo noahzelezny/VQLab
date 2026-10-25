@@ -1289,13 +1289,16 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
         @bounded.vjp
         def _backward(primals, cotangent, _output):
             x, params = primals[0], list(primals[1:])
-            # the running sum in fp32, cast to each parameter's dtype once
+            # the running sum in fp32, cast to each parameter's dtype once;
+            # each partial sum cut from the graph (_detached), or the
+            # transform would keep every chunk's gradient as its input
             dx, acc = [], [mx.zeros(v.shape, mx.float32) for v in params]
             for c in cuts:
                 _, g = mx.vjp(inner, [x[:, c], *params], [cotangent[:, c]])
                 dx.append(_detached(g[0]))
-                acc = [a + gi.astype(mx.float32) for a, gi in zip(acc, g[1:], strict=True)]
-                mx.eval(acc)
+                acc = [_detached(a + gi.astype(mx.float32))
+                       for a, gi in zip(acc, g[1:], strict=True)]
+                del g
             return (mx.concatenate(dx, axis=1),
                     *(_detached(a.astype(v.dtype)) for a, v in zip(acc, params, strict=True)))
 

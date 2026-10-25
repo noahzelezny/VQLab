@@ -103,10 +103,13 @@ def scan_bytes_per_token(cfg: dict) -> int:
 # projections plus the shared expert's: measured by `python -m
 # vqlab.selftest.chunk_bytes` on a PLAIN fp32 35B-shaped MoE block (top-8 of
 # 512-wide experts, a 512-wide shared expert, random weights, no VQ, the
-# CPU) under the training graph, 449 KiB a token whole and 214 chunked at
-# 128 (2026-10-25): 235 KiB = ~2 copies of its 126 KiB width. A GPU A/B on
-# a real artifact is owed before it is trusted
-MLP_SAVED_COPIES = 2
+# CPU) under the training graph, 465 KiB a token whole and 24 chunked at
+# 128 (2026-10-25): 441 KiB = ~3.5 copies of its 126 KiB width, floored.
+# Chunking adds a fixed cost the per-token term does not: one fp32 copy of
+# the block's trainable parameters (the running gradient sum) and one
+# chunk's parameter gradient. A GPU A/B on a real artifact is owed before
+# it is trusted
+MLP_SAVED_COPIES = 3
 
 
 def mlp_bytes_per_token(cfg: dict) -> int:
