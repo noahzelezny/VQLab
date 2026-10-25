@@ -41,7 +41,7 @@ import numpy as np
 from vqlab.core.artifacts.artifact import text_config
 from vqlab.core.source import mem_estimate
 from vqlab.fit.vq_train import DistillError
-from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
+from vqlab.util.fs import GIB, read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 
 # overnight_reselect.py SEEDS, verbatim (F69/F70 plain-sampling recipe)
@@ -231,6 +231,51 @@ def check_batch_internals(version: str | None) -> None:
                            f"run the recycle tests in test_selfgen.py on it, then add it")
 
 
+# a budgeted generator starts at most one prompt every this many decode
+# steps (one at once when nothing is live), so sequences do not start, grow
+# and finish in lockstep: refills and their prefills spread out, and a
+# recycle's extracted copies (each row's real length) stay below the padded
+# batch they are priced as
+ADMIT_GAP_STEPS = 16
+
+
+@dataclass
+class Admission:
+    """When a generator may start a waiting prompt, and what its run peaked
+    at. With `budget_bytes` (`--kv-budget`), a prompt starts only when the
+    caches' projected peak still fits: cache_peak_bytes over every live
+    sequence and the new one, each at its own prompt + max tokens. That is
+    the conservative projection, and the right one here: mlx-lm pads every
+    row of the batch cache to the longest, so the oldest live sequence sets
+    every row's length, and a projection over CURRENT lengths would be
+    overtaken as they grow; the memory watchdog is the backstop for an
+    estimate that missed, not the plan. `gap_steps` staggers starts (0:
+    every free slot at once, the unbudgeted path). `--batch-size` stays the
+    upper bound on live sequences."""
+    cfg: dict | None = None             # the arch config pricing the budget
+    budget_bytes: int | None = None     # None: --batch-size alone decides
+    gap_steps: int = 0
+    peak_live_tokens: int = 0           # the most tokens live sequences held at once
+    peak_live_sequences: int = 0
+
+    def fits(self, projected: Sequence[int]) -> bool:
+        """Whether live sequences of `projected` final lengths fit the budget."""
+        return (self.budget_bytes is None
+                or cache_peak_bytes(self.cfg, projected) <= self.budget_bytes)
+
+    def note(self, live_tokens: int, live_sequences: int) -> None:
+        """Keep the peaks one decode step reached."""
+        self.peak_live_tokens = max(self.peak_live_tokens, live_tokens)
+        self.peak_live_sequences = max(self.peak_live_sequences, live_sequences)
+
+    def record(self) -> dict:
+        """A run entry's admission facts (note_answer_run)."""
+        gib = None if self.budget_bytes is None else round(self.budget_bytes / GIB, 2)
+        return {"kv_budget_gib": gib, "admit_gap_steps": self.gap_steps,
+                "peak_live_tokens": self.peak_live_tokens,
+                "peak_live_sequences": self.peak_live_sequences}
+
+
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
 
 
@@ -417,7 +462,8 @@ class _Live:
 
 def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
                        max_tokens: int, batch_size: int,
-                       check: Callable[[], None] | None = None
+                       check: Callable[[], None] | None = None,
+                       admission: Admission | None = None
                        ) -> Iterator[tuple[int, list[int]]]:
     """(index into `prompts`, its ids plus the continuation) as each sequence
     finishes, `batch_size` live sequences at a time through an mlx-lm
@@ -428,25 +474,30 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     its lifetime). An EOS ends a sequence and is not kept, as batch_generate
     does. `check()` runs every CHECK_EVERY_STEPS decode steps
     (memory.watchdog: it raises, and the answers already yielded stand).
-    An mlx-lm outside BATCH_INTERNALS_MLX_LM is refused first."""
+    `admission` (default: every free slot at once, no budget) decides when
+    a waiting prompt starts and keeps the run's peaks; it changes only the
+    schedule, so greedy answers are the same. An mlx-lm outside
+    BATCH_INTERNALS_MLX_LM is refused first."""
     import mlx.core as mx
 
     from vqlab.family import version_stamp
     check_batch_internals(version_stamp.versions()["mlx_lm"])
+    admission = admission if admission is not None else Admission()
     todo = collections.deque(range(len(prompts)))
     moving: list[_Live] = []
     while todo or moving:
         moving = yield from _one_generator(model, tokenizer, prompts, todo, moving, sampler,
-                                           max_tokens, batch_size, check)
+                                           max_tokens, batch_size, check, admission)
         mx.clear_cache()
 
 
 def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
                    moving: list[_Live], sampler, max_tokens: int, batch_size: int,
-                   check: Callable[[], None] | None):
+                   check: Callable[[], None] | None, admission: Admission):
     """continuous_answers' one generator: the `moving` sequences resumed,
-    prompts taken from `todo` as slots free; after RECYCLE_AFTER_STEPS (once
-    no prompt is mid-prefill) it stops and returns its live sequences."""
+    prompts taken from `todo` as slots free and `admission` allows; after
+    RECYCLE_AFTER_STEPS (once no prompt is mid-prefill) it stops and returns
+    its live sequences."""
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
                          sampler=sampler, max_tokens=max_tokens,
@@ -455,9 +506,27 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
     index: dict[int, int] = {}
     got: dict[int, list[int]] = {}
 
-    def admit(n: int) -> None:
-        take = [todo.popleft() for _ in range(min(n, len(todo)))]
+    last_admit = -admission.gap_steps
+
+    def final(i: int) -> int:
+        return len(prompts[i]) + max_tokens
+
+    def admit(step: int) -> None:
+        """Start waiting prompts while a slot is free, the gap has passed
+        and the budget holds (one regardless when nothing is live)."""
+        nonlocal last_admit
+        take: list[int] = []
+        projected = [final(i) for i in index.values()]
+        while todo and len(index) + len(take) < batch_size:
+            if index or take:
+                if admission.gap_steps and (take or step - last_admit < admission.gap_steps):
+                    break
+                if not admission.fits([*projected, final(todo[0])]):
+                    break
+            take.append(todo.popleft())
+            projected.append(final(take[-1]))
         if take:
+            last_admit = step
             for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
                 index[u], got[u] = i, []
     try:
@@ -470,21 +539,21 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
             for u, m in zip(uids, moving, strict=True):
                 index[u], got[u] = m.index, m.answer
             moving.clear()     # the generator holds the caches now; it frees them on merge
-        admit(batch_size - len(index))
         steps = 0
+        admit(steps)
         while responses := gen.next_generated():
-            freed = 0
             for r in responses:
                 if r.finish_reason != "stop":
                     got[r.uid].append(int(r.token))
                 if r.finish_reason is not None:
                     i = index.pop(r.uid)
-                    freed += 1
                     yield i, [int(t) for t in prompts[i]] + got.pop(r.uid)
             steps += 1
+            admission.note(sum(len(prompts[i]) + len(got[u]) for u, i in index.items()),
+                           len(index))
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
-            admit(freed)
+            admit(steps)
             if steps >= RECYCLE_AFTER_STEPS and not _prefilling(gen):
                 done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), max_tokens)
                 for i, answer in done:
@@ -531,12 +600,13 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
 
 
 def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch_size: int,
-                   log: Callable[[str], None], check: Callable[[], None] | None = None
-                   ) -> None:
+                   log: Callable[[str], None], check: Callable[[], None] | None = None,
+                   admission: Admission | None = None) -> None:
     """Answer `todo` with a loaded model, `batch_size` live conversations at
     a time (`continuous_answers`), appending each answer to `out` as it
     finishes, so a pause (`check` raising memory.MemoryPressure) keeps every
-    finished answer and a rerun resumes by id."""
+    finished answer and a rerun resumes by id. `admission`: as
+    continuous_answers."""
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
     if how.seed >= 0:
@@ -544,7 +614,7 @@ def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch
     prompts = [chat_prompt(tok, r["messages"]) for r in todo]
     with _answer_sink(out, len(todo), log) as put:
         for i, ids in continuous_answers(model, tok, prompts, make_sampler(temp=how.temp),
-                                         how.max_tokens, batch_size, check):
+                                         how.max_tokens, batch_size, check, admission):
             put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
 
 
@@ -568,15 +638,41 @@ CACHE_COPIES = 2
 
 
 def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_tokens: int,
-                    max_tokens: int) -> int:
+                    max_tokens: int, kv_budget: int | None = None) -> int:
     """Bytes `generate` peaks at: the weights, the batch's caches
     (`cache_peak_bytes`, `batch_size` sequences each as long as the longest
-    prompt plus every answer token) and one decode step's fp32 logits and
-    logprobs. `cfg` is a config.json dict (a VLM's text_config is used)."""
+    prompt plus every answer token, or `kv_budget` bytes when the budget
+    admits fewer) and one decode step's fp32 logits and logprobs. `cfg` is
+    a config.json dict (a VLM's text_config is used)."""
     t = text_config(cfg)
-    return (weights_bytes
-            + cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
+    caches = cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
+    return (weights_bytes + (caches if kv_budget is None else min(caches, kv_budget))
             + mem_estimate.logits_bytes(batch_size, t["vocab_size"], copies=2))
+
+
+def default_kv_budget(room: int, weights_bytes: int, cfg: dict, batch_size: int,
+                      prompt_tokens: int, max_tokens: int) -> int:
+    """`--kv-budget` when none is given: the `room` a job may use here
+    (memory.usable_bytes) less the weights and the logits, never less than
+    one sequence of the longest prompt (a box too small then pauses at the
+    guard instead of admitting nothing) nor more than the whole batch
+    needs."""
+    t = text_config(cfg)
+    one = cache_peak_bytes(t, [prompt_tokens + max_tokens])
+    whole = cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
+    free = room - weights_bytes - mem_estimate.logits_bytes(batch_size, t["vocab_size"],
+                                                            copies=2)
+    return max(one, min(whole, free))
+
+
+def budget_slots(kv_budget: int, cfg: dict, batch_size: int, prompt_tokens: int,
+                 max_tokens: int) -> int:
+    """How many sequences of the longest prompt `kv_budget` holds at once,
+    up to `batch_size` (0: not even one)."""
+    t = text_config(cfg)
+    return max((n for n in range(batch_size + 1)
+                if cache_peak_bytes(t, [prompt_tokens + max_tokens] * n) <= kv_budget),
+               default=0)
 
 
 def cache_peak_bytes(cfg: dict, lengths: Sequence[int]) -> int:

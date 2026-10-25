@@ -445,6 +445,71 @@ def test_moving_hybrid_sequences_between_generators_keeps_greedy_answers(cpu, mo
     assert sum(moved) >= 3                  # sequences really changed generators
 
 
+TINY_LLAMA = {"num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+              "hidden_size": 32, "vocab_size": 40}
+
+
+def _budgeted(slots: int) -> selfgen.Admission:
+    """A staggered Admission whose budget holds `slots` sequences of the
+    longest PROMPT at 12 answer tokens."""
+    longest = max(map(len, PROMPTS)) + 12
+    return selfgen.Admission(TINY_LLAMA, selfgen.cache_peak_bytes(TINY_LLAMA,
+                                                                  [longest] * slots), 2)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_a_kv_budget_and_staggered_starts_keep_greedy_answers(tiny, cpu, monkeypatch, hybrid):
+    """Admission changes only the schedule: under a budget of two of three
+    slots, one start every two steps and recycling, greedy answers equal
+    the unbudgeted run's, on the llama and on the qwen3_5-shaped hybrid."""
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    admission = _budgeted(2)
+    assert dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
+                                           admission=admission)) == want
+    assert admission.peak_live_sequences == 2       # the budget, not --batch-size, bound it
+    assert 0 < admission.peak_live_tokens <= 2 * (max(map(len, PROMPTS)) + 12)
+    assert admission.record()["admit_gap_steps"] == 2
+
+
+def test_starts_are_staggered_by_the_gap(tiny, cpu, monkeypatch):
+    """With a gap, prompts enter one at a time: never two in one step."""
+    import importlib
+
+    from mlx_lm.sample_utils import make_sampler
+    G = importlib.import_module("mlx_lm.generate")
+    inserted = []
+    real = G.BatchGenerator.insert
+
+    def insert(self, prompts, *a, **k):
+        if not k.get("caches"):
+            inserted.append(len(prompts))
+        return real(self, prompts, *a, **k)
+    monkeypatch.setattr(G.BatchGenerator, "insert", insert)
+    admission = selfgen.Admission(gap_steps=3)
+    got = dict(selfgen.continuous_answers(tiny, _Tiny, PROMPTS, make_sampler(temp=0.0), 12,
+                                          3, admission=admission))
+    assert len(got) == len(PROMPTS) and set(inserted) == {1}
+
+
+def test_the_default_kv_budget_is_the_room_beside_the_weights():
+    one = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384])
+    whole = selfgen.cache_peak_bytes(QWEN_27B, [400 + 16384] * 12)
+    logits = mem_estimate.logits_bytes(12, 248320, copies=2)
+    room = WEIGHTS_27B + logits + 5 * one + 1
+    assert selfgen.default_kv_budget(room, WEIGHTS_27B, QWEN_27B, 12, 400, 16384) == 5 * one + 1
+    assert selfgen.budget_slots(5 * one + 1, QWEN_27B, 12, 400, 16384) == 5
+    # never more than the batch needs, never less than one sequence
+    assert selfgen.default_kv_budget(10 ** 15, WEIGHTS_27B, QWEN_27B, 12, 400, 16384) == whole
+    assert selfgen.default_kv_budget(0, WEIGHTS_27B, QWEN_27B, 12, 400, 16384) == one
+    assert selfgen.budget_slots(one - 1, QWEN_27B, 12, 400, 16384) == 0
+    # the estimate holds the caches to a budget smaller than the batch's
+    assert (selfgen.memory_estimate(WEIGHTS_27B, QWEN_27B, 12, 400, 16384, 5 * one)
+            == WEIGHTS_27B + 5 * one + logits)
+
+
 def test_chat_prompt_unwraps_a_batch_encoding_and_can_omit_the_generation_prompt():
     class Tok:
         def __init__(self, wrap):

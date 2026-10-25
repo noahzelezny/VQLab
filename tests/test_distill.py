@@ -75,10 +75,11 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
     monkeypatch.setattr(loader, "load_artifact", refuse)
     monkeypatch.setattr(memory, "require_bytes", require)
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 9)
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
-                           device="cpu")
+                           device="cpu", kv_budget=None)
     todo = [{"id": "x", "messages": [{}] * 3}, {"id": "y", "messages": [{}]}]
     with pytest.raises(memory.MemoryPressure):
         distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234), 0)
@@ -135,15 +136,69 @@ def test_generate_records_its_thermal_pauses_in_its_run(tmp_path, monkeypatch):
     monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
     monkeypatch.setattr(loader, "load_artifact", lambda _p: (None, None))
     monkeypatch.setattr(selfgen, "generate_local",
-                        lambda *a: a[-1]())          # one step: hot, then cool
+                        lambda *a: a[-2]())          # one step: hot, then cool
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=True,
-                           device="cpu")
+                           device="cpu", kv_budget=None)
     distill._generate_here(a, [{"id": "x", "messages": [{}]}], out,
                            selfgen.Sampling(100, 0.0, 1234), 0)
     (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
     assert [p["start_c"] for p in run["memory"]["thermal_pauses"]] == [95.0]
+
+
+def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, monkeypatch):
+    """--kv-budget prices the guard's estimate and the Admission the
+    generator runs under; the run entry keeps the budget and the peaks; a
+    budget that cannot hold one sequence is refused before loading."""
+    import argparse
+
+    import mlx_lm.utils
+
+    import vqlab.family.model_loader as loader
+    from vqlab.core.artifacts import artifact
+    from vqlab.core.box import memory
+    from vqlab.fit import selfgen
+    from vqlab.util.fs import GIB
+
+    class Art:
+        config: ClassVar[dict] = {"num_hidden_layers": 2, "num_attention_heads": 4,
+                                  "hidden_size": 32, "vocab_size": 40}
+
+        @staticmethod
+        def size():
+            return 1000
+
+    class Tok:
+        @staticmethod
+        def apply_chat_template(messages, add_generation_prompt, tokenize):
+            return [1] * len(messages)
+    guarded, ran = [], []
+
+    def generate_local(*a):
+        a[-1].note(7, 2)
+        ran.append(a[-1])
+    monkeypatch.setattr(artifact.Artifact, "open", staticmethod(lambda _p: Art))
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
+    monkeypatch.setattr(loader, "load_artifact", lambda _p: (None, None))
+    monkeypatch.setattr(memory, "guard", lambda need, *_a: guarded.append(need) or {})
+    monkeypatch.setattr(selfgen, "generate_local", generate_local)
+    out = tmp_path / "a.jsonl"
+    selfgen.answer_record_path(out).write_text("{}")
+    one = selfgen.cache_peak_bytes(Art.config, [3 + 100])
+    a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
+                           device="cpu", kv_budget=2.5 * one / GIB)
+    todo = [{"id": f"p{i}", "messages": [{}] * 3} for i in range(4)]
+    distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
+    budget = int(2.5 * one)
+    assert guarded == [selfgen.memory_estimate(1000, Art.config, 4, 3, 100, budget)]
+    assert (ran[0].budget_bytes, ran[0].gap_steps) == (budget, selfgen.ADMIT_GAP_STEPS)
+    (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
+    assert run["kv_budget_gib"] == round(budget / GIB, 2)
+    assert (run["peak_live_tokens"], run["peak_live_sequences"]) == (7, 2)
+    a.kv_budget = 0.5 * one / GIB
+    with pytest.raises(DistillError, match="cannot hold one sequence"):
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
 
 
 def test_each_targets_split_records_its_own_pauses_in_its_meta_record(monkeypatch):

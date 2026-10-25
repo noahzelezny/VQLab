@@ -186,7 +186,7 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
             f"preflight and limit are OFF for this run")
         return rec
     require_bytes(need, what)
-    limit = min(available_bytes() - HEADROOM_BYTES, gpu_working_set_bytes())
+    limit = usable_bytes()
     apply_limit(limit)
     log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
     return {**rec, "limit_applied": True, "limit_gib": round(limit / GIB, 2)}
@@ -222,6 +222,13 @@ def step_watchdog(what: str, force: bool, record: dict | None = None,
             watchdog(what)
         heat()
     return check
+
+
+def usable_bytes() -> int:
+    """What a job starting now may use: what is available less
+    HEADROOM_BYTES, never above the GPU's working set (the MLX limit
+    `guard` sets)."""
+    return min(available_bytes() - HEADROOM_BYTES, gpu_working_set_bytes())
 
 
 def gpu_working_set_bytes() -> int:

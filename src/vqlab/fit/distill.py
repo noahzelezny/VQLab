@@ -77,6 +77,7 @@ from pathlib import Path
 import numpy as np
 
 from vqlab import config
+from vqlab.core.artifacts.artifact import text_config
 from vqlab.core.box import memory
 from vqlab.core.box.device import default_device
 from vqlab.core.source import mem_estimate, topk_cache
@@ -90,7 +91,7 @@ from vqlab.fit import (
     vq_train,
 )
 from vqlab.fit.vq_train import DistillError
-from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
+from vqlab.util.fs import GIB, read_json, read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 from vqlab.util.ranges import parse_ranges
@@ -153,10 +154,14 @@ def cmd_generate(a) -> int:
 def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
                    answered: int) -> None:
     """`generate` with the model loaded here: its peak estimated before it
-    loads (selfgen.memory_estimate over the longest prompt) and guarded as
-    targets/train are, pressure checked while it decodes; the guard's record
-    and, after `answered` answers already on disk, the resume's facts
-    (selfgen.resume_facts) join the answer file's `runs`."""
+    loads (selfgen.memory_estimate over the longest prompt, its caches held
+    to the KV budget: `--kv-budget` GiB, or what memory.usable_bytes leaves
+    beside the weights, selfgen.default_kv_budget) and guarded as
+    targets/train are, pressure checked while it decodes; prompts start as
+    the budget allows, staggered (selfgen.Admission). The guard's record,
+    the budget and the run's peak live tokens and, after `answered` answers
+    already on disk, the resume's facts (selfgen.resume_facts) join the
+    answer file's `runs`."""
     from mlx_lm.utils import load_tokenizer
 
     from vqlab.core.artifacts.artifact import Artifact
@@ -165,19 +170,44 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
     longest = max(len(selfgen.chat_prompt(load_tokenizer(Path(a.model)), r["messages"]))
                   for r in todo)
     batch = min(a.batch_size, len(todo))
+    budget = _kv_budget(a, art.size(), art.config, batch, longest)
     mem = memory.guard(selfgen.memory_estimate(art.size(), art.config, batch, longest,
-                                               a.max_tokens),
+                                               a.max_tokens, budget),
                        "generation", a.force_memory, _log)
+    admission = selfgen.Admission(art.config, budget,
+                                  selfgen.ADMIT_GAP_STEPS if budget is not None else 0)
     run = {"memory": mem, "batch_size": a.batch_size, "longest_prompt": longest,
-           **selfgen.resume_facts(how, answered)}
+           **admission.record(), **selfgen.resume_facts(how, answered)}
     selfgen.note_answer_run(out, run)
     model, tok = load_artifact(a.model)
     try:
         selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
                                memory.step_watchdog("generation", a.force_memory, mem,
-                                                    _log))
-    finally:        # a pause or a kill keeps the thermal pauses taken so far
-        selfgen.note_answer_run(out, run, replace_last=True)
+                                                    _log), admission)
+    finally:        # a pause or a kill keeps the thermal pauses and peaks so far
+        selfgen.note_answer_run(out, {**run, **admission.record()}, replace_last=True)
+
+
+def _kv_budget(a, weights: int, cfg: dict, batch: int, longest: int) -> int | None:
+    """The bytes `generate`'s caches may take: `--kv-budget` GiB, refused
+    when it cannot hold one sequence of the longest prompt; else derived from
+    the memory usable now (None under --force-memory: --batch-size alone)."""
+    if a.kv_budget is not None:
+        budget = int(a.kv_budget * GIB)
+        if not selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens):
+            one = selfgen.cache_peak_bytes(text_config(cfg), [longest + a.max_tokens])
+            raise DistillError(f"--kv-budget {a.kv_budget} GiB cannot hold one sequence of "
+                               f"the longest prompt ({longest} + {a.max_tokens} tokens: "
+                               f"{one / GIB:.2f} GiB)")
+    elif a.force_memory:
+        return None
+    else:
+        budget = selfgen.default_kv_budget(memory.usable_bytes(), weights, cfg, batch,
+                                           longest, a.max_tokens)
+    slots = selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens)
+    _log(f"kv budget {budget / GIB:.1f} GiB: {slots} of {batch} sequences of the longest "
+         f"prompt at once")
+    return budget
 
 
 # ================================================================ targets
@@ -559,7 +589,7 @@ def _trained_sizes(art, cfg: distill_train.TrainConfig) -> distill_train.Trained
     matches is refused here: the artifact keeps that block under another
     layout than the model's (a fused HF expert stack, `mlp.experts.
     gate_up_proj`), so its adapters could be trained but never merged."""
-    from vqlab.core.artifacts.artifact import layer_of, tensor_class, text_config
+    from vqlab.core.artifacts.artifact import layer_of, tensor_class
     top_k = text_config(art.config).get("num_experts_per_tok", 1)
     lora: dict[int, int] = {}
     full: dict[int, int] = {}
@@ -626,7 +656,12 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                    help="JSONL of answered token lists (resumes)")
     g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
     g.add_argument("--batch-size", type=int, default=32,
-                   help="sequences decoded at once (refilled as each finishes)")
+                   help="the most sequences decoded at once (refilled as each finishes)")
+    g.add_argument("--kv-budget", type=float, default=None, metavar="GIB",
+                   help="GiB the KV caches and recurrent state may take, a recycle's "
+                        "copy included: a prompt starts only when every live sequence at "
+                        "its prompt + --max-tokens still fits (default: what memory "
+                        "available now leaves beside the weights)")
     g.add_argument("--temp", type=float, default=0.7)
     g.add_argument("--seed", type=int, default=1234,
                    help="sampling seed; -1 = unseeded")
