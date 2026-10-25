@@ -680,6 +680,53 @@ def fresh_jobs(tok, rows: Sequence[dict]) -> list[Job]:
     return [Job(r, chat_prompt(tok, r["messages"])) for r in rows]
 
 
+# a continued answer's seed rule (its record's `seed_rule`)
+CONTINUED_SEED_RULE = ("--seed seeds one RNG stream over the whole batch, as a fresh run; "
+                       "greedy text is exact, sampled text a valid draw at the same "
+                       "temperature, not reproducible row by row")
+
+
+def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
+    """An answer file's answers for `generate --continue-capped`: (the ones
+    that ended on EOS, carried as they are with `stop` filled in), (the
+    ones that hit their cap, as Jobs that resume from their own ids to a
+    whole answer of `cap`, each record naming the file, its sha256 and row,
+    the answer ids it had and the seed rule). Continuing a sampled answer
+    at the temperature it was drawn at is a draw from the same uncapped
+    distribution: the prefix was sampled token by token, and the rest is
+    sampled conditioned on it, exactly as an uncapped run draws it.
+    Refused: a record nothing says the stop of, or a cap not above an
+    answer's length."""
+    src = Path(src)
+    rec_f = answer_record_path(src)
+    src_cap = read_json(rec_f)["sampling"]["max_tokens"] if rec_f.exists() else None
+    sha = sha256_file(src)
+    finished: list[dict] = []
+    jobs: list[Job] = []
+    for row, r in enumerate(read_answers(src)):
+        stop = stop_of(r, src_cap)
+        if stop is None:
+            raise DistillError(f"{src} row {row} has no `stop` and no record ({rec_f}) "
+                               f"naming its cap: cannot tell whether it finished")
+        before = r["tokens"][r["prompt_tokens"]:]
+        if stop == STOP_EOS:
+            finished.append({**r, "stop": stop})
+        elif len(before) >= cap:
+            raise DistillError(f"{src} row {row} already holds {len(before)} answer ids; "
+                               f"--max-tokens {cap} (the whole answer's cap) must exceed it")
+        else:
+            jobs.append(Job(r, r["tokens"][:r["prompt_tokens"]], before, {
+                "continued_from": {"file": str(src.resolve()), "sha256": sha, "row": row},
+                "tokens_before": len(before), "seed_rule": CONTINUED_SEED_RULE}))
+    return finished, jobs
+
+
+def append_answers(out: Path, recs: Sequence[dict]) -> None:
+    """Append whole answer records to `out`, one flushed line each."""
+    with Path(out).open("a") as f:
+        f.writelines(json.dumps(r) + "\n" for r in recs)
+
+
 def generate_local(model, tok, todo: list[Job], out: Path, how: Sampling, batch_size: int,
                    log: Callable[[str], None], check: Callable[[], None] | None = None,
                    admission: Admission | None = None) -> None:

@@ -644,3 +644,62 @@ def test_the_declared_mlx_lm_range_is_inside_the_tested_internals():
     prefix = next(p for p in selfgen.BATCH_INTERNALS_MLX_LM if str(floor).startswith(p))
     major, minor = (int(x) for x in prefix.rstrip(".").split("."))
     assert cap <= Version(f"{major}.{minor + 1}")
+
+
+def _write(model, jobs, out, cap, batch=3):
+    selfgen.generate_local(model, _Tiny, jobs, out, selfgen.Sampling(cap, 0.0, 1234), batch,
+                           lambda *_: None)
+    selfgen.answer_record_path(out).write_text(json.dumps(
+        {"sampling": {"max_tokens": cap}}))
+    return {r["id"]: r for r in map(json.loads, out.read_text().splitlines())}
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_continuing_capped_greedy_answers_equals_answering_uncapped(tiny, cpu, tmp_path,
+                                                                    monkeypatch, hybrid):
+    """A greedy answer capped at 5 and continued to 12 is the answer an
+    uncapped run of 12 writes, id for id, on the llama and the qwen3_5-shaped
+    hybrid, recycling included; finished answers are carried, not redone."""
+    model = _tiny_hybrid() if hybrid else tiny
+    rows = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
+            for i, p in enumerate(PROMPTS)]
+    whole = _write(model, selfgen.fresh_jobs(_Tiny, rows), tmp_path / "whole.jsonl", 12)
+    capped_f = tmp_path / "capped.jsonl"
+    capped = _write(model, selfgen.fresh_jobs(_Tiny, rows), capped_f, 5)
+    finished, jobs = selfgen.continuation(capped_f, 12)
+    assert {r["id"] for r in finished} == {i for i, r in capped.items()
+                                           if r["stop"] == selfgen.STOP_EOS}
+    assert jobs and all(j.extra["tokens_before"] == 5 for j in jobs)
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    out = tmp_path / "out.jsonl"
+    selfgen.append_answers(out, finished)
+    got = _write(model, jobs, out, 12)
+    assert {i: r["tokens"] for i, r in got.items()} == {i: r["tokens"]
+                                                        for i, r in whole.items()}
+    assert {i: r["stop"] for i, r in got.items()} == {i: r["stop"] for i, r in whole.items()}
+    cont = [r for r in got.values() if "continued_from" in r]
+    assert cont and all(r["continued_from"]["sha256"] for r in cont)
+
+
+def test_a_continuation_still_capped_is_marked_and_an_unknown_stop_refused(tmp_path,
+                                                                           monkeypatch):
+    src = tmp_path / "a.jsonl"
+    rec = {"id": "x", "messages": [], "tokens": [1, 2, 3], "prompt_tokens": 1}
+    src.write_text(json.dumps(rec) + "\n")
+    with pytest.raises(DistillError, match="cannot tell"):
+        selfgen.continuation(src, 8)
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"max_tokens": 2}}))
+    with pytest.raises(DistillError, match="must exceed"):
+        selfgen.continuation(src, 2)
+    (_, (job,)) = selfgen.continuation(src, 4)
+
+    def two_more(_m, _t, prefixes, _s, caps, *_a):
+        assert caps == [2]
+        yield 0, [*prefixes[0], 9, 9]
+    monkeypatch.setattr(selfgen, "continuous_answers", two_more)
+    out = tmp_path / "o.jsonl"
+    selfgen.generate_local(None, _Tiny, [job], out, selfgen.Sampling(4, 0.7, 1), 1,
+                           lambda *_: None)
+    (got,) = map(json.loads, out.read_text().splitlines())
+    assert got["tokens"] == [1, 2, 3, 9, 9] and got["stop"] == selfgen.STOP_LENGTH
+    assert got["tokens_before"] == 2 and got["continued_from"]["row"] == 0

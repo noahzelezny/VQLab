@@ -41,6 +41,36 @@ def test_parser_defaults():
     assert a.force_memory is False
 
 
+def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
+        tmp_path, monkeypatch):
+    from vqlab import config
+    from vqlab.fit import selfgen
+    monkeypatch.setattr(config, "require_storage", lambda _p: None)
+    src, prompts, out = tmp_path / "a.jsonl", tmp_path / "p.jsonl", tmp_path / "b.jsonl"
+    prompts.write_text("")
+    recs = [{"id": i, "messages": [], "tokens": [1] * (1 + n), "prompt_tokens": 1}
+            for i, n in (("done", 1), ("cut", 4), ("cut2", 4))]
+    src.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"max_tokens": 4}}))
+    ran = []
+
+    def here(_a, jobs, o, how, answered):
+        ran.append(([j.row["id"] for j in jobs], answered, how.max_tokens))
+        selfgen.append_answers(o, [{**j.row, "stop": "eos"} for j in jobs[:1]])
+    monkeypatch.setattr(distill, "_generate_here", here)
+    argv = ["generate", "--model", str(tmp_path), "--prompts", str(prompts), "--out",
+            str(out), "--continue-capped", str(src), "--max-tokens", "16"]
+    a = distill.parser().parse_args(argv)
+    assert distill.cmd_generate(a) == 0
+    assert ran == [(["cut", "cut2"], 1, 16)]
+    rec = json.loads(selfgen.answer_record_path(out).read_text())
+    assert rec["continued_from"]["sha256"] and rec["sampling"]["max_tokens"] == 16
+    assert distill.cmd_generate(a) == 0                     # resumes: only cut2 is left
+    assert ran[-1] == (["cut2"], 2, 16)
+    with pytest.raises(DistillError, match="cannot use --endpoint"):
+        distill.cmd_generate(distill.parser().parse_args([*argv, "--endpoint", "http://x"]))
+
+
 def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypatch):
     import argparse
 

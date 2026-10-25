@@ -125,15 +125,26 @@ def cmd_generate(a) -> int:
     """Answer every conversation of a prompt file with `--model`, loaded here
     and batched or served at `--endpoint` (selfgen.generate_local /
     generate_served). Appends {id, category, holdout, tokens, ...} lines to
-    --out and resumes by id; `--shard`/`--shards` take one box's share."""
+    --out and resumes by id; `--shard`/`--shards` take one box's share.
+    `--continue-capped FILE`: FILE's answers that hit their cap continue
+    from their own ids to a whole answer of --max-tokens (the rest are
+    carried over as they are; _continue_capped)."""
     out = Path(a.out)
     config.require_storage(out.parent)
     how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
-    selfgen.check_answer_record(out, selfgen.answer_record(
-        how, Path(a.model), a.endpoint, a.served_name or Path(a.model).name,
-        Path(a.prompts), a.shard, a.shards))
+    record = selfgen.answer_record(how, Path(a.model), a.endpoint,
+                                   a.served_name or Path(a.model).name,
+                                   Path(a.prompts), a.shard, a.shards)
+    if a.continue_capped:
+        if a.endpoint:
+            raise DistillError("--continue-capped decodes here: it cannot use --endpoint")
+        src = Path(a.continue_capped)
+        record["continued_from"] = {"file": str(src.resolve()), "sha256": sha256_file(src)}
+    selfgen.check_answer_record(out, record)
     selfgen.drop_torn_tail(out)
     done = {r["id"] for r in read_jsonl(out)}
+    if a.continue_capped:
+        return _continue_capped(a, out, how, done)
     todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
             if r["id"] not in done and selfgen.shard_of(r["id"], a.shards) == a.shard]
     _log(f"{len(done)} answered already, {len(todo)} to go "
@@ -147,6 +158,26 @@ def cmd_generate(a) -> int:
                                 tok, todo, out, how, a.concurrency, _log)
     else:
         _generate_here(a, selfgen.fresh_jobs(tok, todo), out, how, len(done))
+    _log(f"GENERATE-DONE -> {out}")
+    return 0
+
+
+def _continue_capped(a, out: Path, how: selfgen.Sampling, done: set[str]) -> int:
+    """generate --continue-capped: this shard's finished answers not yet in
+    --out copied over, then its capped ones continued here
+    (selfgen.continuation), resuming by id."""
+    finished, jobs = selfgen.continuation(Path(a.continue_capped), a.max_tokens)
+
+    def mine(i: str) -> bool:
+        return i not in done and selfgen.shard_of(i, a.shards) == a.shard
+    finished = [r for r in finished if mine(r["id"])]
+    jobs = [j for j in jobs if mine(j.row["id"])]
+    selfgen.append_answers(out, finished)
+    _log(f"{len(done)} written already, {len(finished)} finished carried over, "
+         f"{len(jobs)} capped to continue to {a.max_tokens} (shard {a.shard} of "
+         f"{a.shards}) -> {out}")
+    if jobs:
+        _generate_here(a, jobs, out, how, len(done) + len(finished))
     _log(f"GENERATE-DONE -> {out}")
     return 0
 
@@ -665,6 +696,10 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
     g.add_argument("--out", required=True,
                    help="JSONL of answered token lists (resumes)")
     g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
+    g.add_argument("--continue-capped", metavar="ANSWERS.jsonl",
+                   help="continue this answer file's answers that hit their cap (stop "
+                        "'length') from their own ids until EOS or a whole answer of "
+                        "--max-tokens; its finished answers are copied as they are")
     g.add_argument("--batch-size", type=int, default=32,
                    help="the most sequences decoded at once (refilled as each finishes)")
     g.add_argument("--kv-budget", type=float, default=None, metavar="GIB",
