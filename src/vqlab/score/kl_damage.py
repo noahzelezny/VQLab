@@ -97,7 +97,6 @@ import numpy as np
 
 from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
-from vqlab.core.source.topk_cache import forward_logprobs
 from vqlab.util.fs import GIB, read_json
 
 
@@ -373,20 +372,14 @@ def _score_cache(model, cache: Path, B: int, check, keep: bool) -> Sums:
     t0 = time.time()
     for s in range(0, len(toks), B):
         e = min(s + B, len(toks))
-        s_lp_full = forward_logprobs(model, toks[s:e])
-        ti = t_idx[s:e]
-        tl = t_lp[s:e].astype(mx.float32)
-        kl = topk_cache.topk_kl(s_lp_full, ti, tl)
-        # secondary, directly interpretable: does the student still rank the
-        # teacher's argmax first?
-        s_top = mx.argmax(s_lp_full, axis=-1)
-        t_top = mx.take_along_axis(
-            ti, mx.argmax(tl, axis=-1)[..., None], axis=-1)[..., 0]
-        ag = (s_top == t_top)
-        mx.eval(kl, ag)
+        # the logits in their own dtype, logprobs a position slice at a
+        # time (memory_need's price); top-1 agreement is the secondary,
+        # directly interpretable number
+        logits = model(mx.array(toks[s:e]))
+        kl, ag = topk_cache.topk_scores(logits, t_idx[s:e], t_lp[s:e])
         kl, ag = _weighted_only(kl, ag, None if weights is None else weights[s:e])
         sums.add(kl, ag)
-        del s_lp_full, kl, ag
+        del logits, kl, ag
         gc.collect()
         mx.clear_cache()
         print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s wall)", flush=True)

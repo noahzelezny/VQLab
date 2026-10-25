@@ -114,3 +114,33 @@ def test_write_sharded_transform_rewrites_each_batch_and_totals_its_sums(tmp_pat
     meta = topk_cache.write_sharded(model, rows, 4, 2, tmp_path / "c", {}, transform=zero_first)
     _, idx, _, _ = topk_cache.read(tmp_path / "c")
     assert float(mx.max(idx)) == 0 and meta["batch_sums"] == {"rows": 3.0, "start": 2.0}
+
+
+def test_sliced_scores_equal_the_whole_array_logprobs(monkeypatch):
+    """topk_scores (a position slice of fp32 logprobs at a time) equals
+    topk_kl over the whole [B, S, V] logprobs, and the argmax match."""
+    monkeypatch.setattr(topk_cache, "POSITION_SLICE", 3)
+    mx.random.seed(1)
+    logits = mx.random.normal((2, 10, 16)).astype(mx.bfloat16)
+    t_idx = mx.random.randint(0, 16, (2, 10, 4)).astype(mx.int32)
+    t_lp = mx.log(mx.softmax(mx.random.normal((2, 10, 4)), axis=-1)).astype(mx.float16)
+    kl, agree = topk_cache.topk_scores(logits, t_idx, t_lp)
+    z = logits.astype(mx.float32)
+    full = z - mx.logsumexp(z, axis=-1, keepdims=True)
+    assert mx.array_equal(kl, topk_cache.topk_kl(full, t_idx, t_lp)).item()
+    t_top = mx.take_along_axis(t_idx, mx.argmax(t_lp, axis=-1)[..., None], axis=-1)[..., 0]
+    assert mx.array_equal(agree, mx.argmax(full, axis=-1) == t_top).item()
+
+
+def test_the_canary_kl_is_unchanged_by_slicing(monkeypatch, tmp_path):
+    from vqlab.fit import distill_train
+    from vqlab.fit.targets import Targets
+    teacher = sm.tiny_lm()
+    student, _ = sm.tiny_vq_student(teacher)
+    rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (3, 12)).astype(np.int32)
+    t = Targets.load(sm.tiny_targets(teacher, rows, tmp_path / "c"))
+    whole = distill_train.mean_kl(
+        (topk_cache.topk_kl(topk_cache.forward_logprobs(student, x), i, lp), w)
+        for x, i, lp, w in [t.batch(range(2)), t.batch(range(2, 3))])
+    monkeypatch.setattr(topk_cache, "POSITION_SLICE", 5)
+    assert distill_train.canary_kl(student, t, 2) == whole

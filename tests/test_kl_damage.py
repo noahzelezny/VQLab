@@ -89,7 +89,7 @@ def test_score_on_a_weighted_cache_counts_only_weighted_positions(monkeypatch, t
         allow_build_mismatch=False, cpu_stream_load=False, model="m", tuned=None,
         per_position=str(out), force_memory=True))
     kl = mx.load(str(out))["kl_millinats"]
-    full = kl_damage.topk_cache.topk_kl(kl_damage.forward_logprobs(model, toks), idx,
+    full = kl_damage.topk_cache.topk_kl(kl_damage.topk_cache.forward_logprobs(model, toks), idx,
                                         lp.astype(mx.float32))
     want = np.array(full)[w > 0] * 1000.0
     assert np.allclose(np.array(kl), want, rtol=1e-5)
@@ -206,7 +206,7 @@ def test_a_bucketed_split_scores_as_one_pool_weighted_by_scored_positions(monkey
         cache_dir=str(tmp_path), batch_size=None, out=str(res), allow_unmatched=False,
         allow_build_mismatch=False, cpu_stream_load=False, model="m", tuned=None,
         per_position=str(out), force_memory=True))
-    per = [np.array(kl_damage.topk_cache.topk_kl(kl_damage.forward_logprobs(model, t), i,
+    per = [np.array(kl_damage.topk_cache.topk_kl(kl_damage.topk_cache.forward_logprobs(model, t), i,
                                                  lp.astype(mx.float32))).reshape(-1)
            for t, i, lp, _ in data.values()]
     rec = json.loads(res.read_text())

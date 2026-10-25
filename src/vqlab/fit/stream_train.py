@@ -626,7 +626,7 @@ def _streamed_canary(pager: Pager, t: Targets, batch_size: int) -> float:
     hs = _forward_sweep(pager, [b[0] for b in batches], traced=False)[-1]
     pager.page_in(pager.n - 1)
     head = functools.partial(stage_forward, pager.model, pager.stage(pager.n - 1))
-    kl = mean_kl((topk_cache.topk_kl(topk_cache.forward_logprobs(head, h), idx, lp), w)
+    kl = mean_kl((topk_cache.topk_scores(head(h), idx, lp)[0], w)
                  for h, (_, idx, lp, w) in zip(hs, batches, strict=True))
     pager.pages.weights_out(pager.n - 1)
     return kl

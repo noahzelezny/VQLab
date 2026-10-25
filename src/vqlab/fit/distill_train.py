@@ -685,7 +685,7 @@ def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
     def kls() -> Iterable[mx.array]:
         for s in range(0, len(t), batch_size):
             x, idx, lp, w = t.batch(range(s, min(s + batch_size, len(t))))
-            yield topk_cache.topk_kl(topk_cache.forward_logprobs(model, x), idx, lp), w
+            yield topk_cache.topk_scores(model(x), idx, lp)[0], w
     return mean_kl(kls())
 
 

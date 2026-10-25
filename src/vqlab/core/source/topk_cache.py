@@ -31,7 +31,7 @@ from __future__ import annotations
 import gc
 import json
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,9 +66,39 @@ class TopK:
 
 
 def forward_logprobs(model, batch) -> mx.array:
-    """[B, S] tokens -> [B, S, V] full-vocab logprobs (fp32)."""
+    """[B, S] tokens -> [B, S, V] full-vocab logprobs (fp32), all at once:
+    a reference for tests and small shapes; scorers use `topk_scores`."""
     logits = model(mx.array(batch)).astype(mx.float32)
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def logprob_slices(logits: mx.array) -> Iterator[tuple[int, mx.array]]:
+    """[B, S, V] logits (any dtype) -> (first position, fp32 logprobs of
+    POSITION_SLICE positions) in order: full-vocab fp32 logprobs are ~4 GB
+    for a 4096-token row of a 248k vocab, so no caller holds all of them.
+    Each position's logsumexp is its own, so a slice equals the same
+    positions of the whole array."""
+    for p in range(0, logits.shape[1], POSITION_SLICE):
+        z = logits[:, p:p + POSITION_SLICE].astype(mx.float32)
+        yield p, z - mx.logsumexp(z, axis=-1, keepdims=True)
+
+
+def topk_scores(logits: mx.array, t_idx: mx.array, t_lp: mx.array
+                ) -> tuple[mx.array, mx.array]:
+    """A student's per-position `topk_kl` and top-1 agreement (its argmax
+    is the teacher's) against a cache's top-k, from its logits a position
+    slice at a time (`logprob_slices`): what score kl and the canary
+    compute, at the price mem_estimate.topk_forward_bytes bills."""
+    kls, agree = [], []
+    for p, lp in logprob_slices(logits):
+        ti = t_idx[:, p:p + POSITION_SLICE]
+        tl = t_lp[:, p:p + POSITION_SLICE].astype(mx.float32)
+        t_top = mx.take_along_axis(ti, mx.argmax(tl, axis=-1)[..., None], axis=-1)[..., 0]
+        kls.append(topk_kl(lp, ti, tl))
+        agree.append(mx.argmax(lp, axis=-1) == t_top)
+        mx.eval(kls[-1], agree[-1])
+        del lp
+    return mx.concatenate(kls, axis=1), mx.concatenate(agree, axis=1)
 
 
 def _batch_topk(model, batch: np.ndarray, top_k: int
@@ -79,11 +109,7 @@ def _batch_topk(model, batch: np.ndarray, top_k: int
     mx.eval(logits)
     parts_idx, parts_lp = [], []
     mass, n_pos = 0.0, 0
-    # full-vocab fp32 logprobs and their partition are ~4 GB each for a
-    # 4096-token row of a 248k vocab; slicing the positions bounds them
-    for p in range(0, logits.shape[1], POSITION_SLICE):
-        z = logits[:, p:p + POSITION_SLICE].astype(mx.float32)
-        lp = z - mx.logsumexp(z, axis=-1, keepdims=True)
+    for _, lp in logprob_slices(logits):
         idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
         top = mx.take_along_axis(lp, idx, axis=-1)
         parts_idx.append(idx.astype(mx.int32))
@@ -94,7 +120,7 @@ def _batch_topk(model, batch: np.ndarray, top_k: int
         mx.eval(parts_idx[-1], parts_lp[-1], m)
         mass += float(mx.sum(m).item())
         n_pos += m.size
-        del z, lp, idx, top
+        del lp, idx, top
     idx, lp = mx.concatenate(parts_idx, axis=1), mx.concatenate(parts_lp, axis=1)
     mx.eval(idx, lp)
     del logits, parts_idx, parts_lp
