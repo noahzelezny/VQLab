@@ -1344,11 +1344,12 @@ def scan_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     a shorter row, or no linear attention)."""
     if not 0 < cfg.scan_chunk < seq:
         return 0
+    segment = vq_train.scan_segment(cfg.scan_chunk)     # the length the scan runs
     rows = 1 if cfg.stream else cfg.batch_size
     linear = (text_config(model_cfg)["num_hidden_layers"]
               - mem_estimate.full_attention_layers(model_cfg))
     live = min(linear, 1 if cfg.stream or cfg.grad_checkpoint else linear)
-    return live * rows * (seq - cfg.scan_chunk) * mem_estimate.scan_bytes_per_token(model_cfg)
+    return live * rows * max(0, seq - segment) * mem_estimate.scan_bytes_per_token(model_cfg)
 
 
 def mlp_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:

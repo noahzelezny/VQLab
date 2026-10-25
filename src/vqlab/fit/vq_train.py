@@ -1469,6 +1469,13 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: i
     return scan
 
 
+def scan_segment(segment: int) -> int:
+    """`--scan-chunk`'s segment as the scan runs it: rounded down to whole
+    recurrence chunks (gated_delta_chunked.CHUNK), at least one."""
+    c = gdn_chunked.CHUNK
+    return max(c, segment // c * c)
+
+
 def segmented_scan(q: mx.array, k: mx.array, v: mx.array, lg: mx.array, beta: mx.array,
                    state: mx.array, mask: mx.array | None, segment: int
                    ) -> tuple[mx.array, mx.array]:
@@ -1483,8 +1490,7 @@ def segmented_scan(q: mx.array, k: mx.array, v: mx.array, lg: mx.array, beta: mx
     padded, as before); the gradients are equal up to fp32 summation order
     (~1e-7 relative: splitting the graph at a chunk boundary moves them,
     with or without the checkpoint)."""
-    c = gdn_chunked.CHUNK
-    seg = max(c, segment // c * c)
+    seg = scan_segment(segment)
 
     def part(q, k, v, lg, beta, state, m):
         return gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, m)

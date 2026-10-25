@@ -1258,3 +1258,9 @@ def test_a_chunk_flag_that_would_do_nothing_is_refused(monkeypatch):
     with pytest.raises(vq_train.DistillError, match="--mlp-chunk"), \
             vq_train.train_graph(model, mlp_chunk=8):
         pass
+
+
+def test_the_scan_segment_is_whole_recurrence_chunks():
+    from vqlab.runtime import gated_delta_chunked as gdn
+    c = gdn.CHUNK
+    assert vq_train.scan_segment(1) == c and vq_train.scan_segment(2 * c + 5) == 2 * c

@@ -910,6 +910,8 @@ def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estima
     assert T.scan_saving_bytes(res, cfg35, 18432) == 0
     assert T.scan_saving_bytes(seg, cfg35, 2048) == 0
     assert T.scan_saving_bytes(seg, cfg35, 18432) == 16384 * per    # one layer streamed
+    odd = dataclasses.replace(res, scan_chunk=2050)                # runs as 2048
+    assert T.scan_saving_bytes(odd, cfg35, 18432) == 16384 * per
     flat = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2, scan_chunk=2048,
                          grad_checkpoint=False)
     assert T.scan_saving_bytes(flat, cfg35, 18432) == 30 * 2 * 16384 * per
