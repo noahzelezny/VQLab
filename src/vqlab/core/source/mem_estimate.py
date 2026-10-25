@@ -9,6 +9,8 @@ is the other half: how much of a layer a streamed pass may evaluate eagerly.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from vqlab.core.artifacts.artifact import text_config
 from vqlab.core.source import topk_cache
 
@@ -16,6 +18,7 @@ FP32_BYTES = 4
 BF16_BYTES = 2
 KV_DTYPE_BYTES = BF16_BYTES          # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = FP32_BYTES   # mlx-lm keeps the gated-delta state in fp32
+KV_STEP = 256                        # tokens: mlx-lm's KV caches grow in steps of this many
 # a top-k forward's fp32 position-slice work (topk_cache.teacher_topk): the
 # slice's logprobs and their partition, beside the batch's bf16 logits
 TOPK_SLICE_COPIES = 2
@@ -95,3 +98,14 @@ def cache_bytes(cfg: dict, sequences: int, tokens: int) -> int:
     """The KV cache of `sequences` sequences of `tokens` tokens each, plus
     their recurrent state."""
     return sequences * (tokens * kv_bytes_per_token(cfg) + recurrent_bytes_per_sequence(cfg))
+
+
+def batch_cache_bytes(cfg: dict, lengths: Sequence[int]) -> int:
+    """mlx-lm's batched cache (BatchKVCache) holding sequences of `lengths`
+    tokens: every row is left-padded to the LONGEST one and the capacity
+    grows in KV_STEP steps, so it is len(lengths) rows of the longest
+    length rounded up, plus each sequence's recurrent state. 0 for none."""
+    if not lengths:
+        return 0
+    padded = -(-max(lengths) // KV_STEP) * KV_STEP
+    return cache_bytes(cfg, len(lengths), padded)

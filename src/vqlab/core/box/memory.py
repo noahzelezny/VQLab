@@ -172,7 +172,8 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     """A job's memory preflight: refuse `what` before it loads when `need`
     bytes do not fit (require_bytes: TooLargeForMachine, or MemoryPressure
     when they would fit an idle machine), then cap MLX at what is available
-    (apply_limit) as a last stop for an estimate that missed. The swap
+    (apply_limit), never above what the GPU may keep resident
+    (gpu_working_set_bytes), as a last stop for an estimate that missed. The swap
     protection is the pressure watchdog (step_watchdog) a job checks between
     steps; the limit only bounds MLX's own allocations. `force` (a job's
     --force-memory) skips both, logged. The [thermal] limits the step
@@ -185,7 +186,7 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
             f"preflight and limit are OFF for this run")
         return rec
     require_bytes(need, what)
-    limit = available_bytes() - HEADROOM_BYTES
+    limit = min(available_bytes() - HEADROOM_BYTES, gpu_working_set_bytes())
     apply_limit(limit)
     log(f"memory: {what} needs ~{need / GIB:.1f} GiB; MLX limit {limit / GIB:.1f} GiB")
     return {**rec, "limit_applied": True, "limit_gib": round(limit / GIB, 2)}
@@ -221,6 +222,19 @@ def step_watchdog(what: str, force: bool, record: dict | None = None,
             watchdog(what)
         heat()
     return check
+
+
+def gpu_working_set_bytes() -> int:
+    """What the GPU may keep resident (Metal's recommended working set; past
+    it a command buffer fails with "Insufficient Memory"), or this machine's
+    RAM where MLX reports none. A limit above it never trips: MLX would only
+    free its buffer cache once the GPU had already run out."""
+    try:
+        import mlx.core as mx
+        info = mx.device_info()
+    except (ImportError, AttributeError, RuntimeError):
+        return ram_bytes()
+    return int(info.get("max_recommended_working_set_size") or ram_bytes())
 
 
 def apply_limit(limit: int) -> None:

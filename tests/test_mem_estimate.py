@@ -20,6 +20,15 @@ def test_cache_bytes_is_kv_over_the_tokens_plus_recurrent_state():
     assert mem_estimate.cache_bytes(cfg, 3, 5) == 3 * 5 * per
 
 
+def test_a_batch_cache_pads_every_row_to_the_longest_in_kv_steps():
+    cfg = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32}
+    per = mem_estimate.kv_bytes_per_token(cfg)
+    # three rows, the longest 300 tokens: each held at 512 (two 256-token steps)
+    assert mem_estimate.batch_cache_bytes(cfg, [10, 300, 40]) == 3 * 512 * per
+    assert mem_estimate.batch_cache_bytes(cfg, [256]) == 256 * per
+    assert mem_estimate.batch_cache_bytes(cfg, []) == 0
+
+
 def test_adam_param_bytes_count_master_moments_update_gradient_and_copy():
     # fp32 master, m, v, adam_step's fp32 output; a bf16 gradient
     assert mem_estimate.adam_param_bytes(10, 2, in_weights=True) == 10 * (16 + 2)

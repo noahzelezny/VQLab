@@ -469,7 +469,8 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
                                           for m in moving])
             for u, m in zip(uids, moving, strict=True):
                 index[u], got[u] = m.index, m.answer
-        admit(batch_size - len(moving))
+            moving.clear()     # the generator holds the caches now; it frees them on merge
+        admit(batch_size - len(index))
         steps = 0
         while responses := gen.next_generated():
             freed = 0
@@ -509,6 +510,7 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
     next id each sampled (mlx-lm's GenerationBatch keeps it unfed) ->
     (sequences that id finishes: EOS or the length cap, as (prompt index,
     answer)), (the rest, to move)."""
+    import mlx.core as mx
     batch = gen._generation_batch
     if not len(batch):
         return [], []
@@ -523,6 +525,8 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
             done.append((index[u], [*answer, t]))
         else:
             live.append(_Live(index[u], [*answer, t], caches[u][0]))
+    # the copies computed now, so the old batch's buffers go with its generator
+    mx.eval([a for m in live for c in m.cache for a in c.state if isinstance(a, mx.array)])
     return done, live
 
 
@@ -553,17 +557,34 @@ def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> li
     return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
 
 
+# A generator's caches are held twice at a recycle: `_moved` extracts every
+# live row (a contiguous copy) while the old batch still exists, and the next
+# generator merges those copies into a new padded batch while they still
+# exist. Before the copies were released after the merge they stayed
+# alive through the whole next generator: the 27B at batch 12 and 16384
+# tokens, priced at 66.5 GiB without them, died in BatchGenerator._step
+# ("Insufficient Memory") ~35-40 min in, twice, the first recycle's time.
+CACHE_COPIES = 2
+
+
 def memory_estimate(weights_bytes: int, cfg: dict, batch_size: int, prompt_tokens: int,
                     max_tokens: int) -> int:
-    """Bytes `generate` peaks at: the weights, plus `batch_size` live
-    sequences each as long as the longest prompt plus every answer token
-    (the batch's KV cache is padded to its longest live row) with their
-    recurrent state (mem_estimate.cache_bytes), and one decode step's fp32
-    logits and logprobs. `cfg` is a config.json dict (a VLM's text_config is
-    used)."""
+    """Bytes `generate` peaks at: the weights, the batch's caches
+    (`cache_peak_bytes`, `batch_size` sequences each as long as the longest
+    prompt plus every answer token) and one decode step's fp32 logits and
+    logprobs. `cfg` is a config.json dict (a VLM's text_config is used)."""
     t = text_config(cfg)
-    return (weights_bytes + mem_estimate.cache_bytes(t, batch_size, prompt_tokens + max_tokens)
+    return (weights_bytes
+            + cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
             + mem_estimate.logits_bytes(batch_size, t["vocab_size"], copies=2))
+
+
+def cache_peak_bytes(cfg: dict, lengths: Sequence[int]) -> int:
+    """The most a generator's caches take with sequences of `lengths` live:
+    mlx-lm's padded batch cache (mem_estimate.batch_cache_bytes: every row
+    as long as the longest, KV over the full-attention layers plus a
+    hybrid's recurrent state), CACHE_COPIES times for a recycle."""
+    return CACHE_COPIES * mem_estimate.batch_cache_bytes(cfg, lengths)
 
 
 def read_answers(path: Path) -> list[dict]:

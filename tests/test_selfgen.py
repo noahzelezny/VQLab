@@ -6,6 +6,7 @@ import pytest
 from vqlab.core.source import mem_estimate
 from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
+from vqlab.util.fs import GIB
 
 
 def test_pool_cycles_prompts_and_truncates():
@@ -150,7 +151,27 @@ def test_memory_estimate_adds_weights_kv_state_and_logits():
     state = 48 * (3 * (2 * 16 * 128 + 48 * 128) * 2 + 48 * 128 * 128 * 4)
     assert mem_estimate.recurrent_bytes_per_sequence(QWEN_27B) == state
     got = selfgen.memory_estimate(10, {"text_config": QWEN_27B}, 32, 192, 8000)
-    assert got == 10 + 32 * 8192 * 65536 + 32 * state + 32 * 248320 * 8
+    # every row padded to 8192 (a whole number of 256-token steps), twice for a recycle
+    assert got == 10 + 2 * (32 * 8192 * 65536 + 32 * state) + 32 * 248320 * 8
+
+
+# the 27B bf16 writer: what the old estimate (66.5 GiB at batch 12, 16384
+# tokens, a ~400-token longest prompt) charged for weights
+WEIGHTS_27B = int(52.4 * GIB)
+
+
+@pytest.mark.parametrize(("batch", "max_tokens", "fits"),
+                         [(12, 16384, False), (16, 4096, True), (6, 16384, True)])
+def test_the_27b_estimate_pauses_what_died_and_passes_what_ran(monkeypatch, batch,
+                                                               max_tokens, fits):
+    """Batch 12 at 16384 died twice under an MLX limit of 79.2 GiB (83.2
+    available less the guard's 4 GiB headroom); batch 16 at 4096 and batch 6
+    at 16384 ran. Priced from the arch config alone."""
+    from vqlab.core.box import memory
+    monkeypatch.setattr(memory, "available_bytes", lambda: int(83.2 * GIB))
+    need = selfgen.memory_estimate(WEIGHTS_27B, {"text_config": QWEN_27B}, batch, 400,
+                                   max_tokens)
+    assert memory.check_bytes(need)[0] is fits
 
 
 class _Tiny:

@@ -14,7 +14,7 @@ counting act-stats runs over a teacher.
 - `fit_store.py`: the fit store: layout, index, census, content-based teacher naming (`vqlab fits` is its CLI)
 - `teacher_profiles.py`: reading teacher profiles (`read_profile`, `profiles_in`), shared by the fit store and family/registry.py
 - `mem_budget.py`: per-block eager-eval budget for the streamed probes
-- `mem_estimate.py`: the memory pricing primitives every stage's estimate composes (logits, the top-k forward, KV cache and recurrent state per token / sequence); `core/box/memory.guard` refuses what does not fit
+- `mem_estimate.py`: the memory pricing primitives every stage's estimate composes (logits, the top-k forward, KV cache and recurrent state per token / sequence, mlx-lm's padded batch cache); `core/box/memory.guard` refuses what does not fit
 - `ple_stream.py`: make qwen4_exp's PLE n-gram tables stream instead of going resident (`install_ple_stream()`)
 - `topk_cache.py`: the teacher top-k cache (dwq_cache_teacher format): writer, reader and the truncated KL that `score kl` and `fit distill` share
 - `clamps.py`: clamp counting for act-stats: `ClampCounter`, house-corpus ids (family/deepseek_v4's hook uses them)

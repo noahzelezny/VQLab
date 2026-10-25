@@ -87,10 +87,14 @@ def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
     _machine(monkeypatch, 96, 50)
     limits = []
     monkeypatch.setattr(M, "apply_limit", limits.append)
+    monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 84 * GIB)
     rec = M.guard(10 * GIB, "x", False, lambda _m: None)
     assert rec == {"estimate_gib": 10.0, "forced": False, "limit_applied": True,
                    "limit_gib": 46.0}
     assert limits == [46 * GIB]
+    # the GPU's working set caps the limit when it is the smaller
+    monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 40 * GIB)
+    assert M.guard(10 * GIB, "x", False, lambda _m: None)["limit_gib"] == 40.0
     with pytest.raises(M.TooLargeForMachine):
         M.guard(200 * GIB, "x", False, lambda _m: None)
     with pytest.raises(M.MemoryPressure):
