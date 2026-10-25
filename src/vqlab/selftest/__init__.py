@@ -22,7 +22,8 @@ The self-checks that used to sit inside production tools (reselect, sz-check,
 sz-bitexact) are reselect_fixture.py, sz_check_fixture.py and
 sz_bitexact_cpu.py; `vqlab fit distill selftest` is distill_checks.py,
 `vqlab fit pipeline-check` is pipeline_check.py and `vqlab fit stream-check`
-is stream_check.py (their command modules); the
+is stream_check.py (their command modules), and chunk_bytes.py measures the
+chunk flags' per-token savings behind mem_estimate's coefficients; the
 CLI routes those tools' self-check flags here (vqlab.commands.SELFTEST_ROUTES).
 """
 

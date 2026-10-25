@@ -78,10 +78,11 @@ def attention_scores_bytes(cfg: dict, rows: int, seq: int, layers_live: int = 1,
 
 # fp32 [Hv, Dk + Dv] arrays per token a whole-sequence gated-delta scan's
 # backward keeps that a segmented one (fit/vq_train.segmented_scan) does
-# not: measured on the CPU, a 35B-shaped linear-attention layer (Hv 32,
-# Dk = Dv = 128, random fp32 weights) under the training graph, 834 KiB a
-# token whole and 511 segmented at 128 (2026-10-25): 323 KiB = ~10 copies.
-# A GPU A/B on a real artifact is owed before it is trusted
+# not: measured by `python -m vqlab.selftest.chunk_bytes` on a PLAIN fp32
+# 35B-shaped linear-attention layer (Hv 32, Dk = Dv = 128, random weights,
+# no VQ, the CPU) under the training graph, 822 KiB a token whole and 515
+# segmented at 128 (2026-10-25): 307 KiB = ~10 copies. A GPU A/B on a real
+# artifact is owed before it is trusted
 SCAN_SAVED_COPIES = 10
 
 
@@ -99,11 +100,12 @@ def scan_bytes_per_token(cfg: dict) -> int:
 # fp32 [per-token MLP width] arrays per token a whole-row MLP / MoE's
 # backward keeps that a position-chunked one (fit/vq_train.chunked_mlp)
 # does not, the width being every routed expert's input and three
-# projections plus the shared expert's: measured on the CPU, a 35B-shaped
-# MoE block (top-8 of 512-wide experts, a 512-wide shared expert, random
-# fp32 weights) under the training graph, 449 KiB a token whole and 214
-# chunked at 128 (2026-10-25): 235 KiB = ~2 copies of its 126 KiB width.
-# A GPU A/B on a real artifact is owed before it is trusted
+# projections plus the shared expert's: measured by `python -m
+# vqlab.selftest.chunk_bytes` on a PLAIN fp32 35B-shaped MoE block (top-8 of
+# 512-wide experts, a 512-wide shared expert, random weights, no VQ, the
+# CPU) under the training graph, 449 KiB a token whole and 214 chunked at
+# 128 (2026-10-25): 235 KiB = ~2 copies of its 126 KiB width. A GPU A/B on
+# a real artifact is owed before it is trusted
 MLP_SAVED_COPIES = 2
 
 

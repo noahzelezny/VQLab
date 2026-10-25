@@ -41,6 +41,7 @@ order; the line text is what users and CI compare.
 - `plan_checks.py`: planning tools (zero-groups, the pricer) and the paper tables
 - `pipeline_check.py`: `vqlab fit pipeline-check`: a two-stage pipeline step of the tiny llama equals the step whole
 - `stream_check.py`: `vqlab fit stream-check`: a layer-streamed step of an artifact (or the tiny llama, `--selftest`) equals the step in memory, resident and disk
+- `chunk_bytes.py`: the per-token training bytes of a plain fp32 qwen3_5_moe layer's pieces, whole and under each chunk flag (`python -m vqlab.selftest.chunk_bytes [--tiny]`): the measurement behind mem_estimate's SCAN_SAVED_COPIES / MLP_SAVED_COPIES
 - `queue_checks.py`: the job queue: pinned tree, loud failure, preflight
 - `records_checks.py`: the records: manifest, build records, lineage, fit store recipes
 - `reselect_fixture.py`: the reselect tool's CPU self-check
