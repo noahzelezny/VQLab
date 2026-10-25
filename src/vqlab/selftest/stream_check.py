@@ -9,7 +9,9 @@ Both page stores are checked: resident (the weights stay loaded) and disk
 selftest runs it twice: VQ codebooks + scales, and LoRA adapters on the
 attention (B moved off zero so A gets a gradient too; disk mode pages the
 wrapped base under its model name); `--train lora-*` with `--lora-rank`
-checks a real artifact's adapters. The
+checks a real artifact's adapters. `check_chunked` checks the head and loss
+over position chunks (--loss-chunk) against the whole row in every
+strategy, on the tiny llama and the tiny qwen3_5_moe. The
 check needs the tiny synthetic model and a whole-model reference step
 (pipeline_train.whole_step), neither of which the streaming library may
 import (selftest sits above every stage), so it lives here and the command's
@@ -27,11 +29,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.fit import stream_train, vq_train
 from vqlab.fit.distill_train import (
     Batch,
+    InMemory,
     Objective,
     TrainConfig,
     adam_step,
@@ -60,9 +65,11 @@ class Parity:
 
 
 def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: float,
-            pages: stream_train.Pages, log: Callable[..., None] = print) -> Parity:
+            pages: stream_train.Pages, log: Callable[..., None] = print,
+            chunk: int = 0) -> Parity:
     """The in-memory step first (whole_step + one whole-model Adam), then the
-    same step streamed through `pages`; the two compared."""
+    same step streamed through `pages`, its head over position chunks of
+    `chunk` when set; the two compared."""
     with vq_train.train_graph(model, checkpoint_layers=False):
         ref_loss, ref_g = whole_step(model, micro, Objective(temperature))
         mx.eval(ref_g)
@@ -77,14 +84,12 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
         grads: dict[str, mx.array] = {}
         cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr=lr)
         pager = stream_train.Pager(model, pages, cfg, init, dtypes)
-        loss = stream_train.stream_step(pager, micro, Objective(temperature), grads)
+        loss = stream_train.stream_step(pager, micro, Objective(temperature, chunk=chunk),
+                                        grads)
         pager.step += 1
     stream_peak = mx.get_peak_memory()
     params = pager.params()
-    if set(grads) != set(ref_g):
-        raise vq_train.DistillError(f"streamed {len(grads)} grads, whole {len(ref_g)}")
-    gerr = max(float(mx.max(mx.abs(grads[k] - ref_g[k])).item())
-               / max(float(mx.max(mx.abs(ref_g[k])).item()), 1e-30) for k in ref_g)
+    gerr = grad_err(grads, ref_g)
     perr = max(float(mx.max(mx.abs(params[k] - ref_p[k])).item()) for k in ref_p)
     log(f"{len(ref_g)} trainable tensors; loss {loss:.8f} streamed vs {ref_loss:.8f} "
         f"whole; max rel grad err {gerr:.2e}; max post-Adam param diff {perr:.2e}; "
@@ -93,18 +98,111 @@ def compare(model: nn.Module, micro: Sequence[Batch], temperature: float, lr: fl
     return Parity(loss, ref_loss, gerr, perr)
 
 
+def grad_err(grads: dict[str, mx.array], ref: dict[str, mx.array]) -> float:
+    """max over tensors of max|g - g_ref| / max|g_ref|; the key sets must match."""
+    if set(grads) != set(ref):
+        raise vq_train.DistillError(f"{len(grads)} grads against {len(ref)} whole")
+    return max(float(mx.max(mx.abs(grads[k] - ref[k])).item())
+               / max(float(mx.max(mx.abs(ref[k])).item()), 1e-30) for k in ref)
+
+
 def compare_both(model_of: Callable[[], nn.Module], micro: Sequence[Batch],
                  artifact: Path, root: Path, temperature: float, lr: float,
-                 cpu_stream: bool = False, log: Callable[..., None] = print
-                 ) -> dict[str, Parity]:
+                 cpu_stream: bool = False, log: Callable[..., None] = print,
+                 chunk: int = 0) -> dict[str, Parity]:
     """`compare` in resident mode and in disk mode (pages under `root`, the
     weights from `artifact`), each on a fresh model from `model_of`."""
     held = stream_train.HeldPages()
-    out = {"resident": compare(model_of(), micro, temperature, lr, held, log)}
+    out = {"resident": compare(model_of(), micro, temperature, lr, held, log, chunk)}
     model = model_of()
     pages = stream_train.DiskPages(model, artifact, root, cpu_stream)
-    out["disk"] = compare(model, micro, temperature, lr, pages, log)
+    out["disk"] = compare(model, micro, temperature, lr, pages, log, chunk)
     return out
+
+
+def compare_in_memory(model: nn.Module, batch: Batch, temperature: float, chunk: int,
+                      log: Callable[..., None] = print) -> Parity:
+    """The in-memory strategy's step with its head over position chunks of
+    `chunk` (InMemory._chunked_grads) against its whole-row step (no Adam:
+    the grads and the loss)."""
+    init, dtypes = masters(model)
+    cfg = TrainConfig(groups=vq_train.DEFAULT_GROUPS, temperature=temperature,
+                      loss_chunk=chunk)
+    strategy = InMemory(model, cfg, init, dtypes)
+    with strategy.graph():
+        ref_loss, ref = strategy.grad_fn(tree_unflatten(list(strategy.p.items())), *batch)
+        loss, grads = strategy._chunked_grads(*batch)
+    err = grad_err(grads, dict(tree_flatten(ref)))
+    log(f"in memory, chunk {chunk}: loss {float(loss.item()):.8f} vs "
+        f"{float(ref_loss.item()):.8f} whole; max rel grad err {err:.2e}")
+    return Parity(float(loss.item()), float(ref_loss.item()), err, 0.0)
+
+
+# the chunked head's check: positions per chunk on the tiny models' 32-token rows
+CHUNK_CHECK = 8
+
+
+def check_chunked(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
+    """The head and loss over position chunks equal the whole-row step up
+    to summation order (`chunk_rounding_only`; bit for bit where no sum is
+    split) on the tiny models: in memory, resident, disk and LoRA on the
+    4-layer VQ llama (codebooks, scales and the final norm trained, so the
+    head's own gradient is checked), and in memory and resident on the
+    tiny qwen3_5_moe (linear attention, routed experts) with LoRA."""
+    groups = vq_train.DEFAULT_GROUPS | {vq_train.Group.NORMS}
+
+    def fresh() -> nn.Module:
+        model = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)[0]
+        vq_train.unfreeze(model, groups)
+        return model
+    _, micro = sm.tiny_distill_batch(rows=4, seq=32, n_micro=2)
+    base = sm.save_tiny_artifact(fresh(), root / "chunk-base")
+    out = {"in-memory": compare_in_memory(fresh(), micro[0], 2.0, CHUNK_CHECK, log),
+           **compare_both(fresh, micro, base, root / "chunk-pages", 2.0, 1e-3, log=log,
+                          chunk=CHUNK_CHECK)}
+    lora = compare_both(lambda: with_lora(fresh(), LORA_CHECK, LORA_RANK, moved=True),
+                        micro, base, root / "chunk-pages-lora", 2.0, 1e-3, log=log,
+                        chunk=CHUNK_CHECK)
+    out.update({f"lora-{mode}": r for mode, r in lora.items()})
+    moe_micro = hybrid_batch(rows=2, seq=32, n_micro=1)
+
+    def fresh_moe() -> nn.Module:
+        return with_lora(sm.tiny_hybrid_moe_lm(), LORA_MOE_CHECK, LORA_RANK, moved=True)
+    out["moe-in-memory"] = compare_in_memory(fresh_moe(), moe_micro[0], 2.0, CHUNK_CHECK, log)
+    out["moe-resident"] = compare(fresh_moe(), moe_micro, 2.0, 1e-3,
+                                  stream_train.HeldPages(), log, CHUNK_CHECK)
+    for mode, r in out.items():
+        if not (r.exact or chunk_rounding_only(r)):
+            raise vq_train.DistillError(f"the {mode} chunked-head step differs from the "
+                                        f"whole step: {r}")
+    return out
+
+
+# the head's own gradient (the final norm's, under --train norms) is a sum
+# over every position, split across chunks: its order, not its math,
+# changes (measured 1.1e-7 relative on the tiny llama). Every other
+# gradient is the whole step's bit for bit; LoRA and the MoE arms are exact.
+CHUNK_ROUNDING = 1e-6
+
+
+def chunk_rounding_only(r: Parity) -> bool:
+    """A chunked step off its whole step by summation order alone."""
+    return (r.grad_err <= CHUNK_ROUNDING and r.param_diff <= CHUNK_ROUNDING
+            and abs(r.loss - r.ref_loss) <= CHUNK_ROUNDING * abs(r.ref_loss))
+
+
+# the hybrid MoE's LoRA arm: attention and the routed experts
+LORA_MOE_CHECK = frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.LORA_EXPERTS})
+
+
+def hybrid_batch(rows: int, seq: int, n_micro: int) -> list[Batch]:
+    """Microbatches of top-32 targets for the tiny qwen3_5_moe from a
+    differently seeded one of its shape."""
+    from vqlab.core.source import topk_cache
+    teacher = sm.tiny_hybrid_moe_lm(seed=1)
+    tokens = np.random.default_rng(5).integers(0, sm.DISTILL_VOCAB, (rows, seq)).astype(np.int32)
+    top = topk_cache.teacher_topk(teacher, tokens, top_k=32, batch_size=rows)
+    return microbatches((mx.array(tokens), top.indices, top.logprobs, None), n_micro)
 
 
 # the LoRA arm's groups and rank
@@ -189,8 +287,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.selftest:
         with tempfile.TemporaryDirectory(prefix="stream_selftest_") as d:
             check_tiny(Path(d))
+            check_chunked(Path(d))
         print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
-              "the step in memory bit for bit")
+              "the step in memory bit for bit, and the head over position chunks "
+              "(--loss-chunk) equals the whole row up to summation order")
         return 0
     if not (a.artifact and a.targets):
         ap.error("--artifact and --targets are required without --selftest")

@@ -25,6 +25,10 @@ TOPK_SLICE_COPIES = 2
 
 
 ADAM_MOMENTS = 2                     # Adam's m and v, each in its master's dtype
+# full-vocabulary arrays a training head holds per position under the
+# tempered loss: its logits and their gradient, both in the model dtype
+# (the loss gathers the top-k before going to fp32)
+HEAD_LOGIT_COPIES = 2
 
 
 def adam_param_bytes(n_params: int, storage_bytes: int, in_weights: bool) -> int:

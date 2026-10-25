@@ -7,7 +7,7 @@ import json
 import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.box import memory
 from vqlab.fit import distill_train as T
@@ -816,3 +816,60 @@ def test_a_canary_forward_is_priced_at_its_rows_and_length_beside_the_state():
     assert T.canary_bytes(GIB, 2, 64, 100, 5) == want
     assert T.canary_batch(None, 3) == 3
     assert T.canary_batch(T.BucketSchedule.plan([8, 32], [4, 4], 8), 8) == 2
+
+
+def test_chunked_head_loss_is_the_weighted_mean_over_the_whole_row():
+    mx.random.seed(2)
+    W = mx.random.normal((8, 16))
+    h = mx.random.normal((2, 11, 8))
+    t_idx = mx.random.randint(0, 16, (2, 11, 4)).astype(mx.int32)
+    t_lp = mx.log(mx.softmax(mx.random.normal((2, 11, 4)), axis=-1)).astype(mx.float16)
+    w = (mx.random.uniform(shape=(2, 11)) > 0.4).astype(mx.float32)
+
+    def head(v, hc):
+        return hc @ v[0]
+    for weights in (None, w):
+        obj = T.Objective(2.0, chunk=4)
+        loss, (gw,), dh = T.chunked_head_loss(head, [W], h, t_idx, t_lp, weights, obj)
+        ref, (rw, rdh) = mx.value_and_grad(
+            lambda v, h, weights=weights: T.Objective(2.0)(head(v, h), t_idx, t_lp, weights),
+            argnums=(0, 1))([W], h)
+        assert abs(float(loss.item()) - float(ref.item())) < 1e-7
+        assert mx.allclose(gw, rw[0], atol=1e-7).item()
+        assert mx.allclose(dh, rdh, atol=1e-7).item()
+    assert T.Objective(chunk=4).chunked(5) and not T.Objective(chunk=4).chunked(4)
+    assert not T.Objective().chunked(10**6)
+
+
+def test_a_chunked_in_memory_step_with_an_anchor_matches_the_whole_step(tmp_path):
+    student, tg = _student_and_targets(tmp_path, rows=2, seq=16)
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, anchor=0.5, loss_chunk=4)
+    init, dtypes = T.masters(student)
+    s = T.InMemory(student, cfg, init, dtypes)
+    s.p = {k: v * 1.01 for k, v in s.p.items()}          # off the anchor's minimum
+    batch = tg.batch(range(2))
+    with s.graph():
+        ref_loss, ref = s.grad_fn(tree_unflatten(list(s.p.items())), *batch)
+        loss, grads = s._chunked_grads(*batch)
+    ref = dict(tree_flatten(ref))
+    assert abs(float(loss.item()) - float(ref_loss.item())) <= 1e-6 * float(ref_loss.item())
+    assert all(mx.allclose(grads[k], ref[k], rtol=1e-4, atol=1e-6).item() for k in ref)
+
+
+def test_a_chunked_head_takes_back_the_rows_logits_from_the_estimate():
+    cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+             "full_attention_interval": 4}
+    vocab = 248320
+    whole = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    chunked = dataclasses.replace(whole, loss_chunk=2048)
+    assert T.head_saving_bytes(whole, 18432, vocab) == 0
+    assert T.head_saving_bytes(chunked, 2048, vocab) == 0          # one chunk: unchunked
+    saved = T.head_saving_bytes(chunked, 18432, vocab)
+    assert saved == 16384 * vocab * 2 * 2                           # ~16 GB at 18432
+    assert (T.extra_bytes(whole, cfg35, 18432, vocab)
+            - T.extra_bytes(chunked, cfg35, 18432, vocab)) == saved
+    rest = dataclasses.replace(chunked, loss="rest", temperature=1.0)
+    assert (T.extra_bytes(dataclasses.replace(rest, loss_chunk=0), cfg35, 18432, vocab)
+            - T.extra_bytes(rest, cfg35, 18432, vocab)
+            == saved + T.rest_loss_bytes(16384, vocab))
+    assert "loss_chunk" not in whole.as_json() and chunked.as_json()["loss_chunk"] == 2048

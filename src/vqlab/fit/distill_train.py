@@ -107,7 +107,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "loss": "tempered",
                "latent_dtype": "fp32", "latent_opt": "adam", "latent_rounding": "stochastic",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
-               "lora_rank_experts": 0}
+               "lora_rank_experts": 0, "loss_chunk": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -157,6 +157,7 @@ class TrainConfig:
     lora_rank_experts: int = 0       # lora-experts' own rank (0: lora_rank)
     lora_alpha: float = 0.0          # their update's alpha (scale alpha / lora_rank)
     lora_lr: float = 0.0             # their own lr (0: lr)
+    loss_chunk: int = 0              # head + loss over position chunks of N (0: whole rows)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -167,7 +168,7 @@ class TrainConfig:
     @property
     def objective(self) -> Objective:
         """The loss every strategy's step minimizes."""
-        return Objective(self.temperature, Loss(self.loss))
+        return Objective(self.temperature, Loss(self.loss), self.loss_chunk)
 
     def adam(self, params: dict[str, mx.array]) -> optim.Adam:
         """This run's Adam, initialized on the `params` it updates
@@ -441,17 +442,75 @@ class Loss(enum.StrEnum):
 class Objective:
     """The objective of every strategy: a per-position KL against the
     teacher's top-k (`loss`), averaged under the batch's loss weights
-    (topk_cache.masked_mean; none: the plain mean)."""
+    (topk_cache.masked_mean; none: the plain mean). `chunk` > 0 takes the
+    head and the loss over position chunks of that many positions
+    (`chunked`, `chunked_head_loss`) when a row is longer."""
     temperature: float = 2.0
     loss: Loss = Loss.TEMPERED
+    chunk: int = 0
+
+    def per_position(self, logits: mx.array, t_idx: mx.array, t_lp: mx.array) -> mx.array:
+        if self.loss is Loss.REST:
+            return topk_cache.topk_kl_rest(logits, t_idx, t_lp)
+        return topk_cache.topk_kl_tempered(logits, t_idx, t_lp, self.temperature)
 
     def __call__(self, logits: mx.array, t_idx: mx.array, t_lp: mx.array,
                  weights: mx.array | None = None) -> mx.array:
-        if self.loss is Loss.REST:
-            per = topk_cache.topk_kl_rest(logits, t_idx, t_lp)
-        else:
-            per = topk_cache.topk_kl_tempered(logits, t_idx, t_lp, self.temperature)
-        return topk_cache.masked_mean(per, weights)
+        return topk_cache.masked_mean(self.per_position(logits, t_idx, t_lp), weights)
+
+    def chunked(self, seq: int) -> bool:
+        """Whether a row of `seq` positions takes the chunked path."""
+        return 0 < self.chunk < seq
+
+
+# f(primals, x) -> output, as vq_train.traced_forward and the vjps take it
+Fn = Callable[[list[mx.array], mx.array], mx.array]
+
+
+def chunked_head_loss(head: Fn, head_prim: list[mx.array], h: mx.array, t_idx: mx.array,
+                      t_lp: mx.array, weights: mx.array | None, objective: Objective
+                      ) -> tuple[mx.array, list[mx.array], mx.array]:
+    """The objective of head(head_prim, h) taken `objective.chunk` positions
+    at a time -> (loss, gradients of head_prim, dL/dh). Each chunk's term
+    is its weighted per-position sum over the WHOLE batch's weight (what
+    masked_mean divides by), so the terms sum to the whole-row loss: exact
+    up to the order the sums are taken in. Only one chunk's logits and
+    their gradient are alive at a time."""
+    total = (mx.maximum(mx.sum(weights), 1e-12) if weights is not None
+             else h.shape[0] * h.shape[1])
+
+    def term(v: list[mx.array], hc: mx.array, ti: mx.array, tl: mx.array,
+             wc: mx.array | None) -> mx.array:
+        per = objective.per_position(head(v, hc), ti, tl)
+        return (mx.sum(per) if wc is None else mx.sum(per * wc)) / total
+    vg = mx.value_and_grad(term, argnums=(0, 1))
+    loss, acc, dh = mx.array(0.0), [mx.zeros_like(v) for v in head_prim], []
+    for p in range(0, h.shape[1], objective.chunk):
+        cut = slice(p, p + objective.chunk)
+        lv, (g, dhc) = vg(head_prim, h[:, cut], t_idx[:, cut], t_lp[:, cut],
+                          None if weights is None else weights[:, cut])
+        acc = [a + b for a, b in zip(acc, g, strict=True)]
+        loss = loss + lv
+        dh.append(dhc)
+        mx.eval(loss, acc, dhc)
+    return loss, acc, mx.concatenate(dh, axis=1)
+
+
+def split_head_grads(body: Fn, head: Fn, prim: list[mx.array], head_prim: list[mx.array],
+                     x: mx.array, t_idx: mx.array, t_lp: mx.array,
+                     weights: mx.array | None, objective: Objective
+                     ) -> tuple[mx.array, list[mx.array], list[mx.array]]:
+    """A step's loss with its head taken over position chunks -> (loss,
+    gradients of `prim` through body(prim, x), gradients of `head_prim`).
+    The body's output is computed under the gradient transform its vjp
+    recomputes it in (traced_forward), the chunked head gives dL/dh, and
+    the body is pulled back at it: one more forward of the body than the
+    whole graph, the price of never holding [B, S, vocab]."""
+    h = vq_train.traced_forward(body, prim, x)
+    mx.eval(h)
+    loss, g_head, dh = chunked_head_loss(head, head_prim, h, t_idx, t_lp, weights, objective)
+    g = mx.grad(lambda v, x: mx.sum(body(v, x) * dh))(prim, x) if prim else []
+    return loss, g, g_head
 
 
 def anchor_penalty(params: dict[str, mx.array], init: dict[str, mx.array]) -> mx.array:
@@ -816,7 +875,7 @@ class InMemory:
     def __init__(self, model: nn.Module, cfg: TrainConfig, init: dict[str, mx.array],
                  dtypes: dict, run: Path | None = None) -> None:
         self.model, self.cfg, self.dtypes = model, cfg, dtypes
-        self.run, self.assigned = run, False
+        self.run, self.assigned, self.init = run, False, init
         self.latent = vq_train.Group.VQ_LATENT in cfg.groups
         # init never holds a latent (`initial`): it starts as the model's own
         self.p = {**init, **vq_train.latent_params(model)}
@@ -858,10 +917,45 @@ class InMemory:
             self._reassign()
         self.step_no += 1
         self.moved = [0, 0]
-        loss, grads = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
-        self.p = optimizer_step(self.p, dict(tree_flatten(grads)), self.opt, self.cfg,
-                                self.step_no, self.moved)
+        if self.cfg.objective.chunked(batch[0].shape[1]):
+            loss, grads = self._chunked_grads(*batch)
+        else:
+            loss, tree = self.grad_fn(tree_unflatten(list(self.p.items())), *batch)
+            grads = dict(tree_flatten(tree))
+        self.p = optimizer_step(self.p, grads, self.opt, self.cfg, self.step_no, self.moved)
         return float(loss.item())
+
+    def _chunked_grads(self, x: mx.array, t_idx: mx.array, t_lp: mx.array,
+                       w: mx.array | None) -> tuple[mx.array, dict[str, mx.array]]:
+        """The step's loss and gradients with the head over position chunks
+        (split_head_grads): the decoder up to its last layer's output as
+        the body, the final norm and head (pipeline_train.head_stage) on
+        each chunk; the anchor, a function of the params alone, added."""
+        from vqlab.fit.pipeline_train import Stage, head_stage, stage_forward
+        model, keys = self.model, list(self.p)
+        n, path = len(vq_train.decoder_stack(model).layers), vq_train.decoder_path(model)
+        body_st, head_st = Stage(0, n, n, path, head=False), head_stage(n, path)
+        hk = [k for k in keys if head_st.owns(k)]
+
+        def body(v: list[mx.array], x: mx.array) -> mx.array:
+            apply_params(model, dict(zip(keys, v, strict=True)), self.dtypes)
+            return stage_forward(model, body_st, x)
+
+        def head(v: list[mx.array], h: mx.array) -> mx.array:
+            apply_params(model, dict(zip(hk, v, strict=True)), self.dtypes)
+            return stage_forward(model, head_st, h)
+        loss, g, g_head = split_head_grads(body, head, [self.p[k] for k in keys],
+                                           [self.p[k] for k in hk], x, t_idx, t_lp, w,
+                                           self.cfg.objective)
+        grads = dict(zip(keys, g, strict=True))
+        for k, gh in zip(hk, g_head, strict=True):
+            grads[k] = grads[k] + gh
+        if self.cfg.anchor:
+            la, ga = mx.value_and_grad(
+                lambda p: self.cfg.anchor * anchor_penalty(p, self.init))(self.p)
+            loss = loss + la
+            grads = {k: v + ga[k] if k in ga else v for k, v in grads.items()}
+        return loss, grads
 
     def latent_moved(self) -> float | None:
         return moved_fraction(self.moved)
@@ -1218,12 +1312,29 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     fp32 input upcasts over one layer (`lora_width`: TrainedSizes'
     upcast_width; the step holds one layer's graph at a time), and the
     materialized attention's growth past the seeds' calibration
-    (`attention_excess_bytes`)."""
-    tokens = seq * (1 if cfg.stream else cfg.batch_size)
-    out = rest_loss_bytes(tokens, vocab) if Loss(cfg.loss) is Loss.REST else 0
-    out += tokens * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
-    out += attention_excess_bytes(cfg, model_cfg, seq)
+    (`attention_excess_bytes`). Under a chunked head (`--loss-chunk`) the
+    rest loss covers one chunk and the head logits the seeds bill for the
+    whole row are taken back (`head_saving_bytes`), so the term can be
+    negative: a correction to the seeded slope, which a run's measured step
+    peak replaces."""
+    rows = 1 if cfg.stream else cfg.batch_size
+    head_positions = min(seq, cfg.loss_chunk) if cfg.objective.chunked(seq) else seq
+    out = (rest_loss_bytes(rows * head_positions, vocab) if Loss(cfg.loss) is Loss.REST
+           else 0)
+    out += rows * seq * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
+    out += attention_excess_bytes(cfg, model_cfg, seq) - head_saving_bytes(cfg, seq, vocab)
     return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
+
+
+def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int) -> int:
+    """What a chunked head does not hold of what the seeds bill: the head's
+    logits and their gradient (mem_estimate.HEAD_LOGIT_COPIES, the model
+    dtype) over every position but one chunk's (0 unchunked)."""
+    if not cfg.objective.chunked(seq):
+        return 0
+    rows = 1 if cfg.stream else cfg.batch_size
+    return mem_estimate.logits_bytes(rows * (seq - cfg.loss_chunk), vocab,
+                                     mem_estimate.BF16_BYTES, mem_estimate.HEAD_LOGIT_COPIES)
 
 
 # the row lengths each mode's seeded slope was fitted through

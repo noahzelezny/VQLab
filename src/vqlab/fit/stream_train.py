@@ -114,10 +114,11 @@ from vqlab.fit.distill_train import (
     pack_page,
     save_tensors,
     shares,
+    split_head_grads,
     unpack_codes,
     unpack_page,
 )
-from vqlab.fit.pipeline_train import Stage, stage_forward
+from vqlab.fit.pipeline_train import Stage, head_stage, stage_forward
 from vqlab.fit.targets import Targets
 from vqlab.fit.vq_train import (
     DistillError,
@@ -476,13 +477,40 @@ def _last_layer(pager: Pager, hs: list[mx.array], micro: Sequence[Batch],
     acc: dict[str, mx.array] = {}
     cts, loss = [], 0.0
     for h, (_, t_idx, t_lp, lw), w in zip(hs, micro, shares(micro), strict=True):
-        lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
+        if objective.chunked(h.shape[1]):
+            lv, g, dh = _chunked_last_layer(pager, params, h, t_idx, t_lp, lw, objective)
+        else:
+            lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
         accumulate(acc, g, w)
         mx.eval(dh)
         cts.append(dh)
         loss += w * float(lv.item())
     _finish(pager, i, params, acc, opt, codes, grads_out)
     return loss, cts
+
+
+def _chunked_last_layer(pager: Pager, params: dict[str, mx.array], h: mx.array,
+                        t_idx: mx.array, t_lp: mx.array, lw: mx.array | None,
+                        objective: Objective
+                        ) -> tuple[mx.array, dict[str, mx.array], mx.array]:
+    """The last layer's microbatch with the head over position chunks
+    (distill_train.split_head_grads): the layer without its head as the
+    body, the final norm and head (head_stage) per chunk -> (loss, its
+    params' gradients, dL/dh at its input)."""
+    i = pager.n - 1
+    body_st = Stage(i, i + 1, pager.n, pager.path, head=False)
+    head_st = head_stage(pager.n, pager.path)
+    keys, prim, body = pager.stage_fn(body_st, params, h)
+    hk = [k for k in keys if head_st.owns(k)]
+
+    def head(v: list[mx.array], hc: mx.array) -> mx.array:
+        return pager.forward(head_st, hk, *v, hc)
+    loss, g, g_head = split_head_grads(body, head, prim, [params[k] for k in hk], h, t_idx,
+                                       t_lp, lw, objective)
+    grads = dict(zip(keys, g[:len(keys)], strict=True))
+    for k, gh in zip(hk, g_head, strict=True):
+        grads[k] = grads[k] + gh
+    return loss, grads, g[-1] if len(g) > len(keys) else mx.zeros_like(h)
 
 
 def _reverse_sweep(pager: Pager, hs: list[list[mx.array]], cts: list[mx.array],

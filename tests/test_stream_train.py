@@ -31,6 +31,18 @@ def test_streamed_step_equals_whole_step_in_both_stores(tmp_path):
     assert all(r.exact for r in res.values())
 
 
+def test_a_chunked_head_equals_the_whole_row_in_every_strategy(tmp_path):
+    res = stream_check.check_chunked(tmp_path, log=lambda *_: None)
+    assert set(res) == {"in-memory", "resident", "disk", "lora-resident", "lora-disk",
+                        "moe-in-memory", "moe-resident"}
+    # where no sum over positions is split (LoRA trains no head param) the
+    # gradients and the update are the whole row's bit for bit
+    for mode in ("lora-resident", "lora-disk", "moe-in-memory", "moe-resident"):
+        assert res[mode].grad_err == 0.0 and res[mode].param_diff == 0.0
+    assert all(stream_check.chunk_rounding_only(r) for r in res.values())
+    assert not stream_check.chunk_rounding_only(stream_check.Parity(1.0, 1.0, 1e-3, 0.0))
+
+
 def test_disk_pages_read_the_shards_and_release(tmp_path):
     model, _ = sm.tiny_distill_batch(rows=2, seq=8, n_micro=1, layers=2)
     base = sm.save_tiny_artifact(model, tmp_path / "base")

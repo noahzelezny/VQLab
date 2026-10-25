@@ -66,11 +66,15 @@ from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack, layer_
 class Stage:
     """Layers [lo, hi) of an n-layer decoder stack at parameter path `path`
     ("model", "language_model.model"); the first stage also owns the
-    embedding, the last the final norm and the head."""
+    embedding, the last the final norm and the head, unless `head` is
+    False: then it stops at the last layer's output and the zero-layer
+    stage `head_stage` (norm and head on a hidden) owns them, which is
+    how the training loss is taken over position chunks."""
     lo: int
     hi: int
     n_layers: int
     path: str = "model"
+    head: bool = True
 
     @property
     def first(self) -> bool:
@@ -87,7 +91,7 @@ class Stage:
         i = layer_index(self.path, key)
         if i is not None:
             return self.lo <= i < self.hi
-        return self.first if "embed" in key else self.last
+        return self.first if "embed" in key else self.last and self.head
 
 
 def stages(cuts: Sequence[int], n_layers: int, path: str = "model") -> list[Stage]:
@@ -98,6 +102,12 @@ def stages(cuts: Sequence[int], n_layers: int, path: str = "model") -> list[Stag
         raise ValueError(f"cuts {list(cuts)} do not split {n_layers} layers into "
                          "non-empty stages")
     return [Stage(lo, hi, n_layers, path) for lo, hi in itertools.pairwise(bounds)]
+
+
+def head_stage(n_layers: int, path: str = "model") -> Stage:
+    """The final norm and the head alone, on a [B, S, H] hidden: position-
+    wise, so a slice of positions gives those positions' logits exactly."""
+    return Stage(n_layers, n_layers, n_layers, path)
 
 
 def choose_cut(layer_bytes: Sequence[float], head_bytes: float,
@@ -132,12 +142,12 @@ def embedding(model: nn.Module) -> nn.Module:
 
 @contextlib.contextmanager
 def _sliced(model: nn.Module, stage: Stage) -> Iterator[nn.Module]:
-    """The decoder with only this stage's layers and, on a non-last stage,
-    an identity final norm; restored on exit."""
+    """The decoder with only this stage's layers and, on a stage without the
+    head, an identity final norm; restored on exit."""
     inner = decoder_stack(model)
     layers, norm = inner.layers, inner.norm
     inner.layers = layers[stage.lo:stage.hi]
-    if not stage.last:
+    if not (stage.last and stage.head):
         inner.norm = lambda h: h
     try:
         yield inner
@@ -154,7 +164,7 @@ def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
     sliced list."""
     cache = [None] * stage.n_layers
     with _sliced(model, stage) as inner:
-        if stage.last:
+        if stage.last and stage.head:
             return (model(x, cache=cache) if stage.first
                     else model(None, cache=cache, input_embeddings=x))
         return (inner(x, cache=cache) if stage.first
