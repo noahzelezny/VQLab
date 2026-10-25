@@ -1246,6 +1246,14 @@ def _layer_classes(model: nn.Module) -> list[type]:
     return list(dict.fromkeys(type(layer) for layer in layers))
 
 
+def _has_linear_attention(model: nn.Module) -> bool:
+    """Whether any decoder layer carries a linear-attention block."""
+    try:
+        return any(hasattr(layer, "linear_attn") for layer in decoder_stack(model).layers)
+    except DistillError:
+        return False
+
+
 def _mlp_classes(model: nn.Module) -> list[type]:
     """Every distinct class of the decoder layers' `mlp` (a dense MLP or a
     sparse MoE block: position-wise in every arch, routing included)."""
@@ -1363,10 +1371,15 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
     """(namespace, name, wrapper) for every function the training graph
     replaces in the model's code: linear attention's per-token scans by
     the chunked recurrence (segmented by `scan_chunk`), and with
-    `attn_chunk` full attention by its query-chunked form."""
+    `attn_chunk` full attention by its query-chunked form. A `scan_chunk`
+    on a model with linear attention whose scan it cannot find is refused:
+    the flag would silently do nothing."""
     out = [(g, name, lambda f: chunked_scan(f, scan_chunk))
            for g in _recurrence_namespaces(model)
            for name in RECURRENCE_OPS if callable(g.get(name))]
+    if scan_chunk and not out and _has_linear_attention(model):
+        raise DistillError("--scan-chunk: the model has linear attention but no gated-delta "
+                           "scan the training graph can segment")
     if attn_chunk:
         out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
                 for g in _attention_namespaces(model)]
@@ -1529,7 +1542,10 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
         for cls in classes:
             calls.append((cls, cls.__call__))
             cls.__call__ = GRAPH_CALLS[cls.__name__]
-        for cls in _mlp_classes(model) if mlp_chunk else []:
+        mlps = _mlp_classes(model) if mlp_chunk else []
+        if mlp_chunk and not mlps:
+            raise DistillError("--mlp-chunk: no decoder layer has an `mlp` block to chunk")
+        for cls in mlps:
             calls.append((cls, cls.__call__))
             cls.__call__ = chunked_mlp(cls, mlp_chunk)
         for cls in _layer_classes(model) if checkpoint_layers else []:

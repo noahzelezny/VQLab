@@ -1244,3 +1244,17 @@ def test_a_chunked_mlp_backward_takes_each_chunks_vjp_into_one_gradient_sum(monk
     assert abs(got[0].item() - whole[0].item()) <= 1e-6 * whole[0].item()
     assert mx.allclose(got[1][1], whole[1][1], atol=1e-6).item()
     assert all(mx.allclose(got[1][0][k], whole[1][0][k], atol=1e-5).item() for k in flat)
+
+
+def test_a_chunk_flag_that_would_do_nothing_is_refused(monkeypatch):
+    model = sm.tiny_hybrid_moe_lm()
+    monkeypatch.setattr(vq_train, "_recurrence_namespaces", lambda m: [])
+    with pytest.raises(vq_train.DistillError, match="--scan-chunk"), \
+            vq_train.train_graph(model, scan_chunk=64):
+        pass
+    with vq_train.train_graph(sm.tiny_lm(), scan_chunk=64):     # no linear attention: fine
+        pass
+    monkeypatch.setattr(vq_train, "_mlp_classes", lambda m: [])
+    with pytest.raises(vq_train.DistillError, match="--mlp-chunk"), \
+            vq_train.train_graph(model, mlp_chunk=8):
+        pass
