@@ -307,9 +307,9 @@ def run_family(family: str, items: Sequence[Item], generate: Generate,
 def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict:
     """Score over the scored items, mean thinking tokens, refusal rate and
     truncated-thinking count (a truncated item is scored a fail, never
-    skipped; an IFEval one fails each checker-covered instruction); HumanEval names the tests `items` ran (its
-    `metric`), IFEval adds instruction-level accuracy, the unscored ids and
-    whether its checkers are the official ones."""
+    skipped; an IFEval one fails each checker-covered instruction);
+    HumanEval names the tests `items` ran (its `metric`), IFEval adds
+    instruction-level accuracy, the unscored ids and whether its checkers are the official ones."""
     scored = [r["pass"] for r in rows if r["pass"] is not None]
     out = {"n": len(rows), "scored": len(scored),
            "score": sum(scored) / len(scored) if scored else None,
