@@ -691,9 +691,14 @@ def default_kv_budget(room: int, weights_bytes: int, cfg: dict, batch_size: int,
     t = text_config(cfg)
     one = cache_peak_bytes(t, [prompt_tokens + max_tokens])
     whole = cache_peak_bytes(t, [prompt_tokens + max_tokens] * batch_size)
-    free = room - weights_bytes - mem_estimate.logits_bytes(batch_size, t["vocab_size"],
-                                                            copies=2)
-    return max(one, min(whole, free))
+    return max(one, min(whole, kv_room(room, weights_bytes, t, batch_size)))
+
+
+def kv_room(room: int, weights_bytes: int, cfg: dict, batch_size: int) -> int:
+    """What `room` bytes leave the caches beside the weights and the
+    logits of `batch_size` sequences: the most a KV budget may be."""
+    return room - weights_bytes - mem_estimate.logits_bytes(
+        batch_size, text_config(cfg)["vocab_size"], copies=2)
 
 
 def budget_slots(kv_budget: int, cfg: dict, batch_size: int, prompt_tokens: int,

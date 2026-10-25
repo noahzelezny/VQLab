@@ -190,10 +190,17 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
 
 def _kv_budget(a, weights: int, cfg: dict, batch: int, longest: int) -> int | None:
     """The bytes `generate`'s caches may take: `--kv-budget` GiB, refused
-    when it cannot hold one sequence of the longest prompt; else derived from
-    the memory usable now (None under --force-memory: --batch-size alone)."""
+    when it cannot hold one sequence of the longest prompt or (unless
+    --force-memory) is more than the memory usable now leaves beside the
+    weights; else derived from that memory (None under --force-memory:
+    --batch-size alone)."""
     if a.kv_budget is not None:
         budget = int(a.kv_budget * GIB)
+        room = selfgen.kv_room(memory.usable_bytes(), weights, cfg, batch)
+        if not a.force_memory and budget > room:
+            raise DistillError(f"--kv-budget {a.kv_budget} GiB is more than the "
+                               f"{room / GIB:.1f} GiB usable now beside the weights; "
+                               f"lower it, or free memory")
         if not selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens):
             one = selfgen.cache_peak_bytes(text_config(cfg), [longest + a.max_tokens])
             raise DistillError(f"--kv-budget {a.kv_budget} GiB cannot hold one sequence of "

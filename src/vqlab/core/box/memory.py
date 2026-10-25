@@ -147,12 +147,15 @@ def check_bytes(need: int, headroom: int = HEADROOM_BYTES) -> tuple[bool, int]:
 
 def require_bytes(need: int, what: str, headroom: int = HEADROOM_BYTES) -> None:
     """Refuse a job before it loads: TooLargeForMachine (a ValueError) when `need` exceeds this
-    machine's RAM outright (it can never run here), MemoryPressure when it
-    exceeds only what is available now (it can, later)."""
+    machine's RAM or the GPU's working set outright (it can never run here),
+    MemoryPressure when it exceeds only what is available now (it can, later)."""
+    shrink = "run it on a larger machine or shrink it (fewer tokens per step, --stream)"
     if need + headroom > ram_bytes():
         raise TooLargeForMachine(f"{what} needs ~{need / GIB:.1f} GiB and this machine has "
-                         f"{ram_bytes() / GIB:.0f} GiB of RAM; run it on a larger machine "
-                         f"or shrink it (fewer tokens per step, --stream)")
+                                 f"{ram_bytes() / GIB:.0f} GiB of RAM; {shrink}")
+    if need > (ws := gpu_working_set_bytes()):
+        raise TooLargeForMachine(f"{what} needs ~{need / GIB:.1f} GiB and this GPU keeps at "
+                                 f"most {ws / GIB:.1f} GiB resident; {shrink}")
     ok, avail = check_bytes(need, headroom)
     if not ok:
         raise MemoryPressure(f"{what} needs ~{need / GIB:.1f} GiB (+{headroom / GIB:.0f} "

@@ -182,6 +182,7 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok)
     monkeypatch.setattr(loader, "load_artifact", lambda _p: (None, None))
     monkeypatch.setattr(memory, "guard", lambda need, *_a: guarded.append(need) or {})
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 10 ** 9)
     monkeypatch.setattr(selfgen, "generate_local", generate_local)
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
@@ -199,6 +200,13 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     a.kv_budget = 0.5 * one / GIB
     with pytest.raises(DistillError, match="cannot hold one sequence"):
         distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
+    # a budget past what is usable beside the weights, unless forced
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 1000 + 2 * one)
+    a.kv_budget = 2.5 * one / GIB
+    with pytest.raises(DistillError, match="usable now beside the weights"):
+        distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
+    a.force_memory = True
+    distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
 
 
 def test_each_targets_split_records_its_own_pauses_in_its_meta_record(monkeypatch):

@@ -92,13 +92,21 @@ def test_guard_refuses_before_loading_or_sets_the_limit(monkeypatch):
     assert rec == {"estimate_gib": 10.0, "forced": False, "limit_applied": True,
                    "limit_gib": 46.0}
     assert limits == [46 * GIB]
-    # the GPU's working set caps the limit when it is the smaller
-    monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 40 * GIB)
-    assert M.guard(10 * GIB, "x", False, lambda _m: None)["limit_gib"] == 40.0
     with pytest.raises(M.TooLargeForMachine):
         M.guard(200 * GIB, "x", False, lambda _m: None)
     with pytest.raises(M.MemoryPressure):
         M.guard(60 * GIB, "x", False, lambda _m: None)
+    # the GPU's working set caps the limit when it is the smaller
+    monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 40 * GIB)
+    assert M.guard(10 * GIB, "x", False, lambda _m: None)["limit_gib"] == 40.0
+
+
+def test_a_job_past_the_gpu_working_set_is_too_large_even_with_memory_free(monkeypatch):
+    _machine(monkeypatch, 96, 90)
+    monkeypatch.setattr(M, "gpu_working_set_bytes", lambda: 70 * GIB)
+    with pytest.raises(M.TooLargeForMachine, match="GPU keeps at most 70.0 GiB"):
+        M.require_bytes(75 * GIB, "x")
+    M.require_bytes(60 * GIB, "x")
 
 
 def test_force_memory_skips_the_guard_and_is_recorded(monkeypatch):
