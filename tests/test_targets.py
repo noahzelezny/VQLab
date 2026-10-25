@@ -284,3 +284,11 @@ def test_an_empty_bucket_has_no_cache_and_a_bucketed_valid_split_is_found(tmp_pa
     T.write_manifest(root / T.VALID, {"teacher": "t"}, (8, 16), {8: 0, 16: 0}, 0, 0, {})
     assert T.valid_split(root) == [root / T.VALID]
     assert T.cache_dirs(root / T.VALID) == []
+
+
+def test_a_bucketed_row_cap_is_a_total_shared_by_the_buckets(tmp_path):
+    root = _bucketed(tmp_path, (8, 16), (6, 2))
+    t = T.Bucketed.load(root, rows=4)
+    assert [len(c) for c in t.caches] == [3, 1]
+    assert [len(c) for c in T.Bucketed.load(root, rows=1).caches] == [1, 1]
+    assert t.caches[0].positions() == 3 * 8

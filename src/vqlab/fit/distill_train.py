@@ -602,6 +602,35 @@ def mean_kl(kls: Iterable[tuple[mx.array, mx.array | None]]) -> float:
     return tot / n
 
 
+@dataclass(frozen=True)
+class Canaries:
+    """A run's canaries as the loop evaluates them: each a cache or a
+    length-bucketed set. The strategy scores caches (`Strategy.evaluate`),
+    so a bucketed canary's buckets are scored one by one and POOLED by
+    their positions (`Targets.positions`: one mean over every position of
+    the set, as score kl pools it); best and canary-stop gate on that."""
+    groups: tuple[Targets | Bucketed, ...]
+    strategy: Strategy
+    batch_size: int
+
+    @property
+    def caches(self) -> list[Targets]:
+        return [c for g in self.groups
+                for c in (g.caches if isinstance(g, Bucketed) else (g,))]
+
+    def evaluate(self) -> list[list[float]]:
+        """[KL per canary] plus, when any is bucketed, [KL per cache]."""
+        means = iter(self.strategy.evaluate(self.caches, self.batch_size))
+        pooled, parts = [], []
+        for g in self.groups:
+            caches = g.caches if isinstance(g, Bucketed) else (g,)
+            kls = [next(means) for _ in caches]
+            n = [c.positions() for c in caches]
+            pooled.append(sum(k * w for k, w in zip(kls, n, strict=True)) / sum(n))
+            parts += kls
+        return [pooled, parts] if len(parts) > len(pooled) else [pooled]
+
+
 def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
     """Mean top-k KL (the `score kl` number, topk_cache.topk_kl) over a
     canary cache."""
@@ -956,7 +985,7 @@ def _take_step(strategy: Strategy, targets: Targets | Bucketed,
 
 
 def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainConfig,
-          canaries: Sequence[Targets], log: Callable[..., None],
+          canaries: Sequence[Targets | Bucketed], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
           memory_record: dict | None = None, write_record: dict | None = None,
           start: Mapping[str, mx.array] | None = None) -> State:
@@ -990,14 +1019,14 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     log(f"{len(init)} trainable tensors, {n_params / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[Logged] = []
-    canaries = canaries if cfg.eval_every else []
     sched = schedule(targets, cfg.batch_size)
     # a bucketed run's canaries batch as its longest bucket does, so no
     # canary forward holds more than a training step's rows of that length
-    canary_batch = cfg.batch_size if sched is None else sched.rows[-1]
+    canary = Canaries(tuple(canaries) if cfg.eval_every else (), strategy,
+                      cfg.batch_size if sched is None else sched.rows[-1])
     with strategy.graph():
-        if not state.canary and canaries:
-            state.canary.append([0, strategy.evaluate(canaries, canary_batch)])
+        if not state.canary and canary.groups:
+            state.canary.append([0, *canary.evaluate()])
             state.best_canary = sum(state.canary[0][1])
             save_tensors(run / BEST, strategy.kept())
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
@@ -1016,9 +1045,8 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
                     + (f"latent moved {moved:.2%} " if moved is not None else "")
                     + f"({(time.time() - t0) / (state.step - first):.2f}s/step wall, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
-            if canaries and (state.step % cfg.eval_every == 0 or last):
-                _canary_step(state, strategy.evaluate(canaries, canary_batch),
-                             strategy, init, run, cfg, log)
+            if canary.groups and (state.step % cfg.eval_every == 0 or last):
+                _canary_step(state, canary.evaluate(), strategy, init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
                 save_tensors(snapshot(run, state.step), strategy.kept())
@@ -1256,10 +1284,13 @@ def check_writes(est: dict, max_gb: float, allow: bool, detail: str | None = Non
     return rec
 
 
-def _canary_step(state: State, kls: list[float], strategy: Strategy, init: dict, run: Path,
-                 cfg: TrainConfig, log: Callable[..., None]) -> None:
-    """Record a canary; keep the best params; stop when it rises above step 0."""
-    state.canary.append([state.step, kls])
+def _canary_step(state: State, evaluated: list[list[float]], strategy: Strategy, init: dict,
+                 run: Path, cfg: TrainConfig, log: Callable[..., None]) -> None:
+    """Record a canary (`Canaries.evaluate`: the KLs, then per-bucket ones
+    when a canary is bucketed); keep the best params; stop when it rises
+    above step 0. Best and stop gate on the pooled KLs."""
+    kls = evaluated[0]
+    state.canary.append([state.step, *evaluated])
     total = sum(kls)
     if state.best_canary is None or total < state.best_canary:
         state.best_canary, state.best_step = total, state.step

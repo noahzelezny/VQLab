@@ -112,6 +112,11 @@ class Targets:
                 mx.array(np.asarray(self.logprobs[r, :s])),
                 None if self.weights is None else mx.array(self.weights[r]))
 
+    def positions(self) -> float:
+        """The positions a mean over this cache counts: its loss weights'
+        sum, or every position (how canaries pool across buckets)."""
+        return float(self.weights.sum()) if self.weights is not None else self.tokens.size
+
     def max_index(self) -> int:
         """The largest teacher token id in row 0 (a vocabulary check)."""
         return int(np.asarray(self.indices[0, :self.seq_len]).max())
@@ -201,9 +206,15 @@ class Bucketed:
 
     @classmethod
     def load(cls, path: Path, rows: int | None = None) -> Bucketed:
-        """`rows` caps each bucket's row count."""
-        return cls(tuple(Targets.load(c, rows) for c in cache_dirs(path)),
-                   read_json(Path(path) / BUCKETS))
+        """`rows` caps the TOTAL row count (a canary's): shared among the
+        buckets in proportion to their rows, at least one each."""
+        m = read_json(Path(path) / BUCKETS)
+        dirs = cache_dirs(path)
+        caps: list[int | None] = [None] * len(dirs)
+        if rows is not None:
+            n = [m["rows"][d.name.removeprefix("b")] for d in dirs]
+            caps = [max(1, rows * k // sum(n)) for k in n]
+        return cls(tuple(Targets.load(d, c) for d, c in zip(dirs, caps, strict=True)), m)
 
     @property
     def sizes(self) -> list[int]:

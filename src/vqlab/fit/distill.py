@@ -497,10 +497,10 @@ def cmd_train(a) -> int:
                                                   a.parity_tol, heads[0].meta["top_k"], _log)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
-    # a bucketed valid split is one canary per bucket
-    canaries = [targets.Targets.load(d, cfg.canary_rows, prefix=cfg.prefix)
+    # a bucketed valid split is ONE canary, pooled over its buckets
+    canaries = [targets.open_targets(c, cfg.canary_rows, cfg.prefix)
                 for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]
-                for d in targets.cache_dirs(c)] if cfg.eval_every else []
+                ] if cfg.eval_every else []
     _log(f"{len(tg)} target rows x {tg.seq_len}"
          + (f" (buckets {sched.sizes}, rows per step {sched.rows})" if sched else "")
          + f", {len(canaries)} canary caches; teacher {tg.meta.get('teacher')}")

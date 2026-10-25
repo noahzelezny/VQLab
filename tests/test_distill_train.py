@@ -738,3 +738,35 @@ def test_a_bucketed_run_records_its_data_order_and_the_manifest(tmp_path):
     assert rec["targets_meta_sha256"] == sha256_file(root / targets.BUCKETS)
     assert "data" not in T.run_record(base, root / targets.bucket_dir(8), [], cfg,
                                       T.masters(student)[1])
+
+
+def test_a_bucketed_canary_is_one_pooled_canary_and_records_its_buckets(tmp_path):
+    from vqlab.fit import targets
+    _, root = _bucketed_targets(tmp_path, (8, 16), (3, 1))
+    single = Targets.load(root / targets.bucket_dir(8))
+    bucketed = targets.open_targets(root)
+
+    class Fixed:                                    # a strategy scoring each cache by length
+        def evaluate(self, caches, batch_size):
+            return [float(c.seq_len) for c in caches]
+    c = T.Canaries((single, bucketed), Fixed(), 2)
+    pooled, parts = c.evaluate()
+    # 3 x 8 positions at 8 and 1 x 16 at 16: (24 x 8 + 16 x 16) / 40
+    assert pooled == [8.0, (24 * 8 + 16 * 16) / 40] and parts == [8.0, 8.0, 16.0]
+    assert T.Canaries((single,), Fixed(), 2).evaluate() == [[8.0]]
+
+
+def test_a_bucketed_valid_canary_gates_on_the_pool_through_a_run(tmp_path):
+    from vqlab.fit import targets
+    teacher, root = _bucketed_targets(tmp_path)
+    student, _ = sm.tiny_vq_student(teacher)
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    run = tmp_path / "run"
+    run.mkdir()
+    st = T.train(student, targets.open_targets(root), run,
+                 _cfg(2, batch_size=2, eval_every=2), [targets.open_targets(root)],
+                 lambda *_a: None)
+    step0, last = st.canary[0], st.canary[-1]
+    assert len(step0[1]) == 1 and len(step0[2]) == 2       # one pooled canary, two buckets
+    assert min(step0[2]) <= step0[1][0] <= max(step0[2])
+    assert st.best_canary == min(sum(e[1]) for e in st.canary) and last[0] == 2
