@@ -573,7 +573,9 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     a waiting prompt starts and which live sequences a recycle sets apart
     (`isolate_tokens`: they wait, cache held, and run as their own batch
     once nothing else is live or waiting), and keeps the run's peaks; it
-    changes only the schedule, so greedy answers are the same. An mlx-lm outside
+    changes only the schedule (greedy answers are the same on the tiny CPU
+    models; on a real model a schedule can move float rounding, as the
+    Admission docstring says). An mlx-lm outside
     BATCH_INTERNALS_MLX_LM is refused first."""
     import mlx.core as mx
 
@@ -798,9 +800,12 @@ def fresh_jobs(tok, rows: Sequence[dict]) -> list[Job]:
 
 
 # a continued answer's seed rule (its record's `seed_rule`)
-CONTINUED_SEED_RULE = ("--seed seeds one RNG stream over the whole batch, as a fresh run; "
-                       "greedy text is exact, sampled text a valid draw at the same "
-                       "temperature, not reproducible row by row")
+CONTINUED_SEED_RULE = ("--seed seeds one RNG stream over the whole batch, as a fresh run, "
+                       "so sampled text is a valid draw at the same temperature, not "
+                       "reproducible row by row; greedy text is the uncapped run's in exact "
+                       "arithmetic, but the prefix's KV is rebuilt by prefill rather than "
+                       "decode and batch neighbours differ (F87), so at scale a greedy "
+                       "continuation can part from the uncapped ids")
 
 
 def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
@@ -808,7 +813,8 @@ def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
     that ended on EOS, carried as they are with `stop` filled in), (the
     ones that hit their cap, as Jobs that resume from their own ids to a
     whole answer of `cap`, each record naming the file, its sha256 and row,
-    the answer ids it had and the seed rule). Continuing a sampled answer
+    the answer ids it had and the seed rule, CONTINUED_SEED_RULE, which
+    also scopes the greedy claim). Continuing a sampled answer
     at the temperature it was drawn at is a draw from the same uncapped
     distribution: the prefix was sampled token by token, and the rest is
     sampled conditioned on it, exactly as an uncapped run draws it.
