@@ -84,6 +84,8 @@ e2b-6bit — so the flag is safe HERE and must not be assumed safe elsewhere.
 The calibration table above used our own bf16 conversions regardless, which
 is what the methodology rule wants.
 """
+from __future__ import annotations
+
 import argparse
 import gc
 import json
@@ -96,7 +98,7 @@ import numpy as np
 from vqlab.core.box import memory
 from vqlab.core.source import topk_cache
 from vqlab.core.source.topk_cache import forward_logprobs
-from vqlab.util.fs import GIB
+from vqlab.util.fs import GIB, read_json
 
 
 # --------------------------------------------------------------------------
@@ -249,21 +251,60 @@ def _memory_preflight(args, batch_size: int, seq_len: int):
 
 
 # --------------------------------------------------------------------------
+class Sums:
+    """Running KL / top-1 agreement sums over scored positions (and their
+    per-position arrays when kept): a bucketed split pools its buckets'
+    sums, so its mean is weighted by each bucket's scored positions."""
+
+    def __init__(self, keep: bool) -> None:
+        self.kl = self.agree = 0.0
+        self.n = 0
+        self.keep = keep
+        self.weighted = False          # scored under a cache's loss weights
+        self.per_kl: list[np.ndarray] = []
+        self.per_ag: list[np.ndarray] = []
+
+    def add(self, kl: mx.array, ag: mx.array) -> None:
+        self.kl += float(mx.sum(kl).item())
+        self.agree += float(mx.sum(ag).item())
+        self.n += kl.size
+        if self.keep:
+            self.per_kl.append(np.array(kl * 1000.0, dtype=np.float32))
+            self.per_ag.append(np.array(ag, dtype=np.uint8))
+
+    def merge(self, other: Sums) -> None:
+        """Pool `other`'s positions into these (its arrays after ours)."""
+        self.kl += other.kl
+        self.agree += other.agree
+        self.n += other.n
+        self.weighted |= other.weighted
+        self.per_kl += other.per_kl
+        self.per_ag += other.per_ag
+
+    @property
+    def mean_kl(self) -> float:
+        return self.kl / self.n
+
+
 def cmd_score(args):
+    from vqlab.fit import targets
     cache = Path(args.cache_dir)
-    toks, t_idx, t_lp, meta = topk_cache.read(cache)
-    # a weighted cache (cross-template targets) scores only its weighted
-    # positions, in the means and the per-position arrays alike
-    weights = topk_cache.read_weights(cache)
+    # a length-bucketed targets split (fit/targets.py) scores bucket by
+    # bucket into one pool; its per-position arrays run in bucket order
+    caches = targets.cache_dirs(cache)
+    metas = [read_json(c / topk_cache.META) for c in caches]
+    meta = metas[0]
     B = args.batch_size or meta["batch_size"]
 
     print(f"cache: {meta['teacher']}")
-    print(f"  {meta['num_samples']}x{meta['seq_len']} top-{meta['top_k']}, "
-          f"{'chat-wrapped' if meta.get('chat_wrapped') else 'raw'}, "
-          f"captured_mass {meta.get('captured_mass')}")
+    for c, m in zip(caches, metas, strict=True):
+        print(f"  {m['num_samples']}x{m['seq_len']} top-{m['top_k']}, "
+              f"{'chat-wrapped' if m.get('chat_wrapped') else 'raw'}, "
+              f"captured_mass {m.get('captured_mass')}"
+              + (f" ({c.name})" if len(caches) > 1 else ""))
     print(f"student: {args.model}\n", flush=True)
 
-    mem, check = _memory_preflight(args, B, meta["seq_len"])
+    mem, check = _memory_preflight(args, B, max(m["seq_len"] for m in metas))
     model, _ = load_direct(args.model, args.allow_unmatched, args.cpu_stream_load)
     from vqlab.fit import distill_export
     tuned = distill_export.apply_tuned_spec(model, Path(args.model), args.tuned)
@@ -271,10 +312,59 @@ def cmd_score(args):
         print(f"tuned params applied: {tuned}", flush=True)
     from vqlab.family import version_stamp as numerics
     build = _build(args.model, model)
-    build_check = numerics.check_cache(meta, build, allow=args.allow_build_mismatch)
+    # every bucket is checked; they share one teacher build, so one is reported
+    checks = [numerics.check_cache(m, build, allow=args.allow_build_mismatch) for m in metas]
+    build_check = checks[0]
 
-    kl_sum = n_tok = agree = 0.0
-    per_kl, per_ag = [], []
+    total, buckets = Sums(bool(args.per_position)), []
+    for c, m in zip(caches, metas, strict=True):
+        part = _score_cache(model, c, B, check, bool(args.per_position))
+        buckets.append({"cache_dir": str(c), "seq_len": m["seq_len"],
+                        "tokens_scored": part.n,
+                        "mean_kl_millinats": round(part.mean_kl * 1000, 3)})
+        total.merge(part)
+    weighted = total.weighted
+    mean_kl, n_tok, agree = total.mean_kl, total.n, total.agree
+    result = {
+        "student": args.model,
+        "teacher": meta["teacher"],
+        "cache_dir": str(cache),
+        "mean_kl_nats": round(mean_kl, 6),
+        "mean_kl_millinats": round(mean_kl * 1000, 3),
+        "top1_agreement": round(agree / n_tok, 6),
+        "tokens_scored": int(n_tok),
+        "loss_weighted": weighted,
+        "top_k": meta["top_k"],
+        "captured_mass": meta.get("captured_mass"),
+        "chat_wrapped": meta.get("chat_wrapped"),
+        "numerics_check": build_check,
+        "cpu_stream_load": args.cpu_stream_load,
+        "tuned": tuned,
+        "memory": mem,
+    }
+    if targets.is_bucketed(cache):
+        result["buckets"] = buckets      # the pool is their scored-position-weighted mean
+    from vqlab.records import provenance
+    result.update(provenance.scorer_record(args.model, build))
+    print("\n" + json.dumps(result, indent=1))
+    print(f"\nmean KL {mean_kl * 1000:.3f} millinats/token   "
+          f"top-1 agreement {agree / n_tok:.2%}")
+    print("LOWER KL = less damage. Compare rungs at matched size; the knee "
+          "is where KL starts climbing faster than bytes are saved.")
+    per_kl, per_ag = total.per_kl, total.per_ag
+    if targets.is_bucketed(cache):       # rows of different lengths: one flat array
+        per_kl, per_ag = [a.reshape(-1) for a in per_kl], [a.reshape(-1) for a in per_ag]
+    _write_outputs(args, result, per_kl, per_ag)
+
+
+def _score_cache(model, cache: Path, B: int, check, keep: bool) -> Sums:
+    """One cache's sums. A weighted cache (cross-template targets) scores
+    only its weighted positions, in the means and the per-position arrays
+    alike."""
+    toks, t_idx, t_lp, _ = topk_cache.read(cache)
+    weights = topk_cache.read_weights(cache)
+    sums = Sums(keep)
+    sums.weighted = weights is not None
     t0 = time.time()
     for s in range(0, len(toks), B):
         e = min(s + B, len(toks))
@@ -290,45 +380,14 @@ def cmd_score(args):
         ag = (s_top == t_top)
         mx.eval(kl, ag)
         kl, ag = _weighted_only(kl, ag, None if weights is None else weights[s:e])
-        kl_sum += float(mx.sum(kl).item())
-        agree += float(mx.sum(ag).item())
-        n_tok += kl.size
-        if args.per_position:
-            per_kl.append(np.array(kl * 1000.0, dtype=np.float32))
-            per_ag.append(np.array(ag, dtype=np.uint8))
+        sums.add(kl, ag)
         del s_lp_full, kl, ag
         gc.collect()
         mx.clear_cache()
         print(f"  {e}/{len(toks)} ({time.time() - t0:.0f}s wall)", flush=True)
         if check is not None:
             check()
-
-    mean_kl = kl_sum / n_tok
-    result = {
-        "student": args.model,
-        "teacher": meta["teacher"],
-        "cache_dir": str(cache),
-        "mean_kl_nats": round(mean_kl, 6),
-        "mean_kl_millinats": round(mean_kl * 1000, 3),
-        "top1_agreement": round(agree / n_tok, 6),
-        "tokens_scored": int(n_tok),
-        "loss_weighted": weights is not None,
-        "top_k": meta["top_k"],
-        "captured_mass": meta.get("captured_mass"),
-        "chat_wrapped": meta.get("chat_wrapped"),
-        "numerics_check": build_check,
-        "cpu_stream_load": args.cpu_stream_load,
-        "tuned": tuned,
-        "memory": mem,
-    }
-    from vqlab.records import provenance
-    result.update(provenance.scorer_record(args.model, build))
-    print("\n" + json.dumps(result, indent=1))
-    print(f"\nmean KL {mean_kl * 1000:.3f} millinats/token   "
-          f"top-1 agreement {agree / n_tok:.2%}")
-    print("LOWER KL = less damage. Compare rungs at matched size; the knee "
-          "is where KL starts climbing faster than bytes are saved.")
-    _write_outputs(args, result, per_kl, per_ag)
+    return sums
 
 
 def _write_outputs(args, result: dict, per_kl: list, per_ag: list) -> None:
