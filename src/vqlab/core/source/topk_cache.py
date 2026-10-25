@@ -306,7 +306,9 @@ def topk_kl_tempered(student_logits: mx.array, t_idx: mx.array, t_lp: mx.array,
     the teacher needs that renormalization, and tempering the full-vocab
     student against it would bill the student for its whole tail. Not the
     gate's number: `topk_kl` is."""
-    s = mx.take_along_axis(student_logits.astype(mx.float32), t_idx, axis=-1) / temperature
+    # gather the top-k first, then go to fp32: a cast is exact either way, and
+    # this order never holds the full vocabulary in fp32
+    s = mx.take_along_axis(student_logits, t_idx, axis=-1).astype(mx.float32) / temperature
     t = t_lp.astype(mx.float32) / temperature
     s = s - mx.logsumexp(s, axis=-1, keepdims=True)
     t = t - mx.logsumexp(t, axis=-1, keepdims=True)

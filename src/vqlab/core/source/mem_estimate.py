@@ -27,7 +27,8 @@ TOPK_SLICE_COPIES = 2
 ADAM_MOMENTS = 2                     # Adam's m and v, each in its master's dtype
 # full-vocabulary arrays a training head holds per position under the
 # tempered loss: its logits and their gradient, both in the model dtype
-# (the loss gathers the top-k before going to fp32)
+# (topk_kl_tempered gathers the top-k before its fp32 cast; --loss rest
+# casts the whole row and is priced by its own REST_LOGIT_COPIES)
 HEAD_LOGIT_COPIES = 2
 
 

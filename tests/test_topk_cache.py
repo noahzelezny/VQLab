@@ -144,3 +144,25 @@ def test_the_canary_kl_is_unchanged_by_slicing(monkeypatch, tmp_path):
         for x, i, lp, w in [t.batch(range(2)), t.batch(range(2, 3))])
     monkeypatch.setattr(topk_cache, "POSITION_SLICE", 5)
     assert distill_train.canary_kl(student, t, 2) == whole
+
+
+def test_the_tempered_loss_gathers_before_its_fp32_cast_bit_for_bit():
+    """Gathering the top-k from the bf16 logits, then casting, is the old
+    cast-everything-then-gather, value and gradient, bit for bit."""
+    mx.random.seed(6)
+    logits = mx.random.normal((2, 7, 40)).astype(mx.bfloat16)
+    # distinct ids per position, as a top-k's are
+    t_idx = mx.argsort(mx.random.uniform(shape=(2, 7, 40)), axis=-1)[..., :5].astype(mx.int32)
+    t_lp = mx.log(mx.softmax(mx.random.normal((2, 7, 5)), axis=-1)).astype(mx.float16)
+
+    def old(z):
+        s = mx.take_along_axis(z.astype(mx.float32), t_idx, axis=-1) / 2.0
+        t = t_lp.astype(mx.float32) / 2.0
+        s = s - mx.logsumexp(s, axis=-1, keepdims=True)
+        t = t - mx.logsumexp(t, axis=-1, keepdims=True)
+        return mx.sum(mx.exp(t) * (t - s), axis=-1)
+    new = mx.value_and_grad(lambda z: mx.sum(topk_cache.topk_kl_tempered(z, t_idx, t_lp, 2.0)))
+    ref = mx.value_and_grad(lambda z: mx.sum(old(z)))
+    (a, ga), (b, gb) = new(logits), ref(logits)
+    assert mx.array_equal(a, b).item() and mx.array_equal(ga, gb).item()
+    assert ga.dtype == mx.bfloat16
