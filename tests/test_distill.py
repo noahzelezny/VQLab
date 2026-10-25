@@ -243,6 +243,32 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
 
 
+def test_a_reserve_without_isolation_is_refused_when_the_whole_cap_cannot_fit(monkeypatch):
+    """At the 27B shape, 16 answers to 32768 do not fit 60 GiB beside the
+    weights: a reserve alone is refused; with --isolate-tokens it runs."""
+    import argparse
+
+    from vqlab.core.box import memory
+    from vqlab.fit import selfgen
+    from vqlab.util.fs import GIB
+    cfg = {"num_hidden_layers": 64, "full_attention_interval": 4,
+           "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+           "hidden_size": 5120, "vocab_size": 248320, "linear_conv_kernel_dim": 4,
+           "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+           "linear_num_key_heads": 16, "linear_num_value_heads": 48}
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 90 * GIB)
+    a = argparse.Namespace(kv_budget=None, force_memory=False, max_tokens=32768,
+                           kv_reserve_tokens=8192, isolate_tokens=None)
+    with pytest.raises(DistillError, match="add --isolate-tokens"):
+        distill._kv_budget(a, 30 * GIB, cfg, 16, 1000)
+    a.isolate_tokens = 16384
+    assert distill._kv_budget(a, 30 * GIB, cfg, 16, 1000) > 0
+    a.kv_reserve_tokens = a.isolate_tokens = None
+    assert distill._kv_budget(a, 30 * GIB, cfg, 16, 1000) > 0
+    worst = selfgen.cache_peak_bytes(cfg, [1000 + 32768] * 16)
+    assert worst > selfgen.kv_room(90 * GIB, 30 * GIB, cfg, 16) - selfgen.UNPRICED_BYTES
+
+
 def test_each_targets_split_records_its_own_pauses_in_its_meta_record(monkeypatch):
     import argparse
     _hot_then_cool(monkeypatch)

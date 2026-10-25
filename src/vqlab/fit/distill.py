@@ -243,6 +243,16 @@ def _kv_budget(a, weights: int, cfg: dict, batch: int, longest: int) -> int | No
     else:
         budget = selfgen.default_kv_budget(memory.usable_bytes(), weights, cfg, batch,
                                            longest, a.max_tokens)
+    if a.kv_reserve_tokens is not None and a.isolate_tokens is None:
+        worst = selfgen.cache_peak_bytes(cfg, [longest + a.max_tokens] * batch)
+        room = (selfgen.kv_room(memory.usable_bytes(), weights, cfg, batch)
+                - selfgen.UNPRICED_BYTES)
+        if worst > room:
+            raise DistillError(f"--kv-reserve-tokens admits more answers than the "
+                               f"{room / GIB:.1f} GiB beside the weights holds if all "
+                               f"{batch} run to the cap ({worst / GIB:.1f} GiB); add "
+                               f"--isolate-tokens so long answers leave the batch, or "
+                               f"lower --batch-size")
     slots = selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens)
     _log(f"kv budget {budget / GIB:.1f} GiB: {slots} of {batch} sequences of the longest "
          f"prompt at once")
