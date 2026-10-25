@@ -1257,13 +1257,17 @@ def _mlp_classes(model: nn.Module) -> list[type]:
 
 
 def chunked_mlp(cls: type, chunk: int) -> Callable:
-    """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) run over
-    position chunks of `chunk`, each under mx.checkpoint with the module's
-    trainable parameters as ARGUMENTS (a checkpoint differentiates its
-    arguments only), so a chunk's activations (the routed pairs' gathered
-    inputs and expert outputs, the shared expert's) are recomputed in
-    backward and one chunk's are alive, not the row's. Routing is per
-    position, so each position's output is the whole call's; the
+    """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) over
+    position chunks of `chunk`, as ONE custom function over the row: its
+    forward runs the chunks one after another, each output evaluated and
+    cut (`_detached`, as `eager_layer`), and its vjp recomputes each chunk,
+    takes that chunk's vjp and adds its parameter gradients into one
+    running sum, evaluated before the next chunk. So one chunk's
+    activations (the routed pairs' gathered inputs and expert outputs, the
+    shared expert's, the VQ switch backward's per-pair transients) are
+    alive at a time, and the parameters' gradient is held once, not once
+    per chunk (a vq-latent's whole-latent gradient included). Routing is
+    per position, so each position's output is the whole call's; the
     parameters' gradients sum over chunks in another order."""
     fn = cls.__call__
 
@@ -1272,16 +1276,33 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
             return fn(module, x, *args, **kwargs)
         flat = tree_flatten(module.trainable_parameters())
         names, values = [n for n, _ in flat], [v for _, v in flat]
+        cuts = [slice(p, p + chunk) for p in range(0, x.shape[1], chunk)]
 
-        def part(xc, *params):
+        def inner(xc, *params):
             if names:
                 module.update(tree_unflatten(list(zip(names, params, strict=True))))
             return fn(module, xc, *args, **kwargs)
-        out = [mx.checkpoint(part)(x[:, p:p + chunk], *values)
-               for p in range(0, x.shape[1], chunk)]
+
+        bounded = mx.custom_function(lambda x, *params: mx.concatenate(
+            [_detached(inner(x[:, c], *params)) for c in cuts], axis=1))
+
+        @bounded.vjp
+        def _backward(primals, cotangent, _output):
+            x, params = primals[0], list(primals[1:])
+            # the running sum in fp32, cast to each parameter's dtype once
+            dx, acc = [], [mx.zeros(v.shape, mx.float32) for v in params]
+            for c in cuts:
+                _, g = mx.vjp(inner, [x[:, c], *params], [cotangent[:, c]])
+                dx.append(_detached(g[0]))
+                acc = [a + gi.astype(mx.float32) for a, gi in zip(acc, g[1:], strict=True)]
+                mx.eval(acc)
+            return (mx.concatenate(dx, axis=1),
+                    *(_detached(a.astype(v.dtype)) for a, v in zip(acc, params, strict=True)))
+
+        out = bounded(x, *values)
         if names:
             module.update(tree_unflatten(flat))
-        return mx.concatenate(out, axis=1)
+        return out
     return call
 
 

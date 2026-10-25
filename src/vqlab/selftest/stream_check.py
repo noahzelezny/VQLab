@@ -259,10 +259,10 @@ CHUNK_ROUNDING = 1e-6
 ATTN_ROUNDING = 2.0 ** -10
 
 
-# a chunked MLP's parameter gradients are 16-bit sums over every position of
-# the row, split per chunk: the fp16 VQ llama's codebook gradient lands two
-# ulps (2^-9) off at most (measured 1.02e-3 relative at chunk 8); its loss
-# and every activation gradient are the whole row's
+# a chunked MLP's parameter gradients are sums over every position of the
+# row, split per chunk (the chunks' sum is taken in fp32, then cast once):
+# the fp16 VQ llama's codebook gradient lands under two ulps (2^-9) off
+# (measured 9.7e-4 relative at chunk 5); its loss is the whole row's
 MLP_ROUNDING = 2.0 ** -9
 
 

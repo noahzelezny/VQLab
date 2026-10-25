@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx import nn
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm.models import gated_delta as mlx_gd
 from mlx_lm.models import qwen3_5
 from mlx_lm.models.switch_layers import SwitchLinear
@@ -1200,14 +1200,47 @@ def test_train_graph_chunks_every_mlp_class_and_leaves_short_rows_whole(monkeypa
     assert {c.__name__ for c in classes} == {"SparseMoeBlock"}
     before = [c.__call__ for c in classes]
     seen = []
-    real = mx.checkpoint
-    monkeypatch.setattr(mx, "checkpoint", lambda f: seen.append(1) or real(f))
+    real = vq_train._detached
+    monkeypatch.setattr(vq_train, "_detached", lambda a: seen.append(1) or real(a))
     x = mx.array(np.arange(20, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
-    with vq_train.train_graph(model, mlp_chunk=8):
+    with vq_train.train_graph(model, checkpoint_layers=False, mlp_chunk=8):
         assert all(c.__call__ is not f for c, f in zip(classes, before, strict=True))
         mx.eval(model(x))
     assert len(seen) == 2 * 3                 # two layers' MoE, 3 chunks of 20 positions
-    with vq_train.train_graph(model, mlp_chunk=64):
+    with vq_train.train_graph(model, checkpoint_layers=False, mlp_chunk=64):
         mx.eval(model(x))
     assert len(seen) == 6 and [c.__call__ for c in classes] == before
     assert vq_train._mlp_classes(nn.Linear(2, 2)) == []
+
+
+class _ToyMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.up = nn.Linear(4, 6)
+        self.down = nn.Linear(6, 4)
+
+    def __call__(self, x):
+        return self.down(nn.silu(self.up(x)))
+
+
+def test_a_chunked_mlp_backward_takes_each_chunks_vjp_into_one_gradient_sum(monkeypatch):
+    """One custom function over the row: its vjp recomputes each chunk and
+    adds its parameter gradient into a single running sum (never one
+    whole-parameter gradient per chunk), equal to the whole call's."""
+    mx.random.seed(9)
+    m = _ToyMLP()
+    x = mx.random.normal((2, 11, 4))
+    flat = dict(tree_flatten(m.trainable_parameters()))
+
+    def loss(params, x, call):
+        m.update(tree_unflatten(list(params.items())))
+        return mx.sum(call(m, x) ** 2)
+    whole = mx.value_and_grad(loss, argnums=(0, 1))(flat, x, _ToyMLP.__call__)
+    vjps = []
+    real = mx.vjp
+    monkeypatch.setattr(mx, "vjp", lambda *a: vjps.append(1) or real(*a))
+    got = mx.value_and_grad(loss, argnums=(0, 1))(flat, x, vq_train.chunked_mlp(_ToyMLP, 4))
+    assert len(vjps) == 3                                   # one per chunk of 11 positions
+    assert abs(got[0].item() - whole[0].item()) <= 1e-6 * whole[0].item()
+    assert mx.allclose(got[1][1], whole[1][1], atol=1e-6).item()
+    assert all(mx.allclose(got[1][0][k], whole[1][0][k], atol=1e-5).item() for k in flat)
