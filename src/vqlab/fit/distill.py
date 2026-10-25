@@ -834,7 +834,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "lumped distributions, --temp 1 only)"),
     r.add_argument("--seed", type=int, default=1234, help="data-order seed")
     r.add_argument("--anchor", type=float, default=0.0,
-                   help="relative-L2 pull toward the base values (0: off)")
+                   help="relative-L2 pull toward the run's start: the base values, or "
+                        "the source's under --init-from (0: off)")
     r.add_argument("--ckpt-every", type=int, default=50)
     r.add_argument("--prefix", type=int, default=0,
                    help="train on each row's first N positions only (0: whole rows); "
