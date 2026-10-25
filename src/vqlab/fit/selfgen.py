@@ -232,10 +232,10 @@ def check_batch_internals(version: str | None) -> None:
 
 
 # a budgeted generator starts at most one prompt every this many decode
-# steps (one at once when nothing is live), so sequences do not start, grow
-# and finish in lockstep: refills and their prefills spread out, and a
-# recycle's extracted copies (each row's real length) stay below the padded
-# batch they are priced as
+# steps (one at once when nothing is live). It only de-synchronises the
+# sequences, so their finishes, refills and prefills spread out instead of
+# arriving together; it does not lower the priced peak (the padded batch
+# follows its oldest row, and CACHE_COPIES still holds)
 ADMIT_GAP_STEPS = 16
 
 
@@ -658,13 +658,16 @@ def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> li
     return [int(t) for t in (got["input_ids"] if hasattr(got, "keys") else got)]
 
 
-# A generator's caches are held twice at a recycle: `_moved` extracts every
-# live row (a contiguous copy) while the old batch still exists, and the next
-# generator merges those copies into a new padded batch while they still
-# exist. Before the copies were released after the merge they stayed
-# alive through the whole next generator: the 27B at batch 12 and 16384
-# tokens, priced at 66.5 GiB without them, died in BatchGenerator._step
-# ("Insufficient Memory") ~35-40 min in, twice, the first recycle's time.
+# A generator's caches are briefly held twice, and not only at a recycle:
+# every admission (BatchKVCache.extend pads and concatenates the batch with
+# the new rows) and every finish (filter gathers the surviving rows) builds
+# a new batch cache while the old one still exists, and a recycle holds the
+# old batch beside its extracted copies, then those copies beside the next
+# generator's merged batch. The 27B at batch 12 and 16384 tokens, priced at
+# 66.5 GiB with one copy, died in BatchGenerator._step ("Insufficient
+# Memory") ~35-40 min in, twice, the first recycle's time: the moved copies
+# then also stayed alive through the whole next generator (since released,
+# `_resume` / `_owned`).
 CACHE_COPIES = 2
 
 
@@ -727,7 +730,8 @@ def cache_peak_bytes(cfg: dict, lengths: Sequence[int]) -> int:
     """The most a generator's caches take with sequences of `lengths` live:
     mlx-lm's padded batch cache (mem_estimate.batch_cache_bytes: every row
     as long as the longest, KV over the full-attention layers plus a
-    hybrid's recurrent state), CACHE_COPIES times for a recycle."""
+    hybrid's recurrent state), CACHE_COPIES times for the transient
+    copy an admission, a finish or a recycle makes."""
     return CACHE_COPIES * mem_estimate.batch_cache_bytes(cfg, lengths)
 
 
