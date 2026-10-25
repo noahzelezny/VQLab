@@ -76,7 +76,7 @@ from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
 from vqlab.fit import vq_train
-from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file
+from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file, rows_for
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import GIB, read_json, write_json_atomic, write_text_atomic
@@ -508,7 +508,7 @@ class BucketSchedule:
     @classmethod
     def plan(cls, sizes: Sequence[int], n_rows: Sequence[int], batch_size: int
              ) -> BucketSchedule:
-        rows = tuple(max(1, batch_size * sizes[0] // s) for s in sizes)
+        rows = tuple(rows_for(batch_size, sizes))
         return cls(tuple(sizes), tuple(n_rows), rows,
                    tuple(-(-n // r) for n, r in zip(n_rows, rows, strict=True)))
 

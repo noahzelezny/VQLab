@@ -292,3 +292,8 @@ def test_a_bucketed_row_cap_is_a_total_shared_by_the_buckets(tmp_path):
     assert [len(c) for c in t.caches] == [3, 1]
     assert [len(c) for c in T.Bucketed.load(root, rows=1).caches] == [1, 1]
     assert t.caches[0].positions() == 3 * 8
+
+
+def test_rows_for_holds_padded_tokens_with_a_floor_of_one():
+    assert T.rows_for(4, [8, 16, 64]) == [4, 2, 1]
+    assert T.rows_for(1, [2048, 18432]) == [1, 1]

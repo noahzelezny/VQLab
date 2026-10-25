@@ -216,5 +216,6 @@ def test_a_bucketed_split_scores_as_one_pool_weighted_by_scored_positions(monkey
     assert pooled != np.mean([p.mean() for p in per])     # not a mean of means
     assert [b["seq_len"] for b in rec["buckets"]] == [8, 16]
     assert [b["tokens_scored"] for b in rec["buckets"]] == [24, 16]
+    assert [b["batch_size"] for b in rec["buckets"]] == [2, 2]     # each its own meta's
     assert np.allclose(np.array(mx.load(str(out))["kl_millinats"]).reshape(-1),
                        np.concatenate(per) * 1000.0, rtol=1e-5)

@@ -633,6 +633,7 @@ def test_bucketed_cross_template_targets_keep_every_conversation_whole(tmp_path,
     for c, size in ((short, 8), (long_, 12)):
         meta = c.meta
         assert meta["seq_len"] == size and meta["buckets"] == [8, 12]
+        assert meta["batch_size"] == {8: 2, 12: 1}[size]       # rows_for(2, (8, 12))
     v = targets.open_targets(out / targets.VALID)
     assert v.sizes == [8] and len(v) == 1
     assert json.loads((out / targets.VALID / targets.BUCKETS).read_text())["rows"] == {

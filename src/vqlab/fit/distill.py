@@ -262,11 +262,12 @@ def cmd_targets(a) -> int:
     from vqlab.family import version_stamp
     from vqlab.family.model_loader import load_artifact, vocab_size
     teacher = Artifact.open(a.teacher)
-    # a bucketed pass is priced at its longest rows
-    mem = memory.guard(mem_estimate.topk_forward_bytes(teacher.size(), a.batch_size,
-                                                       buckets[-1] if buckets else a.seq_len,
-                                                       vocab_size(teacher.config)),
-                       "the targets pass", a.force_memory, _log)
+    # a bucketed pass is priced at each bucket's batch, the dearest guarding
+    shapes = (list(zip(targets.rows_for(a.batch_size, buckets), buckets, strict=True))
+              if buckets else [(a.batch_size, a.seq_len)])
+    mem = memory.guard(max(mem_estimate.topk_forward_bytes(
+        teacher.size(), b, s, vocab_size(teacher.config)) for b, s in shapes),
+        "the targets pass", a.force_memory, _log)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
     # 35B bf16 teacher's reads inside a GPU command buffer trip the watchdog.
@@ -344,11 +345,13 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
         if buckets:
             rows = cross_template.bucket_rows(mine, tok, stok, buckets, tok.eos_token_id,
                                               stok.eos_token_id)
-            parts = [(d / targets.bucket_dir(b), b, r) for b, r in rows.rows.items()]
+            # the teacher's batch per bucket: about constant padded tokens
+            parts = [(d / targets.bucket_dir(b), b, r, n) for (b, r), n in zip(
+                rows.rows.items(), targets.rows_for(a.batch_size, buckets), strict=True)]
         else:
             rows = cross_template.build_rows(mine, tok, stok, a.seq_len, tok.eos_token_id,
                                              stok.eos_token_id, None if holdout else n_train)
-            parts = [(d, a.seq_len, rows)]
+            parts = [(d, a.seq_len, rows, a.batch_size)]
         cross_template.check_refusals(rows, what)
         if not len(rows.spans):
             if not holdout:
@@ -356,13 +359,13 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                                    + (" and fits the largest bucket" if buckets else ""))
             _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
             continue
-        for part, seq, r in parts:
+        for part, seq, r, batch in parts:
             if not r.spans:
                 continue
             _log(f"{part}: {len(r.spans)} conversations, "
                  f"{int(r.weights.sum())} answer positions, cache "
                  f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
-            identity = targets.split_identity(source, split, seq, a.top_k, a.batch_size)
+            identity = targets.split_identity(source, split, seq, a.top_k, batch)
             student = targets.StudentRows(
                 r.student, r.weights, r.remap(drop),
                 lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
@@ -785,7 +788,8 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="with --student-template: length-bucketed caches, one per row "
                         "length (replaces --seq-len); each conversation whole in the "
                         "smallest that holds it, longer than the largest dropped and "
-                        "counted, never clipped")
+                        "counted, never clipped; --batch-size is the teacher's rows at "
+                        "the shortest, max(1, batch x shortest // size) at the others")
     t.add_argument("--student-template",
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "

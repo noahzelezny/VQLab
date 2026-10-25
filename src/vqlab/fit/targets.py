@@ -134,6 +134,14 @@ def parse_buckets(spec: str) -> tuple[int, ...]:
     return tuple(sorted(sizes))
 
 
+def rows_for(batch_size: int, sizes: Sequence[int]) -> list[int]:
+    """Rows a batch takes in each bucket of `sizes` (ascending) when
+    `batch_size` is its rows at the shortest: max(1, batch x shortest //
+    size), about constant padded tokens. One rule for the teacher's
+    targets batches, score kl's and a training step's."""
+    return [max(1, batch_size * sizes[0] // s) for s in sizes]
+
+
 def bucket_dir(size: int) -> str:
     """A bucket's cache directory under its split."""
     return f"b{size}"

@@ -241,11 +241,12 @@ def memory_need(model_dir, batch_size: int, seq_len: int) -> int:
                                            vocab_size(art.config))
 
 
-def _memory_preflight(args, batch_size: int, seq_len: int):
-    """memory.guard on `memory_need` before the student loads -> (its
-    record, the per-batch pressure check or None under --force-memory)."""
+def _memory_preflight(args, shapes: list[tuple[int, int]]):
+    """memory.guard on `memory_need` at the dearest of `shapes` ((batch,
+    row length): one per bucket) before the student loads -> (its record,
+    the per-batch pressure check or None under --force-memory)."""
     what = "this KL score"
-    mem = memory.guard(memory_need(args.model, batch_size, seq_len), what,
+    mem = memory.guard(max(memory_need(args.model, b, s) for b, s in shapes), what,
                        args.force_memory, print)
     return mem, memory.step_watchdog(what, args.force_memory, mem, print)
 
@@ -294,7 +295,10 @@ def cmd_score(args):
     caches = targets.cache_dirs(cache)
     metas = [read_json(c / topk_cache.META) for c in caches]
     meta = metas[0]
-    B = args.batch_size or meta["batch_size"]
+    # each bucket at its own batch: --batch-size is rows at the shortest
+    # (targets.rows_for), else the batch its teacher pass ran at
+    batches = (targets.rows_for(args.batch_size, [m["seq_len"] for m in metas])
+               if args.batch_size else [m["batch_size"] for m in metas])
 
     print(f"cache: {meta['teacher']}")
     for c, m in zip(caches, metas, strict=True):
@@ -304,7 +308,8 @@ def cmd_score(args):
               + (f" ({c.name})" if len(caches) > 1 else ""))
     print(f"student: {args.model}\n", flush=True)
 
-    mem, check = _memory_preflight(args, B, max(m["seq_len"] for m in metas))
+    mem, check = _memory_preflight(args, list(zip(batches, (m["seq_len"] for m in metas),
+                                                  strict=True)))
     model, _ = load_direct(args.model, args.allow_unmatched, args.cpu_stream_load)
     from vqlab.fit import distill_export
     tuned = distill_export.apply_tuned_spec(model, Path(args.model), args.tuned)
@@ -317,9 +322,9 @@ def cmd_score(args):
     build_check = checks[0]
 
     total, buckets = Sums(bool(args.per_position)), []
-    for c, m in zip(caches, metas, strict=True):
-        part = _score_cache(model, c, B, check, bool(args.per_position))
-        buckets.append({"cache_dir": str(c), "seq_len": m["seq_len"],
+    for c, m, b in zip(caches, metas, batches, strict=True):
+        part = _score_cache(model, c, b, check, bool(args.per_position))
+        buckets.append({"cache_dir": str(c), "seq_len": m["seq_len"], "batch_size": b,
                         "tokens_scored": part.n,
                         "mean_kl_millinats": round(part.mean_kl * 1000, 3)})
         total.merge(part)
