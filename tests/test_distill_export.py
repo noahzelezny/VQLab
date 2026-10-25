@@ -301,3 +301,116 @@ def test_merge_lora_records_what_rounding_kept_and_refuses_a_vanished_update(tmp
                                     mx.bfloat16, logs.append)
     assert got["model.layers.0.self_attn.q_proj"]["retained"] < 0.5
     assert any(m.startswith("WARNING") for m in logs)
+
+
+# ------------------------------------------------------------- start_from
+def _source(tmp_path, groups, params, **config):
+    """A finished source run on a tiny llama base: its run.json (groups,
+    config) and final.safetensors (`params`) -> (run, base)."""
+    from vqlab.fit import distill_train as T
+    from vqlab.records import provenance
+    base = sm.save_tiny_artifact(sm.tiny_lm(), tmp_path / "base")
+    run = tmp_path / "source"
+    run.mkdir()
+    write_json(run / T.RUN_JSON, {"artifact": str(base), "targets_meta_sha256": "t" * 8,
+                                  "artifact_fingerprint": provenance.shard_fingerprint(base),
+                                  "config": {"groups": groups, **config}})
+    mx.save_safetensors(str(run / T.FINAL), params)
+    T.State(step=2, done=True).write(run)
+    return run, base
+
+
+def _cfg(*groups, **over):
+    from vqlab.fit import distill_train as T
+    from vqlab.fit import vq_train
+    return T.TrainConfig(groups=frozenset(map(vq_train.Group, groups)), **over)
+
+
+def test_start_from_loads_a_finished_run_and_records_its_identity(tmp_path):
+    w = mx.arange(4, dtype=mx.float32)
+    run, base = _source(tmp_path, ["norms"], {"a.weight": w})
+    start, rec = distill_export.start_from(str(run), base, _cfg("norms", "scales"),
+                                           {"a.weight": mx.zeros(4, mx.float16)})
+    assert start["a.weight"].dtype == mx.float32 and mx.array_equal(start["a.weight"], w)
+    assert rec == {"run": str(run.resolve()), "step": 0, "groups": ["norms"],
+                   "params_sha256": distill_export.params_sha256(start),
+                   "targets_meta_sha256": "t" * 8, "trainable": ["a.weight"]}
+    assert distill_export.params_sha256({"a.weight": w + 1}) != rec["params_sha256"]
+
+
+def test_start_from_refuses_what_it_cannot_continue(tmp_path):
+    from vqlab.fit import distill_train as T
+    w = {"a.weight": mx.zeros(4)}
+    run, base = _source(tmp_path, ["norms"], w)
+    other = sm.save_tiny_artifact(sm.tiny_lm(seed=3), tmp_path / "other")
+    with pytest.raises(DistillError, match="same base"):
+        distill_export.start_from(str(run), other, _cfg("norms"), w)
+    with pytest.raises(DistillError, match=r"trained \['norms'\], which --train does not"):
+        distill_export.start_from(str(run), base, _cfg("scales"), w)
+    with pytest.raises(DistillError, match="not this run's trainable tensors"):
+        distill_export.start_from(str(run), base, _cfg("norms"), {"a.weight": mx.zeros(5)})
+    with pytest.raises(DistillError, match="kept no params at step 3"):
+        distill_export.start_from(f"{run}:3", base, _cfg("norms"), w)
+    (run / T.STATE).unlink()
+    with pytest.raises(DistillError, match="not finished"):
+        distill_export.start_from(str(run), base, _cfg("norms"), w)
+
+
+def test_start_from_refuses_other_adapters_and_vq_latent(tmp_path):
+    w = {"a.lora_a": mx.zeros(4)}
+    run, base = _source(tmp_path, ["lora-attn"], w, lora_rank=4, lora_alpha=8.0)
+    same = _cfg("lora-attn", "lora-mlp", lora_rank=4, lora_alpha=8.0)
+    assert distill_export.start_from(str(run), base, same, w)[1]["groups"] == ["lora-attn"]
+    with pytest.raises(DistillError, match=r"lora_rank 4, lora_alpha 8\.0"):
+        distill_export.start_from(str(run), base, _cfg("lora-attn", lora_rank=2,
+                                                       lora_alpha=4.0), w)
+    lat, base = _source(tmp_path / "latent", ["vq-latent"], {})
+    with pytest.raises(DistillError, match="keeps its latents as codes"):
+        distill_export.start_from(str(lat), base, _cfg("vq-latent"), {})
+
+
+@pytest.mark.usefixtures("cpu")
+def test_start_from_on_the_35b_shape_with_expert_adapters(tmp_path):
+    """qwen3_5_moe (linear attention, routed + shared experts): a run
+    --init-from a lora-experts snapshot that adds lora-attn starts at the
+    snapshot's expert adapters and a B = 0 attention adapter, so its step-0
+    logits are the snapshot's tuned model's exactly."""
+    from vqlab.fit import distill_train as T
+    from vqlab.fit import vq_train
+    from vqlab.fit.targets import Targets
+    G = vq_train.Group
+    teacher = sm.tiny_hybrid_moe_lm(seed=1)
+    base = sm.save_tiny_moe_artifact(sm.tiny_hybrid_moe_lm(), {}, tmp_path / "base")
+    rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (2, 16)).astype(np.int32)
+    tg = Targets.load(sm.tiny_targets(teacher, rows, tmp_path / "targets"))
+
+    def fresh(groups):
+        m = sm.tiny_hybrid_moe_lm()
+        vq_train.add_lora(m, groups, 4, 8.0, seed=5)
+        vq_train.unfreeze(m, groups)
+        return m
+    experts = frozenset({G.LORA_EXPERTS})
+    cfg = T.TrainConfig(groups=experts, steps=2, lr=1e-2, lora_rank=4, lora_alpha=8.0,
+                        snapshot_every=2, grad_checkpoint=False)
+    source = tmp_path / "source"
+    source.mkdir()
+    model = fresh(experts)
+    T.train(model, tg, source, cfg, [], lambda *_: None)
+    write_json(source / T.RUN_JSON, T.run_record(base, tmp_path / "targets", [], cfg,
+                                                 T.masters(model)[1]))
+    both = experts | {G.LORA_ATTN}
+    new = T.TrainConfig(groups=both, steps=0, lora_rank=4, lora_alpha=8.0)
+    model = fresh(both)
+    start, _ = distill_export.start_from(f"{source}:2", base, new, T.flat_trainable(model))
+    run = tmp_path / "new"
+    run.mkdir()
+    T.train(model, tg, run, new, [], lambda *_: None, start=start)
+    zero = dict(mx.load(str(run / T.FINAL)))
+    assert all(not mx.any(v).item() for k, v in zero.items()
+               if "self_attn" in k and k.endswith("lora_b"))
+    T.apply_params(model, zero, T.masters(model)[1])
+    tuned = fresh(experts)
+    T.apply_params(tuned, dict(mx.load(str(T.snapshot(source, 2)))), T.masters(tuned)[1])
+    x = mx.array(rows[:1])
+    assert mx.array_equal(model(x), tuned(x)).item()
+    assert not mx.array_equal(fresh(experts)(x), tuned(x)).item()

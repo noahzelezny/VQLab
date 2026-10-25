@@ -444,8 +444,11 @@ def cmd_train(a) -> int:
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
         v.size for k, v in flat.items() if not distill_train.is_latent(k))), a)
     dtypes = {k: v.dtype for k, v in flat.items()}
+    start, init_rec = (distill_export.start_from(a.init_from, artifact, cfg, flat)
+                       if a.init_from else (None, None))
     rec = distill_train.run_record(artifact, cache, [Path(c) for c in a.canary_cache],
-                                   cfg, dtypes, len(vq_train.decoder_stack(model).layers))
+                                   cfg, dtypes, len(vq_train.decoder_stack(model).layers),
+                                   init_rec)
     if not distill_train.check_run_record(run, rec):
         distill_train.check_exportable(artifact, flat, rec["trainable"])
         head = targets.Targets.load(cache, rows=1, prefix=cfg.prefix)
@@ -467,7 +470,7 @@ def cmd_train(a) -> int:
     try:
         distill_train.train(model, tg, run, cfg, canaries, _log, build,
                             memory.step_watchdog("training", a.force_memory, mem, _log),
-                            mem, writes)
+                            mem, writes, start)
     except RuntimeError as e:
         # the MLX limit set above: the run resumes from its last checkpoint
         if memory.is_allocation_failure(e):
@@ -766,6 +769,10 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
+    r.add_argument("--init-from", metavar="RUN[:STEP]",
+                   help="start from another run's trained params (its snapshot at STEP, "
+                        "else its final) instead of the base's, on the same --artifact; "
+                        "groups it did not train start from the base, Adam starts fresh")
     r.add_argument("--steps", type=int, default=200)
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,

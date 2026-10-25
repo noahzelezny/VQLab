@@ -46,6 +46,12 @@ different function from the snapshot `--tuned` scores (unmerged, by
 wrapping the scorer's model, `apply_tuned`). A `--tuned` number does not
 transfer: gate a merged export with its own kl-ladder.
 
+INIT-FROM. A run started from another run's params (`train --init-from`,
+`start_from`) keeps whole trained values in its snapshots, best and final,
+never a delta from its start, so export and `--tuned` apply them exactly as
+any run's; its init.safetensors (and so the build record's rel_delta, and
+a materialized `--init` export) is the source's values, not the base's.
+
 WHOLE OR NOT AT ALL. The artifact is built in `<out>.partial` and renamed
 to `<out>` only after its build record is written: a reader never finds a
 dir without one, and a rerun after a kill removes the stale partial and
@@ -54,6 +60,7 @@ starts over (an export is minutes of CPU, not worth resuming).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import math
 import shutil
@@ -61,6 +68,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_unflatten
 
 from vqlab import config
@@ -231,6 +239,66 @@ def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
     return apply_tuned(model, Path(model_dir), run, step)
 
 
+LORA_SHAPE = ("lora_rank", "lora_alpha", "lora_rank_experts")   # what an adapter's values mean
+
+
+def params_sha256(params: dict[str, mx.array]) -> str:
+    """A content hash of `params` (fp32 masters: key, shape and bytes, in key
+    order): the identity of the values a run starts from."""
+    h = hashlib.sha256()
+    for k in sorted(params):
+        v = params[k].astype(mx.float32)
+        h.update(f"{k}:{tuple(v.shape)}\n".encode())
+        h.update(memoryview(np.array(v)).tobytes())
+    return h.hexdigest()
+
+
+def start_from(spec: str, artifact: Path, cfg: distill_train.TrainConfig,
+               trainable: dict[str, mx.array]) -> tuple[dict[str, mx.array], dict]:
+    """`train --init-from RUN[:STEP]`: the fp32 params run RUN kept at STEP
+    (0: final; a snapshot, best-as-final, or a retained checkpoint, exactly
+    what `apply_tuned` / `export` read) as a new run's start, and the record
+    of it the new run's identity carries. The source must have trained on
+    `artifact`'s bytes (its own stamp format), its groups must be among the
+    new run's (`cfg`; a new group starts from the base), a LoRA source's
+    rank / alpha / experts' rank must be the new run's, and every value must
+    be one of the new run's `trainable` tensors at its shape. A vq-latent
+    source is refused: a snapshot keeps its latents as codes, and a
+    latent's start is recomputed from its teacher (distill_train.initial)."""
+    run, step = parse_tuned_spec(spec)
+    rec = read_json(run / distill_train.RUN_JSON)
+    if not trained_on(artifact, rec, run):
+        raise DistillError(f"--init-from {spec}: {run} trained on {rec['artifact']}, not "
+                           f"the bytes of --artifact {artifact}; a run starts only from a "
+                           f"run on the same base")
+    src = _groups(rec)
+    if vq_train.Group.VQ_LATENT.value in src:
+        raise DistillError(f"--init-from {spec}: a vq-latent run keeps its latents as codes, "
+                           f"so its params cannot seed another run")
+    missing = sorted(src - {g.value for g in cfg.groups})
+    if missing:
+        raise DistillError(f"--init-from {spec}: it trained {missing}, which --train does "
+                           f"not; give --train a superset of {sorted(src)}")
+    if lora_run(rec):
+        mine, theirs = cfg.as_json(), rec["config"]
+        odd = [k for k in LORA_SHAPE if mine.get(k, 0) != theirs.get(k, 0)]
+        if odd:
+            raise DistillError(f"--init-from {spec}: its adapters were trained at "
+                               + ", ".join(f"{k} {theirs.get(k, 0)}" for k in odd)
+                               + "; give the same LoRA flags")
+    params = {k: v.astype(mx.float32) for k, v in
+              distill_train.tuned_params(run, step, checkpointer(run)).items()}
+    odd = sorted(k for k, v in params.items()
+                 if k not in trainable or trainable[k].shape != v.shape)
+    if odd:
+        raise DistillError(f"--init-from {spec}: {len(odd)} of its params are not this run's "
+                           f"trainable tensors at their shape (e.g. {odd[:3]})")
+    return params, {"run": str(run.resolve()), "step": step,
+                    "params_sha256": params_sha256(params),
+                    "targets_meta_sha256": rec["targets_meta_sha256"],
+                    "groups": sorted(src), "trainable": sorted(params)}
+
+
 def tuned_bytes(model_dir: Path, spec: str | None) -> int:
     """What `apply_tuned_spec` holds beside the model while it applies: the
     run's tuned tensors as fp32 masters (as tuned_params loads them) and
@@ -290,6 +358,7 @@ def _method(rec: dict, state: distill_train.State, step: int, unchanged: list[st
             "steps_run": state.step, "stopped": state.stopped,
             "kept_step": state.best_step if state.stopped else state.step,
             "parity": rec.get("parity"),
+            "init_from": rec.get("init_from"),
             "unchanged_after_rounding": sorted(unchanged),
             "codes": "re-assigned from vq-latent (straight-through)" if any(
                 g == vq_train.Group.VQ_LATENT.value for g in rec["config"]["groups"])
@@ -567,7 +636,9 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
                    "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32))).item())}
                for k in sorted(kept)}
     unchanged = [k for k in kept if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
-    if len(unchanged) == len(new) and not plain and not coded:
+    # a run started --init-from another holds values its start already had;
+    # nothing equal to the start is still a change from the base
+    if len(unchanged) == len(new) and not plain and not coded and "init_from" not in rec:
         raise DistillError("after rounding to the storage dtype no tuned tensor differs "
                            "from the base; nothing to write")
     new, switched = latent_codes(Artifact.open(base), new, coded)

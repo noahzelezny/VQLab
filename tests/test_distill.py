@@ -545,3 +545,44 @@ def test_latent_sizes_count_the_band_and_the_stored_codes():
     band, _ = distill._latent_sizes(Art(), frozenset({1, 2}))
     assert band.latent_weights == 2 * 512
     assert band.code_bytes == 2 * 4 * 8 * 4 * 9 // 8     # only the band's codes priced
+
+
+def test_init_from_through_the_command(tmp_path, monkeypatch):
+    """`train --init-from RUN:STEP`: the new run records its source, its
+    step 0 is the source snapshot (a new group from the base), a resume
+    without the same --init-from is another run, and its export merges
+    its own whole values."""
+    import mlx.core as mx
+    import numpy as np
+
+    from vqlab.fit import distill_train
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "targets")
+
+    def load(path, lazy=False):
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+    common = ["train", "--artifact", str(base), "--targets", str(cache), "--lora-rank", "2",
+              "--lr", "1e-3", "--lora-lr", "1e-2", "--device", "cpu", "--parity-tokens", "4"]
+    source, run = tmp_path / "source", tmp_path / "run"
+    assert distill.main([*common, "--out", str(source), "--train", "lora-attn",
+                         "--steps", "2", "--snapshot-every", "1"]) == 0
+    new = [*common, "--out", str(run), "--train", "lora-attn,lora-mlp", "--steps", "0"]
+    assert distill.main([*new, "--init-from", f"{source}:1"]) == 0
+    rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    assert rec["init_from"]["run"] == str(source.resolve())
+    assert rec["init_from"]["step"] == 1 and rec["init_from"]["groups"] == ["lora-attn"]
+    zero = mx.load(str(run / distill_train.FINAL))
+    snap = mx.load(str(distill_train.snapshot(source, 1)))
+    assert all(mx.array_equal(zero[k], v).item() for k, v in snap.items())
+    assert all(not mx.any(v).item() for k, v in zero.items()
+               if ".mlp." in k and k.endswith("lora_b"))
+    with pytest.raises(SystemExit, match="init_from differ"):
+        distill.main(new)
+    with pytest.raises(SystemExit, match="init_from differ"):
+        distill.main([*new, "--init-from", f"{source}:2"])
+    assert distill.main(["export", "--run", str(run), "--out", str(tmp_path / "merged")]) == 0

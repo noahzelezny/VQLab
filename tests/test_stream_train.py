@@ -655,3 +655,85 @@ def test_lora_loops_stream_resume_and_export_merged(tmp_path, monkeypatch):
     x = mx.array(np.arange(32, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
     assert np.allclose(np.array(plain(x)), np.array(adapted(x)), atol=1e-4)
     assert not np.allclose(np.array(fresh(wrap=False)(x)), np.array(adapted(x)), atol=1e-4)
+
+
+# ------------------------------------------------------------- --init-from
+SCALES = frozenset({vq_train.Group.SCALES})
+
+
+def _scales_source(fresh, base, tg, run):
+    """A finished scales-only in-memory run with snapshots, and its run.json."""
+    cfg = T.TrainConfig(groups=SCALES, steps=2, lr=1e-3, snapshot_every=1,
+                        grad_checkpoint=False)
+    run.mkdir()
+    model = fresh()
+    vq_train.unfreeze(model, SCALES)
+    T.train(model, tg, run, cfg, [], lambda *_: None)
+    write_json_atomic(run / T.RUN_JSON, T.run_record(base, run.parent / "targets", [], cfg,
+                                                     T.masters(model)[1]))
+
+
+def test_init_from_starts_every_mode_at_the_source_snapshot(tmp_path):
+    """A codebooks+scales run --init-from a scales-only snapshot: step 0 is
+    the snapshot's tuned values (scales) and the base's (codebooks, a new
+    group), in memory, resident and disk alike; the streamed loops then
+    equal the in-memory one, and `apply_tuned` of the new run loads exactly
+    what it trained."""
+    fresh, base, tg, _ = _loop_setup(tmp_path)
+    src = tmp_path / "src"
+    _scales_source(fresh, base, tg, src)
+    snap = dict(mx.load(str(T.snapshot(src, 1))))
+    finals, base_vals = {}, T.masters(fresh())[0]
+    for mode in ("", "resident", "disk"):
+        model = fresh()
+        start, rec = distill_export.start_from(f"{src}:1", base, T.TrainConfig(
+            groups=vq_train.DEFAULT_GROUPS), T.flat_trainable(model))
+        assert rec["step"] == 1 and rec["groups"] == ["scales"]
+        for steps in (0, 2):
+            run = tmp_path / f"{mode or 'memory'}-{steps}"
+            run.mkdir()
+            cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=steps, lr=1e-3,
+                                stream=mode, grad_checkpoint=False)
+            m = fresh()
+            build = S.streamed(m, cfg, run, base) if mode else None
+            T.train(m, tg, run, cfg, [], lambda *_: None, build, start=start)
+            finals[mode, steps] = _final(run)
+        zero = finals[mode, 0]
+        assert all(mx.array_equal(zero[k], v).item() for k, v in snap.items())
+        assert all(mx.array_equal(zero[k], base_vals[k]).item()
+                   for k in zero if k.endswith(".codebook"))
+    assert _equal(finals["resident", 2], finals["", 2])
+    assert _equal(finals["disk", 2], finals["", 2])
+    run = tmp_path / "memory-2"
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=2, lr=1e-3,
+                        grad_checkpoint=False)
+    write_json_atomic(run / T.RUN_JSON, T.run_record(base, run.parent / "targets", [], cfg,
+                                                     T.masters(fresh())[1], init_from=rec))
+    scored = fresh()
+    distill_export.apply_tuned(scored, base, run, 0)
+    got = T.flat_trainable(scored)
+    assert all(mx.array_equal(got[k], v.astype(got[k].dtype)).item()
+               for k, v in finals["", 2].items())
+
+
+def test_init_from_a_lora_snapshot_streams_like_memory(tmp_path):
+    """A LoRA run --init-from a LoRA snapshot: step 0 is its adapters (A
+    included, so the new seed's A is overwritten), in every mode."""
+    fresh, base, tg = _lora_setup(tmp_path)
+    src = tmp_path / "src"
+    cfg, model = _train_lora(fresh, base, tg, src, "", steps=2)
+    write_json_atomic(src / T.RUN_JSON, T.run_record(base, tmp_path / "targets", [], cfg,
+                                                     T.masters(model)[1]))
+    start, _ = distill_export.start_from(str(src), base, cfg, T.flat_trainable(fresh()))
+    finals = {}
+    for mode in ("", "resident", "disk"):
+        run = tmp_path / (mode or "memory")
+        run.mkdir()
+        c = T.TrainConfig(groups=LORA, steps=0, lora_rank=4, lora_alpha=8.0, seed=9,
+                          stream=mode, grad_checkpoint=False)
+        m = fresh()
+        T.train(m, tg, run, c, [], lambda *_: None,
+                S.streamed(m, c, run, base) if mode else None, start=start)
+        finals[mode] = _final(run)
+    assert _equal(finals[""], _final(src))
+    assert _equal(finals["resident"], finals[""]) and _equal(finals["disk"], finals[""])
