@@ -530,15 +530,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
             for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
                 index[u], got[u] = i, []
     try:
-        if moving:
-            uids = gen.insert([m.answer[-1:] for m in moving],
-                              max_tokens=[max_tokens - len(m.answer) for m in moving],
-                              caches=[m.cache for m in moving],
-                              all_tokens=[list(prompts[m.index]) + m.answer[:-1]
-                                          for m in moving])
-            for u, m in zip(uids, moving, strict=True):
-                index[u], got[u] = m.index, m.answer
-            moving.clear()     # the generator holds the caches now; it frees them on merge
+        _resume(gen, moving, prompts, max_tokens, index, got)
         steps = 0
         admit(steps)
         while responses := gen.next_generated():
@@ -564,6 +556,46 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
         gen.close()
 
 
+def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], max_tokens: int,
+            index: dict[int, int], got: dict[int, list[int]]) -> None:
+    """Insert the `moving` sequences into `gen` (each its own cache, its
+    unfed next id as the prompt) and let go of them: `moving` is emptied
+    and this frame ends, so once the generator merges a cache into its
+    batch nothing else holds it (a reference left in the caller's frame
+    kept every moved cache alive for the next generator's whole life)."""
+    if not moving:
+        return
+    uids = gen.insert([m.answer[-1:] for m in moving],
+                      max_tokens=[max_tokens - len(m.answer) for m in moving],
+                      caches=[m.cache for m in moving],
+                      all_tokens=[list(prompts[m.index]) + m.answer[:-1] for m in moving])
+    for u, m in zip(uids, moving, strict=True):
+        index[u], got[u] = m.index, m.answer
+    moving.clear()
+
+
+def _owned(cache) -> None:
+    """Give an extracted cache arrays of its own, computed now. mlx-lm's
+    extract slices the batch: an ArraysCache row is a view of the batch's
+    recurrent state, and a KV row comes back as a view too when it has no
+    padding and fills its 256-token steps (mx.contiguous returns a
+    contiguous slice as is), so the extracted row would keep the WHOLE old
+    batch's buffer alive. `x * 1` is an elementwise op, so it writes a new
+    buffer, and it is exact (it keeps -0 and NaN bits)."""
+    import mlx.core as mx
+    from mlx.utils import tree_map
+    state = tree_map(lambda x: x * 1 if isinstance(x, mx.array) else x, cache.state)
+    mx.eval(state_arrays(state))
+    cache.state = state
+
+
+def state_arrays(state) -> list:
+    """Every array in a cache's `state` (its None slots skipped)."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+    return [x for _, x in tree_flatten(state) if isinstance(x, mx.array)]
+
+
 def _prefilling(gen) -> bool:
     """A prompt is queued or mid-prefill (it cannot move yet). This and
     `_moved` read mlx-lm BatchGenerator internals (no public API exposes a
@@ -579,7 +611,6 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
     next id each sampled (mlx-lm's GenerationBatch keeps it unfed) ->
     (sequences that id finishes: EOS or the length cap, as (prompt index,
     answer)), (the rest, to move)."""
-    import mlx.core as mx
     batch = gen._generation_batch
     if not len(batch):
         return [], []
@@ -593,9 +624,9 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
         elif len(answer) + 1 >= max_tokens:
             done.append((index[u], [*answer, t]))
         else:
+            for c in caches[u][0]:
+                _owned(c)       # so the old batch's buffers go with its generator
             live.append(_Live(index[u], [*answer, t], caches[u][0]))
-    # the copies computed now, so the old batch's buffers go with its generator
-    mx.eval([a for m in live for c in m.cache for a in c.state if isinstance(a, mx.array)])
     return done, live
 
 

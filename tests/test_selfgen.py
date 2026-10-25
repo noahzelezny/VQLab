@@ -510,6 +510,55 @@ def test_the_default_kv_budget_is_the_room_beside_the_weights():
             == WEIGHTS_27B + 5 * one + logits)
 
 
+def test_moved_caches_are_dead_after_the_next_generators_first_step(cpu, monkeypatch):
+    """A moved sequence's cache arrays must not outlive their merge into the
+    next generator's batch: once it has taken a step, nothing holds them."""
+    import importlib
+    import weakref
+
+    from mlx_lm.sample_utils import make_sampler
+    G = importlib.import_module("mlx_lm.generate")
+    model = _tiny_hybrid()
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    refs, checked, real_moved = [], [], selfgen._moved
+
+    def moved(gen, *a):
+        done, live = real_moved(gen, *a)
+        gen.moved_out = True        # its successor checks these refs
+        refs.extend(weakref.ref(x) for m in live for c in m.cache
+                    for x in selfgen.state_arrays(c.state))
+        return done, live
+    real_next = G.BatchGenerator.next_generated
+
+    def next_generated(self):
+        out = real_next(self)
+        if refs and not getattr(self, "moved_out", False):
+            checked.append(all(r() is None for r in refs))
+            refs.clear()
+        return out
+    monkeypatch.setattr(selfgen, "_moved", moved)
+    monkeypatch.setattr(G.BatchGenerator, "next_generated", next_generated)
+    list(selfgen.continuous_answers(model, _Tiny, PROMPTS, make_sampler(temp=0.0), 12, 3))
+    assert checked and all(checked)
+
+
+def test_an_owned_cache_shares_no_buffer_with_the_batch(cpu):
+    """An extracted row of a batch's recurrent state is a view; _owned
+    copies it, so freeing the batch frees its buffer."""
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache
+    batch = ArraysCache(2)
+    batch.cache = [mx.ones((8, 4096)), mx.ones((8, 4096))]
+    mx.eval(batch.cache)
+    row = batch.extract(3)
+    selfgen._owned(row)
+    held = mx.get_active_memory()
+    del batch
+    mx.clear_cache()
+    assert held - mx.get_active_memory() == 2 * 8 * 4096 * 4     # both batch buffers freed
+    assert row.cache[0].shape == (1, 4096) and row.cache[1].sum().item() == 4096
+
+
 def test_chat_prompt_unwraps_a_batch_encoding_and_can_omit_the_generation_prompt():
     class Tok:
         def __init__(self, wrap):
