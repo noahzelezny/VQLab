@@ -271,9 +271,12 @@ GRADERS: dict[str, Callable[[Item, str], dict]] = {
 # -------------------------------------------------------------- harness
 def grade_split(family: str, item: Item, split: Split) -> dict:
     """The family's grade of an answer; a truncated think block is a fail
-    with nothing to grade."""
+    with nothing to grade (on IFEval, every one of its instructions fails)."""
     if split.truncated:
-        return {"pass": False, "error": "thinking never closed"}
+        fail = {"pass": False, "error": "thinking never closed"}
+        if family == "ifeval":
+            fail |= {"instructions": dict.fromkeys(item.gold["ids"], False), "unscored": []}
+        return fail
     return GRADERS[family](item, split.answer)
 
 

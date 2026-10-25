@@ -266,3 +266,17 @@ def test_humaneval_refused_without_a_sandbox(data_dir, monkeypatch):
     with pytest.raises(SystemExit, match="humaneval: code evals need macOS"):
         G.main(["--model", "m", "--out", str(data_dir / "o.json"), "--data-dir",
                 str(data_dir), "--families", "humaneval"])
+
+
+def test_a_truncated_ifeval_reply_fails_every_instruction():
+    """Thinking that never closed leaves no answer: the item and each of its
+    instructions fail, and the summary still builds."""
+    item = G.Item("ifeval", "ifeval/1", [], {"ids": ["punctuation:no_comma", "length_constraints:number_words"],
+                                   "kwargs": [{}, {"relation": "at least", "num_words": 3}]})
+    g = G.grade_split("ifeval", item, G.Split("never closed", "", truncated=True))
+    assert g["pass"] is False
+    assert g["instructions"] == {"punctuation:no_comma": False,
+                                 "length_constraints:number_words": False}
+    row = {"id": item.id, **g, "think_tokens": 2, "refusal": False, "truncated_thinking": True}
+    summ = G.summarize("ifeval", [row], [item])
+    assert (summ["score"], summ["instruction_score"], summ["truncated_thinking"]) == (0.0, 0.0, 1)
