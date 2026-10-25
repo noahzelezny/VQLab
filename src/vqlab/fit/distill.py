@@ -248,6 +248,8 @@ def cmd_targets(a) -> int:
             "gen_seed": a.seed, "text": a.text}
     if buckets:
         plan.update(seq_len=None, buckets=list(buckets), bucket_rule=targets.BUCKET_RULE,
+                    rows_per_bucket="unknown in a dry run: the conversations are aligned "
+                                    "under both templates first, which needs the tokenizers",
                     max_cache_bytes_per_row={b: targets.cache_disk_bytes(1, b, a.top_k)
                                              for b in buckets})
     if a.dry_run:
@@ -353,11 +355,19 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                                              stok.eos_token_id, None if holdout else n_train)
             parts = [(d, a.seq_len, rows, a.batch_size)]
         cross_template.check_refusals(rows, what)
+        if buckets:          # before any teacher batch: what the split will hold
+            _log(f"{what}: rows per bucket "
+                 f"{ {b: len(r.spans) for b, r in rows.rows.items()} }; {rows.too_long} "
+                 f"conversations longer than {buckets[-1]} dropped whole"
+                 + (f" (longest {rows.longest_dropped})" if rows.too_long else ""))
         if not len(rows.spans):
+            why = (f"all {rows.too_long} of its conversations are longer than the largest "
+                   f"bucket ({buckets[-1]}; longest {rows.longest_dropped})"
+                   if buckets and rows.too_long else None)
             if not holdout:
-                raise DistillError(f"{text} has no conversation that aligns"
-                                   + (" and fits the largest bucket" if buckets else ""))
-            _log(f"{text} has no held-out conversations: no {targets.VALID}/ split")
+                raise DistillError(f"{text}: {why}" if why
+                                   else f"{text} has no conversation that aligns")
+            _log(f"{text}: {why or 'no held-out conversations'}: no {targets.VALID}/ split")
             continue
         for part, seq, r, batch in parts:
             if not r.spans:
@@ -374,11 +384,10 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                                               lambda r=r: r.teacher, _forward_progress,
                                               *_split_watch(a, mem), student))
         if buckets:
-            m = targets.write_manifest(d, source, buckets,
-                                       {b: len(r.spans) for b, r in rows.rows.items()},
-                                       rows.too_long, rows.longest_dropped, rows.refused)
-            _log(f"{d}: rows per bucket {m['rows']}; {rows.too_long} conversations longer "
-                 f"than {buckets[-1]} dropped whole (longest {rows.longest_dropped})")
+            targets.write_manifest(d, source, buckets,
+                                   {b: len(r.spans) for b, r in rows.rows.items()},
+                                   rows.too_long, rows.longest_dropped, rows.refused)
+            _log(f"{d}: {targets.BUCKETS} written")
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
