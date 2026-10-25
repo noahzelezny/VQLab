@@ -556,6 +556,9 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
 def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     """The flag combinations a run refuses, before anything loads."""
     latent = vq_train.Group.VQ_LATENT in cfg.groups
+    for flag, n in (("--loss-chunk", cfg.loss_chunk), ("--attn-chunk", cfg.attn_chunk)):
+        if n < 0:
+            raise DistillError(f"{flag} {n}: give a chunk of positions, or 0 for whole rows")
     if cfg.loss == distill_train.Loss.REST and cfg.temperature != 1.0:
         raise DistillError("--loss rest is a temperature-1 KL (the teacher's rest of the "
                            "vocabulary cannot be tempered from its top-k); give --temp 1")

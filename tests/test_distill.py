@@ -749,3 +749,10 @@ def test_targets_buckets_refuse_an_explicit_seq_len():
     with pytest.raises(SystemExit, match="drop --seq-len"):
         distill.main(["targets", "--teacher", "t", "--out", "o", "--text", "f",
                       "--student-template", "s", "--buckets", "8,16", "--seq-len", "8"])
+
+
+@pytest.mark.parametrize("flag", ["--loss-chunk", "--attn-chunk"])
+def test_a_negative_chunk_is_refused(tmp_path, flag):
+    with pytest.raises(SystemExit, match=f"REFUSED: {flag} -1"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), flag, "-1"])
