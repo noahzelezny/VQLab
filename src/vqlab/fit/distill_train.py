@@ -800,16 +800,22 @@ class WholeCheckpointer:
         return unpack_page(dict(mx.load(str(f))))[0]
 
 
-def initial(model: nn.Module, run: Path) -> tuple[dict[str, mx.array], dict]:
+def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = None
+            ) -> tuple[dict[str, mx.array], dict]:
     """The run's fp32 initial values (init.safetensors, written on the first
     call) and the storage dtypes of the model's trainable parameters. A
     latent is in neither the file nor the dict: its start is recomputed
     from its source every process (vq_train.latent_source), and holding or
-    writing it would cost its whole size again (the 35B's: ~64 GB bf16)."""
+    writing it would cost its whole size again (the 35B's: ~64 GB bf16).
+    `start` (`--init-from`, distill_export.start_from: another run's fp32
+    params on the same base) replaces the model's values for the keys it
+    holds; every other trainable starts from the base. Every strategy takes
+    its masters from these values, so the run's step 0 is the source's
+    tuned model, and the file keeps them for a resume."""
     params, dtypes = masters(model)
     if (run / INIT).exists():
         return {k: v for k, v in mx.load(str(run / INIT)).items() if not is_latent(k)}, dtypes
-    params = {k: v for k, v in params.items() if not is_latent(k)}
+    params = {k: v for k, v in {**params, **(start or {})}.items() if not is_latent(k)}
     save_tensors(run / INIT, params)
     return params, dtypes
 
@@ -850,7 +856,8 @@ def _join_memory_record(state: State, record: dict) -> None:
 def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
           canaries: Sequence[Targets], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
-          memory_record: dict | None = None, write_record: dict | None = None) -> State:
+          memory_record: dict | None = None, write_record: dict | None = None,
+          start: Mapping[str, mx.array] | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` into `run`, resuming from its latest checkpoint, with the
     strategy and checkpointer `build` makes (default `in_memory`); write
@@ -859,11 +866,15 @@ def train(model: nn.Module, targets: Targets, run: Path, cfg: TrainConfig,
     memory.MemoryPressure to pause the run (checkpointed first);
     `memory_record` (the preflight's estimate, and the watchdog's
     `thermal_pauses` list, kept across resumes) joins state.memory and
-    `write_record` (check_writes') state.writes."""
+    `write_record` (check_writes') state.writes; `start` the values the run
+    begins from in place of the base's (`initial`, `--init-from`). Such a
+    run's Adam starts fresh: a snapshot, best and final keep no moments, and
+    the ones a retained checkpoint keeps describe the source's data and lr,
+    not this run's; bias-corrected Adam needs no warm state."""
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
-    init, dtypes = initial(model, run)
+    init, dtypes = initial(model, run, start)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     state = ckpt.resume()
     _trim_logs(run, state, ckpt, log)
@@ -1183,14 +1194,19 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 
 # ------------------------------------------------------------ run record
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
-               dtypes: dict, n_layers: int | None = None) -> dict:
+               dtypes: dict, n_layers: int | None = None,
+               init_from: dict | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
     inputs by identity, the settings, the vqlab commit and mlx / mlx-lm
     versions that ran it (restamped on resume), and each trainable tensor's storage
     dtype (`dtypes`: the unfrozen model's, from `masters`). Disk mode also
     records the decoder's `n_layers`: a step's page set is whole only with
-    one page per layer."""
+    one page per layer. `init_from` (distill_export.start_from's record:
+    the source run, its step, a hash of the values) joins the identity of
+    a run started from another run's params."""
     extra = {"n_layers": n_layers} if cfg.stream == "disk" else {}
+    if init_from is not None:
+        extra["init_from"] = init_from
     return {**extra, "schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
             "artifact_fingerprint": provenance.shard_fingerprint(artifact),
             "targets": str(targets.resolve()),
@@ -1218,8 +1234,10 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not f.exists():
         return False
     old = read_json(f)
-    diff = sorted(k for k in rec if k not in (*RESTAMPED, "artifact_fingerprint")
-                  and old.get(k) != rec[k])
+    # init_from either way: a resume without --init-from is another run
+    diff = sorted(k for k in {*rec, "init_from"}
+                  if k not in (*RESTAMPED, "artifact_fingerprint")
+                  and old.get(k) != rec.get(k))
     stamp = old.get("artifact_fingerprint", "")
     if not provenance.fingerprint_matches(rec["artifact"], stamp):
         diff.append("artifact_fingerprint")

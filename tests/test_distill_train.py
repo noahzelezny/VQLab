@@ -606,3 +606,32 @@ def test_the_35b_in_memory_latent_estimate():
         return T.memory_estimate(art, tokens, "resident", latent_bytes=int(weights * per_weight))
     at_1k, at_4k, half = est(1024, 32.2e9), est(4096, 32.2e9), est(4096, 16.1e9)
     assert 96e9 < at_1k < at_4k < 125e9 and half < 85e9
+
+
+def test_init_from_is_part_of_the_run_identity_both_ways(tmp_path):
+    student, _ = _student_and_targets(tmp_path)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    dtypes = T.masters(student)[1]
+    plain = T.run_record(base, tmp_path / "targets", [], _cfg(4), dtypes)
+    seeded = T.run_record(base, tmp_path / "targets", [], _cfg(4), dtypes,
+                          init_from={"run": "r", "step": 2})
+    assert "init_from" not in plain and seeded["init_from"]["step"] == 2
+    for held, given in ((plain, seeded), (seeded, plain)):
+        run = tmp_path / f"run{len(held)}"
+        run.mkdir()
+        (run / T.RUN_JSON).write_text(json.dumps(held))
+        assert T.check_run_record(run, held) is True
+        with pytest.raises(DistillError, match="init_from differ"):
+            T.check_run_record(run, given)
+
+
+def test_initial_takes_a_start_and_keeps_it_for_a_resume(tmp_path):
+    student, _ = _student_and_targets(tmp_path)
+    base, _ = T.masters(student)
+    k = min(base)
+    start = {k: base[k] + 1}
+    init, _ = T.initial(student, tmp_path, start)
+    assert mx.array_equal(init[k], start[k]).item()
+    assert all(mx.array_equal(init[j], base[j]).item() for j in base if j != k)
+    again, _ = T.initial(student, tmp_path)
+    assert mx.array_equal(again[k], start[k]).item()
