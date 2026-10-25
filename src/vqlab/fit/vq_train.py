@@ -1341,12 +1341,12 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
     over chunks, and a chunk's kernel reduces in its own order (within one
     16-bit ulp on the tiny models; stream-check's check_attention).
     Under a causal mask a chunk sees only the keys up to its last row
-    (later keys are masked to exactly 0). A quantized
-    cache, attention sinks and a call no longer than one chunk go to
-    `sdpa` unchanged."""
-    def attend(q: mx.array, k: mx.array, v: mx.array, mask, scale: float) -> mx.array:
-        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
-
+    (later keys are masked to exactly 0), its mask built inside the
+    checkpointed function from integers, so no chunk x T mask outlives
+    its chunk; an array mask is a slice of the caller's. Each chunk goes
+    through `sdpa` itself (with no cache), so the arch's own attention
+    entry still does the work. A quantized cache, attention sinks and a
+    call no longer than one chunk go to `sdpa` unchanged."""
     def call(queries, keys, values, cache, scale, mask, sinks=None):
         n_q = queries.shape[2]
         if n_q <= chunk or sinks is not None or hasattr(cache, "bits"):
@@ -1358,9 +1358,12 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
             c = min(chunk, n_q - p)
             # a causal chunk's keys end at its last row
             t = prefix + p + c if causal else keys.shape[2]
-            m = _chunk_mask(mask, prefix + p if causal else p, c, t)
-            out.append(mx.checkpoint(lambda q, k, v, m=m: attend(q, k, v, m, scale))(
-                queries[:, :, p:p + c], keys[:, :, :t], values[:, :, :t]))
+
+            def attend(q, k, v, p=p, c=c, t=t):
+                m = _chunk_mask(mask, prefix + p if causal else p, c, t)
+                return sdpa(q, k, v, None, scale=scale, mask=m)
+            out.append(mx.checkpoint(attend)(queries[:, :, p:p + c], keys[:, :, :t],
+                                             values[:, :, :t]))
         return mx.concatenate(out, axis=2)
     return call
 

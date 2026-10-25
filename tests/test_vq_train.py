@@ -1157,3 +1157,21 @@ def test_the_training_graph_segments_the_hybrids_scan_only_when_asked(monkeypatc
     with vq_train.train_graph(model, scan_chunk=512):       # longer than the row
         mx.eval(model(x))
     assert calls == [64]
+
+
+def test_chunked_attention_after_a_cached_prefix_is_the_whole_call():
+    """Keys longer than the queries (a cached prefix): a causal chunk's
+    rows sit after the prefix, as the fused path aligns them."""
+    mx.random.seed(5)
+    q = mx.random.normal((1, 4, 13, 8))
+    k, v = mx.random.normal((1, 2, 30, 8)), mx.random.normal((1, 2, 30, 8))
+    chunked = vq_train.chunked_attention(_sdpa, 4)
+
+    def loss(q, k, v, f):
+        return mx.sum(f(q, k, v, None, 0.3, "causal") ** 2)
+    whole = mx.value_and_grad(lambda *a: loss(*a, _sdpa), argnums=(0, 1, 2))(q, k, v)
+    got = mx.value_and_grad(lambda *a: loss(*a, chunked), argnums=(0, 1, 2))(q, k, v)
+    assert abs(got[0].item() - whole[0].item()) <= 1e-6 * whole[0].item()
+    for a, b in zip(got[1], whole[1], strict=True):
+        assert mx.allclose(a, b, rtol=1e-5, atol=1e-6).item()
+
