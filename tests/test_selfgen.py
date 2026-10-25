@@ -109,6 +109,7 @@ def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
     rec = selfgen.served_answer("http://x", "m", _ChatTok(), {"id": "q", "messages": []},
                                 how)
     assert rec["tokens"] == [100, 101, 7, 8] and rec["finish"] == "stop"
+    assert rec["stop"] == selfgen.STOP_EOS
     assert rec["prompt_tokens"] == 2 and rec["answer"] == "7 8"
     assert rec["messages"] == []
     assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
@@ -121,11 +122,22 @@ def test_generate_local_appends_one_line_per_answer(tmp_path, monkeypatch):
                         lambda model, tok, prompts, *_a: ((i, [1, 2]) for i in (1, 0)))
     out = tmp_path / "out.jsonl"
     todo = [{"id": "a", "messages": []}, {"id": "b", "messages": [], "holdout": True}]
-    selfgen.generate_local(None, _Tiny, todo, out, selfgen.Sampling(4, 0.7, -1), 1,
-                           lambda *_: None)
+    selfgen.generate_local(None, _Tiny, selfgen.fresh_jobs(_Tiny, todo), out,
+                           selfgen.Sampling(2, 0.7, -1), 1, lambda *_: None)
     recs = [json.loads(ln) for ln in out.read_text().splitlines()]
     assert [r["id"] for r in recs] == ["b", "a"] and recs[0]["holdout"] is True
     assert recs[1]["tokens"] == [1, 2]
+    assert recs[1]["stop"] == selfgen.STOP_LENGTH   # two answer ids at a cap of two
+
+
+def test_stop_of_reads_stop_then_finish_then_the_cap():
+    rec = {"tokens": [1, 2, 3, 4], "prompt_tokens": 1}
+    assert selfgen.stop_of({**rec, "stop": "eos"}, 3) == selfgen.STOP_EOS
+    assert selfgen.stop_of({**rec, "finish": "length"}, None) == selfgen.STOP_LENGTH
+    assert selfgen.stop_of({**rec, "finish": "stop"}, 3) == selfgen.STOP_EOS
+    assert selfgen.stop_of(rec, 3) == selfgen.STOP_LENGTH      # three answer ids, cap 3
+    assert selfgen.stop_of(rec, 4) == selfgen.STOP_EOS
+    assert selfgen.stop_of(rec, None) is None
 
 
 # qwen3.8-27B's text config, the shape that swapped a 96 GB box at batch 32
@@ -236,19 +248,20 @@ def test_a_memory_pause_keeps_finished_answers_and_the_rerun_resumes(
             for i, p in enumerate(PROMPTS)]
     how = selfgen.Sampling(12, 0.0, 1234)
     whole = tmp_path / "whole.jsonl"
-    selfgen.generate_local(tiny, _Tiny, todo, whole, how, 3, lambda *_: None)
+    jobs = selfgen.fresh_jobs(_Tiny, todo)
+    selfgen.generate_local(tiny, _Tiny, jobs, whole, how, 3, lambda *_: None)
     levels = iter(["normal"] * 3 + ["critical"])
     monkeypatch.setattr(memory, "pressure", lambda: next(levels, "normal"))
     monkeypatch.setattr(memory, "top_holders", lambda n=5: [])
     monkeypatch.setattr(selfgen, "CHECK_EVERY_STEPS", 4)
     out = tmp_path / "out.jsonl"
     with pytest.raises(memory.MemoryPressure):
-        selfgen.generate_local(tiny, _Tiny, todo, out, how, 3, lambda *_: None,
+        selfgen.generate_local(tiny, _Tiny, jobs, out, how, 3, lambda *_: None,
                                lambda: memory.watchdog("generation"))
     kept = [json.loads(ln) for ln in out.read_text().splitlines()]
     assert 0 < len(kept) < len(todo)        # paused mid-run, finished answers whole
     done = {r["id"] for r in kept}
-    selfgen.generate_local(tiny, _Tiny, [r for r in todo if r["id"] not in done], out,
+    selfgen.generate_local(tiny, _Tiny, [j for j in jobs if j.row["id"] not in done], out,
                            how, 3, lambda *_: None)
     want = {r["id"]: r["tokens"] for r in map(json.loads, whole.read_text().splitlines())}
     got = {r["id"]: r["tokens"] for r in map(json.loads, out.read_text().splitlines())}

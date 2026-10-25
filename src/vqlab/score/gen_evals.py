@@ -375,7 +375,7 @@ def local_generator(model, tok, how: selfgen.Sampling, batch_size: int,
     """A loaded build answering through selfgen.generate_local (`check`: its
     between-steps memory watchdog)."""
     return answering(tok, lambda rows, out: selfgen.generate_local(
-        model, tok, rows, out, how, batch_size, log.info, check))
+        model, tok, selfgen.fresh_jobs(tok, rows), out, how, batch_size, log.info, check))
 
 
 def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]], tok) -> dict:

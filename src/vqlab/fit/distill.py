@@ -140,35 +140,33 @@ def cmd_generate(a) -> int:
          f"(shard {a.shard} of {a.shards}) -> {out}")
     if not todo:
         return 0
+    from mlx_lm.utils import load_tokenizer
+    tok = load_tokenizer(Path(a.model))
     if a.endpoint:
-        from mlx_lm.utils import load_tokenizer
         selfgen.generate_served(a.endpoint, a.served_name or Path(a.model).name,
-                                load_tokenizer(Path(a.model)), todo, out, how,
-                                a.concurrency, _log)
+                                tok, todo, out, how, a.concurrency, _log)
     else:
-        _generate_here(a, todo, out, how, len(done))
+        _generate_here(a, selfgen.fresh_jobs(tok, todo), out, how, len(done))
     _log(f"GENERATE-DONE -> {out}")
     return 0
 
 
-def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
+def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
                    answered: int) -> None:
     """`generate` with the model loaded here: its peak estimated before it
-    loads (selfgen.memory_estimate over the longest prompt, its caches held
-    to the KV budget: `--kv-budget` GiB, or what memory.usable_bytes leaves
+    loads (selfgen.memory_estimate over the longest prompt at a whole
+    answer of --max-tokens, a continued answer's own ids included; its
+    caches held to the KV budget: `--kv-budget` GiB, or what memory.usable_bytes leaves
     beside the weights, selfgen.default_kv_budget) and guarded as
     targets/train are, pressure checked while it decodes; prompts start as
     the budget allows, staggered (selfgen.Admission). The guard's record,
     the budget and the run's peak live tokens and, after `answered` answers
     already on disk, the resume's facts (selfgen.resume_facts) join the
     answer file's `runs`."""
-    from mlx_lm.utils import load_tokenizer
-
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact
     art = Artifact.open(a.model)
-    longest = max(len(selfgen.chat_prompt(load_tokenizer(Path(a.model)), r["messages"]))
-                  for r in todo)
+    longest = max(len(j.prompt) for j in todo)
     batch = min(a.batch_size, len(todo))
     budget = _kv_budget(a, art.size(), art.config, batch, longest)
     need = selfgen.memory_estimate(art.size(), art.config, batch, longest, a.max_tokens,

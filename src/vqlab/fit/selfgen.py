@@ -321,21 +321,43 @@ def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> 
                                      tokenize=True,
                                      enable_thinking=thinking.get("applied", "on") != "off")
     done = [int(x["id"]) for x in choice["logprobs"]["content"]]
-    return {**answer_row(tok, row, prompt, done), "finish": choice.get("finish_reason"),
-            "thinking": thinking}
+    finish = choice.get("finish_reason")
+    return {**answer_row(tok, row, prompt, done, STOP_LENGTH if finish == "length"
+                         else STOP_EOS), "finish": finish, "thinking": thinking}
 
 
-def answer_row(tok, row: dict, prompt: Sequence[int], answer: Sequence[int]) -> dict:
+# why an answer ended (its record's `stop`): the model's end token, or the cap
+STOP_EOS, STOP_LENGTH = "eos", "length"
+
+
+def answer_row(tok, row: dict, prompt: Sequence[int], answer: Sequence[int],
+               stop: str) -> dict:
     """One answered conversation as `generate` stores it: the prompt's id,
     category and holdout flag, the writer-template ids of prompt + answer
-    (`tokens`, `prompt_tokens` of them the prompt), and the conversation
-    itself (`messages`, `answer` text), so a later step can re-render it
-    under another model's template (targets --student-template)."""
+    (`tokens`, `prompt_tokens` of them the prompt), the conversation itself
+    (`messages`, `answer` text), so a later step can re-render it under
+    another model's template (targets --student-template), and why it
+    ended (`stop`: STOP_EOS, or STOP_LENGTH at its cap, so a consumer can
+    leave unfinished answers out)."""
     return {"id": row["id"], "category": row.get("category"),
             "holdout": bool(row.get("holdout")),
             "tokens": [int(t) for t in prompt] + [int(t) for t in answer],
             "prompt_tokens": len(prompt), "messages": row["messages"],
-            "answer": tok.decode([int(t) for t in answer])}
+            "answer": tok.decode([int(t) for t in answer]), "stop": stop}
+
+
+def stop_of(rec: dict, cap: int | None) -> str | None:
+    """Why `rec` ended: its `stop`, else (a record written before `stop`
+    existed) a served answer's `finish`, else its answer length against
+    `cap`, its file's --max-tokens (a local answer drops its EOS, so one
+    that ended on EOS is shorter than the cap); None when nothing says."""
+    if "stop" in rec:
+        return rec["stop"]
+    if rec.get("finish") is not None:
+        return STOP_LENGTH if rec["finish"] == "length" else STOP_EOS
+    if cap is None:
+        return None
+    return STOP_LENGTH if len(rec["tokens"]) - rec["prompt_tokens"] >= cap else STOP_EOS
 
 
 def answer_record_path(out: Path) -> Path:
@@ -464,7 +486,7 @@ class _Live:
 
 
 def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
-                       max_tokens: int, batch_size: int,
+                       max_tokens: int | Sequence[int], batch_size: int,
                        check: Callable[[], None] | None = None,
                        admission: Admission | None = None
                        ) -> Iterator[tuple[int, list[int]]]:
@@ -472,7 +494,9 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     finishes, `batch_size` live sequences at a time through an mlx-lm
     BatchGenerator: a finished sequence's rows leave the batch's caches and
     the next prompt is admitted, so memory follows the live sequences, not
-    the longest answer of a fixed batch. Every RECYCLE_AFTER_STEPS steps the
+    the longest answer of a fixed batch. `max_tokens` caps every
+    continuation, or each prompt's own (one per prompt: a continued answer's
+    room left under its total cap). Every RECYCLE_AFTER_STEPS steps the
     live sequences move to a fresh generator (its buffer count grows with
     its lifetime). An EOS ends a sequence and is not kept, as batch_generate
     does. `check()` runs every CHECK_EVERY_STEPS decode steps
@@ -486,16 +510,20 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     from vqlab.family import version_stamp
     check_batch_internals(version_stamp.versions()["mlx_lm"])
     admission = admission if admission is not None else Admission()
+    caps = ([max_tokens] * len(prompts) if isinstance(max_tokens, int)
+            else [int(c) for c in max_tokens])
+    if len(caps) != len(prompts) or min(caps, default=1) < 1:
+        raise DistillError(f"{len(caps)} caps for {len(prompts)} prompts, each must be >= 1")
     todo = collections.deque(range(len(prompts)))
     moving: list[_Live] = []
     while todo or moving:
         moving = yield from _one_generator(model, tokenizer, prompts, todo, moving, sampler,
-                                           max_tokens, batch_size, check, admission)
+                                           caps, batch_size, check, admission)
         mx.clear_cache()
 
 
 def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
-                   moving: list[_Live], sampler, max_tokens: int, batch_size: int,
+                   moving: list[_Live], sampler, caps: Sequence[int], batch_size: int,
                    check: Callable[[], None] | None, admission: Admission):
     """continuous_answers' one generator: the `moving` sequences resumed,
     prompts taken from `todo` as slots free and `admission` allows; after
@@ -503,7 +531,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
     its live sequences."""
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
-                         sampler=sampler, max_tokens=max_tokens,
+                         sampler=sampler, max_tokens=max(caps),
                          completion_batch_size=batch_size,
                          prefill_batch_size=min(batch_size, PREFILL_BATCH))
     index: dict[int, int] = {}
@@ -512,7 +540,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
     last_admit = -admission.gap_steps
 
     def final(i: int) -> int:
-        return len(prompts[i]) + max_tokens
+        return len(prompts[i]) + caps[i]
 
     def admit(step: int) -> None:
         """Start waiting prompts while a slot is free, the gap has passed
@@ -530,10 +558,12 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
             projected.append(final(take[-1]))
         if take:
             last_admit = step
-            for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
+            uids = gen.insert([list(prompts[i]) for i in take],
+                              max_tokens=[caps[i] for i in take])
+            for u, i in zip(uids, take, strict=True):
                 index[u], got[u] = i, []
     try:
-        _resume(gen, moving, prompts, max_tokens, index, got)
+        _resume(gen, moving, prompts, caps, index, got)
         steps = 0
         admit(steps)
         while responses := gen.next_generated():
@@ -550,7 +580,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
                 check()
             admit(steps)
             if steps >= RECYCLE_AFTER_STEPS and not _prefilling(gen):
-                done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), max_tokens)
+                done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), caps)
                 for i, answer in done:
                     yield i, [int(t) for t in prompts[i]] + answer
                 return live
@@ -559,7 +589,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
         gen.close()
 
 
-def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], max_tokens: int,
+def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], caps: Sequence[int],
             index: dict[int, int], got: dict[int, list[int]]) -> None:
     """Insert the `moving` sequences into `gen` (each its own cache, its
     unfed next id as the prompt) and let go of them: `moving` is emptied
@@ -569,7 +599,7 @@ def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], max_tokens: 
     if not moving:
         return
     uids = gen.insert([m.answer[-1:] for m in moving],
-                      max_tokens=[max_tokens - len(m.answer) for m in moving],
+                      max_tokens=[caps[m.index] - len(m.answer) for m in moving],
                       caches=[m.cache for m in moving],
                       all_tokens=[list(prompts[m.index]) + m.answer[:-1] for m in moving])
     for u, m in zip(uids, moving, strict=True):
@@ -609,10 +639,10 @@ def _prefilling(gen) -> bool:
 
 
 def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
-           max_tokens: int) -> tuple[list[tuple[int, list[int]]], list[_Live]]:
+           caps: Sequence[int]) -> tuple[list[tuple[int, list[int]]], list[_Live]]:
     """The generator's live sequences with their own extracted caches and the
     next id each sampled (mlx-lm's GenerationBatch keeps it unfed) ->
-    (sequences that id finishes: EOS or the length cap, as (prompt index,
+    (sequences that id finishes: EOS or their length cap, as (prompt index,
     answer)), (the rest, to move)."""
     batch = gen._generation_batch
     if not len(batch):
@@ -624,7 +654,7 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
         t, answer = int(nxt[k]), got[u]
         if t in eos:
             done.append((index[u], answer))
-        elif len(answer) + 1 >= max_tokens:
+        elif len(answer) + 1 >= caps[index[u]]:
             done.append((index[u], [*answer, t]))
         else:
             for c in caches[u][0]:
@@ -633,23 +663,44 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
     return done, live
 
 
-def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch_size: int,
+@dataclass(frozen=True)
+class Job:
+    """One answer to write: its prompt row (id, messages, category,
+    holdout), the rendered prompt ids, the answer ids already written (a
+    continued answer's; empty for a fresh one) and the fields its record
+    adds (a continuation's provenance)."""
+    row: dict
+    prompt: list[int]
+    before: list[int] = dataclasses.field(default_factory=list)
+    extra: dict = dataclasses.field(default_factory=dict)
+
+
+def fresh_jobs(tok, rows: Sequence[dict]) -> list[Job]:
+    """A prompt file's rows to answer from scratch."""
+    return [Job(r, chat_prompt(tok, r["messages"])) for r in rows]
+
+
+def generate_local(model, tok, todo: list[Job], out: Path, how: Sampling, batch_size: int,
                    log: Callable[[str], None], check: Callable[[], None] | None = None,
                    admission: Admission | None = None) -> None:
-    """Answer `todo` with a loaded model, `batch_size` live conversations at
-    a time (`continuous_answers`), appending each answer to `out` as it
-    finishes, so a pause (`check` raising memory.MemoryPressure) keeps every
-    finished answer and a rerun resumes by id. `admission`: as
-    continuous_answers."""
+    """Write `todo` with a loaded model, `batch_size` live conversations at a
+    time (`continuous_answers`, each from its prompt plus the answer it
+    already has, until EOS or a whole answer of `how.max_tokens`),
+    appending each answer to `out` as it finishes, so a pause (`check`
+    raising memory.MemoryPressure) keeps every finished answer and a rerun
+    resumes by id. `admission`: as continuous_answers."""
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
     if how.seed >= 0:
         mx.random.seed(how.seed)
-    prompts = [chat_prompt(tok, r["messages"]) for r in todo]
+    prefixes = [[*j.prompt, *j.before] for j in todo]
+    caps = [how.max_tokens - len(j.before) for j in todo]
     with _answer_sink(out, len(todo), log) as put:
-        for i, ids in continuous_answers(model, tok, prompts, make_sampler(temp=how.temp),
-                                         how.max_tokens, batch_size, check, admission):
-            put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
+        for i, ids in continuous_answers(model, tok, prefixes, make_sampler(temp=how.temp),
+                                         caps, batch_size, check, admission):
+            j, answer = todo[i], ids[len(todo[i].prompt):]
+            stop = STOP_LENGTH if len(answer) >= how.max_tokens else STOP_EOS
+            put({**answer_row(tok, j.row, j.prompt, answer, stop), **j.extra})
 
 
 def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:
