@@ -467,24 +467,17 @@ def cmd_train(a) -> int:
     sched = distill_train.schedule(tg, cfg.batch_size)
     for w in distill_train.schedule_warnings(sched) if sched else []:
         _log(f"WARNING: {w}")
-    steps = distill_train.step_shapes(tg, sched, cfg.batch_size)
-    prior = distill_train.State.read(run) if run.exists() else None
+    # a bucketed valid split is ONE canary, pooled over its buckets
+    canaries = [targets.open_targets(c, cfg.canary_rows, cfg.prefix)
+                for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]
+                ] if cfg.eval_every else []
     art = Artifact.open(artifact)
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
-    held = largest if cfg.stream == "disk" else sizes.latent_weights
     trained = _trained_sizes(art, cfg)
-    # every shape a step can take is priced; the dearest guards the run
-    mem = memory.guard(max(distill_train.memory_estimate(
-        art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
-        prior.memory.get("step_peak_bytes") if prior else None,
-        int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
-                                                         cfg.stream)),
-        distill_train.activation_scale(art.config),
-        distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
-                                  vocab_size(art.config), trained.upcast_width),
-        distill_train.trained_bytes(*trained.held(cfg.stream))) for seq, rows in steps),
-        "this training step", a.force_memory, _log)
+    mem = _train_guard(a, cfg, art, tg, sched, canaries,
+                       distill_train.State.read(run) if run.exists() else None,
+                       largest if cfg.stream == "disk" else sizes.latent_weights, trained)
     # disk mode reads a layer when it runs; nothing is read up front
     model, _ = load_artifact(artifact, lazy=cfg.stream == "disk")
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
@@ -511,10 +504,6 @@ def cmd_train(a) -> int:
                                                   a.parity_tol, heads[0].meta["top_k"], _log)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
-    # a bucketed valid split is ONE canary, pooled over its buckets
-    canaries = [targets.open_targets(c, cfg.canary_rows, cfg.prefix)
-                for c in [*targets.valid_split(cache), *map(Path, a.canary_cache)]
-                ] if cfg.eval_every else []
     _log(f"{len(tg)} target rows x {tg.seq_len}"
          + (f" (buckets {sched.sizes}, rows per step {sched.rows})" if sched else "")
          + f", {len(canaries)} canary caches; teacher {tg.meta.get('teacher')}")
@@ -531,6 +520,32 @@ def cmd_train(a) -> int:
         raise
     return 0
 
+
+
+def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: list,
+                 prior: distill_train.State | None, held: int,
+                 trained: distill_train.TrainedSizes) -> dict:
+    """memory.guard before the model loads, on the dearest of: every shape
+    a training step can take (`step_shapes`: each bucket's rows and length)
+    and every canary cache's forward at the canary batch (`canary_bytes`,
+    beside the training state), so a long canary cannot outgrow the step."""
+    from vqlab.family.model_loader import vocab_size
+    vocab = vocab_size(art.config)
+    latent = int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
+                                                              cfg.stream))
+    state = distill_train.trained_bytes(*trained.held(cfg.stream))
+    est = [distill_train.memory_estimate(
+        art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
+        prior.memory.get("step_peak_bytes") if prior else None, latent,
+        distill_train.activation_scale(art.config),
+        distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
+                                  vocab, trained.upcast_width), state)
+        for seq, rows in distill_train.step_shapes(tg, sched, cfg.batch_size)]
+    rows = distill_train.canary_batch(sched, cfg.batch_size)
+    est += [distill_train.canary_bytes(art.size(), min(rows, len(t)), t.seq_len, vocab,
+                                       latent + state)
+            for c in canaries for t in (c.caches if isinstance(c, targets.Bucketed) else (c,))]
+    return memory.guard(max(est), "this training step", a.force_memory, _log)
 
 
 def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:

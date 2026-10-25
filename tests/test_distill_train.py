@@ -808,3 +808,11 @@ def test_schedule_warnings_name_a_thin_long_bucket_and_a_wide_gap():
     w = T.schedule_warnings(T.BucketSchedule.plan([8, 32], [4, 4], 8))
     assert len(w) == 2 and "2 row(s)" in w[0] and "4.0x" in w[1]
     assert T.BucketSchedule.plan([8], [4], 2).as_json()["weighting"] == "conversation-uniform"
+
+
+def test_a_canary_forward_is_priced_at_its_rows_and_length_beside_the_state():
+    from vqlab.core.source import mem_estimate
+    want = mem_estimate.topk_forward_bytes(GIB, 2, 64, 100) + 5
+    assert T.canary_bytes(GIB, 2, 64, 100, 5) == want
+    assert T.canary_batch(None, 3) == 3
+    assert T.canary_batch(T.BucketSchedule.plan([8, 32], [4, 4], 8), 8) == 2

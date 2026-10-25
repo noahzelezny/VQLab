@@ -684,6 +684,10 @@ def test_a_bucketed_train_run_through_the_command(tmp_path, monkeypatch):
     real = distill_train.memory_estimate
     monkeypatch.setattr(distill_train, "memory_estimate",
                         lambda *a, **k: seen.append(a[1]) or real(*a, **k))
+    canary = []
+    real_c = distill_train.canary_bytes
+    monkeypatch.setattr(distill_train, "canary_bytes",
+                        lambda *a: canary.append(a[1:3]) or real_c(*a))
     run = tmp_path / "run"
     argv = ["train", "--artifact", str(base), "--targets", str(root), "--out", str(run),
             "--train", "lora-attn", "--steps", "4", "--lora-rank", "2", "--lr", "1e-3",
@@ -691,6 +695,7 @@ def test_a_bucketed_train_run_through_the_command(tmp_path, monkeypatch):
             "--eval-every", "4", "--no-canary-stop"]
     assert distill.main(argv) == 0
     assert seen == [8 * 4, 32 * 1]                  # each bucket's step tokens priced
+    assert canary == [(1, 8)]          # the valid canary at the canary batch (1 row)
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     assert rec["data"]["sizes"] == [8, 32] and rec["data"]["rows_per_step"] == [4, 1]
     state = json.loads((run / distill_train.STATE).read_text())

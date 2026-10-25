@@ -664,6 +664,21 @@ class Canaries:
         return [pooled, parts] if len(parts) > len(pooled) else [pooled]
 
 
+def canary_batch(sched: BucketSchedule | None, batch_size: int) -> int:
+    """Rows a canary forward takes: the run's batch, or a bucketed run's
+    longest bucket's rows (no canary forward holds more rows of that
+    length than a training step does)."""
+    return batch_size if sched is None else sched.rows[-1]
+
+
+def canary_bytes(artifact_bytes: int, rows: int, seq: int, vocab: int, held: int = 0) -> int:
+    """A canary forward's peak: the same top-k forward score kl prices
+    (mem_estimate.topk_forward_bytes: the weights and the rows' logits;
+    outside the gradient transform sdpa runs fused, no T^2 scores), plus
+    the training state `held` beside it (masters, Adam, latents)."""
+    return mem_estimate.topk_forward_bytes(artifact_bytes, rows, seq, vocab) + held
+
+
 def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
     """Mean top-k KL (the `score kl` number, topk_cache.topk_kl) over a
     canary cache."""
@@ -1056,7 +1071,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     # a bucketed run's canaries batch as its longest bucket does, so no
     # canary forward holds more than a training step's rows of that length
     canary = Canaries(tuple(canaries) if cfg.eval_every else (), strategy,
-                      cfg.batch_size if sched is None else sched.rows[-1])
+                      canary_batch(sched, cfg.batch_size))
     with strategy.graph():
         if not state.canary and canary.groups:
             state.canary.append([0, *canary.evaluate()])
