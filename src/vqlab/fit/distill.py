@@ -959,7 +959,8 @@ def _train_write_args(r: argparse.ArgumentParser) -> None:
                    help="run past --max-write-gb anyway (recorded in state.json)")
     r.add_argument("--no-save", action="store_true",
                    help="a measurement: run the steps, parity and memory guard as usual but "
-                        "write only state.json (step_peak_bytes), run.json and loss.jsonl; no "
+                        "write only state.json (step_peak_bytes), run.json, loss.jsonl (and a "
+                        "vq-latent run's codes.jsonl); no "
                         "checkpoint, snapshot, init, best or final, so nothing resumes, "
                         "exports or scores from it")
 
@@ -988,7 +989,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "groups it did not train start from the base, Adam starts fresh")
     r.add_argument("--steps", type=int, default=200,
                    help="steps to train (0 with --no-save: the parity gate alone, recorded "
-                        "in run.json)")
+                        "in run.json; the memory guard still prices a full training step)")
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,
                    help="the affine group's own lr (0: --lr); its scales are sharp "
