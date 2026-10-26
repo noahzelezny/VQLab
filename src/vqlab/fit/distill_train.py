@@ -1311,9 +1311,17 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
 ESTIMATE_REF_SHAPE = 2048 * 40          # hidden_size x num_hidden_layers of the 35B
 ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at the ref shape)
     "": (0.44, 21.1),          # through (1024, 28.9 GiB) and (4096, 92.2 GiB)
-    "resident": (1.118, 2.386),   # the 2026-10-25 fit above
-    "disk": (0.1, 2.386),      # a layer's weights at a time, the resident slope
+    # the fit's 2.386 GiB per 1k less the two terms extra_bytes bills itself
+    # streamed: the head's logits (vocabulary, not shape: 0.947 at the 35B's
+    # 248320) and the kept boundary hiddens (0.156 at the ref shape)
+    "resident": (1.118, 1.283),
+    "disk": (0.1, 1.283),      # a layer's weights at a time, the resident body slope
 }
+# The head's logits scale with the vocabulary and the boundaries with the
+# shape, so a dense 2B (Qwen3.5-2B VQ-4.6, 1.69 GiB, hidden 2048 x 24 layers,
+# the 35B's vocabulary) is priced at 11.1 / 21.7 GiB at 4096 / 8192 tokens
+# against 10.33 / 20.71 measured on the M4 (the body-only shape scaling
+# priced it at 9.54 / 18.74, under); the 8-bit 35B stays over-priced.
 # the streamed seeds are one artifact's exact fit: their estimate carries the
 # same margin as a run's own measured peak (MEASURED_MARGIN)
 MARGINED_SEEDS = frozenset({"resident", "disk"})
@@ -1419,7 +1427,17 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     out += rows * seq * lora_width * mem_estimate.FP32_BYTES * LORA_UPCAST_COPIES
     out += attention_excess_bytes(cfg, model_cfg, seq) - head_saving_bytes(cfg, seq, vocab)
     out -= scan_saving_bytes(cfg, model_cfg, seq) + mlp_saving_bytes(cfg, model_cfg, seq)
-    return out + (boundary_bytes(model_cfg, cfg.batch_size, seq) if cfg.stream else 0)
+    if cfg.stream:      # the streamed seeds' body slope bills neither (ESTIMATE_COEFFS)
+        out += head_logit_bytes(seq, vocab) + boundary_bytes(model_cfg, cfg.batch_size, seq)
+    return out
+
+
+def head_logit_bytes(seq: int, vocab: int) -> int:
+    """One row's head logits and their gradient (HEAD_LOGIT_COPIES, bf16):
+    a streamed step's per-token cost that follows the vocabulary, not the
+    model's shape."""
+    return mem_estimate.logits_bytes(seq, vocab, mem_estimate.BF16_BYTES,
+                                     mem_estimate.HEAD_LOGIT_COPIES)
 
 
 def scan_saving_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:

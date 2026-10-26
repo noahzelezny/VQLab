@@ -381,8 +381,22 @@ def test_the_resident_seed_reproduces_its_measured_rows_with_the_margin():
     w = int(14.49 * GIB)
     for tokens, measured in ((4096, 27.25), (8192, 41.30), (12288, 58.37)):
         est = T.memory_estimate(w, tokens, "resident",
-                                extra=T.attention_excess_bytes(res, cfg35, tokens))
-        assert est / GIB == pytest.approx(measured * T.MEASURED_MARGIN, rel=2e-3)
+                                extra=T.extra_bytes(res, cfg35, tokens, 248320))
+        assert est / GIB == pytest.approx(measured * T.MEASURED_MARGIN, rel=3e-3)
+
+
+def test_the_resident_seed_prices_the_dense_2b_above_its_measurement():
+    """Qwen3.5-2B VQ-4.6 (1.69 GiB, 2048 x 24, 8 heads, the 35B's
+    vocabulary), resident, measured 10.33 / 20.71 GiB at 4096 / 8192 on the
+    M4: the head's vocabulary term keeps the price above both."""
+    cfg2b = {"hidden_size": 2048, "num_hidden_layers": 24, "num_attention_heads": 8,
+             "full_attention_interval": 4}
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    for tokens, measured in ((4096, 10.33), (8192, 20.71)):
+        est = T.memory_estimate(int(1.69 * GIB), tokens, "resident",
+                                shape=T.activation_scale(cfg2b),
+                                extra=T.extra_bytes(res, cfg2b, tokens, 248320)) / GIB
+        assert measured < est < 1.15 * measured
 
 
 def test_memory_estimate_scales_activations_by_shape_not_bytes():
@@ -390,9 +404,12 @@ def test_memory_estimate_scales_activations_by_shape_not_bytes():
     resident at 4096; the old bytes-scaled slope said 88.5. The estimate
     stays above the measurement and within 1.2x of it, and a half-width
     model's activation term halves."""
-    cfg = {"text_config": {"hidden_size": 2048, "num_hidden_layers": 40}}
+    cfg = {"text_config": {"hidden_size": 2048, "num_hidden_layers": 40,
+                           "num_attention_heads": 16}}
     shape = T.activation_scale(cfg)
-    est = T.memory_estimate(int(35.8 * GIB), 4096, "resident", shape=shape) / GIB
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    est = T.memory_estimate(int(35.8 * GIB), 4096, "resident", shape=shape,
+                            extra=T.extra_bytes(res, cfg, 4096, 248320)) / GIB
     assert shape == 1.0 and 52.8 < est < 1.2 * 52.8
     half = T.activation_scale({"hidden_size": 1024, "num_hidden_layers": 40})
     w = int(10 * GIB)
@@ -561,8 +578,9 @@ def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():
     assert T.extra_bytes(dataclasses.replace(rest, loss="tempered"), model, 10, 100) == 0
     streamed = dataclasses.replace(rest, stream="resident")
     scores = int(T.STREAMED_SCORE_COPIES * 2 * 10 * 10 * 4)       # the measured T^2 term
+    head = 2 * 2 * 10 * 100                                         # its logits + gradient
     assert (T.extra_bytes(streamed, model, 10, 100)
-            == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2 + scores)
+            == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2 + scores + head)
     assert T.memory_estimate(GIB, 1024, extra=7) - T.memory_estimate(GIB, 1024) == 7
 
 
