@@ -1069,7 +1069,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "row's T x T; equal to the whole row up to summation order. Each "
                         "chunk attends over every key under an explicit mask (no causal "
                         "block skip), so the scores cost ~2x the FLOPs of the whole "
-                        "row's (0: whole rows)")
+                        "row's, and it saved no memory on the 35B resident (41.37 vs 41.31 "
+                        "GiB at 8192): an exact opt-in, priced at no saving (0: whole "
+                        "rows)")
     r.add_argument("--mlp-chunk", type=int, default=0, metavar="N",
                    help="run each layer's MLP / MoE block over position chunks of N, each "
                         "recomputed in backward: one chunk's routed activations alive; "

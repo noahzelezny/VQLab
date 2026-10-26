@@ -1330,10 +1330,6 @@ MARGINED_SEEDS = frozenset({"resident", "disk"})
 # 6.02 B a head, ~1.5 copies (MLX's sdpa backward holds fewer than the
 # three of mem_estimate.ATTN_SCORE_COPIES)
 STREAMED_SCORE_COPIES = 1.505
-# the share of the scores' modelled saving --attn-chunk delivers streamed:
-# on the M4, chunk 1024 at 8192 tokens saved 2.6 GiB of the 5.27 the
-# chunk x T model says (one measurement; the rest is held elsewhere)
-STREAMED_ATTN_CHUNK_SAVED = 0.49
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
 # a vq-latent weight's resident bytes, by part. Calibrated on Qwen3.5-2B
 # d4-K256 (0.92 G latent weights): fp32 + Adam in memory peaked at 24.2 GiB
@@ -1493,9 +1489,8 @@ SEED_FIT_SEQS = {"": (1024, 4096)}
 def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     """The materialized attention scores (mem_estimate.attention_scores_bytes)
     the linear seeds miss at `seq`. Streamed, the seed is linear and this is
-    the measured T^2 term: one row's scores at STREAMED_SCORE_COPIES, over
-    the modelled chunk x T saving under `--attn-chunk` taken at the share
-    the M4 measured (STREAMED_ATTN_CHUNK_SAVED). In memory, a quadratic
+    the measured T^2 term: one row's scores at STREAMED_SCORE_COPIES, with
+    or without `--attn-chunk` (it measured no saving). In memory, a quadratic
     b x seq^2 over its chord through SEED_FIT_SEQS is b (seq - s1)(seq - s2),
     counted past s2 only.
     Live at once: one row streamed (one layer at a time), the batch in
@@ -1507,14 +1502,11 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     once a chunk is under the fitted length, a correction to the slope."""
     chunked = 0 < cfg.attn_chunk < seq
     if cfg.stream:
-        whole = mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
-                                                    copies=STREAMED_SCORE_COPIES)
-        if not chunked:
-            return whole
-        chunk = mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
-                                                    copies=STREAMED_SCORE_COPIES,
-                                                    queries=cfg.attn_chunk)
-        return int(whole - STREAMED_ATTN_CHUNK_SAVED * (whole - chunk))
+        # --attn-chunk is priced at no saving: since every chunk attends over
+        # every key, the M4 measured none (41.37 GiB chunked, 41.31 whole at
+        # 8192 tokens of the VQ-3.4 35B resident)
+        return mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
+                                                   copies=STREAMED_SCORE_COPIES)
     s1, s2 = SEED_FIT_SEQS[cfg.stream]
     if seq <= s2 and not chunked:
         return 0

@@ -929,8 +929,8 @@ def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
     b = 3 * 16 * 4
     chunked = dataclasses.replace(res, attn_chunk=2048)
     # streamed: one chunk's scores at the measured copies
-    whole, part = int(1.505 * 16 * 4 * 18432 ** 2), int(1.505 * 16 * 4 * 2048 * 18432)
-    assert T.attention_excess_bytes(chunked, cfg35, 18432) == int(whole - 0.49 * (whole - part))
+    whole = int(1.505 * 16 * 4 * 18432 ** 2)
+    assert T.attention_excess_bytes(chunked, cfg35, 18432) == whole       # no saving priced
     assert T.attention_excess_bytes(res, cfg35, 18432) == int(1.505 * 16 * 4 * 18432 ** 2)
     assert T.attention_excess_bytes(dataclasses.replace(res, attn_chunk=32768), cfg35,
                                     18432) == T.attention_excess_bytes(res, cfg35, 18432)
