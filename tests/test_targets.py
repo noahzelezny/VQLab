@@ -297,3 +297,24 @@ def test_a_bucketed_row_cap_is_a_total_shared_by_the_buckets(tmp_path):
 def test_rows_for_holds_padded_tokens_with_a_floor_of_one():
     assert T.rows_for(4, [8, 16, 64]) == [4, 2, 1]
     assert T.rows_for(1, [2048, 18432]) == [1, 1]
+
+
+def test_a_prefix_past_the_row_is_refused_and_one_equal_to_it_is_the_row(tmp_path):
+    teacher = sm.tiny_lm()
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), np.int32), tmp_path / "c")
+    assert T.Targets.load(cache, prefix=16).seq_len == 16
+    x, idx, lp, _ = T.Targets.load(cache, prefix=16).batch(range(2))
+    assert x.shape[1] == idx.shape[1] == lp.shape[1] == 16
+    assert T.Targets.load(cache, prefix=17).seq_len == 16          # a canary: the row
+    with pytest.raises(DistillError, match="--prefix 17 is longer"):
+        T.Targets.load(cache, prefix=17, strict=True)                # training: refused
+
+
+def test_a_token_file_longer_than_the_topk_is_cut_to_the_scored_positions(tmp_path):
+    teacher = sm.tiny_lm()
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), np.int32), tmp_path / "c")
+    mx.save_safetensors(str(cache / topk_cache.TOKENS),
+                        {"tokens": mx.zeros((2, 17), dtype=mx.int32)})   # one position more
+    t = T.Targets.load(cache)
+    x, idx, _, _ = t.batch(range(2))
+    assert t.seq_len == 16 and x.shape[1] == idx.shape[1] == 16

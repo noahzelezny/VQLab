@@ -873,3 +873,13 @@ def test_no_save_refuses_what_it_cannot_measure():
                        (["--steps", "0", "--parity-tokens", "0"], "parity gate alone")):
         with pytest.raises(SystemExit, match=msg):
             distill.main([*train, *extra])
+
+
+def test_train_refuses_a_prefix_past_the_targets_rows_before_loading(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    base, cache = _tiny_run_inputs(tmp_path)
+    loaded = _machine(monkeypatch, 96, 96)
+    with pytest.raises(SystemExit, match="--prefix 17 is longer"):
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                      "--out", str(tmp_path / "run"), "--prefix", "17"])
+    assert not loaded

@@ -543,7 +543,7 @@ def cmd_train(a) -> int:
         config.require_storage(cfg.page_dir)
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact, vocab_size
-    tg = targets.open_targets(cache, prefix=cfg.prefix)
+    tg = targets.open_targets(cache, prefix=cfg.prefix, strict=True)
     sched = distill_train.schedule(tg, cfg.batch_size)
     for w in distill_train.schedule_warnings(sched) if sched else []:
         _log(f"WARNING: {w}")

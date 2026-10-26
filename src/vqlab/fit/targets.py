@@ -79,21 +79,29 @@ class Targets:
     weights: np.ndarray | None = None   # [N, S] float32 loss weights (topk_cache.WEIGHTS)
 
     @classmethod
-    def load(cls, cache: Path, rows: int | None = None, prefix: int = 0) -> Targets:
+    def load(cls, cache: Path, rows: int | None = None, prefix: int = 0,
+             strict: bool = False) -> Targets:
         """`rows` caps the row count; `prefix` keeps each row's first `prefix`
         positions only (0: all). A prefix is exact: the teacher's top-k at
         position p saw positions 0..p, which the prefix keeps. A window
         starting later would not (the student would see less context than
-        the teacher did)."""
+        the teacher did). The row is as long as the cache's top-k positions
+        (a token file one longer would otherwise reach a position the
+        teacher never scored). A prefix past it keeps the whole row, or with
+        `strict` (a run's training targets) is refused."""
         cache = Path(cache)
         meta = read_json(cache / topk_cache.META)
         toks = np.array(mx.load(str(cache / topk_cache.TOKENS))["tokens"])
-        n = len(toks) if rows is None else min(rows, len(toks))
-        s = toks.shape[1] if not prefix else min(prefix, toks.shape[1])
         top = cache / topk_cache.TOPK
+        idx = topk_cache.mapped(top, "indices")
+        row = min(toks.shape[1], idx.shape[1])
+        if strict and prefix > row:
+            raise DistillError(f"--prefix {prefix} is longer than {cache}'s rows ({row} "
+                               f"positions the teacher scored)")
+        n = len(toks) if rows is None else min(rows, len(toks))
+        s = min(prefix, row) if prefix else row
         w = topk_cache.read_weights(cache)
-        return cls(toks[:n, :s], topk_cache.mapped(top, "indices")[:n],
-                   topk_cache.mapped(top, "logprobs")[:n], meta,
+        return cls(toks[:n, :s], idx[:n], topk_cache.mapped(top, "logprobs")[:n], meta,
                    None if w is None else w[:n, :s])
 
     def __len__(self) -> int:
@@ -244,12 +252,12 @@ class Bucketed:
         return max(t.max_index() for t in self.caches)
 
 
-def open_targets(path: Path, rows: int | None = None, prefix: int = 0
-                 ) -> Targets | Bucketed:
+def open_targets(path: Path, rows: int | None = None, prefix: int = 0,
+                 strict: bool = False) -> Targets | Bucketed:
     """A split as a run reads it: one cache, or a bucketed set (`prefix`
     would clip a bucket's rows, so it is refused there)."""
     if not is_bucketed(path):
-        return Targets.load(path, rows, prefix)
+        return Targets.load(path, rows, prefix, strict)
     if prefix:
         raise DistillError(f"{path} is length-bucketed: --prefix would clip its rows")
     return Bucketed.load(path, rows)
