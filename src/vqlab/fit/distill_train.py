@@ -1176,10 +1176,16 @@ def _take_step(strategy: Strategy, targets: Targets | Bucketed,
                ) -> tuple[float, int]:
     """Step `state.step` of the data order -> (its loss, its row length).
     The first step at the longest row length records the peak a resume
-    prices its step at (a shorter bucket's would under-price it)."""
+    prices its step at (a shorter bucket's would under-price it), the MLX
+    peak reset just before it so the load, the parity gate and a canary do
+    not count."""
     batch, seq = step_batch(targets, sched, cfg.batch_size, cfg.seed, state.step)
+    record = "step_peak_bytes" not in state.memory and seq == targets.seq_len
+    if record:
+        # the step's own peak: not the load's, the parity gate's or a canary's
+        mx.reset_peak_memory()
     loss = strategy.step(batch)
-    if "step_peak_bytes" not in state.memory and seq == targets.seq_len:
+    if record:
         state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
     return loss, seq
 
@@ -1771,8 +1777,11 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     n = parity_tokens(cfg, n_tokens, tokens.shape[1])
     if n > n_tokens:
         log(f"parity on {n} tokens (past the attention / scan / MLP chunk)")
+    mx.reset_peak_memory()
     rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
-    rep["tol"] = tol          # rep["tokens"] is parity's own count, n
+    # its own peak, apart from the step's (_take_step resets before it measures)
+    rep.update(tol=tol, peak_bytes=int(mx.get_peak_memory()))
+    mx.reset_peak_memory()
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
         f"{rep['argmax_agreement']:.4f}")

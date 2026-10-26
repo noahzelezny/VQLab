@@ -392,6 +392,7 @@ def test_parity_gate_records_the_kl_beside_the_logit_diff():
     rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
     assert rep["tokens"] == 16 and rep["tol"] == 1e-2 and rep["top_k"] == 8
     assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
+    assert rep["peak_bytes"] > 0               # parity's own, recorded apart
     assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}
 
 
@@ -1022,3 +1023,16 @@ def test_the_parity_forward_is_priced_at_its_raised_tokens():
             + mem_estimate.logits_bytes(2048, 248320, 2, 2)
             + mem_estimate.logits_bytes(512, 248320, copies=T.PARITY_SLICE_COPIES))
     assert got == want
+
+
+def test_the_recorded_step_peak_is_the_steps_alone(tmp_path):
+    """A peak reached before the first step (the load, the parity gate, the
+    step-0 canary) is not the step's: the counter is reset just before it."""
+    student, tg = _student_and_targets(tmp_path)
+    run = tmp_path / "run"
+    run.mkdir()
+    big = mx.zeros((64, 1024, 1024))                  # 256 MiB, before any step
+    mx.eval(big)
+    del big
+    st = T.train(student, tg, run, _cfg(1), [], lambda *_a: None)
+    assert 0 < st.memory["step_peak_bytes"] < 128 * 2**20
