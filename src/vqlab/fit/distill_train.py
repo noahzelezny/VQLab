@@ -1776,7 +1776,8 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     attn, scan, mlp = (cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else (0, 0, 0)
     n = parity_tokens(cfg, n_tokens, tokens.shape[1])
     if n > n_tokens:
-        log(f"parity on {n} tokens (past the attention / scan / MLP chunk)")
+        log(f"parity on {n} tokens, not {n_tokens}: past the widest chunk "
+            f"(attention {attn}, scan {scan}, MLP {mlp}), up to the row's {tokens.shape[1]}")
     mx.reset_peak_memory()
     rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
     # its own peak, apart from the step's (_take_step resets before it measures)

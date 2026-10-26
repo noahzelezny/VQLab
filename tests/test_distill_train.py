@@ -934,8 +934,11 @@ def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
                         lambda m, t, k, a=0, s=0, ml=0: seen.append((t.shape[1], a, s))
                         or real(m, t, k, a, s, ml))
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
-    rep = T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None, cfg)
+    said = []
+    rep = T.parity_gate(student, tokens, 4, 1e-2, 8, said.append, cfg)
     assert seen == [(21, 8, 20)] and rep["tokens"] == 21 and rep["max_rel_diff"] <= 1e-2
+    assert any("parity on 21 tokens, not 4" in m and "attention 8, scan 20, MLP 0" in m
+               for m in said)
     T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
                   dataclasses.replace(cfg, attn_chunk=200, scan_chunk=0))
     assert seen[-1] == (64, 200, 0)                  # capped at the row
