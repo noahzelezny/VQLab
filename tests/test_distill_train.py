@@ -1066,3 +1066,24 @@ def test_the_recorded_step_peak_is_the_steps_alone(tmp_path):
     del big
     st = T.train(student, tg, run, _cfg(1), [], lambda *_a: None)
     assert 0 < st.memory["step_peak_bytes"] < 128 * 2**20
+
+
+def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_path):
+    student, tg = _student_and_targets(tmp_path, rows=2, seq=16)
+    base = sm.save_tiny_artifact(student, tmp_path / "base")
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2, steps=1)
+    first = tmp_path / "runs" / "a"
+    first.mkdir(parents=True)
+    import json
+    (first / T.RUN_JSON).write_text(json.dumps(
+        T.run_record(base, tmp_path / "targets", [], cfg, T.masters(student)[1])))
+    st = T.train(student, tg, first, _cfg(1, batch_size=2), [], lambda *_a: None)
+    assert st.memory["step_shape"] == [16, 2]
+    new = tmp_path / "runs" / "b"
+    peak = T.sibling_peak(new, base, cfg, (16, 2))
+    assert peak == st.memory["step_peak_bytes"]
+    assert T.sibling_peak(new, base, cfg, (32, 2)) is None                 # another shape
+    other = dataclasses.replace(cfg, mlp_chunk=8)
+    assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature
+    assert T.sibling_peak(new, tmp_path / "elsewhere", cfg, (16, 2)) is None
+    assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0

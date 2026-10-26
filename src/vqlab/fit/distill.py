@@ -610,7 +610,9 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
                  prior: distill_train.State | None, held: int,
                  trained: distill_train.TrainedSizes) -> dict:
     """memory.guard before the model loads, on the dearest of: every shape
-    a training step can take (`step_shapes`: each bucket's rows and length),
+    a training step can take (`step_shapes`: each bucket's rows and length;
+    priced from this run's measured peak, else a sibling run's on the same
+    artifact and shape, `sibling_peak`, else the seeds),
     every canary cache's forward at the canary batch (`canary_bytes`,
     beside the training state), so a long canary cannot outgrow the step,
     and the parity gate's forward (`parity_bytes`)."""
@@ -621,7 +623,9 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
     est = [distill_train.memory_estimate(
         art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
-        prior.memory.get("step_peak_bytes") if prior else None, latent,
+        prior.memory.get("step_peak_bytes") if prior
+        else distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows)),
+        latent,
         distill_train.activation_scale(art.config),
         distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
                                   vocab, trained.upcast_width), state)

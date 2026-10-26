@@ -1189,6 +1189,7 @@ def _take_step(strategy: Strategy, targets: Targets | Bucketed,
     loss = strategy.step(batch)
     if record:
         state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
+        state.memory["step_shape"] = [seq, int(batch[0].shape[0])]     # what it measured
     return loss, seq
 
 
@@ -1502,6 +1503,43 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     b = mem_estimate.attention_scores_bytes(model_cfg, rows, 1, live)
     real = b * seq * (cfg.attn_chunk if chunked else seq)
     return real - b * ((s1 + s2) * seq - s1 * s2)
+
+
+# TrainConfig fields that decide a step's memory: two runs of one artifact
+# agreeing on these (and on the step's row length and rows) peak alike
+MEMORY_FIELDS = ("groups", "stream", "batch_size", "loss", "grad_checkpoint", "prefix",
+                 "device", "cpu_stream_load", "latent_dtype", "latent_opt", "latent_layers",
+                 "lora_rank", "lora_rank_experts", "loss_chunk", "attn_chunk", "scan_chunk",
+                 "mlp_chunk")
+
+
+def memory_signature(config: Mapping) -> dict:
+    """A run record's config (as_json: late fields only when set) reduced to
+    MEMORY_FIELDS, every absent field at its default."""
+    defaults = {f.name: f.default for f in dataclasses.fields(TrainConfig)
+                if f.default is not dataclasses.MISSING}
+    return {k: config.get(k, defaults.get(k)) for k in MEMORY_FIELDS}
+
+
+def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int]
+                 ) -> int | None:
+    """The largest step peak another run beside `run` measured on the same
+    artifact with the same memory signature at the same step shape (row
+    length, rows): the per-artifact measurement a new run's guard prices
+    with in place of the seeds; None when no such run exists."""
+    want = memory_signature(cfg.as_json())
+    found = []
+    for rec_f in Path(run).parent.glob(f"*/{RUN_JSON}"):
+        other = rec_f.parent
+        if other == Path(run) or not (other / STATE).exists():
+            continue
+        rec = read_json(rec_f)
+        mem = read_json(other / STATE).get("memory", {})
+        if (rec.get("artifact") == str(Path(artifact).resolve())
+                and memory_signature(rec.get("config", {})) == want
+                and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")):
+            found.append(int(mem["step_peak_bytes"]))
+    return max(found) if found else None
 
 
 class TrainedSizes(NamedTuple):
