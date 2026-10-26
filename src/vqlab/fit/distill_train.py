@@ -1542,8 +1542,14 @@ def memory_signature(config: Mapping) -> dict:
     return {k: config.get(k, defaults.get(k)) for k in MEMORY_FIELDS}
 
 
+class SiblingPeak(NamedTuple):
+    """A step peak another run measured, and the run that measured it."""
+    peak: int
+    run: Path
+
+
 def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int]
-                 ) -> int | None:
+                 ) -> SiblingPeak | None:
     """The largest step peak another run beside `run` measured on the same
     artifact (its bytes: run.json's artifact_fingerprint, wherever the
     artifact lives) with the same memory signature at the same step shape (row
@@ -1566,7 +1572,7 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
                 and memory_signature(rec.get("config", {})) == want
                 and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")
                 and provenance.fingerprint_matches(artifact, rec["artifact_fingerprint"])):
-            found.append(int(mem["step_peak_bytes"]))
+            found.append(SiblingPeak(int(mem["step_peak_bytes"]), other))
     return max(found) if found else None
 
 

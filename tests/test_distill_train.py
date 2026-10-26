@@ -1099,7 +1099,7 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert st.memory["step_shape"] == [16, 2]
     new = tmp_path / "runs" / "b"
     peak = T.sibling_peak(new, base, cfg, (16, 2))
-    assert peak == st.memory["step_peak_bytes"]
+    assert peak == (st.memory["step_peak_bytes"], first)
     assert T.sibling_peak(new, base, cfg, (32, 2)) is None                 # another shape
     other = dataclasses.replace(cfg, mlp_chunk=8)
     assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature

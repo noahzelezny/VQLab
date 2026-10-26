@@ -883,3 +883,30 @@ def test_train_refuses_a_prefix_past_the_targets_rows_before_loading(tmp_path, m
         distill.main(["train", "--artifact", str(base), "--targets", str(cache),
                       "--out", str(tmp_path / "run"), "--prefix", "17"])
     assert not loaded
+
+
+def test_a_second_run_says_it_was_priced_from_its_sibling(tmp_path, monkeypatch, capsys):
+    import numpy as np
+
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "targets")
+
+    def load(path, lazy=False):           # the weights, without a tokenizer
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+
+    def train(out):
+        return distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                             "--out", str(tmp_path / "runs" / out), "--train", "lora-attn",
+                             "--steps", "1", "--lora-rank", "2", "--device", "cpu",
+                             "--parity-tokens", "0"])
+    assert train("a") == 0
+    capsys.readouterr()
+    assert train("b") == 0
+    got = capsys.readouterr()
+    said = got.out + got.err
+    assert "memory: priced from sibling run" in said and str(tmp_path / "runs" / "a") in said

@@ -623,9 +623,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
     est = [distill_train.memory_estimate(
         art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
-        prior.memory.get("step_peak_bytes") if prior
-        else distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows)),
-        latent,
+        _measured_peak(a, cfg, prior, seq, rows), latent,
         distill_train.activation_scale(art.config),
         distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
                                   vocab, trained.upcast_width), state)
@@ -639,6 +637,25 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
         art.size(), distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len), vocab,
         distill_train.activation_scale(art.config)))
     return memory.guard(max(est), "this training step", a.force_memory, _log)
+
+
+def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State | None,
+                   seq: int, rows: int) -> int | None:
+    """The measured step peak the guard prices a step shape with, logged with
+    where it came from: this run's own (a resume), else a sibling run's on
+    the same artifact and shape (`sibling_peak`), else None (the seeds)."""
+    margin = distill_train.MEASURED_MARGIN
+    if prior and prior.memory.get("step_peak_bytes"):
+        peak = int(prior.memory["step_peak_bytes"])
+        _log(f"memory: priced from this run's measured step peak, {peak / GIB:.2f} GiB "
+             f"x {margin}")
+        return peak
+    sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows))
+    if sib is None:
+        return None
+    _log(f"memory: priced from sibling run {sib.run}, measured {sib.peak / GIB:.2f} GiB "
+         f"x {margin} ({seq} tokens x {rows} rows)")
+    return sib.peak
 
 
 def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
