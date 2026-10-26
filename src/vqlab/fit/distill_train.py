@@ -1322,6 +1322,13 @@ ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at t
 # the 35B's vocabulary) is priced at 11.1 / 21.7 GiB at 4096 / 8192 tokens
 # against 10.33 / 20.71 measured on the M4 (the body-only shape scaling
 # priced it at 9.54 / 18.74, under); the 8-bit 35B stays over-priced.
+# A dense model's streamed body slope is its own, fitted on the 2B's two
+# measured points (VQ-4.6, resident, 10.33 / 20.71 GiB at 4096 / 8192): with
+# the weights, head, boundaries and scores billed as above, the body needs
+# 1.47 / 1.56 GiB per 1k at the ref shape; 1.6 prices both at or above the
+# measurement before the margin. The 27B dense is UNMEASURED: for it the
+# margin and the step watchdog are the remaining protection.
+DENSE_BODY_PER_1K = 1.6
 # the streamed seeds are one artifact's exact fit: their estimate carries the
 # same margin as a run's own measured peak (MEASURED_MARGIN)
 MARGINED_SEEDS = frozenset({"resident", "disk"})
@@ -1594,7 +1601,8 @@ def trained_bytes(lora_params: int, full_weights: int, full_storage_bytes: int =
 
 def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
                     measured_peak: int | None = None, latent_bytes: int = 0,
-                    shape: float = 1.0, extra: int = 0, trained: int = 0) -> int:
+                    shape: float = 1.0, extra: int = 0, trained: int = 0,
+                    dense: bool = False) -> int:
     """Bytes one training step of a `artifact_bytes` model will peak at with
     `tokens` positions alive per forward (in memory: batch x seq; streamed:
     one row), in mode `stream`, its activations `shape` x the reference's
@@ -1602,10 +1610,13 @@ def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
     (latent_bytes_per_weight x the latent weights held at once), `trained`
     of LoRA / full-linear state (`trained_bytes`) and `extra` the seeds do
     not cover (`extra_bytes`); a run's measured step peak, when given,
-    replaces the seeded model."""
+    replaces the seeded model. `dense` (no MoE layout) takes the dense
+    streamed body slope (DENSE_BODY_PER_1K)."""
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
+    if dense and stream in MARGINED_SEEDS:
+        per_1k = DENSE_BODY_PER_1K
     seeded = (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
               + latent_bytes + trained + extra)
     return int(seeded * MEASURED_MARGIN) if stream in MARGINED_SEEDS else seeded
@@ -1834,7 +1845,8 @@ def parity_tokens(cfg: TrainConfig | None, n_tokens: int, row: int) -> int:
     return min(row, max(n_tokens, widest + 1 if widest else 0))
 
 
-def parity_bytes(artifact_bytes: int, tokens: int, vocab: int, shape: float = 1.0) -> int:
+def parity_bytes(artifact_bytes: int, tokens: int, vocab: int, shape: float = 1.0,
+                 dense: bool = False) -> int:
     """The parity gate's peak (`vq_train.parity`): the weights, one layer's
     training graph over `tokens` positions at a time (the streamed slope:
     `traced_stage_logits` cuts each layer before the next), the runtime's
@@ -1844,7 +1856,7 @@ def parity_bytes(artifact_bytes: int, tokens: int, vocab: int, shape: float = 1.
     the 35B swapped a 128 GB box past 80 GB."""
     if tokens <= 0:
         return 0
-    return (memory_estimate(artifact_bytes, tokens, "resident", shape=shape)
+    return (memory_estimate(artifact_bytes, tokens, "resident", shape=shape, dense=dense)
             + mem_estimate.logits_bytes(tokens, vocab, mem_estimate.BF16_BYTES, 2)
             + mem_estimate.logits_bytes(min(tokens, topk_cache.POSITION_SLICE), vocab,
                                         copies=PARITY_SLICE_COPIES))

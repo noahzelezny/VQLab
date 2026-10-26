@@ -394,9 +394,10 @@ def test_the_resident_seed_prices_the_dense_2b_above_its_measurement():
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
     for tokens, measured in ((4096, 10.33), (8192, 20.71)):
         est = T.memory_estimate(int(1.69 * GIB), tokens, "resident",
-                                shape=T.activation_scale(cfg2b),
+                                shape=T.activation_scale(cfg2b), dense=True,
                                 extra=T.extra_bytes(res, cfg2b, tokens, 248320)) / GIB
-        assert measured < est < 1.15 * measured
+        # at or above the measurement before the margin, and not far above it
+        assert measured <= est / T.MEASURED_MARGIN < 1.05 * measured
 
 
 def test_memory_estimate_scales_activations_by_shape_not_bytes():

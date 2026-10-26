@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 
 from vqlab import config
-from vqlab.core.artifacts.artifact import text_config
+from vqlab.core.artifacts.artifact import moe_layout, text_config
 from vqlab.core.box import memory
 from vqlab.core.box.device import default_device
 from vqlab.core.source import mem_estimate, topk_cache
@@ -618,6 +618,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     and the parity gate's forward (`parity_bytes`)."""
     from vqlab.family.model_loader import vocab_size
     vocab = vocab_size(art.config)
+    dense = moe_layout(art.config) is None          # its own streamed body slope
     latent = int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                               cfg.stream, cfg.mlp_chunk > 0))
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
@@ -626,7 +627,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
         _measured_peak(a, cfg, prior, seq, rows), latent,
         distill_train.activation_scale(art.config),
         distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
-                                  vocab, trained.upcast_width), state)
+                                  vocab, trained.upcast_width), state, dense)
         for seq, rows in distill_train.step_shapes(tg, sched, cfg.batch_size)]
     rows = distill_train.canary_batch(sched, cfg.batch_size)
     est += [distill_train.canary_bytes(art.size(), min(rows, len(t)), t.seq_len, vocab,
@@ -635,7 +636,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     # the parity forward, before the first step (its tokens as the gate raises them)
     est.append(distill_train.parity_bytes(
         art.size(), distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len), vocab,
-        distill_train.activation_scale(art.config)))
+        distill_train.activation_scale(art.config), dense))
     return memory.guard(max(est), "this training step", a.force_memory, _log)
 
 
