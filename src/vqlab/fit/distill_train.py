@@ -51,7 +51,9 @@ written, each whole (temp + rename). Re-running the same command resumes
 from the latest checkpoint; the data order is a pure function of (seed,
 step) and a checkpoint keeps the vq-latent codes its next step runs (so
 `--reassign-every N` resumes between re-assignments), so a resumed run
-equals an uninterrupted one bit for bit. The loss
+equals an uninterrupted one bit for bit on the CPU; on the GPU a step is not
+bit-reproducible run to run (fit/CONTEXT.md), so a resumed run is one
+valid continuation, not the uninterrupted run's bits. The loss
 of every step is appended to loss.jsonl at each checkpoint (state.json
 stays small: rewriting a growing list at every checkpoint is quadratic).
 """

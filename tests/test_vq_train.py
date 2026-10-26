@@ -1388,3 +1388,37 @@ def test_chunked_attention_is_the_whole_calls_forward_bit_for_bit_in_bf16():
         a, b = got.astype(mx.float32), want.astype(mx.float32)
         rel = float(mx.max(mx.abs(a - b)).item()) / float(mx.max(mx.abs(b)).item())
         assert rel <= 2.0 ** -7                             # one bf16 ulp of the largest
+
+
+def test_the_deterministic_gather_sort_is_mlx_lms_values_in_a_fixed_order():
+    """Same inputs and expert ids as mlx-lm's _gather_sort, an expert's rows
+    in pair order (a unique sort key, not argsort's ties), and the gradient
+    of the gather taken by a reduction over each token's copies."""
+    from mlx_lm.models import switch_layers
+    mx.random.seed(2)
+    x = mx.random.normal((3, 5, 1, 1, 8))
+    inds = mx.random.randint(0, 4, (3, 5, 2)).astype(mx.uint32)
+    xs, ids, inv = vq_train.deterministic_gather_sort(x, inds)
+    rx, rids, rinv = switch_layers._gather_sort(x, inds)
+    assert mx.array_equal(ids, rids).item()
+    flat = np.array(inds).reshape(-1)
+    order = np.array(mx.argsort(inv))
+    assert order.tolist() == np.lexsort((np.arange(flat.size), flat)).tolist()
+    # the same rows, each expert's in pair order: equal once both are unsorted
+    assert mx.array_equal(xs[inv], rx[rinv]).item()
+    ct = mx.random.normal(xs.shape)
+
+    def back(f):
+        return mx.vjp(lambda x: f(x, inds)[0][inv if f is not switch_layers._gather_sort
+                                               else rinv], [x], [ct[inv]])[1][0]
+    assert mx.allclose(back(vq_train.deterministic_gather_sort),
+                       back(switch_layers._gather_sort), atol=1e-6).item()
+
+
+def test_train_graph_swaps_the_routed_sort_and_restores_it():
+    from mlx_lm.models import switch_layers
+    model = sm.tiny_hybrid_moe_lm()
+    real = switch_layers._gather_sort
+    with vq_train.train_graph(model):
+        assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
+    assert switch_layers._gather_sort is real

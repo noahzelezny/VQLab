@@ -236,6 +236,9 @@ RECURRENCE_CALLERS = ("gated_delta_update", "gated_delta")
 RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
 # full attention's entry, as mlx-lm's arch modules import it from base
 ATTENTION_ENTRY = "scaled_dot_product_attention"
+# mlx-lm's routed-expert sort (switch_layers): its argsort ties and the
+# backward of its gather are run-to-run nondeterministic on the GPU
+GATHER_SORT = "_gather_sort"
 
 
 # a gate that underflowed to 0.0 has log -inf, whose decay ratios are NaN;
@@ -1389,8 +1392,9 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
                  ) -> list[tuple[dict, str, Callable[[Callable], Callable]]]:
     """(namespace, name, wrapper) for every function the training graph
     replaces in the model's code: linear attention's per-token scans by
-    the chunked recurrence (segmented by `scan_chunk`), and with
-    `attn_chunk` full attention by its query-chunked form. A `scan_chunk`
+    the chunked recurrence (segmented by `scan_chunk`), with `attn_chunk`
+    full attention by its query-chunked form, and mlx-lm's routed-expert
+    sort by its deterministic form (`deterministic_gather_sort`). A `scan_chunk`
     on a model with linear attention whose scan it cannot find is refused:
     the flag would silently do nothing."""
     out = [(g, name, lambda f: chunked_scan(f, scan_chunk))
@@ -1402,7 +1406,45 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
     if attn_chunk:
         out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
                 for g in _attention_namespaces(model)]
+    out += [(g, GATHER_SORT, lambda _f: deterministic_gather_sort)
+            for g in {id(g): g for g in (type(m).__call__.__globals__
+                                         for _, m in model.named_modules())}.values()
+            if callable(g.get(GATHER_SORT))]
     return out
+
+
+def deterministic_gather_sort(x: mx.array, indices: mx.array
+                              ) -> tuple[mx.array, mx.array, mx.array]:
+    """mlx-lm's `_gather_sort` (each token's input repeated once per routed
+    expert, sorted by expert -> inputs, sorted expert ids, the inverse
+    order), made run-to-run deterministic for training. Its argsort has
+    ties (every pair routed to one expert), which a GPU sort may order
+    differently each run, and the order of an expert's rows is the order
+    the switch backward sums its dW in: the sort key here is unique (the
+    expert, then the pair's own position), so the order is fixed. Its
+    gather's backward was a scatter-add of each token's M copies at once
+    (GPU atomics, any order): here it is the cotangent unsorted (a
+    permutation) and summed over the M copies by a reduction. The same
+    values as mlx-lm's, in a fixed order."""
+    *_, m = indices.shape
+    flat = indices.flatten()
+    n = flat.size
+    experts = int(mx.max(flat).item()) + 1
+    if experts * n >= 2**32:
+        raise DistillError(f"{n} routed pairs over {experts} experts overflow the sort key")
+    key = flat.astype(mx.uint32) * n + mx.arange(n, dtype=mx.uint32)
+    order = mx.argsort(key)
+    inv_order = mx.argsort(order)
+    xs = x.flatten(0, -3)
+    take = mx.custom_function(lambda xs, order: xs[order // m])
+
+    @take.vjp
+    def _back(primals, cotangent, _output):
+        xs, order = primals
+        ct = cotangent[mx.argsort(order)]              # back to (token, slot) order
+        dx = ct.reshape(xs.shape[0], m, *ct.shape[1:]).sum(axis=1)
+        return dx, mx.zeros_like(order)
+    return take(xs, order), flat[order], inv_order
 
 
 def _attention_namespaces(model: nn.Module) -> list[dict]:
