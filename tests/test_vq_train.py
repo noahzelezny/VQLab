@@ -1246,6 +1246,19 @@ def test_a_chunked_mlp_backward_takes_each_chunks_vjp_into_one_gradient_sum(monk
     assert all(mx.allclose(got[1][0][k], whole[1][0][k], atol=1e-5).item() for k in flat)
 
 
+def test_a_chunked_mlp_with_nothing_trainable_backpropagates_its_input():
+    """A frozen block (a LoRA-attention run's MLP) has x as its lone primal,
+    which MLX hands the vjp unwrapped; its input gradient is the whole call's."""
+    mx.random.seed(9)
+    m = _ToyMLP()
+    m.freeze()
+    x = mx.random.normal((1, 11, 4))
+    whole = mx.grad(lambda x: mx.sum(m(x) ** 2))(x)
+    chunked = vq_train.chunked_mlp(_ToyMLP, 4)
+    got = mx.grad(lambda x: mx.sum(chunked(m, x) ** 2))(x)
+    assert mx.allclose(got, whole, atol=1e-6).item()
+
+
 def test_a_chunk_flag_that_would_do_nothing_is_refused(monkeypatch):
     model = sm.tiny_hybrid_moe_lm()
     monkeypatch.setattr(vq_train, "_recurrence_namespaces", lambda m: [])

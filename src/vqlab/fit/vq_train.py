@@ -1296,6 +1296,10 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
+            # a block with nothing trainable (a LoRA-attention run's MLP) has
+            # x alone as its primal, and MLX passes a lone primal unwrapped
+            if not isinstance(primals, (tuple, list)):
+                primals = (primals,)
             x, params = primals[0], list(primals[1:])
             # the running sum in fp32, cast to each parameter's dtype once;
             # each partial sum cut from the graph (_detached), or the
