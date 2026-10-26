@@ -183,3 +183,10 @@ def batch_cache_bytes(cfg: dict, lengths: Sequence[int]) -> int:
         return 0
     padded = -(-max(lengths) // KV_STEP) * KV_STEP
     return cache_bytes(cfg, len(lengths), padded)
+
+
+def held_cache_bytes(cfg: dict, lengths: Sequence[int]) -> int:
+    """Caches extracted from a batch and held apart (a deferred runaway
+    answer waiting for its own generator): each its own one-row cache of its
+    length rounded up to KV_STEP, no row padded to another's."""
+    return sum(batch_cache_bytes(cfg, [n]) for n in lengths)

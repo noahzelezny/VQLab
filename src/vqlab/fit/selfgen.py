@@ -241,42 +241,110 @@ ADMIT_GAP_STEPS = 16
 
 @dataclass
 class Admission:
-    """When a generator may start a waiting prompt, and what its run peaked
-    at. With `budget_bytes` (`--kv-budget`), a prompt starts only when the
-    caches' projected peak still fits: cache_peak_bytes over every live
-    sequence and the new one, each at its own prompt + max tokens. That is
-    the conservative projection, and the right one here: mlx-lm pads every
-    row of the batch cache to the longest, so the oldest live sequence sets
-    every row's length, and a projection over CURRENT lengths would be
-    overtaken as they grow; the memory watchdog is the backstop for an
-    estimate that missed, not the plan. `gap_steps` staggers starts (0:
-    every free slot at once, the unbudgeted path). `--batch-size` stays the
-    upper bound on live sequences. Prompts start in file order: when the
-    head of the queue does not fit, it waits and no shorter prompt behind
-    it is let past (the order stays the file's, and a long prompt is never
-    starved)."""
+    """When a generator may start a waiting prompt, which live answers run
+    apart, and what its run peaked at. With `budget_bytes` (`--kv-budget`),
+    a prompt starts only when the caches' projected peak still fits:
+    cache_peak_bytes over every live sequence and the new one, plus the
+    caches held apart (`held`, mem_estimate.held_cache_bytes). Each is
+    projected (`project`) at its own prompt + max tokens, or with
+    `reserve_tokens` (`--kv-reserve-tokens`) at its current length plus that
+    reserve (never past its cap). The full cap is the conservative
+    projection: mlx-lm pads every row of the batch cache to the longest, so
+    the oldest live sequence sets every row's length. But answers are
+    heavy-tailed (the 27B's mostly end at 1-9k under a 32k cap), so pricing
+    every one at its cap runs half the slots that fit.
+
+    A reserve alone cannot shrink a batch already admitted, and survivors
+    are exactly the long answers, so the budget is a HARD cap, enforced
+    every step: when the live caches at their CURRENT lengths price past it
+    (`over`, counted in `over_budget_steps`), the generator recycles at
+    once (forced_recycles) and continuous_answers sets the longest live
+    sequences apart until the rest fits, which also ends the rest's padding
+    to their length. The memory watchdog is NOT this backstop (a pressure
+    level can arrive after Metal's working set is already exceeded).
+    `isolate_tokens` (`--isolate-tokens`): at any recycle, live sequences
+    longer than this are set apart too. A set-apart sequence waits with its
+    cache held (priced unpadded); the held ones run as batches of their own,
+    each taken in order while it fits priced at prompt + its whole cap
+    (`held_batch`), as soon as nothing is live, no prompt is left, or the
+    held ones alone fill the budget.
+
+    `gap_steps` staggers starts (0: every free slot at once, the unbudgeted
+    path). `--batch-size` stays the upper bound on live sequences. Prompts
+    start in file order: when the head of the queue does not fit, it waits
+    and no shorter prompt behind it is let past. None of this changes what
+    a sequence is conditioned on, only the schedule; tiny CPU models give
+    the same greedy text under every schedule (test_selfgen.py), but a
+    sequence's batch neighbours and a moved cache's re-insertion can change
+    its float rounding on a real model (F87: batch composition shifts
+    loglikelihoods), so greedy text at 27B is the same recipe, not
+    guaranteed the same ids."""
     cfg: dict | None = None             # the arch config pricing the budget
     budget_bytes: int | None = None     # None: --batch-size alone decides
     gap_steps: int = 0
+    reserve_tokens: int | None = None   # None: project every sequence at its cap
+    isolate_tokens: int | None = None   # None: no sequence leaves its batch
+    held: list[int] = dataclasses.field(default_factory=list)  # lengths held apart
     peak_live_tokens: int = 0           # the most tokens live sequences held at once
     peak_live_sequences: int = 0
+    admissions: int = 0                 # prompts started
+    isolations: int = 0                 # sequences moved apart at a recycle
+    over_budget_steps: int = 0          # steps whose live caches priced past the budget
+    forced_recycles: int = 0            # recycles an over-budget step forced
+
+    def project(self, current: int, final: int) -> int:
+        """The length a sequence now `current` long, capped at `final`, is
+        priced at."""
+        if self.reserve_tokens is None:
+            return final
+        return min(current + self.reserve_tokens, final)
+
+    def priced(self, lengths: Sequence[int]) -> int:
+        """Bytes live sequences of `lengths` cost with the held caches."""
+        return (cache_peak_bytes(self.cfg, lengths)
+                + mem_estimate.held_cache_bytes(self.cfg, self.held))
 
     def fits(self, projected: Sequence[int]) -> bool:
-        """Whether live sequences of `projected` final lengths fit the budget."""
-        return (self.budget_bytes is None
-                or cache_peak_bytes(self.cfg, projected) <= self.budget_bytes)
+        """Whether live sequences of `projected` lengths fit the budget."""
+        return self.budget_bytes is None or self.priced(projected) <= self.budget_bytes
 
-    def note(self, live_tokens: int, live_sequences: int) -> None:
-        """Keep the peaks one decode step reached."""
+    def note(self, live_tokens: int, live_sequences: int,
+             current: Sequence[int] = ()) -> bool:
+        """Keep the peaks one decode step reached -> whether its live
+        sequences, at their `current` lengths, priced past the budget
+        (counted; the generator then recycles)."""
         self.peak_live_tokens = max(self.peak_live_tokens, live_tokens)
         self.peak_live_sequences = max(self.peak_live_sequences, live_sequences)
+        over = bool(current) and not self.fits(current)
+        self.over_budget_steps += over
+        return over
+
+    def held_batch(self, finals: Sequence[int], batch_size: int) -> int:
+        """How many of the held sequences (their whole `finals`, prompt +
+        cap, in order) the next held batch takes: while the batch at its
+        finals plus the rest still held fits, at most `batch_size`, and at
+        least one (a sequence that fits nowhere still has to finish)."""
+        n = 1
+        while n < min(len(finals), batch_size):
+            rest, self.held = self.held, list(finals[n + 1:])
+            ok = self.fits(finals[:n + 1])
+            self.held = rest
+            if not ok:
+                break
+            n += 1
+        return n
 
     def record(self) -> dict:
         """A run entry's admission facts (note_answer_run)."""
         gib = None if self.budget_bytes is None else round(self.budget_bytes / GIB, 2)
         return {"kv_budget_gib": gib, "admit_gap_steps": self.gap_steps,
+                "kv_reserve_tokens": self.reserve_tokens,
+                "isolate_tokens": self.isolate_tokens,
                 "peak_live_tokens": self.peak_live_tokens,
-                "peak_live_sequences": self.peak_live_sequences}
+                "peak_live_sequences": self.peak_live_sequences,
+                "admissions": self.admissions, "isolations": self.isolations,
+                "over_budget_steps": self.over_budget_steps,
+                "forced_recycles": self.forced_recycles}
 
 
 BATCHING = "continuous"    # answer records name it: refill as sequences finish
@@ -321,21 +389,43 @@ def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> 
                                      tokenize=True,
                                      enable_thinking=thinking.get("applied", "on") != "off")
     done = [int(x["id"]) for x in choice["logprobs"]["content"]]
-    return {**answer_row(tok, row, prompt, done), "finish": choice.get("finish_reason"),
-            "thinking": thinking}
+    finish = choice.get("finish_reason")
+    return {**answer_row(tok, row, prompt, done, STOP_LENGTH if finish == "length"
+                         else STOP_EOS), "finish": finish, "thinking": thinking}
 
 
-def answer_row(tok, row: dict, prompt: Sequence[int], answer: Sequence[int]) -> dict:
+# why an answer ended (its record's `stop`): the model's end token, or the cap
+STOP_EOS, STOP_LENGTH = "eos", "length"
+
+
+def answer_row(tok, row: dict, prompt: Sequence[int], answer: Sequence[int],
+               stop: str) -> dict:
     """One answered conversation as `generate` stores it: the prompt's id,
     category and holdout flag, the writer-template ids of prompt + answer
-    (`tokens`, `prompt_tokens` of them the prompt), and the conversation
-    itself (`messages`, `answer` text), so a later step can re-render it
-    under another model's template (targets --student-template)."""
+    (`tokens`, `prompt_tokens` of them the prompt), the conversation itself
+    (`messages`, `answer` text), so a later step can re-render it under
+    another model's template (targets --student-template), and why it
+    ended (`stop`: STOP_EOS, or STOP_LENGTH at its cap, so a consumer can
+    leave unfinished answers out)."""
     return {"id": row["id"], "category": row.get("category"),
             "holdout": bool(row.get("holdout")),
             "tokens": [int(t) for t in prompt] + [int(t) for t in answer],
             "prompt_tokens": len(prompt), "messages": row["messages"],
-            "answer": tok.decode([int(t) for t in answer])}
+            "answer": tok.decode([int(t) for t in answer]), "stop": stop}
+
+
+def stop_of(rec: dict, cap: int | None) -> str | None:
+    """Why `rec` ended: its `stop`, else (a record written before `stop`
+    existed) a served answer's `finish`, else its answer length against
+    `cap`, its file's --max-tokens (a local answer drops its EOS, so one
+    that ended on EOS is shorter than the cap); None when nothing says."""
+    if "stop" in rec:
+        return rec["stop"]
+    if rec.get("finish") is not None:
+        return STOP_LENGTH if rec["finish"] == "length" else STOP_EOS
+    if cap is None:
+        return None
+    return STOP_LENGTH if len(rec["tokens"]) - rec["prompt_tokens"] >= cap else STOP_EOS
 
 
 def answer_record_path(out: Path) -> Path:
@@ -464,7 +554,7 @@ class _Live:
 
 
 def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
-                       max_tokens: int, batch_size: int,
+                       max_tokens: int | Sequence[int], batch_size: int,
                        check: Callable[[], None] | None = None,
                        admission: Admission | None = None
                        ) -> Iterator[tuple[int, list[int]]]:
@@ -472,30 +562,82 @@ def continuous_answers(model, tokenizer, prompts: Sequence[list[int]], sampler,
     finishes, `batch_size` live sequences at a time through an mlx-lm
     BatchGenerator: a finished sequence's rows leave the batch's caches and
     the next prompt is admitted, so memory follows the live sequences, not
-    the longest answer of a fixed batch. Every RECYCLE_AFTER_STEPS steps the
+    the longest answer of a fixed batch. `max_tokens` caps every
+    continuation, or each prompt's own (one per prompt: a continued answer's
+    room left under its total cap). Every RECYCLE_AFTER_STEPS steps the
     live sequences move to a fresh generator (its buffer count grows with
     its lifetime). An EOS ends a sequence and is not kept, as batch_generate
     does. `check()` runs every CHECK_EVERY_STEPS decode steps
     (memory.watchdog: it raises, and the answers already yielded stand).
     `admission` (default: every free slot at once, no budget) decides when
-    a waiting prompt starts and keeps the run's peaks; it changes only the
-    schedule, so greedy answers are the same. An mlx-lm outside
+    a waiting prompt starts and which live sequences a recycle sets apart
+    (`isolate_tokens`: they wait, cache held, and run as their own batch
+    once nothing else is live or waiting), and keeps the run's peaks; it
+    changes only the schedule (greedy answers are the same on the tiny CPU
+    models; on a real model a schedule can move float rounding, as the
+    Admission docstring says). An mlx-lm outside
     BATCH_INTERNALS_MLX_LM is refused first."""
     import mlx.core as mx
 
     from vqlab.family import version_stamp
     check_batch_internals(version_stamp.versions()["mlx_lm"])
     admission = admission if admission is not None else Admission()
+    caps = ([max_tokens] * len(prompts) if isinstance(max_tokens, int)
+            else [int(c) for c in max_tokens])
+    if len(caps) != len(prompts) or min(caps, default=1) < 1:
+        raise DistillError(f"{len(caps)} caps for {len(prompts)} prompts, each must be >= 1")
     todo = collections.deque(range(len(prompts)))
     moving: list[_Live] = []
-    while todo or moving:
-        moving = yield from _one_generator(model, tokenizer, prompts, todo, moving, sampler,
-                                           max_tokens, batch_size, check, admission)
+    held: list[_Live] = []
+
+    def length(m: _Live) -> int:
+        return len(prompts[m.index]) + len(m.answer)
+
+    def final(m: _Live) -> int:
+        return len(prompts[m.index]) + caps[m.index]
+    while todo or moving or held:
+        queue = todo
+        if held:
+            fills = admission.held_batch([final(m) for m in held], batch_size) < len(held)
+            if not moving or not todo or fills:     # a held batch, no prompt joins it
+                held += moving
+                n = admission.held_batch([final(m) for m in held], batch_size)
+                moving, held, queue = held[:n], held[n:], collections.deque()
+        admission.held = [length(m) for m in held]
+        moving = yield from _one_generator(model, tokenizer, prompts, queue, moving, sampler,
+                                           caps, batch_size, check, admission)
+        moving, apart = _set_apart(moving, length, admission, bool(todo or held))
+        held += apart
         mx.clear_cache()
 
 
+def _set_apart(moving: list[_Live], length: Callable[[_Live], int], admission: Admission,
+               others: bool) -> tuple[list[_Live], list[_Live]]:
+    """A recycle's live sequences -> (the ones that stay in the batch, the
+    ones set apart): longer than `admission.isolate_tokens` (when `others`
+    are waiting or some stay; else they ARE the batch), then the longest
+    until the rest at its current lengths fits the budget beside the held
+    caches (the hard cap; one always stays)."""
+    iso = admission.isolate_tokens
+    out = {k for k, m in enumerate(moving) if iso is not None and length(m) > iso}
+    if out and not (others or len(out) < len(moving)):
+        out = set()
+    stay = sorted((k for k in range(len(moving)) if k not in out),
+                  key=lambda k: length(moving[k]))
+    held = list(admission.held)
+    while len(stay) > 1:
+        admission.held = held + [length(moving[k]) for k in out]
+        if admission.fits([length(moving[k]) for k in stay]):
+            break
+        out.add(stay.pop())
+    admission.held = held
+    admission.isolations += len(out)
+    return ([m for k, m in enumerate(moving) if k not in out],
+            [m for k, m in enumerate(moving) if k in out])
+
+
 def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collections.deque,
-                   moving: list[_Live], sampler, max_tokens: int, batch_size: int,
+                   moving: list[_Live], sampler, caps: Sequence[int], batch_size: int,
                    check: Callable[[], None] | None, admission: Admission):
     """continuous_answers' one generator: the `moving` sequences resumed,
     prompts taken from `todo` as slots free and `admission` allows; after
@@ -503,7 +645,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
     its live sequences."""
     from mlx_lm.generate import BatchGenerator
     gen = BatchGenerator(model, stop_tokens=[[t] for t in tokenizer.eos_token_ids],
-                         sampler=sampler, max_tokens=max_tokens,
+                         sampler=sampler, max_tokens=max(caps),
                          completion_batch_size=batch_size,
                          prefill_batch_size=min(batch_size, PREFILL_BATCH))
     index: dict[int, int] = {}
@@ -512,28 +654,33 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
     last_admit = -admission.gap_steps
 
     def final(i: int) -> int:
-        return len(prompts[i]) + max_tokens
+        return len(prompts[i]) + caps[i]
 
     def admit(step: int) -> None:
         """Start waiting prompts while a slot is free, the gap has passed
         and the budget holds (one regardless when nothing is live)."""
         nonlocal last_admit
         take: list[int] = []
-        projected = [final(i) for i in index.values()]
+        projected = [admission.project(len(prompts[i]) + len(got[u]), final(i))
+                     for u, i in index.items()]
         while todo and len(index) + len(take) < batch_size:
+            new = admission.project(len(prompts[todo[0]]), final(todo[0]))
             if index or take:
                 if admission.gap_steps and (take or step - last_admit < admission.gap_steps):
                     break
-                if not admission.fits([*projected, final(todo[0])]):
+                if not admission.fits([*projected, new]):
                     break
             take.append(todo.popleft())
-            projected.append(final(take[-1]))
+            projected.append(new)
         if take:
             last_admit = step
-            for u, i in zip(gen.insert([list(prompts[i]) for i in take]), take, strict=True):
+            admission.admissions += len(take)
+            uids = gen.insert([list(prompts[i]) for i in take],
+                              max_tokens=[caps[i] for i in take])
+            for u, i in zip(uids, take, strict=True):
                 index[u], got[u] = i, []
     try:
-        _resume(gen, moving, prompts, max_tokens, index, got)
+        _resume(gen, moving, prompts, caps, index, got)
         steps = 0
         admit(steps)
         while responses := gen.next_generated():
@@ -544,13 +691,15 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
                     i = index.pop(r.uid)
                     yield i, [int(t) for t in prompts[i]] + got.pop(r.uid)
             steps += 1
-            admission.note(sum(len(prompts[i]) + len(got[u]) for u, i in index.items()),
-                           len(index))
+            current = [len(prompts[i]) + len(got[u]) for u, i in index.items()]
+            over = admission.note(sum(current), len(index), current) and len(index) > 1
             if check is not None and steps % CHECK_EVERY_STEPS == 0:
                 check()
-            admit(steps)
-            if steps >= RECYCLE_AFTER_STEPS and not _prefilling(gen):
-                done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), max_tokens)
+            if not over:
+                admit(steps)
+            if (steps >= RECYCLE_AFTER_STEPS or over) and not _prefilling(gen):
+                admission.forced_recycles += over and steps < RECYCLE_AFTER_STEPS
+                done, live = _moved(gen, index, got, set(tokenizer.eos_token_ids), caps)
                 for i, answer in done:
                     yield i, [int(t) for t in prompts[i]] + answer
                 return live
@@ -559,7 +708,7 @@ def _one_generator(model, tokenizer, prompts: Sequence[list[int]], todo: collect
         gen.close()
 
 
-def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], max_tokens: int,
+def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], caps: Sequence[int],
             index: dict[int, int], got: dict[int, list[int]]) -> None:
     """Insert the `moving` sequences into `gen` (each its own cache, its
     unfed next id as the prompt) and let go of them: `moving` is emptied
@@ -569,7 +718,7 @@ def _resume(gen, moving: list[_Live], prompts: Sequence[list[int]], max_tokens: 
     if not moving:
         return
     uids = gen.insert([m.answer[-1:] for m in moving],
-                      max_tokens=[max_tokens - len(m.answer) for m in moving],
+                      max_tokens=[caps[m.index] - len(m.answer) for m in moving],
                       caches=[m.cache for m in moving],
                       all_tokens=[list(prompts[m.index]) + m.answer[:-1] for m in moving])
     for u, m in zip(uids, moving, strict=True):
@@ -609,10 +758,10 @@ def _prefilling(gen) -> bool:
 
 
 def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
-           max_tokens: int) -> tuple[list[tuple[int, list[int]]], list[_Live]]:
+           caps: Sequence[int]) -> tuple[list[tuple[int, list[int]]], list[_Live]]:
     """The generator's live sequences with their own extracted caches and the
     next id each sampled (mlx-lm's GenerationBatch keeps it unfed) ->
-    (sequences that id finishes: EOS or the length cap, as (prompt index,
+    (sequences that id finishes: EOS or their length cap, as (prompt index,
     answer)), (the rest, to move)."""
     batch = gen._generation_batch
     if not len(batch):
@@ -624,7 +773,7 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
         t, answer = int(nxt[k]), got[u]
         if t in eos:
             done.append((index[u], answer))
-        elif len(answer) + 1 >= max_tokens:
+        elif len(answer) + 1 >= caps[index[u]]:
             done.append((index[u], [*answer, t]))
         else:
             for c in caches[u][0]:
@@ -633,23 +782,109 @@ def _moved(gen, index: dict[int, int], got: dict[int, list[int]], eos: set[int],
     return done, live
 
 
-def generate_local(model, tok, todo: list[dict], out: Path, how: Sampling, batch_size: int,
+@dataclass(frozen=True)
+class Job:
+    """One answer to write: its prompt row (id, messages, category,
+    holdout), the rendered prompt ids, the answer ids already written (a
+    continued answer's; empty for a fresh one) and the fields its record
+    adds (a continuation's provenance)."""
+    row: dict
+    prompt: list[int]
+    before: list[int] = dataclasses.field(default_factory=list)
+    extra: dict = dataclasses.field(default_factory=dict)
+
+
+def fresh_jobs(tok, rows: Sequence[dict]) -> list[Job]:
+    """A prompt file's rows to answer from scratch."""
+    return [Job(r, chat_prompt(tok, r["messages"])) for r in rows]
+
+
+# a continued answer's seed rule (its record's `seed_rule`)
+CONTINUED_SEED_RULE = ("--seed seeds one RNG stream over the whole batch, as a fresh run, "
+                       "so sampled text is a valid draw at the same temperature, not "
+                       "reproducible row by row; greedy text is the uncapped run's in exact "
+                       "arithmetic, but the prefix's KV is rebuilt by prefill rather than "
+                       "decode and batch neighbours differ (F87), so at scale a greedy "
+                       "continuation can part from the uncapped ids")
+
+
+def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
+    """An answer file's answers for `generate --continue-capped`: (the ones
+    that ended on EOS, carried as they are with `stop` filled in), (the
+    ones that hit their cap, as Jobs that resume from their own ids to a
+    whole answer of `cap`, each record naming the file, its sha256 and row,
+    the answer ids it had and the seed rule, CONTINUED_SEED_RULE, which
+    also scopes the greedy claim). Continuing a sampled answer
+    at the temperature it was drawn at is a draw from the same uncapped
+    distribution: the prefix was sampled token by token, and the rest is
+    sampled conditioned on it, exactly as an uncapped run draws it.
+    Refused: a record nothing says the stop of, or a cap not above an
+    answer's length."""
+    src = Path(src)
+    src_cap, sha = file_cap(src), sha256_file(src)
+    finished: list[dict] = []
+    jobs: list[Job] = []
+    for row, r in enumerate(read_answers(src)):
+        stop = stop_of(r, src_cap)
+        if stop is None:
+            raise DistillError(f"{src} row {row} has no `stop` and no record "
+                               f"({answer_record_path(src)}) "
+                               f"naming its cap: cannot tell whether it finished")
+        before = r["tokens"][r["prompt_tokens"]:]
+        if stop == STOP_EOS:
+            finished.append({**r, "stop": stop})
+        elif len(before) >= cap:
+            raise DistillError(f"{src} row {row} already holds {len(before)} answer ids; "
+                               f"--max-tokens {cap} (the whole answer's cap) must exceed it")
+        else:
+            jobs.append(Job(r, r["tokens"][:r["prompt_tokens"]], before, {
+                "continued_from": {"file": str(src.resolve()), "sha256": sha, "row": row},
+                "tokens_before": len(before), "seed_rule": CONTINUED_SEED_RULE}))
+    return finished, jobs
+
+
+def finished_answers(path: Path) -> tuple[list[dict], list[dict]]:
+    """An answer file's answers -> (the ones that did not stop at their cap,
+    the ones that did), by stop_of against the file record's --max-tokens
+    (one nothing says the stop of is kept)."""
+    cap, recs = file_cap(path), read_answers(path)
+    capped = [r for r in recs if stop_of(r, cap) == STOP_LENGTH]
+    return [r for r in recs if stop_of(r, cap) != STOP_LENGTH], capped
+
+
+def file_cap(path: Path) -> int | None:
+    """The --max-tokens an answer file's record names (None: no record)."""
+    rec_f = answer_record_path(path)
+    return read_json(rec_f).get("sampling", {}).get("max_tokens") if rec_f.exists() else None
+
+
+def append_answers(out: Path, recs: Sequence[dict]) -> None:
+    """Append whole answer records to `out`, one flushed line each."""
+    with Path(out).open("a") as f:
+        f.writelines(json.dumps(r) + "\n" for r in recs)
+
+
+def generate_local(model, tok, todo: list[Job], out: Path, how: Sampling, batch_size: int,
                    log: Callable[[str], None], check: Callable[[], None] | None = None,
                    admission: Admission | None = None) -> None:
-    """Answer `todo` with a loaded model, `batch_size` live conversations at
-    a time (`continuous_answers`), appending each answer to `out` as it
-    finishes, so a pause (`check` raising memory.MemoryPressure) keeps every
-    finished answer and a rerun resumes by id. `admission`: as
-    continuous_answers."""
+    """Write `todo` with a loaded model, `batch_size` live conversations at a
+    time (`continuous_answers`, each from its prompt plus the answer it
+    already has, until EOS or a whole answer of `how.max_tokens`),
+    appending each answer to `out` as it finishes, so a pause (`check`
+    raising memory.MemoryPressure) keeps every finished answer and a rerun
+    resumes by id. `admission`: as continuous_answers."""
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
     if how.seed >= 0:
         mx.random.seed(how.seed)
-    prompts = [chat_prompt(tok, r["messages"]) for r in todo]
+    prefixes = [[*j.prompt, *j.before] for j in todo]
+    caps = [how.max_tokens - len(j.before) for j in todo]
     with _answer_sink(out, len(todo), log) as put:
-        for i, ids in continuous_answers(model, tok, prompts, make_sampler(temp=how.temp),
-                                         how.max_tokens, batch_size, check, admission):
-            put(answer_row(tok, todo[i], prompts[i], ids[len(prompts[i]):]))
+        for i, ids in continuous_answers(model, tok, prefixes, make_sampler(temp=how.temp),
+                                         caps, batch_size, check, admission):
+            j, answer = todo[i], ids[len(todo[i].prompt):]
+            stop = STOP_LENGTH if len(answer) >= how.max_tokens else STOP_EOS
+            put({**answer_row(tok, j.row, j.prompt, answer, stop), **j.extra})
 
 
 def chat_prompt(tok, messages: list[dict], generation_prompt: bool = True) -> list[int]:

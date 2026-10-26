@@ -127,50 +127,92 @@ def cmd_generate(a) -> int:
     """Answer every conversation of a prompt file with `--model`, loaded here
     and batched or served at `--endpoint` (selfgen.generate_local /
     generate_served). Appends {id, category, holdout, tokens, ...} lines to
-    --out and resumes by id; `--shard`/`--shards` take one box's share."""
+    --out and resumes by id; `--shard`/`--shards` take one box's share.
+    `--continue-capped FILE`: FILE's answers that hit their cap continue
+    from their own ids to a whole answer of --max-tokens (the rest are
+    carried over as they are; _continue_capped)."""
     out = Path(a.out)
     config.require_storage(out.parent)
     how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
-    selfgen.check_answer_record(out, selfgen.answer_record(
-        how, Path(a.model), a.endpoint, a.served_name or Path(a.model).name,
-        Path(a.prompts), a.shard, a.shards))
+    record = selfgen.answer_record(how, Path(a.model), a.endpoint,
+                                   a.served_name or Path(a.model).name,
+                                   Path(a.prompts), a.shard, a.shards)
+    if a.continue_capped:
+        if a.endpoint:
+            raise DistillError("--continue-capped decodes here: it cannot use --endpoint")
+        src = Path(a.continue_capped)
+        record["continued_from"] = {"file": str(src.resolve()), "sha256": sha256_file(src)}
+        finished, jobs = _capped_source(a)
+    selfgen.check_answer_record(out, record)
     selfgen.drop_torn_tail(out)
     done = {r["id"] for r in read_jsonl(out)}
+    if a.continue_capped:
+        return _continue_capped(a, out, how, done, finished, jobs)
     todo = [r for r in read_jsonl(Path(a.prompts), strict=True)
             if r["id"] not in done and selfgen.shard_of(r["id"], a.shards) == a.shard]
     _log(f"{len(done)} answered already, {len(todo)} to go "
          f"(shard {a.shard} of {a.shards}) -> {out}")
     if not todo:
         return 0
+    from mlx_lm.utils import load_tokenizer
+    tok = load_tokenizer(Path(a.model))
     if a.endpoint:
-        from mlx_lm.utils import load_tokenizer
         selfgen.generate_served(a.endpoint, a.served_name or Path(a.model).name,
-                                load_tokenizer(Path(a.model)), todo, out, how,
-                                a.concurrency, _log)
+                                tok, todo, out, how, a.concurrency, _log)
     else:
-        _generate_here(a, todo, out, how, len(done))
+        _generate_here(a, selfgen.fresh_jobs(tok, todo), out, how, len(done))
     _log(f"GENERATE-DONE -> {out}")
     return 0
 
 
-def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
+def _capped_source(a) -> tuple[list[dict], list[selfgen.Job]]:
+    """--continue-capped's file split (selfgen.continuation), refused before
+    --out's record is written when an answer's id is not in --prompts."""
+    finished, jobs = selfgen.continuation(Path(a.continue_capped), a.max_tokens)
+    asked = {r["id"] for r in read_jsonl(Path(a.prompts), strict=True)}
+    stray = sorted(({r["id"] for r in finished} | {j.row["id"] for j in jobs}) - asked)
+    if stray:
+        raise DistillError(f"{len(stray)} answers of {a.continue_capped} answer no prompt "
+                           f"of {a.prompts} (e.g. {stray[:3]}): give the prompt file it "
+                           f"was written from")
+    return finished, jobs
+
+
+def _continue_capped(a, out: Path, how: selfgen.Sampling, done: set[str],
+                     finished: list[dict], jobs: list[selfgen.Job]) -> int:
+    """generate --continue-capped: this shard's finished answers not yet in
+    --out copied over, then its capped ones continued here, resuming by id."""
+
+    def mine(i: str) -> bool:
+        return i not in done and selfgen.shard_of(i, a.shards) == a.shard
+    finished = [r for r in finished if mine(r["id"])]
+    jobs = [j for j in jobs if mine(j.row["id"])]
+    selfgen.append_answers(out, finished)
+    _log(f"{len(done)} written already, {len(finished)} finished carried over, "
+         f"{len(jobs)} capped to continue to {a.max_tokens} (shard {a.shard} of "
+         f"{a.shards}) -> {out}")
+    if jobs:
+        _generate_here(a, jobs, out, how, len(done) + len(finished))
+    _log(f"GENERATE-DONE -> {out}")
+    return 0
+
+
+def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
                    answered: int) -> None:
     """`generate` with the model loaded here: its peak estimated before it
-    loads (selfgen.memory_estimate over the longest prompt, its caches held
-    to the KV budget: `--kv-budget` GiB, or what memory.usable_bytes leaves
+    loads (selfgen.memory_estimate over the longest prompt at a whole
+    answer of --max-tokens, a continued answer's own ids included; its
+    caches held to the KV budget: `--kv-budget` GiB, or what memory.usable_bytes leaves
     beside the weights, selfgen.default_kv_budget) and guarded as
     targets/train are, pressure checked while it decodes; prompts start as
     the budget allows, staggered (selfgen.Admission). The guard's record,
     the budget and the run's peak live tokens and, after `answered` answers
     already on disk, the resume's facts (selfgen.resume_facts) join the
     answer file's `runs`."""
-    from mlx_lm.utils import load_tokenizer
-
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact
     art = Artifact.open(a.model)
-    longest = max(len(selfgen.chat_prompt(load_tokenizer(Path(a.model)), r["messages"]))
-                  for r in todo)
+    longest = max(len(j.prompt) for j in todo)
     batch = min(a.batch_size, len(todo))
     budget = _kv_budget(a, art.size(), art.config, batch, longest)
     need = selfgen.memory_estimate(art.size(), art.config, batch, longest, a.max_tokens,
@@ -179,7 +221,8 @@ def _generate_here(a, todo: list[dict], out: Path, how: selfgen.Sampling,
          f"{memory.gpu_working_set_bytes() / GIB:.1f} GiB")
     mem = memory.guard(need, "generation", a.force_memory, _log)
     admission = selfgen.Admission(art.config, budget,
-                                  selfgen.ADMIT_GAP_STEPS if budget is not None else 0)
+                                  selfgen.ADMIT_GAP_STEPS if budget is not None else 0,
+                                  a.kv_reserve_tokens, a.isolate_tokens)
     run = {"memory": mem, "batch_size": a.batch_size, "longest_prompt": longest,
            **admission.record(), **selfgen.resume_facts(how, answered)}
     selfgen.note_answer_run(out, run)
@@ -215,6 +258,16 @@ def _kv_budget(a, weights: int, cfg: dict, batch: int, longest: int) -> int | No
     else:
         budget = selfgen.default_kv_budget(memory.usable_bytes(), weights, cfg, batch,
                                            longest, a.max_tokens)
+    if a.kv_reserve_tokens is not None and a.isolate_tokens is None:
+        worst = selfgen.cache_peak_bytes(cfg, [longest + a.max_tokens] * batch)
+        room = (selfgen.kv_room(memory.usable_bytes(), weights, cfg, batch)
+                - selfgen.UNPRICED_BYTES)
+        if worst > room:
+            raise DistillError(f"--kv-reserve-tokens admits more answers than the "
+                               f"{room / GIB:.1f} GiB beside the weights holds if all "
+                               f"{batch} run to the cap ({worst / GIB:.1f} GiB); add "
+                               f"--isolate-tokens so long answers leave the batch, or "
+                               f"lower --batch-size")
     slots = selfgen.budget_slots(budget, cfg, batch, longest, a.max_tokens)
     _log(f"kv budget {budget / GIB:.1f} GiB: {slots} of {batch} sequences of the longest "
          f"prompt at once")
@@ -343,7 +396,12 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
               "loss_weights": "answer", "drop_ids": drop.tolist()}
     if buckets:
         source["buckets"] = list(buckets)
-    recs = selfgen.read_answers(text)
+    if a.include_capped:
+        recs, capped = selfgen.read_answers(text), []
+    else:
+        recs, capped = selfgen.finished_answers(text)
+    if capped:      # in the identity only when some were left out: older caches still match
+        source["capped_answers_skipped"] = len(capped)
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         what = f"{d.name} ({'held-out' if holdout else 'training'})"
         split = targets.VALID if holdout else "train"
@@ -373,25 +431,39 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                                    else f"{text} has no conversation that aligns")
             _log(f"{text}: {why or 'no held-out conversations'}: no {targets.VALID}/ split")
             continue
-        for part, seq, r, batch in parts:
-            if not r.spans:
-                continue
-            _log(f"{part}: {len(r.spans)} conversations, "
-                 f"{int(r.weights.sum())} answer positions, cache "
-                 f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
-            identity = targets.split_identity(source, split, seq, a.top_k, batch)
-            student = targets.StudentRows(
-                r.student, r.weights, r.remap(drop),
-                lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
-                    m["batch_sums"], w))
-            _report(part, targets.write_split(model, part, identity, len(r.spans),
-                                              lambda r=r: r.teacher, _forward_progress,
-                                              *_split_watch(a, mem), student))
+        skipped = sum(bool(r.get("holdout")) == holdout for r in capped)
+        capped_note = (f"{skipped} stopped at their cap skipped"
+                       f"{'' if a.include_capped else '; --include-capped keeps them'}")
+        if buckets:      # the split's, once, not each bucket's
+            _log(f"{d}: {capped_note}")
+        _write_cross_parts(a, model, parts, source, split, what, drop, mem,
+                           "" if buckets else f" ({capped_note})")
         if buckets:
             targets.write_manifest(d, source, buckets,
                                    {b: len(r.spans) for b, r in rows.rows.items()},
                                    rows.too_long, rows.longest_dropped, rows.refused)
             _log(f"{d}: {targets.BUCKETS} written")
+
+
+def _write_cross_parts(a, model, parts: list, source: dict, split: str, what: str,
+                       drop, mem: dict, note: str) -> None:
+    """Each (dir, row length, rows, teacher batch) of a cross-template
+    split scored into its cache: one part, or one per length bucket (an
+    empty bucket has none); `note` joins each part's log line."""
+    for part, seq, r, batch in parts:
+        if not r.spans:
+            continue
+        _log(f"{part}: {len(r.spans)} conversations, "
+             f"{int(r.weights.sum())} answer positions{note}, cache "
+             f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
+        identity = targets.split_identity(source, split, seq, a.top_k, batch)
+        student = targets.StudentRows(
+            r.student, r.weights, r.remap(drop),
+            lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
+                m["batch_sums"], w))
+        _report(part, targets.write_split(model, part, identity, len(r.spans),
+                                          lambda r=r: r.teacher, _forward_progress,
+                                          *_split_watch(a, mem), student))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -746,6 +818,13 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
     g.add_argument("--out", required=True,
                    help="JSONL of answered token lists (resumes)")
     g.add_argument("--max-tokens", type=int, default=1024, help="answer length cap")
+    g.add_argument("--continue-capped", metavar="ANSWERS.jsonl",
+                   help="continue this answer file's answers that hit their cap (stop "
+                        "'length') from their own ids until EOS or a whole answer of "
+                        "--max-tokens; its finished answers are copied as they are. The "
+                        "file must be finished (no run still writing it): --out records its "
+                        "sha256 and a resume against a changed file is refused. --prompts "
+                        "must be the prompt file it answers")
     g.add_argument("--batch-size", type=int, default=32,
                    help="the most sequences decoded at once (refilled as each finishes)")
     g.add_argument("--kv-budget", type=float, default=None, metavar="GIB",
@@ -753,6 +832,15 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                         "copy included: a prompt starts only when every live sequence at "
                         "its prompt + --max-tokens still fits (default: what memory "
                         "available now leaves beside the weights)")
+    g.add_argument("--kv-reserve-tokens", type=int, default=None, metavar="N",
+                   help="price each live answer at its current length + N tokens (never "
+                        "past its cap) instead of at the whole cap, the live caches checked "
+                        "against the budget every step; size N from the answers' lengths "
+                        "(e.g. their p90). Default: the whole cap")
+    g.add_argument("--isolate-tokens", type=int, default=None, metavar="N",
+                   help="at a recycle, set apart live answers longer than N tokens (prompt "
+                        "included) so the rest stop attending over their padding; they "
+                        "run as their own batch at the end, their held caches priced")
     g.add_argument("--temp", type=float, default=0.7)
     g.add_argument("--seed", type=int, default=1234,
                    help="sampling seed; -1 = unseeded")
@@ -830,6 +918,12 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "
                         "conversation per row, answer positions only weighted)")
+    t.add_argument("--include-capped", action="store_true",
+                   help="with --student-template: keep answers that stopped at their cap "
+                        "(stop 'length'; skipped and counted by default, since a whole "
+                        "conversation per row makes a capped answer an unfinished one; "
+                        "without --student-template rows are --seq-len slices of the "
+                        "packed text, which truncate answers anyway, and nothing is skipped)")
     t.add_argument("--drop-ids", default=None,
                    help="with --student-template: teacher ids (e.g. 248070-248076) to drop "
                         "from its top-k besides the ones the student's vocabulary lacks "

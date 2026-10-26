@@ -42,6 +42,42 @@ def test_parser_defaults():
     assert a.force_memory is False
 
 
+def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
+        tmp_path, monkeypatch):
+    from vqlab import config
+    from vqlab.fit import selfgen
+    monkeypatch.setattr(config, "require_storage", lambda _p: None)
+    src, prompts, out = tmp_path / "a.jsonl", tmp_path / "p.jsonl", tmp_path / "b.jsonl"
+    prompts.write_text("".join(json.dumps({"id": i, "messages": []}) + "\n"
+                               for i in ("done", "cut")))
+    recs = [{"id": i, "messages": [], "tokens": [1] * (1 + n), "prompt_tokens": 1}
+            for i, n in (("done", 1), ("cut", 4), ("cut2", 4))]
+    src.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"max_tokens": 4}}))
+    ran = []
+
+    def here(_a, jobs, o, how, answered):
+        ran.append(([j.row["id"] for j in jobs], answered, how.max_tokens))
+        selfgen.append_answers(o, [{**j.row, "stop": "eos"} for j in jobs[:1]])
+    monkeypatch.setattr(distill, "_generate_here", here)
+    argv = ["generate", "--model", str(tmp_path), "--prompts", str(prompts), "--out",
+            str(out), "--continue-capped", str(src), "--max-tokens", "16"]
+    a = distill.parser().parse_args(argv)
+    with pytest.raises(DistillError, match="answer no prompt"):     # cut2 is not asked
+        distill.cmd_generate(a)
+    with prompts.open("a") as f:
+        f.write(json.dumps({"id": "cut2", "messages": []}) + "\n")
+    assert not selfgen.answer_record_path(out).exists()     # refused before any write
+    assert distill.cmd_generate(a) == 0
+    assert ran == [(["cut", "cut2"], 1, 16)]
+    rec = json.loads(selfgen.answer_record_path(out).read_text())
+    assert rec["continued_from"]["sha256"] and rec["sampling"]["max_tokens"] == 16
+    assert distill.cmd_generate(a) == 0                     # resumes: only cut2 is left
+    assert ran[-1] == (["cut2"], 2, 16)
+    with pytest.raises(DistillError, match="cannot use --endpoint"):
+        distill.cmd_generate(distill.parser().parse_args([*argv, "--endpoint", "http://x"]))
+
+
 def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypatch):
     import argparse
 
@@ -80,8 +116,10 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
-                           device="cpu", kv_budget=None)
-    todo = [{"id": "x", "messages": [{}] * 3}, {"id": "y", "messages": [{}]}]
+                           device="cpu", kv_budget=None,
+                           kv_reserve_tokens=None, isolate_tokens=None)
+    todo = selfgen.fresh_jobs(Tok, [{"id": "x", "messages": [{}] * 3},
+                                    {"id": "y", "messages": [{}]}])
     with pytest.raises(memory.MemoryPressure):
         distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.7, 1234), 0)
     # two live sequences (fewer prompts than --batch-size), each 3 + 100 tokens
@@ -141,8 +179,9 @@ def test_generate_records_its_thermal_pauses_in_its_run(tmp_path, monkeypatch):
     out = tmp_path / "a.jsonl"
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=True,
-                           device="cpu", kv_budget=None)
-    distill._generate_here(a, [{"id": "x", "messages": [{}]}], out,
+                           device="cpu", kv_budget=None,
+                           kv_reserve_tokens=None, isolate_tokens=None)
+    distill._generate_here(a, [selfgen.Job({"id": "x", "messages": [{}]}, [1])], out,
                            selfgen.Sampling(100, 0.0, 1234), 0)
     (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
     assert [p["start_c"] for p in run["memory"]["thermal_pauses"]] == [95.0]
@@ -189,8 +228,9 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     selfgen.answer_record_path(out).write_text("{}")
     one = selfgen.cache_peak_bytes(Art.config, [3 + 100])
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
-                           device="cpu", kv_budget=2.5 * one / GIB)
-    todo = [{"id": f"p{i}", "messages": [{}] * 3} for i in range(4)]
+                           device="cpu", kv_budget=2.5 * one / GIB,
+                           kv_reserve_tokens=None, isolate_tokens=None)
+    todo = [selfgen.Job({"id": f"p{i}", "messages": [{}] * 3}, [1] * 3) for i in range(4)]
     distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
     budget = int(2.5 * one)
     assert guarded == [selfgen.memory_estimate(1000, Art.config, 4, 3, 100, budget)]
@@ -208,6 +248,32 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
         distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
     a.force_memory = True
     distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
+
+
+def test_a_reserve_without_isolation_is_refused_when_the_whole_cap_cannot_fit(monkeypatch):
+    """At the 27B shape, 16 answers to 32768 do not fit 60 GiB beside the
+    weights: a reserve alone is refused; with --isolate-tokens it runs."""
+    import argparse
+
+    from vqlab.core.box import memory
+    from vqlab.fit import selfgen
+    from vqlab.util.fs import GIB
+    cfg = {"num_hidden_layers": 64, "full_attention_interval": 4,
+           "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+           "hidden_size": 5120, "vocab_size": 248320, "linear_conv_kernel_dim": 4,
+           "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+           "linear_num_key_heads": 16, "linear_num_value_heads": 48}
+    monkeypatch.setattr(memory, "usable_bytes", lambda: 90 * GIB)
+    a = argparse.Namespace(kv_budget=None, force_memory=False, max_tokens=32768,
+                           kv_reserve_tokens=8192, isolate_tokens=None)
+    with pytest.raises(DistillError, match="add --isolate-tokens"):
+        distill._kv_budget(a, 30 * GIB, cfg, 16, 1000)
+    a.isolate_tokens = 16384
+    assert distill._kv_budget(a, 30 * GIB, cfg, 16, 1000) > 0
+    a.kv_reserve_tokens = a.isolate_tokens = None
+    assert distill._kv_budget(a, 30 * GIB, cfg, 16, 1000) > 0
+    worst = selfgen.cache_peak_bytes(cfg, [1000 + 32768] * 16)
+    assert worst > selfgen.kv_room(90 * GIB, 30 * GIB, cfg, 16) - selfgen.UNPRICED_BYTES
 
 
 def test_each_targets_split_records_its_own_pauses_in_its_meta_record(monkeypatch):
@@ -380,11 +446,14 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
         prompt = teacher.apply_chat_template(msgs, True, True)
         recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs,
                      "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
+    recs.append({**recs[0], "id": "cut", "stop": "length"})   # unfinished: skipped
     text.write_text("".join(json.dumps(r) + "\n" for r in recs))
     a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234,
                            student_template=str(student_dir), force_memory=True,
-                           drop_ids="21")
+                           drop_ids="21", include_capped=False)
     out = tmp_path / "cache"
+    said: list[str] = []
+    monkeypatch.setattr(distill, "_log", said.append)
     distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
                          {"forced": True})
     t = targets.Targets.load(out)
@@ -397,6 +466,8 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     assert not np.isin(np.array(t.batch(range(3))[1]), [21, 94, 95])[
         np.array(t.batch(range(3))[2]) > -60000].any()
     assert len(targets.Targets.load(out / targets.VALID)) == 1
+    assert any("3 conversations" in m and "(1 stopped at their cap skipped" in m
+               for m in said)
     lp = t.batch(range(1))[2]
     assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k
     assert np.all(np.array(lp[0, 5:]) == np.float16(-65504))
@@ -615,7 +686,7 @@ def _bucketed_cross(tmp_path, monkeypatch, answers, buckets=(8, 12), model=None)
         "tokens": [*prompt, *range(20, 20 + n)]}) + "\n" for i, (n, hold) in enumerate(answers)))
     a = argparse.Namespace(seq_len=1024, top_k=8, batch_size=2, seed=1234,
                            student_template=str(student_dir), force_memory=True,
-                           drop_ids=None)
+                           drop_ids=None, include_capped=False)
     out = tmp_path / "cache"
     distill._score_cross(a, model or sm.tiny_lm(), teacher, text, out, None,
                          {"teacher": "t"}, {"forced": True}, buckets)

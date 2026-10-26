@@ -109,6 +109,7 @@ def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
     rec = selfgen.served_answer("http://x", "m", _ChatTok(), {"id": "q", "messages": []},
                                 how)
     assert rec["tokens"] == [100, 101, 7, 8] and rec["finish"] == "stop"
+    assert rec["stop"] == selfgen.STOP_EOS
     assert rec["prompt_tokens"] == 2 and rec["answer"] == "7 8"
     assert rec["messages"] == []
     assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
@@ -121,11 +122,22 @@ def test_generate_local_appends_one_line_per_answer(tmp_path, monkeypatch):
                         lambda model, tok, prompts, *_a: ((i, [1, 2]) for i in (1, 0)))
     out = tmp_path / "out.jsonl"
     todo = [{"id": "a", "messages": []}, {"id": "b", "messages": [], "holdout": True}]
-    selfgen.generate_local(None, _Tiny, todo, out, selfgen.Sampling(4, 0.7, -1), 1,
-                           lambda *_: None)
+    selfgen.generate_local(None, _Tiny, selfgen.fresh_jobs(_Tiny, todo), out,
+                           selfgen.Sampling(2, 0.7, -1), 1, lambda *_: None)
     recs = [json.loads(ln) for ln in out.read_text().splitlines()]
     assert [r["id"] for r in recs] == ["b", "a"] and recs[0]["holdout"] is True
     assert recs[1]["tokens"] == [1, 2]
+    assert recs[1]["stop"] == selfgen.STOP_LENGTH   # two answer ids at a cap of two
+
+
+def test_stop_of_reads_stop_then_finish_then_the_cap():
+    rec = {"tokens": [1, 2, 3, 4], "prompt_tokens": 1}
+    assert selfgen.stop_of({**rec, "stop": "eos"}, 3) == selfgen.STOP_EOS
+    assert selfgen.stop_of({**rec, "finish": "length"}, None) == selfgen.STOP_LENGTH
+    assert selfgen.stop_of({**rec, "finish": "stop"}, 3) == selfgen.STOP_EOS
+    assert selfgen.stop_of(rec, 3) == selfgen.STOP_LENGTH      # three answer ids, cap 3
+    assert selfgen.stop_of(rec, 4) == selfgen.STOP_EOS
+    assert selfgen.stop_of(rec, None) is None
 
 
 # qwen3.8-27B's text config, the shape that swapped a 96 GB box at batch 32
@@ -236,19 +248,20 @@ def test_a_memory_pause_keeps_finished_answers_and_the_rerun_resumes(
             for i, p in enumerate(PROMPTS)]
     how = selfgen.Sampling(12, 0.0, 1234)
     whole = tmp_path / "whole.jsonl"
-    selfgen.generate_local(tiny, _Tiny, todo, whole, how, 3, lambda *_: None)
+    jobs = selfgen.fresh_jobs(_Tiny, todo)
+    selfgen.generate_local(tiny, _Tiny, jobs, whole, how, 3, lambda *_: None)
     levels = iter(["normal"] * 3 + ["critical"])
     monkeypatch.setattr(memory, "pressure", lambda: next(levels, "normal"))
     monkeypatch.setattr(memory, "top_holders", lambda n=5: [])
     monkeypatch.setattr(selfgen, "CHECK_EVERY_STEPS", 4)
     out = tmp_path / "out.jsonl"
     with pytest.raises(memory.MemoryPressure):
-        selfgen.generate_local(tiny, _Tiny, todo, out, how, 3, lambda *_: None,
+        selfgen.generate_local(tiny, _Tiny, jobs, out, how, 3, lambda *_: None,
                                lambda: memory.watchdog("generation"))
     kept = [json.loads(ln) for ln in out.read_text().splitlines()]
     assert 0 < len(kept) < len(todo)        # paused mid-run, finished answers whole
     done = {r["id"] for r in kept}
-    selfgen.generate_local(tiny, _Tiny, [r for r in todo if r["id"] not in done], out,
+    selfgen.generate_local(tiny, _Tiny, [j for j in jobs if j.row["id"] not in done], out,
                            how, 3, lambda *_: None)
     want = {r["id"]: r["tokens"] for r in map(json.loads, whole.read_text().splitlines())}
     got = {r["id"]: r["tokens"] for r in map(json.loads, out.read_text().splitlines())}
@@ -631,3 +644,155 @@ def test_the_declared_mlx_lm_range_is_inside_the_tested_internals():
     prefix = next(p for p in selfgen.BATCH_INTERNALS_MLX_LM if str(floor).startswith(p))
     major, minor = (int(x) for x in prefix.rstrip(".").split("."))
     assert cap <= Version(f"{major}.{minor + 1}")
+
+
+def _write(model, jobs, out, cap, batch=3):
+    selfgen.generate_local(model, _Tiny, jobs, out, selfgen.Sampling(cap, 0.0, 1234), batch,
+                           lambda *_: None)
+    selfgen.answer_record_path(out).write_text(json.dumps(
+        {"sampling": {"max_tokens": cap}}))
+    return {r["id"]: r for r in map(json.loads, out.read_text().splitlines())}
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_continuing_capped_greedy_answers_equals_answering_uncapped(tiny, cpu, tmp_path,
+                                                                    monkeypatch, hybrid):
+    """A greedy answer capped at 5 and continued to 12 is the answer an
+    uncapped run of 12 writes, id for id, on the llama and the qwen3_5-shaped
+    hybrid, recycling included; finished answers are carried, not redone."""
+    model = _tiny_hybrid() if hybrid else tiny
+    rows = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
+            for i, p in enumerate(PROMPTS)]
+    whole = _write(model, selfgen.fresh_jobs(_Tiny, rows), tmp_path / "whole.jsonl", 12)
+    capped_f = tmp_path / "capped.jsonl"
+    capped = _write(model, selfgen.fresh_jobs(_Tiny, rows), capped_f, 5)
+    finished, jobs = selfgen.continuation(capped_f, 12)
+    assert {r["id"] for r in finished} == {i for i, r in capped.items()
+                                           if r["stop"] == selfgen.STOP_EOS}
+    assert jobs and all(j.extra["tokens_before"] == 5 for j in jobs)
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    out = tmp_path / "out.jsonl"
+    selfgen.append_answers(out, finished)
+    got = _write(model, jobs, out, 12)
+    assert {i: r["tokens"] for i, r in got.items()} == {i: r["tokens"]
+                                                        for i, r in whole.items()}
+    assert {i: r["stop"] for i, r in got.items()} == {i: r["stop"] for i, r in whole.items()}
+    cont = [r for r in got.values() if "continued_from" in r]
+    assert cont and all(r["continued_from"]["sha256"] for r in cont)
+
+
+def test_a_continuation_still_capped_is_marked_and_an_unknown_stop_refused(tmp_path,
+                                                                           monkeypatch):
+    src = tmp_path / "a.jsonl"
+    rec = {"id": "x", "messages": [], "tokens": [1, 2, 3], "prompt_tokens": 1}
+    src.write_text(json.dumps(rec) + "\n")
+    with pytest.raises(DistillError, match="cannot tell"):
+        selfgen.continuation(src, 8)
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"max_tokens": 2}}))
+    with pytest.raises(DistillError, match="must exceed"):
+        selfgen.continuation(src, 2)
+    (_, (job,)) = selfgen.continuation(src, 4)
+
+    def two_more(_m, _t, prefixes, _s, caps, *_a):
+        assert caps == [2]
+        yield 0, [*prefixes[0], 9, 9]
+    monkeypatch.setattr(selfgen, "continuous_answers", two_more)
+    out = tmp_path / "o.jsonl"
+    selfgen.generate_local(None, _Tiny, [job], out, selfgen.Sampling(4, 0.7, 1), 1,
+                           lambda *_: None)
+    (got,) = map(json.loads, out.read_text().splitlines())
+    assert got["tokens"] == [1, 2, 3, 9, 9] and got["stop"] == selfgen.STOP_LENGTH
+    assert got["tokens_before"] == 2 and got["continued_from"]["row"] == 0
+
+
+def test_a_reserve_prices_current_length_plus_headroom_and_held_caches_count():
+    """At a 32k cap the 27B's budget for four whole answers holds eight
+    answers priced at 2k now + an 8k reserve; a held runaway's cache is
+    priced on top; a step over budget is counted."""
+    cap, prompt = 32768, 1000
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [prompt + cap] * 4)
+    whole = selfgen.Admission(QWEN_27B, budget)
+    reserved = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    eight = [reserved.project(prompt + 2000, prompt + cap)] * 8
+    assert eight[0] == prompt + 2000 + 8192
+    assert whole.project(prompt + 2000, prompt + cap) == prompt + cap
+    assert reserved.fits(eight) and not whole.fits([prompt + cap] * 8)
+    assert reserved.project(prompt + 30000, prompt + cap) == prompt + cap   # never past it
+    reserved.held = [30000] * 6
+    assert reserved.priced(eight) == (selfgen.cache_peak_bytes(QWEN_27B, eight)
+                                      + mem_estimate.held_cache_bytes(QWEN_27B, [30000] * 6))
+    assert not reserved.fits(eight)
+    reserved.note(1, 1, [prompt + cap] * 8)
+    assert reserved.record()["over_budget_steps"] == 1
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_a_reserve_and_isolated_runaways_keep_greedy_answers(tiny, cpu, monkeypatch, hybrid):
+    """Pricing at current length + a reserve and setting long answers apart
+    at a recycle (they run as their own batch at the end) change only the
+    schedule: greedy answers equal the plain run's, on the llama and on the
+    qwen3_5-shaped hybrid."""
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 3)
+    admission = _budgeted(2)
+    admission.reserve_tokens, admission.isolate_tokens = 2, 6
+    got = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
+                                          admission=admission))
+    assert got == want
+    rec = admission.record()
+    assert rec["isolations"] > 0 and rec["admissions"] == len(PROMPTS)
+    assert (rec["kv_reserve_tokens"], rec["isolate_tokens"]) == (2, 6)
+    assert admission.held == []             # every one set apart ran
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_live_caches_past_the_budget_force_a_recycle_and_keep_greedy_answers(
+        tiny, cpu, monkeypatch, hybrid):
+    """The budget is a hard cap: priced token by token (KV_STEP 1), a reserve
+    of 2 admits rows that then outgrow a budget of two 10-token rows; each
+    over-budget step forces a recycle that sets the longest apart, the held
+    ones run in budgeted batches, and greedy answers equal the plain run's,
+    recycling on, on both tiny models."""
+    from mlx_lm.sample_utils import make_sampler
+    model, greedy = (_tiny_hybrid() if hybrid else tiny), make_sampler(temp=0.0)
+    want = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3))
+    monkeypatch.setattr(mem_estimate, "KV_STEP", 1)
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 100)    # every recycle forced
+    admission = selfgen.Admission(TINY_LLAMA, selfgen.cache_peak_bytes(TINY_LLAMA, [10] * 2),
+                                  0, reserve_tokens=2)
+    got = dict(selfgen.continuous_answers(model, _Tiny, PROMPTS, greedy, 12, 3,
+                                          admission=admission))
+    assert got == want
+    rec = admission.record()
+    assert rec["forced_recycles"] > 0 and rec["isolations"] > 0
+    assert rec["over_budget_steps"] >= rec["forced_recycles"]
+
+
+def test_a_held_batch_takes_what_fits_at_the_whole_cap_at_the_27b_shape():
+    """Ten held 32k runaways under a budget of four whole answers: the held
+    batch takes four (each at prompt + cap, the insert's copy priced), not
+    --batch-size; one that fits nowhere still runs alone."""
+    final = 1000 + 32768
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [final] * 4)
+    admission = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    assert admission.held_batch([final] * 4, 16) == 4
+    # the six left held are priced too, so ten at once take fewer than four
+    assert admission.held_batch([final] * 10, 16) < 4
+    assert selfgen.Admission(QWEN_27B, 1).held_batch([final] * 3, 16) == 1
+
+
+def test_the_longest_live_rows_are_set_apart_until_the_rest_fits_at_the_27b_shape():
+    """Sixteen live rows that grew past the budget: the longest leave the
+    batch (held unpadded) until the rest, at its current lengths, fits."""
+    budget = selfgen.cache_peak_bytes(QWEN_27B, [12000] * 8)
+    admission = selfgen.Admission(QWEN_27B, budget, reserve_tokens=8192)
+    lengths = [3000] * 12 + [30000, 28000, 26000, 24000]
+    moving = [selfgen._Live(k, [0] * (n - 1), []) for k, n in enumerate(lengths)]
+    stay, apart = selfgen._set_apart(moving, lambda m: len(m.answer) + 1, admission, True)
+    assert max(len(m.answer) + 1 for m in apart) == 30000
+    assert all(len(m.answer) + 1 == 3000 for m in stay)
+    admission.held = [len(m.answer) + 1 for m in apart]
+    assert admission.fits([3000] * len(stay))
+    assert [m.index for m in stay] == sorted(m.index for m in stay)   # order kept

@@ -34,6 +34,13 @@ def test_a_batch_cache_pads_every_row_to_the_longest_in_kv_steps():
     assert mem_estimate.batch_cache_bytes(cfg, []) == 0
 
 
+def test_held_caches_are_each_their_own_row_unpadded_by_the_others():
+    cfg = {"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 32}
+    per = mem_estimate.kv_bytes_per_token(cfg)
+    assert mem_estimate.held_cache_bytes(cfg, [10, 300]) == (256 + 512) * per
+    assert mem_estimate.held_cache_bytes(cfg, []) == 0
+
+
 def test_adam_param_bytes_count_master_moments_update_gradient_and_copy():
     # fp32 master, m, v, adam_step's fp32 output; a bf16 gradient
     assert mem_estimate.adam_param_bytes(10, 2, in_weights=True) == 10 * (16 + 2)
