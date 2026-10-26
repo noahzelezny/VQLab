@@ -1201,8 +1201,8 @@ def test_train_graph_chunks_every_mlp_class_and_leaves_short_rows_whole(monkeypa
     assert {c.__name__ for c in classes} == {"SparseMoeBlock"}
     before = [c.__call__ for c in classes]
     seen = []
-    real = vq_train._detached
-    monkeypatch.setattr(vq_train, "_detached", lambda a: seen.append(1) or real(a))
+    real = vq_train.detached
+    monkeypatch.setattr(vq_train, "detached", lambda a: seen.append(1) or real(a))
     x = mx.array(np.arange(20, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
     with vq_train.train_graph(model, checkpoint_layers=False, mlp_chunk=8):
         assert all(c.__call__ is not f for c, f in zip(classes, before, strict=True))

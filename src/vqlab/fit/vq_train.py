@@ -22,7 +22,7 @@ are a compare-and-swap loop that serialised ~11 s of a 12 s step on the
 hot codes of a skewed histogram). Under a gradient transformation mlx
 keeps every traced array's inputs alive until the step is released, so a
 lazy tile loop alone frees nothing: tiles, VQ outputs and (`eager_layer`)
-each decoder layer's boundary are evaluated and cut (`_detached`). On
+each decoder layer's boundary are evaluated and cut (`detached`). On
 Qwen3.6-35B-A3B that took one gradient at 1024 tokens from ~151 GB to a
 31 GB peak. The fused Metal kernels are never differentiable and never
 run in train mode: every fused entry point of the runtime module raises
@@ -587,7 +587,7 @@ def decoder_stack(model: nn.Module) -> nn.Module:
 
 
 # ------------------------------------------------------------ graph calls
-def _detached(a: mx.array) -> mx.array:
+def detached(a: mx.array) -> mx.array:
     """`a` evaluated and cut from the graph that made it. Inside a gradient
     transformation every array is a tracer, and mlx keeps a tracer's inputs
     until the whole step is released: a decoded weight, a dW tile or a
@@ -719,11 +719,11 @@ def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
         d_x = d_x + dy[:, rows] @ w.astype(mx.float32)
         dw = dy[:, rows].T @ xf
         ds_t, db_t, d_cb = _row_grads(dw, c, codebook, scales[rows], spec, d_cb)
-        d_x, d_cb, ds_t, db_t = map(_detached, (d_x, d_cb, ds_t, db_t))
+        d_x, d_cb, ds_t, db_t = map(detached, (d_x, d_cb, ds_t, db_t))
         d_s.append(ds_t)
         d_b.append(db_t)
         if want_dw:
-            d_w.append(_detached(dw))
+            d_w.append(detached(dw))
     grads = (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
              mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
     if off is not None:
@@ -767,7 +767,7 @@ def _latent_call(self, x: mx.array) -> mx.array:
             w_q = _decode_rows(codes, codebook, scales, spec).astype(mx.float32)
             d_w = d_w + (2.0 * beta / latent.size) * (latent.astype(mx.float32) - w_q)
         return (*grads, d_w.astype(latent.dtype))
-    fn = mx.custom_function(lambda x, cb, s, c, _lat: _detached(
+    fn = mx.custom_function(lambda x, cb, s, c, _lat: detached(
         _dense_forward(x, cb, s, c, spec)))
     fn.vjp(backward)
     return fn(x, self.codebook, self.vq_scales, getattr(self, _CODES), self[LATENT])
@@ -778,7 +778,7 @@ def dense_graph_call(self, x: mx.array) -> mx.array:
     if LATENT in self:
         return _latent_call(self, x)
     spec = _vq_spec(self, self.group_size)
-    fn = mx.custom_function(lambda *a: _detached(_dense_forward(*a[:4], spec, *a[4:])))
+    fn = mx.custom_function(lambda *a: detached(_dense_forward(*a[:4], spec, *a[4:])))
     fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec))
     return fn(x, self.codebook, self.vq_scales, self.codes, *_offsets(self))
 
@@ -847,18 +847,18 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
         ob = None if off is None else off[sel[e0:e1]].reshape(rows, -1)
         w = _decode_rows(c, cb, sc, spec, ob).reshape(e1 - e0, spec.out_d, spec.in_d)
         local = mx.array((pairs.reshape(-1)[order[lo:hi]] - e0).astype(np.uint32))
-        d_xs.append(_detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
+        d_xs.append(detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
                                            rhs_indices=local, sorted_indices=True)))
         seg = mx.array(np.stack([bounds[e0:e1] - lo, bounds[e0 + 1:e1 + 1] - lo], -1) * m)
         dw = mx.segmented_mm(dys[lo:hi].reshape(-1, spec.out_d).T,
                              xs[lo:hi].reshape(-1, spec.in_d), seg.astype(mx.uint32))
         ds_t, db_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, cb, sc, spec,
                                       d_cb)
-        ds_t, db_t, d_cb = map(_detached, (ds_t, db_t, d_cb))
+        ds_t, db_t, d_cb = map(detached, (ds_t, db_t, d_cb))
         d_s.append(ds_t)
         d_b.append(db_t)
         if want_dw:
-            d_w.append(_detached(dw.reshape(e1 - e0, spec.out_d, spec.in_d)))
+            d_w.append(detached(dw.reshape(e1 - e0, spec.out_d, spec.in_d)))
     d_x = mx.concatenate(d_xs)[mx.array(np.argsort(order))]
     d_x = _sum_to(d_x.reshape(*pairs.shape, m, spec.in_d), x.shape)
 
@@ -891,7 +891,7 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     if LATENT in self:
         y = _switch_latent_call(self, x, sel, mx.array(pairs), pairs, spec, sorted_indices)
         return y.reshape(*indices.shape, 1, spec.out_d)
-    fn = mx.custom_function(lambda *a: _detached(
+    fn = mx.custom_function(lambda *a: detached(
         _switch_forward(*a[:6], spec, sorted_indices, *a[6:])))
     fn.vjp(lambda primals, cot, _out: _switch_backward(primals, cot, pairs, spec))
     codebook = self.get(EXPERT_CODEBOOKS, self.codebook)
@@ -919,7 +919,7 @@ def _switch_latent_call(self, x: mx.array, sel: mx.array, rhs: mx.array, pairs: 
         # in the latent's dtype: an fp32 stack would be twice a bf16 latent
         d_lat = mx.zeros(latent.shape, latent.dtype).at[sel].add(d_w.astype(latent.dtype))
         return (*grads, d_lat)
-    fn = mx.custom_function(lambda *a: _detached(
+    fn = mx.custom_function(lambda *a: detached(
         _switch_forward(*a[:6], spec, sorted_indices)))
     fn.vjp(backward)
     return fn(x, self.codebook, self.vq_scales, getattr(self, _CODES), sel, rhs, self[LATENT])
@@ -1276,7 +1276,7 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
     """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) over
     position chunks of `chunk`, as ONE custom function over the row: its
     forward runs the chunks one after another, each output evaluated and
-    cut (`_detached`, as `eager_layer`), and its vjp recomputes each chunk,
+    cut (`detached`, as `eager_layer`), and its vjp recomputes each chunk,
     takes that chunk's vjp and adds its parameter gradients into one
     running sum, evaluated before the next chunk. So one chunk's
     activations (the routed pairs' gathered inputs and expert outputs, the
@@ -1310,23 +1310,23 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
             return traced_forward(lambda v, _x: inner(*v), [x, *params], x)
 
         bounded = mx.custom_function(lambda x, *params: mx.concatenate(
-            [_detached(traced_chunk(x[:, c], list(params))) for c in cuts], axis=1))
+            [detached(traced_chunk(x[:, c], list(params))) for c in cuts], axis=1))
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
             x, *params = vjp_primals(primals)
             # the running sum in fp32, cast to each parameter's dtype once;
-            # each partial sum cut from the graph (_detached), or the
+            # each partial sum cut from the graph (detached), or the
             # transform would keep every chunk's gradient as its input
             dx, acc = [], [mx.zeros(v.shape, mx.float32) for v in params]
             for c in cuts:
                 _, g = mx.vjp(inner, [x[:, c], *params], [cotangent[:, c]])
-                dx.append(_detached(g[0]))
-                acc = [_detached(a + gi.astype(mx.float32))
+                dx.append(detached(g[0]))
+                acc = [detached(a + gi.astype(mx.float32))
                        for a, gi in zip(acc, g[1:], strict=True)]
                 del g
             return (mx.concatenate(dx, axis=1),
-                    *(_detached(a.astype(v.dtype)) for a, v in zip(acc, params, strict=True)))
+                    *(detached(a.astype(v.dtype)) for a, v in zip(acc, params, strict=True)))
 
         out = bounded(x, *values)
         if names:
@@ -1338,7 +1338,7 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
 def eager_layer(cls: type) -> None:
     """Make every instance of decoder-layer class `cls` a gradient boundary:
     its forward output and, in backward, its input and parameter gradients are
-    evaluated and cut (`_detached`), and backward recomputes the layer's
+    evaluated and cut (`detached`), and backward recomputes the layer's
     forward (checkpointing). So a step holds one layer's graph at a time
     plus the residual stream at each boundary, instead of the whole step's
     graph, which mlx keeps alive under a transformation and which
@@ -1354,13 +1354,13 @@ def eager_layer(cls: type) -> None:
             module.update(tree_unflatten(list(zip(names, params, strict=True))))
             return fn(module, h, *args, **kwargs)
 
-        bounded = mx.custom_function(lambda *a: _detached(inner(*a)))
+        bounded = mx.custom_function(lambda *a: detached(inner(*a)))
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
             _, grads = mx.vjp(inner, vjp_primals(primals), [cotangent])
             mx.eval(grads)
-            return tuple(_detached(g) for g in grads)
+            return tuple(detached(g) for g in grads)
 
         return bounded(x, *values)
 

@@ -62,9 +62,9 @@ from vqlab.fit.distill_train import (
 )
 from vqlab.fit.vq_train import (
     DistillError,
-    _detached,
     decoder_path,
     decoder_stack,
+    detached,
     layer_index,
     traced_forward,
 )
@@ -201,7 +201,7 @@ def traced_stage_logits(model: nn.Module, x: mx.array) -> mx.array:
             if keys:
                 model.update(tree_unflatten(list(zip(keys, v[:len(keys)], strict=True))))
             return stage_forward(model, st, x if st.first else v[-1])
-        h = _detached(traced_forward(f, prim, h))
+        h = detached(traced_forward(f, prim, h))
     model.update(tree_unflatten(list(flat.items())))   # the values, not the tracers
     return h
 
