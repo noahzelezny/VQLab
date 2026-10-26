@@ -610,9 +610,10 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
                  prior: distill_train.State | None, held: int,
                  trained: distill_train.TrainedSizes) -> dict:
     """memory.guard before the model loads, on the dearest of: every shape
-    a training step can take (`step_shapes`: each bucket's rows and length)
-    and every canary cache's forward at the canary batch (`canary_bytes`,
-    beside the training state), so a long canary cannot outgrow the step."""
+    a training step can take (`step_shapes`: each bucket's rows and length),
+    every canary cache's forward at the canary batch (`canary_bytes`,
+    beside the training state), so a long canary cannot outgrow the step,
+    and the parity gate's forward (`parity_bytes`)."""
     from vqlab.family.model_loader import vocab_size
     vocab = vocab_size(art.config)
     latent = int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
@@ -629,6 +630,10 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     est += [distill_train.canary_bytes(art.size(), min(rows, len(t)), t.seq_len, vocab,
                                        latent + state)
             for c in canaries for t in (c.caches if isinstance(c, targets.Bucketed) else (c,))]
+    # the parity forward, before the first step (its tokens as the gate raises them)
+    est.append(distill_train.parity_bytes(
+        art.size(), distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len), vocab,
+        distill_train.activation_scale(art.config)))
     return memory.guard(max(est), "this training step", a.force_memory, _log)
 
 

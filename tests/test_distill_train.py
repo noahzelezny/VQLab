@@ -1008,3 +1008,17 @@ def test_a_no_save_run_writes_only_its_json_records(tmp_path):
         with pytest.raises(DistillError, match="--no-save run"):
             T.tuned_params(run, step, T.WholeCheckpointer(run))
     assert "no_save" not in _cfg(1).as_json()        # an old run record still matches
+
+
+def test_the_parity_forward_is_priced_at_its_raised_tokens():
+    from vqlab.core.source import mem_estimate
+    cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=1024)
+    assert T.parity_tokens(cfg, 16, 4096) == 1025
+    assert T.parity_tokens(cfg, 16, 512) == 512
+    assert T.parity_tokens(None, 16, 4096) == 16 and T.parity_tokens(cfg, 0, 4096) == 0
+    assert T.parity_bytes(GIB, 0, 100) == 0
+    got = T.parity_bytes(GIB, 2048, 248320)
+    want = (T.memory_estimate(GIB, 2048, "resident")
+            + mem_estimate.logits_bytes(2048, 248320, 2, 2)
+            + mem_estimate.logits_bytes(512, 248320, copies=T.PARITY_SLICE_COPIES))
+    assert got == want

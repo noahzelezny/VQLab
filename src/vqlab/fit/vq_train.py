@@ -147,7 +147,7 @@ from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import Artifact
-from vqlab.core.source import expert_src
+from vqlab.core.source import expert_src, topk_cache
 from vqlab.core.source.topk_cache import topk_kl
 from vqlab.family.registry import DENSE_REMAP, FAMILY
 from vqlab.fit.kmeans import assign_mx
@@ -1607,29 +1607,40 @@ def parity(model: nn.Module, tokens: np.ndarray, top_k: int = PARITY_TOP_K,
     top-k KL(runtime || graph) in mnats over the runtime's own top `top_k`
     (`topk_cache.topk_kl`, the gate's measure, so the gap reads in the
     gate's units). The graph runs with the step's attention, scan and MLP
-    chunking (`train_graph`), so the parity covers the path that trains."""
+    chunking (`train_graph`), so the parity covers the path that trains,
+    and a layer at a time (`pipeline_train.traced_stage_logits`), so it
+    holds one layer's training graph, not the model's. Both logits stay in
+    the model's dtype and are compared a position slice at a time
+    (`parity_bytes` prices it)."""
+    # local: pipeline_train imports this module (its stages run its graph)
+    from vqlab.fit.pipeline_train import traced_stage_logits
     x = mx.array(tokens)
-    ref = model(x).astype(mx.float32)
+    ref = model(x)
     mx.eval(ref)
-    flat = tree_flatten(model.trainable_parameters())
-    names = [n for n, _ in flat]
-
-    def fwd(v: list[mx.array], x: mx.array) -> mx.array:
-        if v:
-            model.update(tree_unflatten(list(zip(names, v, strict=True))))
-        return model(x)
     with train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
                      scan_chunk=scan_chunk, mlp_chunk=mlp_chunk):
-        got = traced_forward(fwd, [v for _, v in flat], x).astype(mx.float32)
-        mx.eval(got)
-    model.update(tree_unflatten(flat))     # the values, not the transform's tracers
-    diff = float(mx.max(mx.abs(got - ref)).item())
-    scale = float(mx.max(mx.abs(ref)).item()) or 1.0
-    agree = float(mx.mean(mx.argmax(got, -1) == mx.argmax(ref, -1)).item())
-    ref_lp = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
-    idx = mx.argpartition(-ref_lp, kth=top_k - 1, axis=-1)[..., :top_k]
-    kl = topk_kl(got - mx.logsumexp(got, axis=-1, keepdims=True), idx,
-                 mx.take_along_axis(ref_lp, idx, axis=-1))
-    return {"tokens": int(x.size), "max_abs_diff": diff, "max_rel_diff": diff / scale,
-            "argmax_agreement": agree, "top_k": top_k,
-            "topk_kl_mnats": float(mx.mean(kl).item()) * 1000.0}
+        got = traced_stage_logits(model, x)
+    return {"tokens": int(x.size), **compare_logits(ref, got, top_k)}
+
+
+def compare_logits(ref: mx.array, got: mx.array, top_k: int) -> dict:
+    """Runtime logits `ref` against the graph's `got` ([B, S, V], any dtype),
+    POSITION_SLICE positions of fp32 at a time: max |diff|, that relative to
+    max |ref|, argmax agreement, and the mean top-k KL(ref || got) in mnats
+    over ref's own top `top_k`."""
+    diff = scale = agree = kl = 0.0
+    n = ref.shape[0] * ref.shape[1]
+    for p in range(0, ref.shape[1], topk_cache.POSITION_SLICE):
+        r = ref[:, p:p + topk_cache.POSITION_SLICE].astype(mx.float32)
+        g = got[:, p:p + topk_cache.POSITION_SLICE].astype(mx.float32)
+        r_lp = r - mx.logsumexp(r, axis=-1, keepdims=True)
+        idx = mx.argpartition(-r_lp, kth=top_k - 1, axis=-1)[..., :top_k]
+        k = topk_kl(g - mx.logsumexp(g, axis=-1, keepdims=True), idx,
+                    mx.take_along_axis(r_lp, idx, axis=-1))
+        diff = max(diff, float(mx.max(mx.abs(g - r)).item()))
+        scale = max(scale, float(mx.max(mx.abs(r)).item()))
+        agree += float(mx.sum(mx.argmax(g, -1) == mx.argmax(r, -1)).item())
+        kl += float(mx.sum(k).item())
+    return {"max_abs_diff": diff, "max_rel_diff": diff / (scale or 1.0),
+            "argmax_agreement": agree / n, "top_k": top_k,
+            "topk_kl_mnats": kl / n * 1000.0}

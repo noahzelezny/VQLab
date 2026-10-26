@@ -368,9 +368,10 @@ def test_parity_is_exact_on_the_decode_arm():
 def test_parity_kl_reads_a_graph_runtime_gap_in_mnats(monkeypatch):
     teacher = sm.tiny_lm()
     student, _ = sm.tiny_vq_student(teacher)
-    real = vq_train.traced_forward
-    monkeypatch.setattr(vq_train, "traced_forward",
-                        lambda fn, p, x: real(fn, p, x) * 1.05)      # a sharper graph
+    from vqlab.fit import pipeline_train
+    real = pipeline_train.traced_stage_logits
+    monkeypatch.setattr(pipeline_train, "traced_stage_logits",
+                        lambda m, x: real(m, x) * 1.05)              # a sharper graph
     rep = vq_train.parity(student, np.arange(32, dtype=np.int32)[None], top_k=16)
     # restricted to the top-k, the gate's KL can take either sign
     assert abs(rep["topk_kl_mnats"]) > 1.0 and rep["max_abs_diff"] > 0.0
@@ -1292,3 +1293,40 @@ def test_the_scan_segment_is_whole_recurrence_chunks():
     from vqlab.runtime import gated_delta_chunked as gdn
     c = gdn.CHUNK
     assert vq_train.scan_segment(1) == c and vq_train.scan_segment(2 * c + 5) == 2 * c
+
+
+@pytest.mark.parametrize("make", [lambda: sm.tiny_vq_student(sm.tiny_lm())[0],
+                                  sm.tiny_hybrid_moe_lm])
+def test_the_layerwise_parity_graph_is_the_whole_graphs_logits(make):
+    """traced_stage_logits (one layer's training graph at a time) gives the
+    logits the whole-model traced forward gave, on the VQ llama and the
+    hybrid qwen3_5_moe."""
+    from vqlab.fit import pipeline_train
+    model = make()
+    x = mx.array(np.arange(40, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    flat = tree_flatten(model.trainable_parameters())
+    names = [n for n, _ in flat]
+
+    def whole(v, x):
+        if v:
+            model.update(tree_unflatten(list(zip(names, v, strict=True))))
+        return model(x)
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        ref = vq_train.traced_forward(whole, [v for _, v in flat], x)
+        mx.eval(ref)
+        model.update(tree_unflatten(flat))
+        got = pipeline_train.traced_stage_logits(model, x)
+    assert mx.allclose(got, ref, rtol=1e-5, atol=1e-5).item()
+
+
+def test_compare_logits_slices_positions_without_changing_the_numbers(monkeypatch):
+    from vqlab.core.source import topk_cache
+    mx.random.seed(3)
+    ref = mx.random.normal((1, 23, 40))
+    got = ref + 0.01 * mx.random.normal((1, 23, 40))
+    whole = vq_train.compare_logits(ref, got, 8)
+    monkeypatch.setattr(topk_cache, "POSITION_SLICE", 5)
+    sliced = vq_train.compare_logits(ref, got, 8)
+    assert sliced["max_abs_diff"] == whole["max_abs_diff"]
+    assert sliced["argmax_agreement"] == whole["argmax_agreement"]
+    assert abs(sliced["topk_kl_mnats"] - whole["topk_kl_mnats"]) < 1e-6

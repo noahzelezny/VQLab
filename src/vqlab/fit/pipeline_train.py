@@ -49,6 +49,7 @@ from typing import Protocol
 
 import mlx.core as mx
 from mlx import nn
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.fit.distill_train import (
     Batch,
@@ -59,7 +60,14 @@ from vqlab.fit.distill_train import (
     masters,
     shares,
 )
-from vqlab.fit.vq_train import DistillError, decoder_path, decoder_stack, layer_index
+from vqlab.fit.vq_train import (
+    DistillError,
+    _detached,
+    decoder_path,
+    decoder_stack,
+    layer_index,
+    traced_forward,
+)
 
 
 @dataclass(frozen=True)
@@ -169,6 +177,33 @@ def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
                     else model(None, cache=cache, input_embeddings=x))
         return (inner(x, cache=cache) if stage.first
                 else inner(None, cache=cache, input_embeddings=x))
+
+
+def traced_stage_logits(model: nn.Module, x: mx.array) -> mx.array:
+    """The model's logits on tokens `x` one decoder layer at a time, as a
+    streamed step's forward sweep computes them: each layer (the last with
+    the head) under the gradient transform its recompute runs in
+    (`traced_forward` over the trainable parameters it owns, its input an
+    argument and, after the first, a primal), its output cut from the graph
+    before the next layer runs. So one layer's training graph (its decoded
+    experts included) is alive at a time, not the whole model's: the graph
+    side of the parity gate, which held every layer's graph at once and
+    swapped a 128 GB box at 2048 tokens of the 35B."""
+    n, path = len(decoder_stack(model).layers), decoder_path(model)
+    flat = dict(tree_flatten(model.trainable_parameters()))
+    h = x
+    for i in range(n):
+        st = Stage(i, i + 1, n, path)
+        keys = [k for k in flat if st.owns(k)]
+        prim = [flat[k] for k in keys] + ([] if st.first else [h])
+
+        def f(v: list[mx.array], x: mx.array, st=st, keys=keys) -> mx.array:
+            if keys:
+                model.update(tree_unflatten(list(zip(keys, v[:len(keys)], strict=True))))
+            return stage_forward(model, st, x if st.first else v[-1])
+        h = _detached(traced_forward(f, prim, h))
+    model.update(tree_unflatten(list(flat.items())))   # the values, not the tracers
+    return h
 
 
 def stage_parity(model: nn.Module, plan: Sequence[Stage], x: mx.array) -> float:

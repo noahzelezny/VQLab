@@ -1722,6 +1722,37 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
         del stored
 
 
+def parity_tokens(cfg: TrainConfig | None, n_tokens: int, row: int) -> int:
+    """The tokens the parity gate compares: `n_tokens` (0: none), raised past
+    the run's widest attention / scan / MLP chunk so the chunked path is
+    exercised, never past the row."""
+    if n_tokens <= 0:
+        return 0
+    widest = max(cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else 0
+    return min(row, max(n_tokens, widest + 1 if widest else 0))
+
+
+def parity_bytes(artifact_bytes: int, tokens: int, vocab: int, shape: float = 1.0) -> int:
+    """The parity gate's peak (`vq_train.parity`): the weights, one layer's
+    training graph over `tokens` positions at a time (the streamed slope:
+    `traced_stage_logits` cuts each layer before the next), the runtime's
+    and the graph's logits in the model dtype, and one position slice of
+    fp32 comparison arrays (PARITY_SLICE_COPIES). Before 2026-10-25 the
+    graph side held every layer's graph at once, unpriced: 2048 tokens of
+    the 35B swapped a 128 GB box past 80 GB."""
+    if tokens <= 0:
+        return 0
+    return (memory_estimate(artifact_bytes, tokens, "resident", shape=shape)
+            + mem_estimate.logits_bytes(tokens, vocab, mem_estimate.BF16_BYTES, 2)
+            + mem_estimate.logits_bytes(min(tokens, topk_cache.POSITION_SLICE), vocab,
+                                        copies=PARITY_SLICE_COPIES))
+
+
+# fp32 [slice, vocab] arrays compare_logits holds at once: the two logits'
+# casts, the runtime's logprobs, the graph's
+PARITY_SLICE_COPIES = 4
+
+
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
                 top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None) -> dict:
     """vq_train.parity on the first n_tokens of the first row, its KL over
@@ -1737,10 +1768,9 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
     attn, scan, mlp = (cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else (0, 0, 0)
-    widest = max(attn, scan, mlp)
-    n = min(tokens.shape[1], max(n_tokens, widest + 1 if widest else 0))
+    n = parity_tokens(cfg, n_tokens, tokens.shape[1])
     if n > n_tokens:
-        log(f"parity on {n} tokens (past the attention / scan / MLP chunk {widest})")
+        log(f"parity on {n} tokens (past the attention / scan / MLP chunk)")
     rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
     rep["tol"] = tol          # rep["tokens"] is parity's own count, n
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
