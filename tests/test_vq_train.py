@@ -1334,8 +1334,7 @@ def test_compare_logits_slices_positions_without_changing_the_numbers(monkeypatc
 
 def test_a_chunked_mlp_forward_runs_each_chunk_under_the_transform(monkeypatch):
     """Each chunk's forward is a traced_forward, as the whole row's MLP is
-    inside a step: outside a transform mlx takes its fused kernels, which
-    moved the 35B's chunked step-1 loss off the whole row's on the GPU."""
+    inside a step (its vjp recomputes it there)."""
     calls = []
     real = vq_train.traced_forward
     monkeypatch.setattr(vq_train, "traced_forward",

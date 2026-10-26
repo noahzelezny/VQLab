@@ -1050,7 +1050,10 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--mlp-chunk", type=int, default=0, metavar="N",
                    help="run each layer's MLP / MoE block over position chunks of N, each "
                         "recomputed in backward: one chunk's routed activations alive; "
-                        "equal to the whole row up to summation order (0: whole rows)")
+                        "equal to the whole row on the CPU, NOT on the GPU, likely as the MLP's "
+                        "matmuls pick their kernel by row count (the 35B's step-1 loss "
+                        "+2.3e-3 relative at 4096 in 1024s): an instrument change "
+                        "(0: whole rows)")
     r.add_argument("--scan-chunk", type=int, default=0, metavar="N",
                    help="run linear attention's scan over segments of N positions (whole "
                         "recurrence chunks), each recomputed in backward: the state at each "

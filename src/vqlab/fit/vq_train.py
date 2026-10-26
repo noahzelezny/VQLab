@@ -1284,9 +1284,11 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
     alive at a time, and the parameters' gradient is held once, not once
     per chunk (a vq-latent's whole-latent gradient included). Each chunk's
     forward runs under the gradient transform (`traced_forward`), as the
-    whole row's does in a step, so the same kernels run. Routing is per
-    position, so each position's output is the whole call's; the
-    parameters' gradients sum over chunks in another order."""
+    whole row's does in a step. Routing is per position, so on the CPU each
+    position's output is the whole call's; on the GPU the matmuls pick
+    their kernels by row count and the forward moves (an instrument change,
+    fit/CONTEXT.md); the parameters' gradients sum over chunks in another
+    order."""
     fn = cls.__call__
 
     def call(module, x, *args, **kwargs):
@@ -1302,11 +1304,10 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
             return fn(module, xc, *args, **kwargs)
 
         def traced_chunk(x: mx.array, params: list[mx.array]) -> mx.array:
-            # under the transform its vjp recomputes it in (traced_forward):
-            # a custom function's forward runs outside it, where mlx takes its
-            # fused kernels, and the whole row's MLP runs inside it (the
-            # streamed step); outside, --mlp-chunk moved the 35B's step-1
-            # loss 2.3e-3 relative while every traced chunk flag matched
+            # under the transform its vjp recomputes it in (traced_forward),
+            # as the whole row's MLP runs inside a step. It did not remove the
+            # M4's +2.3e-3 step-1 drift: most likely Metal's matmuls choosing
+            # their kernels by row count (fit/CONTEXT.md, --mlp-chunk)
             return traced_forward(lambda v, _x: inner(*v), [x, *params], x)
 
         bounded = mx.custom_function(lambda x, *params: mx.concatenate(
