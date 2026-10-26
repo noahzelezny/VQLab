@@ -41,7 +41,10 @@ WRITES. `write_estimate` sizes what a run will write (checkpoints, disk
 pages every step, snapshots/best/final) and `check_writes` refuses one over
 the budget unless --allow-heavy-writes: drive life, not space. A latent is
 written whole only in a checkpoint; init holds none, and a snapshot, best
-and final keep it as its codes (`Strategy.kept`).
+and final keep it as its codes (`Strategy.kept`). A `no_save` run (a
+measurement of peak memory and loss) writes none of them, only its JSON
+records (`StateCheckpointer`, `keep`), and nothing resumes or exports from
+it (`require_saved`).
 
 RESUME. Every `ckpt_every` steps the checkpointer saves and state.json is
 written, each whole (temp + rename). Re-running the same command resumes
@@ -109,7 +112,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
                "attn_chunk": 0, "scan_chunk": 0,
-               "mlp_chunk": 0}
+               "mlp_chunk": 0, "no_save": False}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -163,6 +166,7 @@ class TrainConfig:
     attn_chunk: int = 0              # full attention over query chunks of N (0: whole rows)
     scan_chunk: int = 0              # linear attention's scan over segments of N (0: whole rows)
     mlp_chunk: int = 0               # each layer's MLP / MoE over position chunks of N (0: whole)
+    no_save: bool = False            # a measurement: only the JSON records are written
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -1069,8 +1073,8 @@ class WholeCheckpointer:
         return unpack_page(dict(mx.load(str(f))))[0]
 
 
-def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = None
-            ) -> tuple[dict[str, mx.array], dict]:
+def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = None,
+            save: bool = True) -> tuple[dict[str, mx.array], dict]:
     """The run's fp32 initial values (init.safetensors, written on the first
     call) and the storage dtypes of the model's trainable parameters. A
     latent is in neither the file nor the dict: its start is recomputed
@@ -1080,13 +1084,58 @@ def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = 
     params on the same base) replaces the model's values for the keys it
     holds; every other trainable starts from the base. Every strategy takes
     its masters from these values, so the run's step 0 is the source's
-    tuned model, and the file keeps them for a resume."""
+    tuned model, and the file keeps them for a resume (not `save`: a
+    --no-save run has no resume to keep them for)."""
     params, dtypes = masters(model)
     if (run / INIT).exists():
         return {k: v for k, v in mx.load(str(run / INIT)).items() if not is_latent(k)}, dtypes
     params = {k: v for k, v in {**params, **(start or {})}.items() if not is_latent(k)}
-    save_tensors(run / INIT, params)
+    if save:
+        save_tensors(run / INIT, params)
     return params, dtypes
+
+
+class StateCheckpointer:
+    """A --no-save run's checkpointer: `save` commits state.json alone (the
+    step, the loss log's commit point, the measured step peak) and no
+    tensor, so nothing resumes or exports from it (`check_run_record`,
+    `require_saved`)."""
+    every_step = False
+    code_log_ahead = 0
+    kept_codes = True
+
+    def __init__(self, run: Path) -> None:
+        self.run = Path(run)
+
+    def resume(self) -> State:
+        return State()
+
+    def save(self, state: State) -> None:
+        state.write(self.run)
+
+    def params_at(self, step: int) -> dict[str, mx.array] | None:
+        del step                # no step is kept
+        return None
+
+
+NO_SAVE_REFUSAL = ("was a --no-save run (a measurement): it kept no params, so nothing "
+                   "resumes, exports or scores from it")
+
+
+def keep(cfg: TrainConfig, path: Path, tensors: Callable[[], dict[str, mx.array]]) -> None:
+    """Write a kept-params file (best, a snapshot, final) unless the run is
+    --no-save; `tensors` is called only when it is written."""
+    if not cfg.no_save:
+        path.parent.mkdir(exist_ok=True)
+        save_tensors(path, tensors())
+
+
+def require_saved(run: Path) -> None:
+    """Refuse a --no-save run (its run.json records it) as a source of
+    tuned params: export, kl-snapshots and --init-from find none there."""
+    f = Path(run) / RUN_JSON
+    if f.exists() and read_json(f).get("config", {}).get("no_save"):
+        raise DistillError(f"{run} {NO_SAVE_REFUSAL}")
 
 
 Build = Callable[[dict[str, mx.array], dict], tuple[Strategy, Checkpointer]]
@@ -1143,7 +1192,8 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` (one cache, or a length-bucketed set drawn by its
     `BucketSchedule`) into `run`, resuming from its latest checkpoint, with the
-    strategy and checkpointer `build` makes (default `in_memory`); write
+    strategy and checkpointer `build` makes (default `in_memory`; under
+    cfg.no_save a `StateCheckpointer`, and no params file is written); write
     final.safetensors (fp32, the params export reads) and return the final
     state. `watchdog()` runs before every step and raises
     memory.MemoryPressure to pause the run (checkpointed first);
@@ -1157,8 +1207,9 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
-    init, dtypes = initial(model, run, start)
+    init, dtypes = initial(model, run, start, save=not cfg.no_save)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
+    ckpt = StateCheckpointer(run) if cfg.no_save else ckpt
     state = ckpt.resume()
     _trim_logs(run, state, ckpt, log)
     if state.step:
@@ -1179,7 +1230,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
         if not state.canary and canary.groups:
             state.canary.append([0, *canary.evaluate()])
             state.best_canary = sum(state.canary[0][1])
-            save_tensors(run / BEST, strategy.kept())
+            keep(cfg, run / BEST, strategy.kept)
             log(f"canary step 0: {_fmt(state.canary[0][1])}")
         t0, first = time.time(), state.step
         while state.step < cfg.steps and state.stopped is None:
@@ -1199,15 +1250,14 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
             if canary.groups and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, canary.evaluate(), strategy, init, run, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
-                (run / SNAPSHOT_DIR).mkdir(exist_ok=True)
-                save_tensors(snapshot(run, state.step), strategy.kept())
+                keep(cfg, snapshot(run, state.step), strategy.kept)
             if (ckpt.every_step or state.step % cfg.ckpt_every == 0 or last
                     or state.stopped is not None):
                 _append_losses(run, pending)
                 pending.clear()
                 ckpt.save(state)
-    save_tensors(run / FINAL, dict(mx.load(str(run / BEST))) if state.stopped
-                 else strategy.kept())
+    keep(cfg, run / FINAL, (lambda: dict(mx.load(str(run / BEST)))) if state.stopped
+         else strategy.kept)
     state.done = True
     state.write(run)
     log(f"TRAIN-DONE at step {state.step}"
@@ -1481,7 +1531,10 @@ def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
     snapshot, best (at most once per canary) and final, latents kept as
     their codes in all but a checkpoint. `per_step_bytes` is the most one
     step writes; `total_bytes` the run. Exports are not counted (their own
-    command)."""
+    command). A --no-save run writes only its JSON records: 0 heavy bytes."""
+    if cfg.no_save:
+        return {"no_save": True, "checkpoint_bytes": 0, "checkpoints": 0, "kept_bytes": 0,
+                "kept_files": 0, "per_step_bytes": 0, "total_bytes": 0}
     latents = sizes.latent_weights * LATENT_SIZES[cfg.latent_dtype]
     adam = 2 * sizes.params + (2 * latents if cfg.latent_opt == "adam" else 0)
     ckpt = sizes.params + latents + adam + 2 * sizes.code_count   # c: codes, uint16
@@ -1536,7 +1589,7 @@ def _canary_step(state: State, evaluated: list[list[float]], strategy: Strategy,
     total = sum(kls)
     if state.best_canary is None or total < state.best_canary:
         state.best_canary, state.best_step = total, state.step
-        save_tensors(run / BEST, strategy.kept())
+        keep(cfg, run / BEST, strategy.kept)
     drift = rel_delta(strategy.params(), init)
     log(f"canary step {state.step}: {_fmt(kls)}; max rel delta "
         f"{max(drift.values()):.2e} ({max(drift, key=drift.get)})")
@@ -1554,6 +1607,7 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
     finished run), else step `step`'s snapshot, else the checkpointer's
     record of that step; raises DistillError when none holds it."""
     run = Path(run)
+    require_saved(run)
     if not step:
         state = State.read(run)
         if state is None or not state.done:
@@ -1616,6 +1670,9 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not f.exists():
         return False
     old = read_json(f)
+    if old.get("config", {}).get("no_save") or rec["config"].get("no_save"):
+        raise DistillError(f"{run} already holds a run record, and a --no-save run keeps "
+                           f"no params to resume from; give each measurement a new --out")
     # init_from either way: a resume without --init-from is another run
     diff = sorted(k for k in {*rec, "init_from"}
                   if k not in (*RESTAMPED, "artifact_fingerprint")

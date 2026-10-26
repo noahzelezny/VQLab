@@ -956,6 +956,22 @@ def test_a_chunked_mlp_takes_back_its_whole_row_activations_from_the_estimate():
            "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
            "n_shared_experts": 2}
     assert mem_estimate.mlp_bytes_per_token(glm) == 3 * (2 * (64 + 48) + 64 + 96) * 4
+    glm = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
+           "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+           "n_shared_experts": 2}
+    assert mem_estimate.mlp_bytes_per_token(glm) == 3 * (2 * (64 + 48) + 64 + 96) * 4
+    glm = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
+           "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+           "n_shared_experts": 2}
+    assert mem_estimate.mlp_bytes_per_token(glm) == 3 * (2 * (64 + 48) + 64 + 96) * 4
+    glm = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
+           "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+           "n_shared_experts": 2}
+    assert mem_estimate.mlp_bytes_per_token(glm) == 3 * (2 * (64 + 48) + 64 + 96) * 4
+    glm = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2,
+           "n_routed_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+           "n_shared_experts": 2}
+    assert mem_estimate.mlp_bytes_per_token(glm) == 3 * (2 * (64 + 48) + 64 + 96) * 4
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
     chunked = dataclasses.replace(res, mlp_chunk=2048)
     assert T.mlp_saving_bytes(res, cfg35, 18432) == 0
@@ -964,3 +980,31 @@ def test_a_chunked_mlp_takes_back_its_whole_row_activations_from_the_estimate():
     assert (T.extra_bytes(res, cfg35, 18432, 10) - T.extra_bytes(chunked, cfg35, 18432, 10)
             == 16384 * per)
     assert "mlp_chunk" not in res.as_json() and chunked.as_json()["mlp_chunk"] == 2048
+
+
+def test_a_no_save_run_writes_only_its_json_records(tmp_path):
+    """--no-save: the steps, losses and step peak are recorded; no tensor
+    file is written, the write estimate is 0 heavy bytes, and nothing
+    resumes or exports from the run."""
+    student, tg = _student_and_targets(tmp_path)
+    cfg = _cfg(4, batch_size=2, ckpt_every=2, eval_every=2, no_save=True)
+    run = tmp_path / "run"
+    run.mkdir()
+    est = T.check_writes(T.write_estimate(cfg, T.RunSizes(10**9, 10**9, 10**9, 10**9)),
+                         0.001, False)
+    assert est["no_save"] and est["total_bytes"] == est["per_step_bytes"] == 0
+    st = T.train(student, tg, run, cfg, [tg], lambda *_a: None, write_record=est)
+    assert sorted(p.name for p in run.rglob("*")) == sorted([T.STATE, T.LOSS_LOG])
+    state = T.State.read(run)
+    assert state.done and state.step == 4 and state.memory["step_peak_bytes"] > 0
+    assert state.writes["no_save"] and len(st.canary) == 3
+    assert [s for s, _ in T.losses(run)] == [1, 2, 3, 4]
+    rec = T.run_record(tmp_path, tmp_path / "targets", [], cfg, {})
+    assert rec["config"]["no_save"] is True
+    (run / T.RUN_JSON).write_text(json.dumps(rec))
+    with pytest.raises(DistillError, match="no params to resume"):
+        T.check_run_record(run, rec)
+    for step in (0, 2):
+        with pytest.raises(DistillError, match="--no-save run"):
+            T.tuned_params(run, step, T.WholeCheckpointer(run))
+    assert "no_save" not in _cfg(1).as_json()        # an old run record still matches

@@ -829,3 +829,46 @@ def test_a_negative_chunk_is_refused(tmp_path, flag):
     with pytest.raises(SystemExit, match=f"REFUSED: {flag} -1"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
                       str(tmp_path / "run"), flag, "-1"])
+
+
+@pytest.mark.parametrize("flag", ["--attn-chunk", "--scan-chunk", "--mlp-chunk"])
+def test_parity_only_records_the_gate_under_each_chunk_flag(tmp_path, monkeypatch, flag):
+    """`train --steps 0 --no-save`: the parity gate alone, run past the
+    chunk and recorded in run.json; nothing else is written, a rerun into
+    the same --out is refused, and kl-snapshots refuses the run."""
+    import numpy as np
+
+    from vqlab.fit import distill_train
+    from vqlab.score import kl_snapshots
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "targets")
+    run = tmp_path / "run"
+
+    def load(path, lazy=False):
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+    argv = ["train", "--artifact", str(base), "--targets", str(cache), "--out", str(run),
+            "--train", "lora-attn", "--lora-rank", "2", "--device", "cpu",
+            "--parity-tokens", "4", "--steps", "0", "--no-save", flag, "6"]
+    assert distill.main(argv) == 0
+    assert [p.name for p in run.iterdir()] == [distill_train.RUN_JSON]
+    rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    assert rec["config"]["no_save"] is True and rec["parity"]["tokens"] == 7
+    assert rec["parity"]["max_rel_diff"] <= rec["parity"]["tol"]
+    with pytest.raises(SystemExit, match="no params to resume"):
+        distill.main(argv)
+    with pytest.raises(SystemExit, match="--no-save run"):
+        kl_snapshots.main(["--run", str(run), "--ref-per-pos", "d:r", "--cache", "c=x"])
+
+
+def test_no_save_refuses_what_it_cannot_measure():
+    train = ["train", "--artifact", "a", "--targets", "t", "--out", "o", "--no-save"]
+    for extra, msg in ((["--stream", "disk"], "cannot run --no-save"),
+                       (["--snapshot-every", "2"], "keeps none"),
+                       (["--steps", "0", "--parity-tokens", "0"], "parity gate alone")):
+        with pytest.raises(SystemExit, match=msg):
+            distill.main([*train, *extra])

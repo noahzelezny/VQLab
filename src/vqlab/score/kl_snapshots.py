@@ -220,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = parser()
     a = ap.parse_args(argv)
     run = Path(a.run)
+    try:
+        distill_train.require_saved(run)
+    except DistillError as e:
+        raise SystemExit(f"FAIL: {e}") from e
     ref_dir, _, ref = a.ref_per_pos.rpartition(":")
     if not ref_dir or not ref:
         ap.error("--ref-per-pos is DIR:NAME")

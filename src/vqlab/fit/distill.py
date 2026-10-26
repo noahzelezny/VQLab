@@ -531,10 +531,12 @@ def cmd_train(a) -> int:
         latent_teacher=a.latent_teacher or "", commit=a.commit,
         reassign_every=a.reassign_every, latent_lr=a.latent_lr, page_dir=a.page_dir or "",
         latent_dtype=a.latent_dtype, latent_opt=a.latent_opt,
-        latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "")
+        latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "",
+        no_save=a.no_save)
     latent = vq_train.Group.VQ_LATENT in cfg.groups
     deferred = latent and cfg.stream == "disk"
     _refuse_train(cfg, a)
+    _refuse_no_save(cfg, a.parity_tokens)
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
     config.require_storage(run.parent)
     if cfg.page_dir:
@@ -583,6 +585,9 @@ def cmd_train(a) -> int:
                                                   cfg)
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
+    if cfg.no_save and not cfg.steps:
+        _log(f"parity only (--steps 0 --no-save): recorded in {run / distill_train.RUN_JSON}")
+        return 0
     _log(f"{len(tg)} target rows x {tg.seq_len}"
          + (f" (buckets {sched.sizes}, rows per step {sched.rows})" if sched else "")
          + f", {len(canaries)} canary caches; teacher {tg.meta.get('teacher')}")
@@ -668,6 +673,20 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     if cfg.lora_rank and (latent or cfg.groups & vq_train.PROBE_GROUPS):
         raise DistillError("a LoRA run exports merged weights, vq-latent codes and a probe "
                            "materialized ones; train them in separate runs")
+
+
+def _refuse_no_save(cfg: distill_train.TrainConfig, parity_tokens: int) -> None:
+    """What a --no-save measurement cannot run."""
+    if not cfg.no_save:
+        return
+    if cfg.stream == "disk":
+        raise DistillError("--stream disk keeps its training state in pages written every "
+                           "step, so it cannot run --no-save; measure --stream resident")
+    if cfg.snapshot_every:
+        raise DistillError("--snapshot-every keeps params, --no-save keeps none; give one")
+    if not cfg.steps and parity_tokens <= 0:
+        raise DistillError("--steps 0 --no-save runs the parity gate alone; give "
+                           "--parity-tokens N > 0")
 
 
 def _add_lora(model, cfg: distill_train.TrainConfig, art, held: int) -> None:
@@ -931,6 +950,20 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                         "student never trained on")
 
 
+def _train_write_args(r: argparse.ArgumentParser) -> None:
+    """`fit distill train`'s write guard and its measurement mode."""
+    r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
+                   help="refuse a run estimated to write more than this many GB in "
+                        "total (checkpoints, pages, snapshots, final)")
+    r.add_argument("--allow-heavy-writes", action="store_true",
+                   help="run past --max-write-gb anyway (recorded in state.json)")
+    r.add_argument("--no-save", action="store_true",
+                   help="a measurement: run the steps, parity and memory guard as usual but "
+                        "write only state.json (step_peak_bytes), run.json and loss.jsonl; no "
+                        "checkpoint, snapshot, init, best or final, so nothing resumes, "
+                        "exports or scores from it")
+
+
 def _train_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s flags."""
     r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
@@ -953,7 +986,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="start from another run's trained params (its snapshot at STEP, "
                         "else its final) instead of the base's, on the same --artifact; "
                         "groups it did not train start from the base, Adam starts fresh")
-    r.add_argument("--steps", type=int, default=200)
+    r.add_argument("--steps", type=int, default=200,
+                   help="steps to train (0 with --no-save: the parity gate alone, recorded "
+                        "in run.json)")
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--affine-lr", type=float, default=0.0,
                    help="the affine group's own lr (0: --lr); its scales are sharp "
@@ -998,11 +1033,6 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "adapter (default 2 x --lora-rank)")
     r.add_argument("--lora-lr", type=float,
                    help=f"the LoRA adapters' own lr (default {DEFAULT_LORA_LR:g}; 0: --lr)")
-    r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
-                   help="refuse a run estimated to write more than this many GB in "
-                        "total (checkpoints, pages, snapshots, final)")
-    r.add_argument("--allow-heavy-writes", action="store_true",
-                   help="run past --max-write-gb anyway (recorded in state.json)")
     r.add_argument("--reassign-every", type=int, default=1,
                    help="vq-latent: re-choose the codes from the latents every N steps")
     r.add_argument("--batch-size", type=int, default=1)
@@ -1080,6 +1110,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--force-memory", action="store_true",
                    help="skip the memory preflight, limit and watchdog (recorded in "
                         "state.json)")
+    _train_write_args(r)
 
 
 def parser() -> argparse.ArgumentParser:
