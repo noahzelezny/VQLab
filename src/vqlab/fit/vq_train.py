@@ -1429,10 +1429,9 @@ def deterministic_gather_sort(x: mx.array, indices: mx.array
     *_, m = indices.shape
     flat = indices.flatten()
     n = flat.size
-    experts = int(mx.max(flat).item()) + 1
-    if experts * n >= 2**32:
-        raise DistillError(f"{n} routed pairs over {experts} experts overflow the sort key")
-    key = flat.astype(mx.uint32) * n + mx.arange(n, dtype=mx.uint32)
+    # uint64: an expert id times the pair count cannot overflow, and nothing
+    # is read back to the host (the sort stays lazy)
+    key = flat.astype(mx.uint64) * n + mx.arange(n, dtype=mx.uint64)
     order = mx.argsort(key)
     inv_order = mx.argsort(order)
     xs = x.flatten(0, -3)
