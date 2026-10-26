@@ -1298,12 +1298,30 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
 # is the VQ graph's (its decode temporaries included), so an affine base
 # is overstated (8-bit 35B resident at 4096: 62.9 estimated, 52.8
 # measured). A run's own measured step peak replaces the seed once it has one.
+# The streamed seeds were refitted on 2026-10-25 (M4, VQ-3.4 35B, 14.49 GiB
+# of shards, --stream resident, no chunk flags): 27.25 GiB at 4096 tokens,
+# 41.30 at 8192, 58.37 at 12288, fit 16.20 + 2.330e-3 T + 8.97e-8 T^2 GiB.
+# The constant is 1.118 x the weights, the slope 2.386 GiB per 1k, and the
+# T^2 term the attention scores (attention_excess_bytes: STREAMED_SCORE_COPIES);
+# the 2026-10-21 seeds priced these rows at 41.53 / 75.28 / 115.02.
 ESTIMATE_REF_SHAPE = 2048 * 40          # hidden_size x num_hidden_layers of the 35B
 ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at the ref shape)
     "": (0.44, 21.1),          # through (1024, 28.9 GiB) and (4096, 92.2 GiB)
-    "resident": (1.0, 6.78),   # weights held, plus (45 - 17.9) / 4 GiB per 1k
-    "disk": (0.1, 6.78),       # a layer's weights at a time, the resident slope
+    "resident": (1.118, 2.386),   # the 2026-10-25 fit above
+    "disk": (0.1, 2.386),      # a layer's weights at a time, the resident slope
 }
+# the streamed seeds are one artifact's exact fit: their estimate carries the
+# same margin as a run's own measured peak (MEASURED_MARGIN)
+MARGINED_SEEDS = frozenset({"resident", "disk"})
+# fp32 [heads, T, T] copies a streamed step's attention holds at its peak,
+# from the fit's T^2 term: 8.97e-8 GiB per T^2 over the 35B's 16 heads is
+# 6.02 B a head, ~1.5 copies (MLX's sdpa backward holds fewer than the
+# three of mem_estimate.ATTN_SCORE_COPIES)
+STREAMED_SCORE_COPIES = 1.505
+# the share of the scores' modelled saving --attn-chunk delivers streamed:
+# on the M4, chunk 1024 at 8192 tokens saved 2.6 GiB of the 5.27 the
+# chunk x T model says (one measurement; the rest is held elsewhere)
+STREAMED_ATTN_CHUNK_SAVED = 0.49
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
 # a vq-latent weight's resident bytes, by part. Calibrated on Qwen3.5-2B
 # d4-K256 (0.92 G latent weights): fp32 + Adam in memory peaked at 24.2 GiB
@@ -1443,19 +1461,21 @@ def head_saving_bytes(cfg: TrainConfig, seq: int, vocab: int,
                                      mem_estimate.HEAD_LOGIT_COPIES)
 
 
-# the row lengths each mode's seeded slope was fitted through
-# (ESTIMATE_COEFFS): in memory through two measurements, 1024 and 4096;
-# streamed from the weights alone (0 tokens) to 4096. A linear fit through
-# two lengths already holds a quadratic term's chord between them, so only
-# the part beyond it is extra
-SEED_FIT_SEQS = {"": (1024, 4096), "resident": (0, 4096), "disk": (0, 4096)}
+# the row lengths the in-memory seeded slope was fitted through
+# (ESTIMATE_COEFFS): 1024 and 4096. A linear fit through two lengths already
+# holds a quadratic term's chord between them, so only the part beyond it is
+# extra (the streamed seeds carry their quadratic term explicitly)
+SEED_FIT_SEQS = {"": (1024, 4096)}
 
 
 def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     """The materialized attention scores (mem_estimate.attention_scores_bytes)
-    the linear seeds miss at `seq`: a quadratic b x seq^2 over its chord
-    through the mode's SEED_FIT_SEQS is b (seq - s1)(seq - s2), counted
-    past s2 only (streamed: b seq (seq - 4096)).
+    the linear seeds miss at `seq`. Streamed, the seed is linear and this is
+    the measured T^2 term: one row's scores at STREAMED_SCORE_COPIES, over
+    the modelled chunk x T saving under `--attn-chunk` taken at the share
+    the M4 measured (STREAMED_ATTN_CHUNK_SAVED). In memory, a quadratic
+    b x seq^2 over its chord through SEED_FIT_SEQS is b (seq - s1)(seq - s2),
+    counted past s2 only.
     Live at once: one row streamed (one layer at a time), the batch in
     memory over one layer under gradient checkpointing, else every
     full-attention layer. At 18432 tokens on the 35B (16 heads, streamed)
@@ -1463,8 +1483,17 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     one query chunk's scores are alive (chunk x seq, recomputed per chunk
     in backward), so the term is that against the same chord: negative
     once a chunk is under the fitted length, a correction to the slope."""
-    s1, s2 = SEED_FIT_SEQS[cfg.stream]
     chunked = 0 < cfg.attn_chunk < seq
+    if cfg.stream:
+        whole = mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
+                                                    copies=STREAMED_SCORE_COPIES)
+        if not chunked:
+            return whole
+        chunk = mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
+                                                    copies=STREAMED_SCORE_COPIES,
+                                                    queries=cfg.attn_chunk)
+        return int(whole - STREAMED_ATTN_CHUNK_SAVED * (whole - chunk))
+    s1, s2 = SEED_FIT_SEQS[cfg.stream]
     if seq <= s2 and not chunked:
         return 0
     rows = 1 if cfg.stream else cfg.batch_size
@@ -1513,8 +1542,9 @@ def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
     if measured_peak:
         return int(measured_peak * MEASURED_MARGIN)
     fixed, per_1k = ESTIMATE_COEFFS[stream]
-    return (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
-            + latent_bytes + trained + extra)
+    seeded = (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
+              + latent_bytes + trained + extra)
+    return int(seeded * MEASURED_MARGIN) if stream in MARGINED_SEEDS else seeded
 
 
 # ---------------------------------------------------------------- writes

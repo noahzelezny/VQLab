@@ -366,9 +366,23 @@ def test_memory_estimate_reproduces_its_seeds_and_prefers_a_measurement():
     ref = int(17.9 * GIB)       # the 35B VQ the seeds were measured on
     assert T.memory_estimate(ref, 1024) / GIB == pytest.approx(29.0, abs=0.3)
     assert T.memory_estimate(ref, 4096) / GIB == pytest.approx(92.2, abs=0.3)
-    assert T.memory_estimate(ref, 4096, "resident") / GIB == pytest.approx(45.0, abs=0.3)
     assert T.memory_estimate(ref, 4096, "disk") < T.memory_estimate(ref, 4096, "resident")
     assert T.memory_estimate(ref, 4096, measured_peak=10 * GIB) == int(11 * GIB)
+
+
+def test_the_resident_seed_reproduces_its_measured_rows_with_the_margin():
+    """The 2026-10-25 refit: the VQ-3.4 35B (14.49 GiB of shards), resident,
+    no flags, measured 27.25 / 41.30 / 58.37 GiB at 4096 / 8192 / 12288
+    tokens; the seed with its T^2 attention term gives each, times the
+    measured-peak margin."""
+    cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+             "full_attention_interval": 4}
+    res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
+    w = int(14.49 * GIB)
+    for tokens, measured in ((4096, 27.25), (8192, 41.30), (12288, 58.37)):
+        est = T.memory_estimate(w, tokens, "resident",
+                                extra=T.attention_excess_bytes(res, cfg35, tokens))
+        assert est / GIB == pytest.approx(measured * T.MEASURED_MARGIN, rel=2e-3)
 
 
 def test_memory_estimate_scales_activations_by_shape_not_bytes():
@@ -382,8 +396,11 @@ def test_memory_estimate_scales_activations_by_shape_not_bytes():
     assert shape == 1.0 and 52.8 < est < 1.2 * 52.8
     half = T.activation_scale({"hidden_size": 1024, "num_hidden_layers": 40})
     w = int(10 * GIB)
-    assert (T.memory_estimate(w, 4096, "resident", shape=half) - w) * 2 == pytest.approx(
-        T.memory_estimate(w, 4096, "resident") - w, abs=4)
+
+    def act(shape=1.0):
+        return (T.memory_estimate(w, 4096, "resident", shape=shape)
+                - T.memory_estimate(w, 0, "resident", shape=shape))
+    assert act(half) * 2 == pytest.approx(act(), abs=4)
 
 
 def test_parity_gate_records_the_kl_beside_the_logit_diff():
@@ -537,12 +554,15 @@ def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():
     batch in memory, one row streamed); a streamed run adds every row's
     bf16 hidden at every layer boundary; the tempered in-memory run, what
     the seeds measured, adds nothing."""
-    model = {"text_config": {"hidden_size": 64, "num_hidden_layers": 3}}
+    model = {"text_config": {"hidden_size": 64, "num_hidden_layers": 3,
+                             "num_attention_heads": 2}}
     rest = T.TrainConfig(groups=frozenset(), batch_size=2, loss="rest", temperature=1.0)
     assert T.extra_bytes(rest, model, 10, 100) == 4 * 2 * 10 * 100 * 4
     assert T.extra_bytes(dataclasses.replace(rest, loss="tempered"), model, 10, 100) == 0
     streamed = dataclasses.replace(rest, stream="resident")
-    assert T.extra_bytes(streamed, model, 10, 100) == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2
+    scores = int(T.STREAMED_SCORE_COPIES * 2 * 10 * 10 * 4)       # the measured T^2 term
+    assert (T.extra_bytes(streamed, model, 10, 100)
+            == 4 * 10 * 100 * 4 + 2 * 3 * 10 * 64 * 2 + scores)
     assert T.memory_estimate(GIB, 1024, extra=7) - T.memory_estimate(GIB, 1024) == 7
 
 
@@ -788,9 +808,10 @@ def test_the_attention_excess_prices_long_rows_quadratically():
     cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
              "full_attention_interval": 4}
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident", batch_size=8)
-    assert T.attention_excess_bytes(res, cfg35, 4096) == 0
-    per_row = 3 * 16 * 4 * 18432 * (18432 - 4096)      # the resident chord is from 0
-    assert T.attention_excess_bytes(res, cfg35, 18432) == per_row       # ~51 GB, one row
+    # streamed: the measured T^2 term, one row's scores at ~1.5 fp32 copies
+    assert T.attention_excess_bytes(res, cfg35, 4096) == int(1.505 * 16 * 4 * 4096 ** 2)
+    per_row = int(1.505 * 16 * 4 * 18432 ** 2)
+    assert T.attention_excess_bytes(res, cfg35, 18432) == per_row       # ~33 GB, one row
     mem = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2)
     assert T.attention_excess_bytes(mem, cfg35, 8192) == 2 * 3 * 16 * 4 * 7168 * 4096
     flat = dataclasses.replace(mem, grad_checkpoint=False)
@@ -889,9 +910,10 @@ def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
     b = 3 * 16 * 4
     chunked = dataclasses.replace(res, attn_chunk=2048)
-    # resident chord from 0 to 4096: a 2048-row chunk is under it
-    assert T.attention_excess_bytes(chunked, cfg35, 18432) == b * 18432 * (2048 - 4096)
-    assert T.attention_excess_bytes(res, cfg35, 18432) == b * 18432 * (18432 - 4096)
+    # streamed: one chunk's scores at the measured copies
+    whole, part = int(1.505 * 16 * 4 * 18432 ** 2), int(1.505 * 16 * 4 * 2048 * 18432)
+    assert T.attention_excess_bytes(chunked, cfg35, 18432) == int(whole - 0.49 * (whole - part))
+    assert T.attention_excess_bytes(res, cfg35, 18432) == int(1.505 * 16 * 4 * 18432 ** 2)
     assert T.attention_excess_bytes(dataclasses.replace(res, attn_chunk=32768), cfg35,
                                     18432) == T.attention_excess_bytes(res, cfg35, 18432)
     mem = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, batch_size=2, attn_chunk=1024)
@@ -901,11 +923,16 @@ def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
     assert "attn_chunk" not in res.as_json() and chunked.as_json()["attn_chunk"] == 2048
 
 
-def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estimate():
+def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estimate(
+        monkeypatch):
     from vqlab.core.source import mem_estimate
     cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
              "full_attention_interval": 4, "linear_num_value_heads": 32,
              "linear_key_head_dim": 128, "linear_value_head_dim": 128}
+    # the GPU measured no saving: the guard prices none
+    assert mem_estimate.scan_bytes_per_token(cfg35) == 0
+    # the plumbing, at the CPU's figure
+    monkeypatch.setattr(mem_estimate, "SCAN_SAVED_COPIES", 10)
     per = mem_estimate.scan_bytes_per_token(cfg35)
     assert per == 10 * 32 * 256 * 4                                # ~320 KiB a token
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")
