@@ -1430,14 +1430,16 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
     keys / values [B, Hkv, T, D], cache, scale, mask, sinks) over query
     chunks of `chunk` rows, each under mx.checkpoint so its backward
     recomputes its own scores: one chunk's [B, H, chunk, T] scores alive,
-    not [B, H, L, T]. A query row's softmax is its own, so the result is
-    the whole call's up to summation order: the key/value gradients sum
-    over chunks, and a chunk's kernel reduces in its own order (within one
-    16-bit ulp on the tiny models; stream-check's check_attention).
-    Under a causal mask a chunk sees only the keys up to its last row
-    (later keys are masked to exactly 0), its mask built inside the
-    checkpointed function from integers, so no chunk x T mask outlives
-    its chunk; an array mask is a slice of the caller's. Each chunk goes
+    not [B, H, L, T]. A query row's softmax is its own, so the forward is
+    the whole call's; the key/value gradients sum over chunks in another
+    order (within one 16-bit ulp on the tiny models; stream-check's
+    check_attention).
+    Every chunk sees every key, the causal mask made explicit (built inside
+    the checkpointed function from integers, so no chunk x T mask outlives
+    its chunk; an array mask is a slice of the caller's): so each softmax
+    reduces over the whole call's length, as the whole call does. Cutting a
+    chunk's keys at its last row shortened that reduction and changed its
+    rounding. Each chunk goes
     through `sdpa` itself (with no cache), so the arch's own attention
     entry still does the work. A quantized cache, attention sinks and a
     call no longer than one chunk go to `sdpa` unchanged."""
@@ -1448,16 +1450,17 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
         causal = isinstance(mask, str)
         prefix = keys.shape[2] - n_q        # a cached prefix's keys (none in training)
         out = []
+        t = keys.shape[2]
         for p in range(0, n_q, chunk):
             c = min(chunk, n_q - p)
-            # a causal chunk's keys end at its last row
-            t = prefix + p + c if causal else keys.shape[2]
 
-            def attend(q, k, v, p=p, c=c, t=t):
+            def attend(q, k, v, p=p, c=c):
                 m = _chunk_mask(mask, prefix + p if causal else p, c, t)
                 return sdpa(q, k, v, None, scale=scale, mask=m)
-            out.append(mx.checkpoint(attend)(queries[:, :, p:p + c], keys[:, :, :t],
-                                             values[:, :, :t]))
+            # every key, the later ones masked: cutting a causal chunk's keys
+            # at its last row shortened the softmax's reduction and moved its
+            # rounding (a bf16 ulp on the CPU; 5e-3 of the 35B's loss at 8192)
+            out.append(mx.checkpoint(attend)(queries[:, :, p:p + c], keys, values))
         return mx.concatenate(out, axis=2)
     return call
 

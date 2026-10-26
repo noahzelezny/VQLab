@@ -1363,3 +1363,29 @@ def test_a_chunked_moe_forward_equals_the_whole_rows_across_the_pair_threshold()
                                                  None), 2.0, 0, lambda *a: None, mlp_chunk=1024)
     assert r.loss == r.ref_loss
     assert stream_check.rounding_only(r, stream_check.MLP_ROUNDING)
+
+
+def test_chunked_attention_is_the_whole_calls_forward_bit_for_bit_in_bf16():
+    """At the 35B's attention shape (head_dim 256, grouped KV), bf16, 8
+    query chunks: every chunk attends over every key (the causal mask
+    explicit), so each softmax reduces over the whole call's length and the
+    output and dL/dq are the whole call's bit for bit. Cutting a chunk's
+    keys at its last row moved every chunk but the last by a bf16 ulp."""
+    mx.random.seed(0)
+    T, D = 2048, 256
+    q = (mx.random.normal((1, 4, T, D)) * 0.5).astype(mx.bfloat16)
+    k = (mx.random.normal((1, 2, T, D)) * 0.5).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, T, D)).astype(mx.bfloat16)
+    ct = mx.random.normal((1, 4, T, D)).astype(mx.bfloat16)
+    chunked = vq_train.chunked_attention(_sdpa, 256)
+
+    def run(f):
+        out, g = mx.vjp(lambda q, k, v: f(q, k, v, None, D ** -0.5, "causal"), [q, k, v], [ct])
+        mx.eval(out, g)
+        return out[0], g
+    (wo, wg), (co, cg) = run(_sdpa), run(chunked)
+    assert mx.array_equal(co, wo).item() and mx.array_equal(cg[0], wg[0]).item()
+    for got, want in zip(cg[1:], wg[1:], strict=True):     # bf16 sums over 8 chunks
+        a, b = got.astype(mx.float32), want.astype(mx.float32)
+        rel = float(mx.max(mx.abs(a - b)).item()) / float(mx.max(mx.abs(b)).item())
+        assert rel <= 2.0 ** -7                             # one bf16 ulp of the largest
