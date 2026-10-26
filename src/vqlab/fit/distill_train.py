@@ -1299,9 +1299,12 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
 # is the VQ graph's (its decode temporaries included), so an affine base
 # is overstated (8-bit 35B resident at 4096: 62.9 estimated, 52.8
 # measured). A run's own measured step peak replaces the seed once it has one.
-# The streamed seeds were refitted on 2026-10-25 (M4, VQ-3.4 35B, 14.49 GiB
-# of shards, --stream resident, no chunk flags): 27.25 GiB at 4096 tokens,
-# 41.30 at 8192, 58.37 at 12288, fit 16.20 + 2.330e-3 T + 8.97e-8 T^2 GiB.
+# The streamed seeds are a THREE-POINT EXACT FIT on one artifact, not a law
+# (2026-10-25, M4, VQ-3.4 35B, 14.49 GiB of shards, --stream resident, no
+# chunk flags): 27.25 GiB at 4096 tokens, 41.30 at 8192, 58.37 at 12288,
+# fit 16.20 + 2.330e-3 T + 8.97e-8 T^2 GiB; three points fix three
+# coefficients, so nothing here tests the form. Other artifacts, families
+# and code are priced by extrapolation until they measure their own.
 # The constant is 1.118 x the weights, the slope 2.386 GiB per 1k, and the
 # T^2 term the attention scores (attention_excess_bytes: STREAMED_SCORE_COPIES);
 # the 2026-10-21 seeds priced these rows at 41.53 / 75.28 / 115.02.
