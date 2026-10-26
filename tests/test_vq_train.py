@@ -1259,6 +1259,21 @@ def test_a_chunked_mlp_with_nothing_trainable_backpropagates_its_input():
     assert mx.allclose(got, whole, atol=1e-6).item()
 
 
+def test_an_eager_layer_with_nothing_trainable_backpropagates_its_input():
+    """A frozen decoder layer (outside a --latent-layers band) under
+    eager_layer: x is its lone vjp primal; its input gradient is the plain call's."""
+    class Frozen(_ToyMLP):
+        pass
+    mx.random.seed(9)
+    m = Frozen()
+    m.freeze()
+    x = mx.random.normal((1, 3, 4))
+    whole = mx.grad(lambda x: mx.sum(m(x) ** 2))(x)
+    vq_train.eager_layer(Frozen)
+    got = mx.grad(lambda x: mx.sum(m(x) ** 2))(x)
+    assert mx.allclose(got, whole, atol=1e-6).item()
+
+
 def test_a_chunk_flag_that_would_do_nothing_is_refused(monkeypatch):
     model = sm.tiny_hybrid_moe_lm()
     monkeypatch.setattr(vq_train, "_recurrence_namespaces", lambda m: [])

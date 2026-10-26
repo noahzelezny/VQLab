@@ -137,7 +137,7 @@ import enum
 import importlib
 import re
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1264,6 +1264,14 @@ def _mlp_classes(model: nn.Module) -> list[type]:
     return list(dict.fromkeys(type(layer.mlp) for layer in layers if hasattr(layer, "mlp")))
 
 
+def vjp_primals(primals: mx.array | Sequence[mx.array]) -> list[mx.array]:
+    """A custom function's vjp primals as a list: MLX passes a lone primal
+    unwrapped, which is what a block with nothing trainable (a frozen
+    decoder layer outside a --latent-layers band, a LoRA-attention run's
+    MLP) has, and iterating that array would walk x's rows."""
+    return list(primals) if isinstance(primals, (tuple, list)) else [primals]
+
+
 def chunked_mlp(cls: type, chunk: int) -> Callable:
     """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) over
     position chunks of `chunk`, as ONE custom function over the row: its
@@ -1296,11 +1304,7 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
-            # a block with nothing trainable (a LoRA-attention run's MLP) has
-            # x alone as its primal, and MLX passes a lone primal unwrapped
-            if not isinstance(primals, (tuple, list)):
-                primals = (primals,)
-            x, params = primals[0], list(primals[1:])
+            x, *params = vjp_primals(primals)
             # the running sum in fp32, cast to each parameter's dtype once;
             # each partial sum cut from the graph (_detached), or the
             # transform would keep every chunk's gradient as its input
@@ -1344,7 +1348,7 @@ def eager_layer(cls: type) -> None:
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
-            _, grads = mx.vjp(inner, list(primals), [cotangent])
+            _, grads = mx.vjp(inner, vjp_primals(primals), [cotangent])
             mx.eval(grads)
             return tuple(_detached(g) for g in grads)
 
