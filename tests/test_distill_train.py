@@ -1087,3 +1087,7 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature
     assert T.sibling_peak(new, tmp_path / "elsewhere", cfg, (16, 2)) is None
     assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0
+    # another commit or another mlx measured another step
+    rec = json.loads((first / T.RUN_JSON).read_text())
+    (first / T.RUN_JSON).write_text(json.dumps({**rec, "versions": {"mlx": "0.0.0"}}))
+    assert T.sibling_peak(new, base, cfg, (16, 2)) is None

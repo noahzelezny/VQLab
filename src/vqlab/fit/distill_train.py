@@ -1525,9 +1525,12 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
                  ) -> int | None:
     """The largest step peak another run beside `run` measured on the same
     artifact with the same memory signature at the same step shape (row
-    length, rows): the per-artifact measurement a new run's guard prices
-    with in place of the seeds; None when no such run exists."""
+    length, rows), under the same vqlab commit and mlx / mlx-lm versions
+    (code that changed what a step holds measured another step): the
+    per-artifact measurement a new run's guard prices with in place of the
+    seeds; None when no such run exists."""
     want = memory_signature(cfg.as_json())
+    commit, versions = provenance.code_state().get("commit"), version_stamp.versions()
     found = []
     for rec_f in Path(run).parent.glob(f"*/{RUN_JSON}"):
         other = rec_f.parent
@@ -1536,6 +1539,8 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
         rec = read_json(rec_f)
         mem = read_json(other / STATE).get("memory", {})
         if (rec.get("artifact") == str(Path(artifact).resolve())
+                and rec.get("code", {}).get("commit") == commit
+                and rec.get("versions") == versions
                 and memory_signature(rec.get("config", {})) == want
                 and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")):
             found.append(int(mem["step_peak_bytes"]))
