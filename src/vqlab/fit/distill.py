@@ -611,7 +611,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     from vqlab.family.model_loader import vocab_size
     vocab = vocab_size(art.config)
     latent = int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
-                                                              cfg.stream))
+                                                              cfg.stream, cfg.mlp_chunk > 0))
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
     est = [distill_train.memory_estimate(
         art.size(), seq * (1 if cfg.stream else rows), cfg.stream,

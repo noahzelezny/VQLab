@@ -527,6 +527,8 @@ def test_latent_bytes_per_weight_by_mode():
     assert T.latent_bytes_per_weight("bf16", "sign", "") == 4.5
     assert T.latent_bytes_per_weight("bf16", "adam", "") == 16.5
     assert T.latent_bytes_per_weight("fp32", "sgd", "") == 8.5
+    # --mlp-chunk: chunked_mlp's fp32 running gradient sum beside a bf16 latent
+    assert T.latent_bytes_per_weight("bf16", "sign", "resident", mlp_chunk=True) == 6.5
 
 
 def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():

@@ -1260,21 +1260,27 @@ LATENT_SIZES = {"fp32": 4, "bf16": 2}
 REST_LOGIT_COPIES = 4
 
 
-def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str = "") -> float:
+def latent_bytes_per_weight(dtype: str = "fp32", opt: str = "adam", stream: str = "",
+                            mlp_chunk: bool = False) -> float:
     """What one vq-latent weight holds resident during a step: the latent
     (its own master), its codes, Adam's two moments (in its dtype; none for
     sgd/sign), and in memory the whole model's gradient (streamed: one
     layer's, inside the activation term) plus, under Adam, the fp32 tree
     adam_step evaluates at once: its fp32 output beside the latent, and for
     a bf16 latent the fp32 view its update is taken in (a stateless update
-    goes a tensor at a time). The output term is from optimizer_step's
-    code, not a measurement: re-measuring fp32 + Adam on the 2B is owed."""
+    goes a tensor at a time). Under `--mlp-chunk` (`mlp_chunk`) an MLP's
+    latent also has chunked_mlp's fp32 running gradient sum beside its
+    gradient (billed for every latent: the conservative side). The output
+    term is from optimizer_step's code, not a measurement: re-measuring
+    fp32 + Adam on the 2B is owed."""
     s = LATENT_SIZES[dtype]
     held = s + LATENT_CODE_BYTES + (2 * s if opt == "adam" else 0)
     if not stream:
         held += s                                   # the gradient
         if opt == "adam":
             held += 4 + (4 if s < 4 else 0)         # fp32 output (+ fp32 view)
+    if mlp_chunk:
+        held += 4                                   # chunked_mlp's fp32 running sum
     return held
 
 
