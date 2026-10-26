@@ -1330,3 +1330,36 @@ def test_compare_logits_slices_positions_without_changing_the_numbers(monkeypatc
     assert sliced["max_abs_diff"] == whole["max_abs_diff"]
     assert sliced["argmax_agreement"] == whole["argmax_agreement"]
     assert abs(sliced["topk_kl_mnats"] - whole["topk_kl_mnats"]) < 1e-6
+
+
+def test_a_chunked_mlp_forward_runs_each_chunk_under_the_transform(monkeypatch):
+    """Each chunk's forward is a traced_forward, as the whole row's MLP is
+    inside a step: outside a transform mlx takes its fused kernels, which
+    moved the 35B's chunked step-1 loss off the whole row's on the GPU."""
+    calls = []
+    real = vq_train.traced_forward
+    monkeypatch.setattr(vq_train, "traced_forward",
+                        lambda f, p, x: calls.append(x.shape[1]) or real(f, p, x))
+    m = _ToyMLP()
+    x = mx.random.normal((1, 11, 4))
+    mx.eval(mx.grad(lambda x: mx.sum(vq_train.chunked_mlp(_ToyMLP, 4)(m, x)))(x))
+    assert calls == [4, 4, 3]
+
+
+def test_a_chunked_moe_forward_equals_the_whole_rows_across_the_pair_threshold():
+    """The VQ switch graph has no branch on the (token, expert)-pair count:
+    a 2304-token row of the tiny VQ MoE (4608 pairs, past the runtime's
+    fused-kernel bound of 4096 the training graph never takes) gives the
+    same loss chunked as whole on the CPU, so a GPU difference is the
+    GPU's kernels, not this graph's arithmetic."""
+    from vqlab.core.source import topk_cache
+    from vqlab.selftest import stream_check
+    teacher = sm.tiny_moe_lm(layers=1)
+    student, _ = sm.tiny_vq_moe_student(teacher)
+    vq_train.unfreeze(student, vq_train.DEFAULT_GROUPS)
+    tokens = np.random.default_rng(1).integers(0, sm.DISTILL_VOCAB, (1, 2304)).astype(np.int32)
+    top = topk_cache.teacher_topk(teacher, tokens, top_k=8, batch_size=1)
+    r = stream_check.compare_in_memory(student, (mx.array(tokens), top.indices, top.logprobs,
+                                                 None), 2.0, 0, lambda *a: None, mlp_chunk=1024)
+    assert r.loss == r.ref_loss
+    assert stream_check.rounding_only(r, stream_check.MLP_ROUNDING)

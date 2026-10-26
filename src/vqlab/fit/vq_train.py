@@ -1282,8 +1282,10 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
     activations (the routed pairs' gathered inputs and expert outputs, the
     shared expert's, the VQ switch backward's per-pair transients) are
     alive at a time, and the parameters' gradient is held once, not once
-    per chunk (a vq-latent's whole-latent gradient included). Routing is
-    per position, so each position's output is the whole call's; the
+    per chunk (a vq-latent's whole-latent gradient included). Each chunk's
+    forward runs under the gradient transform (`traced_forward`), as the
+    whole row's does in a step, so the same kernels run. Routing is per
+    position, so each position's output is the whole call's; the
     parameters' gradients sum over chunks in another order."""
     fn = cls.__call__
 
@@ -1299,8 +1301,16 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
                 module.update(tree_unflatten(list(zip(names, params, strict=True))))
             return fn(module, xc, *args, **kwargs)
 
+        def traced_chunk(x: mx.array, params: list[mx.array]) -> mx.array:
+            # under the transform its vjp recomputes it in (traced_forward):
+            # a custom function's forward runs outside it, where mlx takes its
+            # fused kernels, and the whole row's MLP runs inside it (the
+            # streamed step); outside, --mlp-chunk moved the 35B's step-1
+            # loss 2.3e-3 relative while every traced chunk flag matched
+            return traced_forward(lambda v, _x: inner(*v), [x, *params], x)
+
         bounded = mx.custom_function(lambda x, *params: mx.concatenate(
-            [_detached(inner(x[:, c], *params)) for c in cuts], axis=1))
+            [_detached(traced_chunk(x[:, c], list(params))) for c in cuts], axis=1))
 
         @bounded.vjp
         def _backward(primals, cotangent, _output):
