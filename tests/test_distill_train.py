@@ -1085,7 +1085,13 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert T.sibling_peak(new, base, cfg, (32, 2)) is None                 # another shape
     other = dataclasses.replace(cfg, mlp_chunk=8)
     assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature
-    assert T.sibling_peak(new, tmp_path / "elsewhere", cfg, (16, 2)) is None
+    # the same bytes under another path match; other bytes do not
+    import shutil
+    shutil.copytree(base, tmp_path / "copy")
+    assert T.sibling_peak(new, tmp_path / "copy", cfg, (16, 2)) == peak
+    other_bytes = sm.save_tiny_artifact(sm.tiny_vq_student(sm.tiny_lm(seed=7))[0],
+                                        tmp_path / "other")
+    assert T.sibling_peak(new, other_bytes, cfg, (16, 2)) is None
     assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0
     # another commit or another mlx measured another step
     rec = json.loads((first / T.RUN_JSON).read_text())

@@ -1524,7 +1524,8 @@ def memory_signature(config: Mapping) -> dict:
 def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int]
                  ) -> int | None:
     """The largest step peak another run beside `run` measured on the same
-    artifact with the same memory signature at the same step shape (row
+    artifact (its bytes: run.json's artifact_fingerprint, wherever the
+    artifact lives) with the same memory signature at the same step shape (row
     length, rows), under the same vqlab commit and mlx / mlx-lm versions
     (code that changed what a step holds measured another step): the
     per-artifact measurement a new run's guard prices with in place of the
@@ -1538,11 +1539,12 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
             continue
         rec = read_json(rec_f)
         mem = read_json(other / STATE).get("memory", {})
-        if (rec.get("artifact") == str(Path(artifact).resolve())
+        if (rec.get("artifact_fingerprint")     # the same bytes, wherever they live
                 and rec.get("code", {}).get("commit") == commit
                 and rec.get("versions") == versions
                 and memory_signature(rec.get("config", {})) == want
-                and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")):
+                and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")
+                and provenance.fingerprint_matches(artifact, rec["artifact_fingerprint"])):
             found.append(int(mem["step_peak_bytes"]))
     return max(found) if found else None
 
