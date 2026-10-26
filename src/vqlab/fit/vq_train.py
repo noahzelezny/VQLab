@@ -1440,7 +1440,7 @@ def deterministic_gather_sort(x: mx.array, indices: mx.array
     @take.vjp
     def _back(primals, cotangent, _output):
         xs, order = primals
-        ct = cotangent[mx.argsort(order)]              # back to (token, slot) order
+        ct = cotangent[inv_order]                      # back to (token, slot) order
         dx = ct.reshape(xs.shape[0], m, *ct.shape[1:]).sum(axis=1)
         return dx, mx.zeros_like(order)
     return take(xs, order), flat[order], inv_order
