@@ -1104,6 +1104,10 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert T.sibling_peak(new, base, cfg, (32, 2)) is None                 # another shape
     other = dataclasses.replace(cfg, mlp_chunk=8)
     assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature
+    # a queue preflight's run lives elsewhere; it looks beside the real --out too
+    preflight = tmp_path / "queue-preflight" / "q" / "b"
+    assert T.sibling_peak(preflight, base, cfg, (16, 2)) is None
+    assert T.sibling_peak(preflight, base, cfg, (16, 2), (new,)) == peak
     # the same bytes under another path match; other bytes do not
     import shutil
     shutil.copytree(base, tmp_path / "copy")

@@ -7,6 +7,7 @@ tool module. See queue/runner.py's docstring for the queue file format.
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -325,8 +326,20 @@ def argv(q, st, args, tree):
     return [py, str(tree / st["script"]), *args]
 
 
-def env(state):
+def preflight_outs(args, outmap: dict) -> dict[str, str]:
+    """{preflight output: real output} for the outputs this step's
+    preflight `args` were redirected to (`redirect_outs` filled `outmap`)."""
+    named = {a.partition("=")[2] if a.startswith("-") else a for a in args}
+    return {new: real for real, new in outmap.items() if new in named}
+
+
+def env(state, outs: dict[str, str] | None = None):
+    """The step's environment; `outs` is its preflight's `preflight_outs`
+    (read back by config.preflight_real_out)."""
     e = dict(os.environ)
+    e.pop(_config.PREFLIGHT_OUTS_ENV, None)
+    if outs:
+        e[_config.PREFLIGHT_OUTS_ENV] = json.dumps(outs)
     tree = state["tree"]
     src = pathlib.Path(tree) if state.get("installed") else pathlib.Path(tree) / "src"
     e["PYTHONPATH"] = str(src) + (

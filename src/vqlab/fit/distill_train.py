@@ -1547,9 +1547,10 @@ class SiblingPeak(NamedTuple):
     run: Path
 
 
-def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int]
-                 ) -> SiblingPeak | None:
-    """The largest step peak another run beside `run` measured on the same
+def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int],
+                 beside: Sequence[Path] = ()) -> SiblingPeak | None:
+    """The largest step peak another run beside `run` (or beside any of
+    `beside`: a queue preflight's real --out) measured on the same
     artifact (its bytes: run.json's artifact_fingerprint, wherever the
     artifact lives) with the same memory signature at the same step shape (row
     length, rows), under the same vqlab commit and mlx / mlx-lm versions
@@ -1559,7 +1560,8 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
     want = memory_signature(cfg.as_json())
     commit, versions = provenance.code_state().get("commit"), version_stamp.versions()
     found = []
-    for rec_f in Path(run).parent.glob(f"*/{RUN_JSON}"):
+    parents = dict.fromkeys(Path(r).parent for r in (run, *beside))
+    for rec_f in (f for parent in parents for f in parent.glob(f"*/{RUN_JSON}")):
         other = rec_f.parent
         if other == Path(run) or not (other / STATE).exists():
             continue

@@ -212,12 +212,13 @@ def _pause(st, rec, state, verdict, pauses: int) -> bool:
     return memory.wait_for_room(need, sleep_s, lambda: _stop["flag"])
 
 
-def _attempts(st, rec, sdir, state, argv, expect, retries) -> dict:
+def _attempts(st, rec, sdir, state, argv, expect, retries,
+              outs: dict[str, str] | None = None) -> dict:
     """Run the step until it passes, is stopped, or its retries run out. A
     memory pause (exit 75) is not a failed attempt: it backs off and
     relaunches once memory fits, up to memory.MAX_PAUSES times."""
     tree = pathlib.Path(state["tree"])
-    env = _steps.env(state)
+    env = _steps.env(state, outs)
     verdict, attempt, launch, pauses = None, 0, 0, 0
     while attempt <= retries and not _stop["flag"]:
         attempt += 1
@@ -263,7 +264,8 @@ def run_step(q, st, rec, sdir, state, preflight, force, outmap=None) -> dict:
     argv = _steps.argv(q, st, args, tree)
     (sdir / "cmd").write_text(" ".join(shlex.quote(a) for a in argv) + "\n")
     verdict = _attempts(st, rec, sdir, state, argv, _steps.expect(st, tree, preflight),
-                        _steps.retries(st, preflight))
+                        _steps.retries(st, preflight),
+                        _steps.preflight_outs(args, outmap) if preflight and outmap else None)
     verdict["warnings"] = warns
     if _stop["flag"] and not verdict.get("ok"):
         verdict["verdict"] = "stopped"

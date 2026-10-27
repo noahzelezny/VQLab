@@ -651,7 +651,9 @@ def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State
         _log(f"memory: priced from this run's measured step peak, {peak / GIB:.2f} GiB "
              f"x {margin}")
         return peak
-    sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows))
+    real = config.preflight_real_out(a.out)   # a queue preflight: beside the real --out too
+    sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows),
+                                     (real,) if real else ())
     if sib is None:
         return None
     _log(f"memory: priced from sibling run {sib.run}, measured {sib.peak / GIB:.2f} GiB "

@@ -1,4 +1,5 @@
 """queue/steps: which step args are inputs and outputs, and the preflight redirect."""
+from vqlab import config
 from vqlab.queue import steps
 
 
@@ -41,3 +42,24 @@ def test_a_flag_owns_only_its_own_value():
     got = steps.path_args(["--per-pos-dir=/V/pp", "/V/x"], "kl-ladder")
     assert got == (["/V/x"], ["/V/pp"])
     assert steps.path_args(["--tuned", "/V/r:2", "/V/a:b"], "score") == (["/V/r", "/V/a:b"], [])
+
+
+def test_a_train_preflight_names_its_real_out(tmp_path, monkeypatch):
+    """A preflight of `fit distill train` writes to the preflight dir; the
+    step's env says where the real run writes, so the trainer's memory guard
+    can price from a sibling run measured beside the real --out."""
+    st = {"name": "train", "cmd": "distill",
+          "args": ["train", "--artifact", "/V/a", "--out", "/V/runs/b", "--steps", "100"]}
+    om = {}
+    args = steps.redirect_outs(st["args"] + ["--steps", "2"], tmp_path / "pf", om, st["cmd"])
+    pf_out = str(tmp_path / "pf" / "b")
+    assert args[args.index("--out") + 1] == pf_out
+    outs = steps.preflight_outs(args, {**om, "/V/other": str(tmp_path / "x")})
+    assert outs == {pf_out: "/V/runs/b"}            # this step's outputs only
+    state = {"tree": str(tmp_path), "qdir": "q", "commit": "c"}
+    env = steps.env(state, outs)
+    monkeypatch.setenv(config.PREFLIGHT_OUTS_ENV, env[config.PREFLIGHT_OUTS_ENV])
+    assert str(config.preflight_real_out(pf_out)) == "/V/runs/b"
+    assert config.preflight_real_out("/V/elsewhere") is None
+    # a real step's env carries none, nor one inherited from the runner's
+    assert config.PREFLIGHT_OUTS_ENV not in steps.env(state)

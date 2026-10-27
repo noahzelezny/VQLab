@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import functools
 import ipaddress
+import json
 import os
 import pathlib
 import re
@@ -293,6 +294,19 @@ def preflight_dir() -> pathlib.Path:
     build, a pin), so they live on scratch storage."""
     env = os.environ.get("VQLAB_PREFLIGHT_DIR")
     return pathlib.Path(env) if env else scratch() / "queue-preflight"
+
+
+# {preflight output: the real step's output} of the queue step running (set
+# by queue/steps.env), so a tool can look beside where the real run writes
+PREFLIGHT_OUTS_ENV = "VQLAB_PREFLIGHT_OUTS"
+
+
+def preflight_real_out(path: str | os.PathLike) -> pathlib.Path | None:
+    """The real step's output a queue preflight redirected `path` from, when
+    this process runs as one; else None."""
+    outs = json.loads(os.environ.get(PREFLIGHT_OUTS_ENV) or "{}")
+    real = outs.get(str(path).rstrip("/"))
+    return pathlib.Path(real) if real else None
 
 
 def models() -> pathlib.Path:
