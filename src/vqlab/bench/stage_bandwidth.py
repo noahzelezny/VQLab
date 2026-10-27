@@ -43,8 +43,8 @@ import re
 import sys
 from pathlib import Path
 
-from vqlab.bench.active_bytes import GATHERED, ROUTED, _component, _routing, _tensors
-from vqlab.core.artifacts.artifact import tensor_class
+from vqlab.bench.active_bytes import GATHERED, ROUTED, _component, _tensors
+from vqlab.core.artifacts.artifact import routed_experts, tensor_class
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 # the MLP half of a layer: dense MLP, MoE router, routed and shared experts,
@@ -80,7 +80,7 @@ def stage_of(name: str) -> str:
 def bytes_by_stage(art: Path, gather_rows: int = 8) -> dict[str, float]:
     """Bytes per decode token, per stage, billed as active-bytes bills them."""
     cfg = json.loads((art / "config.json").read_text())
-    n_exp, top_k = _routing(cfg)
+    n_exp, top_k = routed_experts(cfg)
     routed = (top_k / n_exp) if n_exp and top_k else 1.0
     out: dict[str, float] = {}
     for name, nbytes, shape in _tensors(art):
