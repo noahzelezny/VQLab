@@ -662,10 +662,14 @@ def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State
 def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     """The flag combinations a run refuses, before anything loads."""
     latent = vq_train.Group.VQ_LATENT in cfg.groups
-    for flag, n in (("--loss-chunk", cfg.loss_chunk), ("--attn-chunk", cfg.attn_chunk),
-                    ("--scan-chunk", cfg.scan_chunk), ("--mlp-chunk", cfg.mlp_chunk)):
-        if n < 0:
-            raise DistillError(f"{flag} {n}: give a chunk of positions, or 0 for whole rows")
+    chunk = (0, "a chunk of positions, or 0 for whole rows")
+    for flag, n, (low, want) in (
+            ("--loss-chunk", cfg.loss_chunk, chunk), ("--attn-chunk", cfg.attn_chunk, chunk),
+            ("--scan-chunk", cfg.scan_chunk, chunk), ("--mlp-chunk", cfg.mlp_chunk, chunk),
+            ("--ckpt-every", cfg.ckpt_every,
+             (1, "a step count of 1 or more (the last step always checkpoints)"))):
+        if n < low:
+            raise DistillError(f"{flag} {n}: give {want}")
     if cfg.loss == distill_train.Loss.REST and cfg.temperature != 1.0:
         raise DistillError("--loss rest is a temperature-1 KL (the teacher's rest of the "
                            "vocabulary cannot be tempered from its top-k); give --temp 1")
@@ -1099,7 +1103,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--anchor", type=float, default=0.0,
                    help="relative-L2 pull toward the run's start: the base values, or "
                         "the source's under --init-from (0: off)")
-    r.add_argument("--ckpt-every", type=int, default=50)
+    r.add_argument("--ckpt-every", type=int, default=50, metavar="N",
+                   help="checkpoint every N steps (N >= 1); the last step always "
+                        "checkpoints")
     r.add_argument("--prefix", type=int, default=0,
                    help="train on each row's first N positions only (0: whole rows); "
                         "bounds a step's memory, and stays exact (the teacher saw that "

@@ -832,6 +832,14 @@ def test_a_negative_chunk_is_refused(tmp_path, flag):
                       str(tmp_path / "run"), flag, "-1"])
 
 
+@pytest.mark.parametrize("n", ["0", "-1"])
+def test_a_ckpt_every_below_one_is_refused(tmp_path, n):
+    """--ckpt-every 0 once divided by zero after the model loaded."""
+    with pytest.raises(SystemExit, match=f"REFUSED: --ckpt-every {n}"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--ckpt-every", n])
+
+
 @pytest.mark.parametrize("flag", ["--attn-chunk", "--scan-chunk", "--mlp-chunk"])
 def test_parity_only_records_the_gate_under_each_chunk_flag(tmp_path, monkeypatch, flag):
     """`train --steps 0 --no-save`: the parity gate alone, run past the
