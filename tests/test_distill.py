@@ -592,7 +592,8 @@ def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):
 
 
 PIPE_TRAIN = ["--train", "lora-attn", "--steps", "3", "--lora-rank", "2", "--lr", "1e-3",
-              "--device", "cpu", "--parity-tokens", "0", "--batch-size", "2"]
+              "--device", "cpu", "--parity-tokens", "0", "--batch-size", "2",
+              "--snapshot-every", "1"]
 
 
 class GatherLink:
@@ -654,7 +655,10 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     the cut chosen and recorded, a top-level run.json naming the stages,
     each stage's own run.json and an init holding only its params, and the
     params export reads (the stages' union) equal to the same command run
-    in one process, bit for bit (one microbatch a step)."""
+    in one process, bit for bit (one microbatch a step). Then --init-from:
+    a pipelined run continuing from the one-process run's final, and from
+    the pipelined run's own step-2 snapshot (its stages' unioned), each
+    equals the one-process run continuing from the same source."""
     import os
     import subprocess
     import sys
@@ -682,15 +686,25 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
     whole = tmp_path / "whole"
     assert distill.main([*common, "--out", str(whole)]) == 0
-    pipe = tmp_path / "pipe"
     tests = Path(__file__).resolve().parent
-    proc = subprocess.run(
-        [str(launch), "-n", "2", "--", sys.executable, str(tests / "pipeline_rank.py"),
-         *common, "--out", str(pipe), "--pipeline-cut", "auto", "--micro-rows", "2"],
-        capture_output=True, text=True, timeout=300, check=False,
-        env={**os.environ, "PYTHONPATH": str(tests.parent / "src"),
-             "VQLAB_SCRATCH": str(tmp_path)})
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def pipelined(out: Path, *extra: str) -> None:
+        proc = subprocess.run(
+            [launch, "-n", "2", "--", sys.executable, str(tests / "pipeline_rank.py"),
+             *common, "--out", str(out), "--pipeline-cut", "auto", "--micro-rows", "2",
+             *extra],
+            capture_output=True, text=True, timeout=300, check=False,
+            env={**os.environ, "PYTHONPATH": str(tests.parent / "src"),
+                 "VQLAB_SCRATCH": str(tmp_path)})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def equal(run: Path, ref_run: Path) -> bool:
+        got = distill_train.tuned_params(run, 0)
+        ref = dict(mx.load(str(ref_run / distill_train.FINAL)))
+        return set(got) == set(ref) and all(mx.array_equal(got[k], ref[k]).item()
+                                            for k in ref)
+    pipe = tmp_path / "pipe"
+    pipelined(pipe)
     top = json.loads((pipe / distill_train.RUN_JSON).read_text())
     assert top["config"]["pipeline_cuts"] == [1] and top["config"]["micro_rows"] == 2
     assert top["stages"] == ["stages/0-1", "stages/1-2"]
@@ -699,10 +713,15 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
         rec = json.loads((sub / distill_train.RUN_JSON).read_text())
         assert rec["stage"][0] == lo and all(f"layers.{lo}." in k for k in rec["trainable"])
         assert set(mx.load(str(sub / distill_train.INIT))) == set(rec["trainable"])
-    got = distill_train.tuned_params(pipe, 0)
-    ref = dict(mx.load(str(whole / distill_train.FINAL)))
-    assert set(got) == set(ref)
-    assert all(mx.array_equal(got[k], ref[k]).item() for k in ref)
+    assert equal(pipe, whole)
+    for name, source in (("from-whole", str(whole)), ("from-pipe", f"{pipe}:2")):
+        ref_run, run = tmp_path / f"{name}-whole", tmp_path / f"{name}-pipe"
+        assert distill.main([*common, "--out", str(ref_run), "--init-from", source]) == 0
+        pipelined(run, "--init-from", source)
+        top = json.loads((run / distill_train.RUN_JSON).read_text())
+        assert top["init_from"] == json.loads(
+            (ref_run / distill_train.RUN_JSON).read_text())["init_from"]
+        assert equal(run, ref_run), name
 
 
 def test_latent_sizes_count_the_band_and_the_stored_codes():

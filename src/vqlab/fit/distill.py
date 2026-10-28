@@ -693,11 +693,12 @@ def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple
 
 
 def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int,
-                   every: dict, flat: dict, sched) -> None:
+                   every: dict, flat: dict, sched, init_rec: dict | None) -> None:
     """A pipelined run's records, checked or written as a run's are: the
     top-level run.json (every trainable; `stages` names the sub-runs; rank 0
     writes it) and this rank's stage's own (its trainables and `stage`),
-    which a resume, require_saved and export read per stage."""
+    which a resume, require_saved and export read per stage; both carry
+    `init_rec` (--init-from's source, whole: every rank reads all of it)."""
     from vqlab.family.model_loader import vocab_size
     from vqlab.fit import pipeline_train
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
@@ -705,8 +706,8 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
     data = sched.as_json() if sched else None
     canary_paths = [Path(c) for c in a.canary_cache]
     top, rec = (distill_train.run_record(artifact, cache, canary_paths, cfg,
-                                         {k: v.dtype for k, v in d.items()}, n_layers, None,
-                                         data) for d in (every, flat))
+                                         {k: v.dtype for k, v in d.items()}, n_layers,
+                                         init_rec, data) for d in (every, flat))
     top["stages"] = [pipeline_train.stage_dir(Path(), st).as_posix() for st in plan]
     rec["stage"] = [lo, hi]
     if not distill_train.check_run_record(run, top) and rank == 0:
@@ -742,8 +743,6 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
         raise DistillError("a pipelined run holds no whole model to take the parity gate "
                            "on: give --parity-tokens 0, after taking the gate on one machine "
                            "(--steps 0 --parity-tokens N into another --out)")
-    if a.init_from:
-        raise DistillError("--init-from is not taken by a pipelined run yet")
     run = Path(a.out)
     group = mx.distributed.init(strict=True)
     link, rank = pipeline_train.MxLink(group), group.rank()
@@ -773,14 +772,19 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     flat = {k: v for k, v in every.items() if stage.owns(k)}
     writes = _write_guard(cfg, distill_train.RunSizes(4 * sum(v.size for v in flat.values()),
                                                      0, 0, 0), a)
-    _stage_records(a, cfg, art, plan, rank, every, flat, sched)
+    # --init-from: the source's params whole (a one-process run's, or a
+    # pipelined run's stages unioned by tuned_params), checked against every
+    # trainable; `train(owns=)` keeps this stage's in its init, Adam fresh
+    start, init_rec = (distill_export.start_from(a.init_from, Path(a.artifact), cfg, every)
+                       if a.init_from else (None, None))
+    _stage_records(a, cfg, art, plan, rank, every, flat, sched, init_rec)
     _log(f"{len(tg)} target rows x {tg.seq_len}, stages "
          f"{[f'{st.lo}-{st.hi}' for st in plan]}, micro-rows {cfg.micro_rows}")
     watch = pipeline_train.coordinated(
         memory.step_watchdog("training", a.force_memory, mem, _log), link)
     distill_train.train(model, tg, sub, cfg, canaries, _log,
                         pipeline_train.pipelined(model, cfg, sub, rank, link), watch, mem,
-                        writes, owns=stage.owns)
+                        writes, start, owns=stage.owns)
     return 0
 
 
