@@ -459,14 +459,19 @@ def check_tuned(a: argparse.Namespace) -> None:
 
 def apply_tuned(model, a: argparse.Namespace) -> dict | None:
     """--tuned applied in place to the loaded `model` (distill_export's one
-    path) -> the results' record of it (the spec and the run's identity),
-    or None without one."""
+    path) -> the results' record of it (the spec, the run's identity, and
+    that the in-place model was measured, adapters unmerged), or None
+    without one."""
     from vqlab.fit import distill_export
     tuned = distill_export.apply_tuned_spec(model, Path(a.model), a.tuned)
     if tuned is None:
         return None
     log.info("tuned params applied: %s", tuned)
-    return {"spec": a.tuned, **tuned}
+    from vqlab.fit.vq_train import LORA_GROUPS
+    lora = {g.value for g in LORA_GROUPS} & set(tuned.get("groups", []))
+    # the in-place model, not the export: a release re-runs on the export
+    return {"spec": a.tuned, **tuned, "path": "in-place",
+            **({"lora": "unmerged"} if lora else {})}
 
 
 # ------------------------------------------------------------------ cli

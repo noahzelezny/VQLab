@@ -414,6 +414,7 @@ def test_tuned_generation_equals_the_merged_export(tmp_path, monkeypatch, arch, 
     a = G.parser().parse_args(["--model", str(base), "--out", "o", "--tuned", str(run)])
     got = G.apply_tuned(tuned, a)
     assert got["spec"] == str(run) and got["step"] == 0 and got["groups"] == sorted(groups)
+    assert got["path"] == "in-place" and got.get("lora") == ("unmerged" if not quantize else None)
     want = _greedy(merged, tmp_path / "merged.jsonl")
     assert _greedy(tuned, tmp_path / "tuned.jsonl") == want
     assert _greedy(fresh(), tmp_path / "base.jsonl") != want
@@ -480,5 +481,5 @@ def test_main_records_the_tuned_run_and_prices_it(data_dir, monkeypatch):
                    "--families", "tools", "--limit", "1", "--tuned", "/runs/a:4"]) == 0
     doc = json.loads(out.read_text())
     assert doc["tuned"] == {"spec": "/runs/a:4", "run": "/runs/a", "step": 4,
-                            "groups": ["scales"]}
+                            "groups": ["scales"], "path": "in-place"}
     assert seen == [123]
