@@ -592,7 +592,7 @@ def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):
 
 
 PIPE_TRAIN = ["--train", "lora-attn", "--steps", "3", "--lora-rank", "2", "--lr", "1e-3",
-              "--device", "cpu", "--parity-tokens", "0", "--batch-size", "2",
+              "--device", "cpu", "--parity-tokens", "4", "--batch-size", "2",
               "--snapshot-every", "1"]
 
 
@@ -625,27 +625,18 @@ def test_pipeline_cuts_are_given_chosen_by_free_memory_or_read_back(tmp_path, mo
     assert distill._pipeline_cuts(a, tmp_path, costs, None) == (17,)     # a resume
 
 
-def test_a_pipelined_train_takes_no_parity_gate(tmp_path, monkeypatch):
-    import numpy as np
-
-    from vqlab.selftest import synthetic_model as sm
-    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
-    teacher, base = _plain_llama_artifact(tmp_path)
-    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "t")
-    with pytest.raises(SystemExit, match="REFUSED: a pipelined run holds no whole model"):
-        distill.main(["train", "--artifact", str(base), "--targets", str(cache), "--out",
-                      str(tmp_path / "run"), "--train", "lora-attn", "--device", "cpu",
-                      "--pipeline-cut", "1"])
-
-
 def test_launch_routes_its_train_args(tmp_path, monkeypatch):
     from vqlab.fit import pipeline_launch
     seen = []
     monkeypatch.setattr(pipeline_launch, "command",
-                        lambda names, args: seen.append((names, args)) or ["mlx.launch"])
+                        lambda names, args, backend: seen.append((names, args, backend))
+                        or ["mlx.launch"])
     assert distill.main(["launch", "--boxes", "a,b", "--dry-run", "--", "--out", "o",
                          "--pipeline-cut", "auto"]) == 0
-    assert seen == [(["a", "b"], ["--out", "o", "--pipeline-cut", "auto"])]
+    assert distill.main(["launch", "--boxes", "a,b", "--backend", "jaccl", "--dry-run",
+                         "--", "--pipeline-cut", "1"]) == 0
+    assert seen == [(["a", "b"], ["--out", "o", "--pipeline-cut", "auto"], "ring"),
+                    (["a", "b"], ["--pipeline-cut", "1"], "jaccl")]
 
 
 def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
@@ -653,7 +644,8 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     """`fit distill train --pipeline-cut auto` as two CPU ranks under
     mlx.launch (tests/pipeline_rank.py: the CLI with the test loader):
     the cut chosen and recorded, a top-level run.json naming the stages,
-    each stage's own run.json and an init holding only its params, and the
+    each stage's own run.json (its parity gate, chained through the stages,
+    the one-process gate's numbers) and an init holding only its params, and the
     params export reads (the stages' union) equal to the same command run
     in one process, bit for bit (one microbatch a step). Then --init-from:
     a pipelined run continuing from the one-process run's final, and from
@@ -708,9 +700,12 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     top = json.loads((pipe / distill_train.RUN_JSON).read_text())
     assert top["config"]["pipeline_cuts"] == [1] and top["config"]["micro_rows"] == 2
     assert top["stages"] == ["stages/0-1", "stages/1-2"]
+    gate = json.loads((whole / distill_train.RUN_JSON).read_text())["parity"]
     for name, lo in (("0-1", 0), ("1-2", 1)):
         sub = pipe / distill_train.STAGES_DIR / name
         rec = json.loads((sub / distill_train.RUN_JSON).read_text())
+        assert {k: v for k, v in rec["parity"].items() if k != "peak_bytes"} == {
+            k: v for k, v in gate.items() if k != "peak_bytes"}
         assert rec["stage"][0] == lo and all(f"layers.{lo}." in k for k in rec["trainable"])
         assert set(mx.load(str(sub / distill_train.INIT))) == set(rec["trainable"])
     assert equal(pipe, whole)

@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
 import sys
 from collections.abc import Callable
@@ -693,12 +694,16 @@ def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple
 
 
 def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int,
-                   every: dict, flat: dict, sched, init_rec: dict | None) -> None:
+                   every: dict, flat: dict, sched, init_rec: dict | None, model,
+                   link) -> None:
     """A pipelined run's records, checked or written as a run's are: the
     top-level run.json (every trainable; `stages` names the sub-runs; rank 0
     writes it) and this rank's stage's own (its trainables and `stage`),
     which a resume, require_saved and export read per stage; both carry
-    `init_rec` (--init-from's source, whole: every rank reads all of it)."""
+    `init_rec` (--init-from's source, whole: every rank reads all of it).
+    A new run's parity gate is chained through the stages
+    (pipeline_train.parity): every rank takes it when any stage is new, so
+    none waits on a peer that skipped it."""
     from vqlab.family.model_loader import vocab_size
     from vqlab.fit import pipeline_train
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
@@ -714,14 +719,21 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, top)
     sub = pipeline_train.stage_dir(run, plan[rank])
-    if not distill_train.check_run_record(sub, rec):
+    new = not distill_train.check_run_record(sub, rec)
+    if not link.any(new):
+        return
+    heads = [targets.Targets.load(c, rows=1, prefix=cfg.prefix)
+             for c in targets.cache_dirs(cache)]
+    stage = pipeline_train.stage_of(model, cfg, rank)
+    gate = distill_train.parity_gate(
+        model, heads[0].tokens, a.parity_tokens, a.parity_tol, heads[0].meta["top_k"], _log,
+        cfg, functools.partial(pipeline_train.parity, model, stage, rank, link))
+    if new:
         distill_train.check_exportable(artifact, flat, rec["trainable"])
-        heads = [targets.Targets.load(c, rows=1, prefix=cfg.prefix)
-                 for c in targets.cache_dirs(cache)]
         if max(h.max_index() for h in heads) >= vocab_size(art.config):
             raise DistillError("the targets index tokens beyond the student's "
                                "vocabulary (a different tokenizer?)")
-        rec["parity"] = {"skipped": "pipelined: no whole model on one rank"}
+        rec["parity"] = gate
         sub.mkdir(parents=True, exist_ok=True)
         write_json_atomic(sub / distill_train.RUN_JSON, rec)
 
@@ -739,10 +751,6 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
 
     from vqlab.family.model_loader import load_artifact
     from vqlab.fit import pipeline_train
-    if a.parity_tokens:
-        raise DistillError("a pipelined run holds no whole model to take the parity gate "
-                           "on: give --parity-tokens 0, after taking the gate on one machine "
-                           "(--steps 0 --parity-tokens N into another --out)")
     run = Path(a.out)
     group = mx.distributed.init(strict=True)
     link, rank = pipeline_train.MxLink(group), group.rank()
@@ -777,7 +785,7 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     # trainable; `train(owns=)` keeps this stage's in its init, Adam fresh
     start, init_rec = (distill_export.start_from(a.init_from, Path(a.artifact), cfg, every)
                        if a.init_from else (None, None))
-    _stage_records(a, cfg, art, plan, rank, every, flat, sched, init_rec)
+    _stage_records(a, cfg, art, plan, rank, every, flat, sched, init_rec, model, link)
     _log(f"{len(tg)} target rows x {tg.seq_len}, stages "
          f"{[f'{st.lo}-{st.hi}' for st in plan]}, micro-rows {cfg.micro_rows}")
     watch = pipeline_train.coordinated(
@@ -1373,6 +1381,9 @@ def parser() -> argparse.ArgumentParser:
                                        "(mlx.launch, ring backend)")
     la.add_argument("--boxes", required=True, metavar="NAME,NAME[,...]",
                     help="the [boxes] that run the stages, in stage order")
+    la.add_argument("--backend", default="ring", choices=["ring", "jaccl"],
+                    help="ring: TCP over each box's ips (smokes); jaccl: RDMA over "
+                         "Thunderbolt, each box's rdma devices (training runs)")
     la.add_argument("--dry-run", action="store_true",
                     help="write the hostfile and print the command; start nothing")
     la.add_argument("train_args", nargs=argparse.REMAINDER,
@@ -1388,7 +1399,8 @@ def cmd_launch(a) -> int:
 
     from vqlab.fit import pipeline_launch
     args = a.train_args[1:] if a.train_args[:1] == ["--"] else a.train_args
-    argv = pipeline_launch.command(a.boxes.split(","), args)
+    argv = pipeline_launch.command(a.boxes.split(","), args,
+                                   pipeline_launch.Backend(a.backend))
     _log(f"pipeline launch: {' '.join(argv)}")
     return 0 if a.dry_run else subprocess.run(argv, check=False).returncode
 

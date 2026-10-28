@@ -62,6 +62,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import enum
+import functools
 import json
 import time
 import zlib
@@ -1921,7 +1922,8 @@ PARITY_SLICE_COPIES = 4
 
 
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
-                top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None) -> dict:
+                top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None,
+                measure: Callable[..., dict] | None = None) -> dict:
     """vq_train.parity on the first n_tokens of the first row, its KL over
     the targets' `top_k`; refuse above tol (the max |diff| relative to max
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
@@ -1930,7 +1932,9 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     chunked, and n_tokens is raised past the larger chunk (as far as the
     row goes) so the chunked path is what is compared; the chunked head
     (loss_chunk) changes the loss's arithmetic, not the logits, so it does
-    not enter (check_chunked covers it)."""
+    not enter (check_chunked covers it). `measure` takes vq_train.parity's
+    place, with its arguments after the model (a pipelined run's,
+    pipeline_train.parity, chained through its stages)."""
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
@@ -1940,7 +1944,8 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
         log(f"parity on {n} tokens, not {n_tokens}: past the widest chunk "
             f"(attention {attn}, scan {scan}, MLP {mlp}), up to the row's {tokens.shape[1]}")
     mx.reset_peak_memory()
-    rep = vq_train.parity(model, tokens[:1, :n], top_k, attn, scan, mlp)
+    rep = (measure or functools.partial(vq_train.parity, model))(tokens[:1, :n], top_k,
+                                                                  attn, scan, mlp)
     # its own peak, apart from the step's (_take_step resets before it measures)
     rep.update(tol=tol, peak_bytes=int(mx.get_peak_memory()))
     mx.reset_peak_memory()

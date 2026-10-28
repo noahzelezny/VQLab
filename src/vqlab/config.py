@@ -194,9 +194,11 @@ def boxes() -> dict:
                                                     # neither NAME nor the ssh host
                                                     # (vision-smoke --knurlogic NAME needs it)
         ips       = ["192.0.2.2"]                   # optional: the address(es) a pipelined
-                                                    # run's ring connects over (`fit distill
+                                                    # run's ranks reach it at (`fit distill
                                                     # launch`; default: the ssh host when it
                                                     # is an address)
+        rdma      = {other = "rdma_en2"}            # optional, `launch --backend jaccl`: the
+                                                    # RDMA device to each other box, by NAME
 
     `teachers` makes `teachers()` resolve to the box's local copy when
     running ON that box (see `this_box`), so minibase / fit-moe read local

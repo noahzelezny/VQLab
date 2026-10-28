@@ -218,7 +218,8 @@ def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
                 else inner(None, cache=cache, input_embeddings=x))
 
 
-def traced_stage_logits(model: nn.Module, x: mx.array) -> mx.array:
+def traced_stage_logits(model: nn.Module, x: mx.array, stage: Stage | None = None
+                        ) -> mx.array:
     """The model's logits on tokens `x` one decoder layer at a time, as a
     streamed step's forward sweep computes them: each layer (the last with
     the head) under the gradient transform its recompute runs in
@@ -227,11 +228,13 @@ def traced_stage_logits(model: nn.Module, x: mx.array) -> mx.array:
     before the next layer runs. So one layer's training graph (its decoded
     experts included) is alive at a time, not the whole model's: the graph
     side of the parity gate, which held every layer's graph at once and
-    swapped a 128 GB box at 2048 tokens of the 35B."""
+    swapped a 128 GB box at 2048 tokens of the 35B. With `stage`, only its
+    layers, on its input (tokens on the first stage, else the hidden `x`),
+    to its output (the hidden at its cut, or logits on the last)."""
     n, path = len(decoder_stack(model).layers), decoder_path(model)
     flat = dict(tree_flatten(model.trainable_parameters()))
     h = x
-    for i in range(n):
+    for i in range(stage.lo, stage.hi) if stage else range(n):
         st = Stage(i, i + 1, n, path)
         keys = [k for k in flat if st.owns(k)]
         prim = [flat[k] for k in keys] + ([] if st.first else [h])
@@ -429,6 +432,53 @@ def whole_step(model: nn.Module, micro: Sequence[Batch], objective: Objective
 PIPELINE_REFUSED = {"anchor": 0.0, "stream": "", "mlp_chunk": 0}
 
 
+def from_last(link: Link, stage: Stage, rank: int, values: Sequence[float]) -> list[float]:
+    """`values` on the last stage (any placeholders of the same length
+    elsewhere), relayed down the chain to the first, neighbours only. Sent
+    as the float64s' bits (int32 pairs: the GPU has no float64), so every
+    rank gets the same numbers."""
+    if stage.last:
+        bits = mx.array(np.asarray(values, np.float64).view(np.int32))
+    else:
+        bits = link.recv_like(mx.zeros(2 * len(values), mx.int32), rank + 1)
+    if not stage.first:
+        link.send(bits, rank - 1)
+    return list(values) if stage.last else np.asarray(bits, np.int32).view(np.float64).tolist()
+
+
+PARITY_KEYS = ("tokens", "max_abs_diff", "max_rel_diff", "argmax_agreement", "top_k",
+               "topk_kl_mnats")     # vq_train.parity's report, as relayed
+
+
+def parity(model: nn.Module, stage: Stage, rank: int, link: Link, tokens: np.ndarray,
+           top_k: int, attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0
+           ) -> dict:
+    """vq_train.parity chained through the stages (distill_train.parity_gate's
+    `measure` for a pipelined run): every stage runs its runtime forward on
+    the runtime hidden it receives and its training graph a layer at a time
+    (`traced_stage_logits`) on the graph hidden it receives, and sends both
+    on; the last compares the two logits (compare_logits), and the report
+    is relayed back, so every rank gates on the same numbers."""
+    x = mx.array(tokens)
+    embed = embedding(model)
+    runtime_in, graph_in = (x, x) if stage.first else (
+        link.recv_like(embed(x), rank - 1), link.recv_like(embed(x), rank - 1))
+    runtime = stage_forward(model, stage, runtime_in)
+    mx.eval(runtime)
+    with vq_train.train_graph(model, checkpoint_layers=False, attn_chunk=attn_chunk,
+                              scan_chunk=scan_chunk, mlp_chunk=mlp_chunk):
+        graph = traced_stage_logits(model, graph_in, stage)
+    if stage.last:
+        rep = {"tokens": int(x.size), **vq_train.compare_logits(runtime, graph, top_k)}
+        values = [float(rep[k]) for k in PARITY_KEYS]
+    else:
+        link.send(runtime, rank + 1)
+        link.send(graph, rank + 1)
+        values = [0.0] * len(PARITY_KEYS)
+    rep = dict(zip(PARITY_KEYS, from_last(link, stage, rank, values), strict=True))
+    return {**rep, "tokens": int(rep["tokens"]), "top_k": int(rep["top_k"])}
+
+
 def check_pipelined(cfg: TrainConfig) -> None:
     """Refuse a pipelined config the step cannot take (PIPELINE_REFUSED,
     vq-latent, whose code re-assignment is whole-model), naming them."""
@@ -501,17 +551,7 @@ class Pipelined:
                                     self.cfg.attn_chunk, self.cfg.scan_chunk)
 
     def _from_last(self, values: Sequence[float]) -> list[float]:
-        """`values` on the last stage, relayed down the chain to the first
-        (neighbours only). Sent as the float64s' bits (int32 pairs: the GPU
-        has no float64), so every rank gets the same number."""
-        if self.stage.last:
-            bits = mx.array(np.asarray(values, np.float64).view(np.int32))
-        else:
-            bits = self.link.recv_like(mx.zeros(2 * len(values), mx.int32), self.rank + 1)
-        if not self.stage.first:
-            self.link.send(bits, self.rank - 1)
-        return list(values) if self.stage.last else (
-            np.asarray(bits, np.int32).view(np.float64).tolist())
+        return from_last(self.link, self.stage, self.rank, values)
 
     def step(self, batch: Batch) -> float:
         self.step_no += 1

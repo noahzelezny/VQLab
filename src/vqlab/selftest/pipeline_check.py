@@ -43,7 +43,7 @@ import mlx.core as mx
 import numpy as np
 from mlx import nn
 
-from vqlab.fit import distill_train, vq_train
+from vqlab.fit import distill_train, pipeline_train, vq_train
 from vqlab.fit.distill_train import (
     Batch,
     Objective,
@@ -76,6 +76,7 @@ from vqlab.selftest.stream_check import (
     with_lora,
 )
 
+PARITY_TOP_K = 8         # the chained parity's top-k (of the tiny vocabulary)
 HYBRID_LAYERS = 4       # linear, full, linear, full: a cut at 1 or 2 starts each kind
 LLAMA_LAYERS = 4        # room for three stages
 
@@ -106,9 +107,10 @@ def fixture(lora: bool, hybrid: bool, rows: int, seq: int, n_micro: int
 def check(cuts: Sequence[int] = (1,), n_micro: int = 2, rows: int = 4, seq: int = 32,
           temperature: float = 2.0, lora: bool = False, hybrid: bool = False,
           loss_chunk: int = 0, log: Callable[..., None] = print) -> float:
-    """Run one pipelined step on this rank (two ranks, started by
+    """Run one pipelined step on this rank (one rank per stage, started by
     `mlx.launch`), and compare its loss, gradients and post-Adam params
-    against the same step run whole in this process -> the max relative
+    (and the parity gate chained through the stages, pipeline_train.parity)
+    against the same step (and gate) run whole in this process -> the max relative
     gradient error (raises DistillError unless it is exactly zero, or the
     loss differs by more than a chunked head's summation order)."""
     rank, link = ranks(cuts)
@@ -121,6 +123,12 @@ def check(cuts: Sequence[int] = (1,), n_micro: int = 2, rows: int = 4, seq: int 
     if par != 0.0:
         raise vq_train.DistillError(f"chained stages differ from the whole model by "
                                     f"{par}")
+    # the parity gate chained through the stages reports the whole gate's numbers
+    gate = pipeline_train.parity(student, stage, rank, link, np.array(tokens), PARITY_TOP_K)
+    whole_gate = vq_train.parity(student, np.array(tokens), PARITY_TOP_K)
+    if gate != whole_gate:
+        raise vq_train.DistillError(f"rank {rank} chained parity {gate} differs from the "
+                                    f"whole model's {whole_gate}")
     params = owned(student, stage)
     dtypes = masters(student)[1]
     with vq_train.train_graph(student, checkpoint_layers=False):
