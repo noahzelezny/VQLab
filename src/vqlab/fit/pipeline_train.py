@@ -25,7 +25,8 @@ WHAT IS GENERIC. A stage is the arch's own forward with its `layers` list
 sliced (the first stage's final norm and head skipped, the last stage fed
 `input_embeddings`), so every arch whose inner model builds its masks from
 the hidden state alone works; `stage_parity` refuses any other (hybrid
-attention archs that index layers by absolute position must pass it first).
+attention archs that index layers by absolute position must pass it first:
+qwen3_5_moe does, at every cut, forward and step, pipeline-check --hybrid).
 The per-module math is the caller's: `vq_train.train_graph` (and any fused
 backward that replaces its decode graph) runs unchanged inside a stage.
 mlx-lm's own `pipeline(group)` (a per-arch method) is not used: it serves
@@ -43,23 +44,33 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.fit import distill_train, vq_train
 from vqlab.fit.distill_train import (
     Batch,
     Objective,
+    TrainConfig,
     accumulate,
     apply_params,
+    canary_kl,
     flat_trainable,
     masters,
+    microbatches,
+    optimizer_step,
     shares,
+    split_head_grads,
 )
+from vqlab.fit.targets import Targets
 from vqlab.fit.vq_train import (
     DistillError,
     decoder_path,
@@ -258,16 +269,22 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
         return stage_forward(model, stage, x)
 
     if stage.first:
+        # the tokens are an ARGUMENT of the traced forward and of its
+        # pullback, as the whole step's are: a layer with no trainable
+        # parameter (qwen3_5's linear attention under lora-attn) otherwise
+        # runs outside the transform on other kernels (traced_forward)
         keys = list(params)
+        prim = [params[k] for k in keys]
+
+        def body(v: list[mx.array], t: mx.array) -> mx.array:
+            return fwd(dict(zip(keys, v, strict=True)), t)
         for tokens, *_ in micro:
-            h = fwd(params, tokens)
+            h = traced_forward(body, prim, tokens)
             mx.eval(h)
             link.send(h, rank + 1)
         for (tokens, *_), w in zip(micro, weights, strict=True):
             ct = link.recv_like(embed(tokens), rank + 1)
-            _, g = mx.vjp(
-                lambda *v, t=tokens: [fwd(dict(zip(keys, v, strict=True)), t)],
-                [params[k] for k in keys], [ct])
+            g = mx.grad(lambda v, t, ct=ct: mx.sum(body(v, t) * ct))(prim, tokens)
             accumulate(acc, dict(zip(keys, g, strict=True)), w)
         return None, acc
 
@@ -279,12 +296,47 @@ def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
     loss = 0.0
     for (tokens, t_idx, t_lp, lw), w in zip(micro, weights, strict=True):
         h = link.recv_like(embed(tokens), rank - 1)
-        lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
+        if objective.chunked(tokens.shape[1]):
+            lv, g, dh = chunked_head_grads(model, stage, params, dtypes, h, t_idx, t_lp,
+                                           lw, objective)
+        else:
+            lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
         mx.eval(lv, dh)
         link.send(dh, rank - 1)
         accumulate(acc, g, w)
         loss += w * float(lv.item())
     return loss, acc
+
+
+def chunked_head_grads(model: nn.Module, stage: Stage, params: dict[str, mx.array],
+                       dtypes: dict, x: mx.array, t_idx: mx.array, t_lp: mx.array,
+                       lw: mx.array | None, objective: Objective
+                       ) -> tuple[mx.array, dict[str, mx.array], mx.array | None]:
+    """A stage ending in the head, its loss taken with the head over position
+    chunks (distill_train.split_head_grads) -> (loss, grads of `params`,
+    dL/dx). Its layers are the body; on a later stage the received hidden
+    `x` is the body's last primal, so its pullback also gives dL/dx (None
+    on the first stage, whose `x` is tokens, passed as an argument). The
+    one-process step is the stage [0, n)."""
+    body_st = Stage(stage.lo, stage.hi, stage.n_layers, stage.path, head=False)
+    head_st = head_stage(stage.n_layers, stage.path)
+    hk = [k for k in params if head_st.owns(k)]
+    keys = [k for k in params if k not in hk]
+    n = len(keys)
+
+    def body(v: list[mx.array], t: mx.array) -> mx.array:
+        apply_params(model, dict(zip(keys, v[:n], strict=True)), dtypes)
+        return stage_forward(model, body_st, t if stage.first else v[n])
+
+    def head(v: list[mx.array], h: mx.array) -> mx.array:
+        apply_params(model, dict(zip(hk, v, strict=True)), dtypes)
+        return stage_forward(model, head_st, h)
+    prim = [params[k] for k in keys] + ([] if stage.first else [x])
+    loss, g, g_head = split_head_grads(body, head, prim, [params[k] for k in hk], x,
+                                       t_idx, t_lp, lw, objective)
+    grads = dict(zip(keys, g[:n], strict=True))
+    grads.update(zip(hk, g_head, strict=True))
+    return loss, grads, None if stage.first else g[n]
 
 
 def owned(model: nn.Module, stage: Stage) -> dict[str, mx.array]:
@@ -314,3 +366,132 @@ def whole_step(model: nn.Module, micro: Sequence[Batch], objective: Objective
         loss += w * float(lv.item())
     apply_params(model, params, dtypes)
     return loss, acc
+
+
+# -------------------------------------------------------------- strategy
+# what a pipelined run does not take yet: each is a whole-model or
+# per-process term the two-stage step would have to split (the anchor's
+# loss sums over both stages' params; a streamed step is its own step;
+# --mlp-chunk also drifts on the GPU), as is vq-latent (check_pipelined)
+PIPELINE_REFUSED = {"anchor": 0.0, "stream": "", "mlp_chunk": 0}
+
+
+def check_pipelined(cfg: TrainConfig) -> None:
+    """Refuse a pipelined config the step cannot take (PIPELINE_REFUSED,
+    vq-latent, whose code re-assignment is whole-model), naming them."""
+    bad = [k for k, ok in PIPELINE_REFUSED.items() if getattr(cfg, k) != ok]
+    if vq_train.Group.VQ_LATENT in cfg.groups:
+        bad.append("vq-latent")
+    if not cfg.pipeline_cut:
+        bad.append("no --pipeline-cut")
+    if bad:
+        raise DistillError(f"a pipelined run cannot take: {', '.join(bad)}")
+
+
+def stage_of(model: nn.Module, cfg: TrainConfig, rank: int) -> Stage:
+    """This rank's stage of the two-stage split at cfg.pipeline_cut."""
+    n = len(decoder_stack(model).layers)
+    return stages([cfg.pipeline_cut], n, decoder_path(model))[rank]
+
+
+class Pipelined:
+    """distill_train's Strategy (and Resumable) for one rank of a two-stage
+    pipeline: each step's batch split into microbatches of cfg.micro_rows
+    rows, `stage_grads` over them, this stage's own Adam on the params it
+    owns. The last stage sends the step's loss and the canaries' KLs back,
+    so both ranks log, keep best and stop on the same numbers."""
+
+    code_log_ahead = 0
+
+    def __init__(self, model: nn.Module, cfg: TrainConfig, init: dict[str, mx.array],
+                 dtypes: dict, rank: int, link: Link) -> None:
+        check_pipelined(cfg)
+        self.model, self.cfg, self.dtypes = model, cfg, dtypes
+        self.rank, self.link = rank, link
+        self.stage = stage_of(model, cfg, rank)
+        self.p = {k: v for k, v in init.items() if self.stage.owns(k)}
+        self.opt = cfg.adam(self.p)
+        self.step_no = 0
+
+    @property
+    def peer(self) -> int:
+        return self.rank - 1 if self.stage.last else self.rank + 1
+
+    def graph(self) -> contextlib.AbstractContextManager[None]:
+        return vq_train.train_graph(self.model, self.cfg.grad_checkpoint,
+                                    self.cfg.attn_chunk, self.cfg.scan_chunk)
+
+    def _from_last(self, values: Sequence[float]) -> list[float]:
+        """`values` on the last stage, sent to the first; received there.
+        Sent as the float64s' bits (int32 pairs: the GPU has no float64),
+        so both ranks log, keep best and stop on the same number."""
+        if self.stage.last:
+            bits = np.asarray(values, np.float64).view(np.int32)
+            self.link.send(mx.array(bits), self.peer)
+            return list(values)
+        bits = self.link.recv_like(mx.zeros(2 * len(values), mx.int32), self.peer)
+        return np.asarray(bits, np.int32).view(np.float64).tolist()
+
+    def step(self, batch: Batch) -> float:
+        self.step_no += 1
+        rows = batch[0].shape[0]
+        micro = microbatches(batch, math.ceil(rows / max(1, self.cfg.micro_rows)))
+        loss, grads = stage_grads(self.model, self.stage, self.rank, self.link, self.p,
+                                  self.dtypes, micro, self.cfg.objective)
+        self.p = optimizer_step(self.p, grads, self.opt, self.cfg, self.step_no)
+        return self._from_last([loss or 0.0])[0]
+
+    def latent_moved(self) -> float | None:
+        return None
+
+    def params(self) -> dict[str, mx.array]:
+        return self.p
+
+    def kept(self) -> dict[str, mx.array]:
+        return self.p
+
+    def opt_state(self) -> dict:
+        return self.opt.state
+
+    def codes(self) -> dict[str, mx.array]:
+        return {}
+
+    def restore(self, params: dict[str, mx.array], opt_state: dict, step: int,
+                codes: dict[str, mx.array]) -> None:
+        del codes               # none: vq-latent is refused (check_pipelined)
+        self.p, self.opt.state, self.step_no = dict(params), opt_state, step
+
+    def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
+        """Each canary's mean top-k KL through both stages: the first sends
+        every batch's hidden state at the cut, the last scores it."""
+        apply_params(self.model, self.p, self.dtypes)
+        if self.stage.first:
+            for t in canaries:
+                for s in range(0, len(t), batch_size):
+                    x = t.batch(range(s, min(s + batch_size, len(t))))[0]
+                    self.link.send(stage_forward(self.model, self.stage, x), self.peer)
+            return self._from_last([0.0] * len(canaries))
+        embed = embedding(self.model)
+
+        def forward(x: mx.array) -> mx.array:
+            h = self.link.recv_like(embed(x), self.peer)
+            return stage_forward(self.model, self.stage, h)
+        return self._from_last([canary_kl(forward, t, batch_size) for t in canaries])
+
+
+def pipelined(model: nn.Module, cfg: TrainConfig, run: Path, rank: int, link: Link
+              ) -> distill_train.Build:
+    """distill_train.train's Build for this rank: `Pipelined` saved by a
+    WholeCheckpointer in its stage's own sub-run (stage_dir), which holds
+    its params, Adam state, snapshots, best and final; export unions them
+    (distill_train.tuned_params)."""
+    def build(init: dict[str, mx.array], dtypes: dict
+              ) -> tuple[Pipelined, distill_train.WholeCheckpointer]:
+        s = Pipelined(model, cfg, init, dtypes, rank, link)
+        return s, distill_train.WholeCheckpointer(run, s, cfg.keep_ckpts)
+    return build
+
+
+def stage_dir(run: Path, stage: Stage) -> Path:
+    """Where a stage's sub-run lives under a pipelined run (STAGES_DIR)."""
+    return Path(run) / distill_train.STAGES_DIR / f"{stage.lo}-{stage.hi}"

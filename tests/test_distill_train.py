@@ -198,6 +198,23 @@ def test_tuned_params_refuses_an_unfinished_run(tmp_path):
         T.tuned_params(tmp_path, 0)
 
 
+def test_tuned_params_unions_a_pipelined_runs_stages(tmp_path):
+    """A pipelined run's params are its stage sub-runs' together (each holds
+    only its own layers'), the stages read in layer order; one unfinished
+    stage refuses the whole run."""
+    for name, key in (("10-20", "model.layers.10.w"), ("0-10", "model.layers.0.w")):
+        sub = tmp_path / T.STAGES_DIR / name
+        sub.mkdir(parents=True)
+        T.save_tensors(sub / T.FINAL, {key: mx.ones(2)})
+        T.State(step=3, done=True).write(sub)
+    assert [d.name for d in T.stage_runs(tmp_path)] == ["0-10", "10-20"]
+    assert sorted(T.tuned_params(tmp_path, 0)) == ["model.layers.0.w", "model.layers.10.w"]
+    T.State(step=2).write(tmp_path / T.STAGES_DIR / "10-20")
+    with pytest.raises(DistillError, match="not finished"):
+        T.tuned_params(tmp_path, 0)
+    assert T.stage_runs(tmp_path / "plain") == [tmp_path / "plain"]
+
+
 def test_resume_refuses_a_state_checkpoint_mismatch(tmp_path):
     student, tg = _student_and_targets(tmp_path)
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, steps=2, lr=1e-3, ckpt_every=1,

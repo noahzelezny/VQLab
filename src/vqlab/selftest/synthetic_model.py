@@ -281,13 +281,15 @@ def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
     return student, entries
 
 
-def tiny_hybrid_moe_lm(seed: int = 0):
-    """A tiny mlx-lm qwen3_5_moe (the 35B's shape: a linear-attention layer
-    then a full-attention one, 6 routed experts top-2 and a gated shared
-    expert, a VLM-style `language_model.` prefix) that runs on the CPU."""
+def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2):
+    """A tiny mlx-lm qwen3_5_moe (the 35B's shape: linear-attention and
+    full-attention layers alternating, every second one full, 6 routed
+    experts top-2 and a gated shared expert, a VLM-style `language_model.`
+    prefix) that runs on the CPU."""
     from mlx_lm.models import qwen3_5_moe
-    text = {"model_type": "qwen3_5_moe_text", "hidden_size": 32, "num_hidden_layers": 2,
-            "layer_types": ["linear_attention", "full_attention"],
+    text = {"model_type": "qwen3_5_moe_text", "hidden_size": 32, "num_hidden_layers": layers,
+            "layer_types": ["linear_attention", "full_attention"] * (layers // 2)
+            + ["linear_attention"] * (layers % 2),
             "full_attention_interval": 2, "num_attention_heads": 4,
             "num_key_value_heads": 2, "head_dim": 16, "linear_num_key_heads": 2,
             "linear_num_value_heads": 4, "linear_key_head_dim": 8,

@@ -114,7 +114,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
                "attn_chunk": 0, "scan_chunk": 0,
-               "mlp_chunk": 0, "no_save": False}
+               "mlp_chunk": 0, "no_save": False, "pipeline_cut": 0, "micro_rows": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -169,6 +169,8 @@ class TrainConfig:
     scan_chunk: int = 0              # linear attention's scan over segments of N (0: whole rows)
     mlp_chunk: int = 0               # each layer's MLP / MoE over position chunks of N (0: whole)
     no_save: bool = False            # a measurement: only the JSON records are written
+    pipeline_cut: int = 0            # pipelined: stage 2's first layer (0: one process)
+    micro_rows: int = 0              # pipelined: rows per microbatch (0: one row each)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -749,9 +751,11 @@ def canary_bytes(artifact_bytes: int, rows: int, seq: int, vocab: int, held: int
     return mem_estimate.topk_forward_bytes(artifact_bytes, rows, seq, vocab) + held
 
 
-def canary_kl(model: nn.Module, t: Targets, batch_size: int) -> float:
+def canary_kl(model: Callable[[mx.array], mx.array], t: Targets, batch_size: int
+              ) -> float:
     """Mean top-k KL (the `score kl` number, topk_cache.topk_kl) over a
-    canary cache."""
+    canary cache; `model` is any tokens -> logits forward (the model, or a
+    pipeline's last stage receiving its hidden state)."""
     def kls() -> Iterable[mx.array]:
         for s in range(0, len(t), batch_size):
             x, idx, lp, w = t.batch(range(s, min(s + batch_size, len(t))))
@@ -940,31 +944,16 @@ class InMemory:
 
     def _chunked_grads(self, x: mx.array, t_idx: mx.array, t_lp: mx.array,
                        w: mx.array | None) -> tuple[mx.array, dict[str, mx.array]]:
-        """The step's loss and gradients with the head over position chunks
-        (split_head_grads): the decoder up to its last layer's output as
-        the body, the final norm and head (pipeline_train.head_stage) on
-        each chunk; the anchor, a function of the params alone, added."""
+        """The step's loss and gradients with the head over position chunks:
+        the whole model as one pipeline stage (pipeline_train.chunked_head_grads),
+        the anchor, a function of the params alone, added."""
         # local: pipeline_train imports this module (its step reuses the loop's
         # Objective, accumulate and Adam), so a top-level import would be a cycle
-        from vqlab.fit.pipeline_train import Stage, head_stage, stage_forward
-        model, keys = self.model, list(self.p)
+        from vqlab.fit.pipeline_train import Stage, chunked_head_grads
+        model = self.model
         n, path = len(vq_train.decoder_stack(model).layers), vq_train.decoder_path(model)
-        body_st, head_st = Stage(0, n, n, path, head=False), head_stage(n, path)
-        hk = [k for k in keys if head_st.owns(k)]
-
-        def body(v: list[mx.array], x: mx.array) -> mx.array:
-            apply_params(model, dict(zip(keys, v, strict=True)), self.dtypes)
-            return stage_forward(model, body_st, x)
-
-        def head(v: list[mx.array], h: mx.array) -> mx.array:
-            apply_params(model, dict(zip(hk, v, strict=True)), self.dtypes)
-            return stage_forward(model, head_st, h)
-        loss, g, g_head = split_head_grads(body, head, [self.p[k] for k in keys],
-                                           [self.p[k] for k in hk], x, t_idx, t_lp, w,
-                                           self.cfg.objective)
-        grads = dict(zip(keys, g, strict=True))
-        for k, gh in zip(hk, g_head, strict=True):
-            grads[k] = grads[k] + gh
+        loss, grads, _ = chunked_head_grads(model, Stage(0, n, n, path), self.p, self.dtypes,
+                                            x, t_idx, t_lp, w, self.cfg.objective)
         if self.cfg.anchor:
             la, ga = mx.value_and_grad(
                 lambda p: self.cfg.anchor * anchor_penalty(p, self.init))(self.p)
@@ -1530,7 +1519,7 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
 MEMORY_FIELDS = ("groups", "stream", "batch_size", "loss", "grad_checkpoint", "prefix",
                  "device", "cpu_stream_load", "latent_dtype", "latent_opt", "latent_layers",
                  "lora_rank", "lora_rank_experts", "loss_chunk", "attn_chunk", "scan_chunk",
-                 "mlp_chunk")
+                 "mlp_chunk", "pipeline_cut", "micro_rows")
 
 
 def memory_signature(config: Mapping) -> dict:
@@ -1716,11 +1705,28 @@ def _fmt(kls: Sequence[float]) -> str:
     return ", ".join(f"{1000 * k:.3f}" for k in kls) + " mnats"
 
 
+STAGES_DIR = "stages"     # a pipelined run: one sub-run per stage (stage_runs)
+
+
+def stage_runs(run: Path) -> list[Path]:
+    """The runs holding `run`'s params: its stage sub-runs (stages/<lo>-<hi>,
+    each rank's own params, checkpoints and snapshots), else `run` itself."""
+    subs = sorted((Path(run) / STAGES_DIR).glob("*-*"),
+                  key=lambda d: int(d.name.split("-")[0]))
+    return subs or [Path(run)]
+
+
 def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
                  ) -> dict[str, mx.array]:
     """The params `fit distill export` writes: the final ones (step 0, a
     finished run), else step `step`'s snapshot, else the checkpointer's
-    record of that step; raises DistillError when none holds it."""
+    record of that step; raises DistillError when none holds it. A
+    pipelined run's are the union of its stage sub-runs' (each holds only
+    its own layers' params, keyed by their full paths)."""
+    subs = stage_runs(run)
+    if subs != [Path(run)]:
+        return {k: v for sub in subs
+                for k, v in tuned_params(sub, step, WholeCheckpointer(sub)).items()}
     run = Path(run)
     require_saved(run)
     if not step:
