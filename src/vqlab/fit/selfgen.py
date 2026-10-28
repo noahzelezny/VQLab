@@ -170,13 +170,12 @@ def selfgen_text(model, tok, prompts: Sequence[str | list[int]], out: Path, n_to
     killed run resumes from the lines on disk and writes what an unkilled
     run would have (the caller's `check_answer_record` keeps one writer)."""
     import mlx.core as mx
-    from mlx_lm.sample_utils import make_sampler
     if not prompts:
         raise ValueError("no prompts to generate from")
     drop_torn_tail(out)
     done = read_answers(out) if Path(out).exists() else []
     n, have = len(done), sum(len(r["tokens"]) for r in done)
-    sampler = make_sampler(temp=temp)
+    sampler = Sampling(max_per_seed, temp, gen_seed).sampler()
     estimate = max(n, -(-n_tokens // max_per_seed))
     with _answer_sink(out, estimate, log, "generated", "sequences", n, have) as put:
         j = n - n % batch_size       # the first batch not whole on disk
@@ -362,6 +361,7 @@ class Sampling:
     top_p: float = 0.0    # nucleus mass kept; 0 = off
     top_k: int = 0        # most likely tokens kept; 0 = off
     min_p: float = 0.0    # floor relative to the top token's probability; 0 = off
+    preset: str | None = None  # the --sampling name these values expand, for the reader
 
     def sampler(self):
         """The one mlx-lm sampler these settings name (every local answer)."""
@@ -392,8 +392,8 @@ SAMPLING_PRESETS: dict[str, dict] = {
 
 
 def add_sampling_args(p, temp: float) -> None:
-    """--temp/--top-p/--top-k/--min-p/--sampling/--seed on `p`, `temp` its
-    default; read back with `sampling_of`."""
+    """--temp/--top-p/--top-k/--min-p/--sampling/--seed on `p` (`temp`: the
+    command's default, named in the help); read back with `sampling_of`."""
     p.add_argument("--temp", type=float, default=None,
                    help=f"sampling temperature (default {temp}; 0 = greedy)")
     p.add_argument("--top-p", type=float, default=None, help="nucleus mass kept (0 = off)")
@@ -404,16 +404,16 @@ def add_sampling_args(p, temp: float) -> None:
                    help="a named preset of the four above (explicit flags override it); "
                         "qwen-thinking = temp 0.6, top_p 0.95, top_k 20")
     p.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
-    p.set_defaults(sampling_temp_default=temp)
 
 
-def sampling_of(a) -> Sampling:
+def sampling_of(a, temp: float) -> Sampling:
     """`add_sampling_args`' flags as one Sampling: the preset expanded, then
-    any explicit flag over it, then the command's defaults."""
-    base = {"temp": a.sampling_temp_default, **FILTERS_OFF,
+    any explicit flag over it, then the command's defaults (`temp`)."""
+    base = {"temp": temp, **FILTERS_OFF,
             **SAMPLING_PRESETS.get(a.sampling or "", {})}
     given = {k: getattr(a, k) for k in base if getattr(a, k) is not None}
-    return Sampling(a.max_tokens, seed=a.seed, effort=a.effort, **{**base, **given})
+    return Sampling(a.max_tokens, seed=a.seed, effort=a.effort, preset=a.sampling,
+                    **{**base, **given})
 
 
 def shard_of(prompt_id: str, n: int) -> int:
@@ -525,9 +525,11 @@ def resume_facts(how: Sampling, answered: int) -> dict:
 
 
 def recorded_sampling(record: dict) -> dict:
-    """An answer record's `sampling` block, a record from before the filters
-    read as them off."""
-    return {**FILTERS_OFF, **record.get("sampling", {})}
+    """An answer record's `sampling` block as an identity: a record from
+    before the filters reads as them off, and the preset's name is left out
+    (its values are what decide the text)."""
+    return {k: v for k, v in {**FILTERS_OFF, **record.get("sampling", {})}.items()
+            if k != "preset"}
 
 
 # what decides a continued answer's distribution (max_tokens only caps it)
@@ -561,7 +563,8 @@ def check_answer_record(out: Path, record: dict) -> None:
         old = read_json(f)
         if "sampling" in old:
             old = {**old, "sampling": recorded_sampling(old)}
-        diff = sorted(k for k in record if old.get(k) != record[k])
+        new = {**record, "sampling": recorded_sampling(record)}
+        diff = sorted(k for k in new if old.get(k) != new[k])
         if diff:
             raise DistillError(f"{out} was written with different {', '.join(diff)} "
                                f"({f}); give a new --out, or delete both to start over")

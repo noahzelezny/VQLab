@@ -818,14 +818,14 @@ def _sampling_args(*argv):
     p = argparse.ArgumentParser()
     p.add_argument("--max-tokens", type=int, default=8)
     p.add_argument("--effort", default="auto")
-    selfgen.add_sampling_args(p, temp=0.7)
-    return selfgen.sampling_of(p.parse_args(list(argv)))
+    selfgen.add_sampling_args(p, 0.7)
+    return selfgen.sampling_of(p.parse_args(list(argv)), 0.7)
 
 
 def test_the_qwen_thinking_preset_expands_and_flags_override_it():
     assert _sampling_args() == selfgen.Sampling(8, 0.7, 1234)
     assert _sampling_args("--sampling", "qwen-thinking") == selfgen.Sampling(
-        8, 0.6, 1234, top_p=0.95, top_k=20, min_p=0.0)
+        8, 0.6, 1234, top_p=0.95, top_k=20, min_p=0.0, preset="qwen-thinking")
     assert _sampling_args("--sampling", "qwen-thinking", "--top-k", "40").top_k == 40
 
 
@@ -856,3 +856,11 @@ def test_a_greedy_source_continues_greedy_whatever_the_filters(tmp_path):
     selfgen.check_continuable(src, selfgen.Sampling(8, 0.0, 1, top_k=20))
     with pytest.raises(DistillError, match="same sampling"):
         selfgen.check_continuable(src, selfgen.Sampling(8, 0.7, 1))
+
+
+def test_the_preset_name_is_recorded_but_not_compared(tmp_path):
+    out = tmp_path / "a.jsonl"
+    selfgen.check_answer_record(out, _record(tmp_path, preset="qwen-thinking"))
+    assert json.loads(selfgen.answer_record_path(out).read_text())["sampling"]["preset"]
+    out.write_text("")
+    selfgen.check_answer_record(out, _record(tmp_path))

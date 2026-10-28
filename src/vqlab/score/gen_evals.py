@@ -47,6 +47,7 @@ identity are recorded with the results.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import math
@@ -72,6 +73,7 @@ DATA_FILES = {"gsm8k": "gsm8k_test.jsonl", "humaneval": "HumanEvalPlus.jsonl.gz"
               "ifeval": "ifeval_input_data.jsonl"}
 TOOLS_PATH = Path(__file__).parent / "referee" / "tool_calls.json"   # shipped with the package
 SANDBOX_WORKERS = 4
+DEFAULT_TEMP = 0.0   # greedy: a score is the build's argmax answer unless asked
 
 GSM8K_INSTRUCTION = ("Solve the problem. End your reply with the final answer on its "
                      "own line as '#### <number>'.")
@@ -529,7 +531,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-tokens", type=int, default=4096,
                     help="answer length cap, thinking included")
     ap.add_argument("--batch-size", type=int, default=16, help="sequences decoded at once")
-    selfgen.add_sampling_args(ap, temp=0.0)
+    selfgen.add_sampling_args(ap, DEFAULT_TEMP)
     ap.add_argument("--force-memory", action="store_true",
                     help="skip the memory preflight, limit and watchdog (local runs; "
                          "recorded in the results JSON)")
@@ -556,7 +558,7 @@ def evaluate(argv: list[str] | None = None) -> int:
         except code_sandbox.SandboxUnavailable as e:
             raise SystemExit(f"FAIL: humaneval: {e}") from e
     items = load_items(paths, a.limit)
-    how = selfgen.sampling_of(a)
+    how = selfgen.sampling_of(a, DEFAULT_TEMP)
     from mlx_lm.utils import load_tokenizer
     tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts
     if a.endpoint:
@@ -577,7 +579,7 @@ def evaluate(argv: list[str] | None = None) -> int:
     results = run(items, generate,
                   lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
-        "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
+        "model": str(a.model), "endpoint": a.endpoint, "sampling": dataclasses.asdict(how),
         "batch_size": a.batch_size, "memory": mem, "args": vars(a), **made,
         "tuned": tuned,
         "families": results})

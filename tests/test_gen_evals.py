@@ -112,7 +112,8 @@ def test_main_writes_json(data_dir, monkeypatch):
     assert set(doc["families"]) == {"gsm8k", "tools"}
     assert doc["families"]["tools"]["summary"]["n"] == 2
     assert doc["sampling"] == {"max_tokens": 4096, "temp": 0.0, "seed": 1234, "effort": "auto",
-                               "top_p": 0.0, "top_k": 0, "min_p": 0.0}
+                               "top_p": 0.0, "top_k": 0, "min_p": 0.0, "preset": None}
+    assert "sampling_temp_default" not in doc["args"]
     assert doc["args"]["model"] == "m" and doc["args"]["max_tokens"] == 4096
     assert doc["memory"] == {"estimate_gib": 1.0, "thermal_pauses": []}
     assert doc["numerics"] == {"mlx": "x"} and "commit" in doc["code"]

@@ -133,7 +133,7 @@ def cmd_generate(a) -> int:
     carried over as they are; _continue_capped)."""
     out = Path(a.out)
     config.require_storage(out.parent)
-    how = selfgen.sampling_of(a)
+    how = selfgen.sampling_of(a, GENERATE_TEMP)
     record = selfgen.answer_record(how, Path(a.model), a.endpoint,
                                    a.served_name or Path(a.model).name,
                                    Path(a.prompts), a.shard, a.shards)
@@ -864,6 +864,10 @@ def cmd_export(a) -> int:
 
 
 # =================================================================== main
+# generate's temperature unless told: a sampled writer (calibration text, not a score)
+GENERATE_TEMP = 0.7
+
+
 def _generate_args(g: argparse.ArgumentParser) -> None:
     """`fit distill generate`'s flags."""
     g.add_argument("--model", required=True, help="the writer: any servable build")
@@ -895,7 +899,7 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                    help="at a recycle, set apart live answers longer than N tokens (prompt "
                         "included) so the rest stop attending over their padding; they "
                         "run as their own batch at the end, their held caches priced")
-    selfgen.add_sampling_args(g, temp=0.7)
+    selfgen.add_sampling_args(g, GENERATE_TEMP)
     g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     g.add_argument("--force-memory", action="store_true",
                    help="skip the memory preflight, limit and watchdog (recorded in the "

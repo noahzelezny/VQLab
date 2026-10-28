@@ -40,10 +40,10 @@ def test_parser_defaults():
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
     assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)
     assert a.force_memory is False
-    assert selfgen.sampling_of(a).temp == 0.7               # generate's own default
+    assert selfgen.sampling_of(a, distill.GENERATE_TEMP).temp == 0.7    # its own default
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o",
                       "--sampling", "qwen-thinking"])
-    assert (selfgen.sampling_of(a).top_p, selfgen.sampling_of(a).top_k) == (0.95, 20)
+    assert selfgen.sampling_of(a, 0.7).top_p == 0.95
 
 
 def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
