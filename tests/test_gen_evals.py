@@ -1,5 +1,6 @@
 """score/gen_evals.py: every family end to end over tiny local fixtures in
-the real datasets' formats, answered by a fake generator (no model load)."""
+the real datasets' formats, answered by a fake generator (no model load);
+--tuned's in-place snapshot generates, on tiny CPU models, what its export does."""
 import gzip
 import json
 import shutil
@@ -297,3 +298,187 @@ def test_a_truncated_ifeval_reply_leaves_uncovered_ids_unscored():
     summ = G.summarize("ifeval", [row], [item])
     assert (summ["score"], summ["instruction_score"]) == (0.0, 0.0)
     assert summ["unscored_ids"] == ["made:up"]
+
+
+# ------------------------------------------------------------- --tuned
+class _Ids:
+    """A tokenizer for the tiny models: each message's content is one id, and
+    six end tokens, so answers end at different lengths and the batch refills."""
+    eos_token_ids = frozenset(range(6))
+
+    @staticmethod
+    def decode(_ids):
+        return ""
+
+    @staticmethod
+    def apply_chat_template(messages, add_generation_prompt, tokenize):
+        return [int(m["content"]) for m in messages]
+
+
+def _quantize(model):
+    """`model`'s decoder linears affine 4-bit, group 32."""
+    from mlx import nn
+    nn.quantize(model, group_size=32, bits=4,
+                class_predicate=lambda p, m: ".layers." in p and isinstance(m, nn.Linear))
+    return model
+
+
+def _tuned_run(root, make, groups, quantize):
+    """A finished 2-step `fit distill train` run of `groups` on a tiny base
+    built by `make` (affine 4-bit when `quantize`) -> (base dir, run dir, a
+    factory of fresh base models loaded from the base's bytes)."""
+    import numpy as np
+
+    from vqlab.fit import distill_train as T
+    from vqlab.fit import vq_train
+    from vqlab.fit.targets import Targets
+    from vqlab.selftest import synthetic_model as sm
+    from vqlab.util.fs import read_json, write_json
+
+    def built():
+        return _quantize(make()) if quantize else make()
+    base = root / "base"
+    save = sm.save_tiny_artifact if make is sm.tiny_lm else (
+        lambda m, d: sm.save_tiny_moe_artifact(m, {}, d))
+    save(built(), base)
+    if quantize:
+        cfg = read_json(base / "config.json")
+        write_json(base / "config.json", {**cfg, "quantization": {"group_size": 32, "bits": 4}})
+
+    def fresh():
+        m = built()
+        m.load_weights(str(base / "model.safetensors"))
+        return m
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (4, 16)).astype(np.int32)
+    tg = Targets.load(sm.tiny_targets(make(seed=1), rows, root / "targets"))
+    lora = bool(groups & vq_train.LORA_GROUPS)
+    cfg = T.TrainConfig(groups=groups, steps=2, lr=3e-2, grad_checkpoint=False,
+                        **({"lora_rank": 4, "lora_alpha": 8.0, "lora_lr": 5e-2} if lora else {}))
+    model = fresh()
+    if lora:
+        vq_train.add_lora(model, groups, 4, 8.0, seed=0)
+    vq_train.unfreeze(model, groups)
+    run = root / "run"
+    run.mkdir()
+    T.train(model, tg, run, cfg, [], lambda *_: None)
+    write_json(run / T.RUN_JSON, T.run_record(base, root / "targets", [], cfg,
+                                              T.masters(model)[1]))
+    return base, run, fresh
+
+
+def _greedy(model, out):
+    """Greedy answers of `model` to nine prompts through selfgen's
+    generation path (continuous batching at 3; the caller sets recycling)."""
+    from vqlab.fit import selfgen
+    prompts = [[7 + i, 9, 11 + 2 * i][: 1 + i % 3] for i in range(9)]
+    todo = [{"id": f"p{i}", "messages": [{"content": str(t)} for t in p]}
+            for i, p in enumerate(prompts)]
+    selfgen.generate_local(model, _Ids, selfgen.fresh_jobs(_Ids, todo), out,
+                           selfgen.Sampling(10, 0.0, 1234), 3, lambda *_: None)
+    return {r["id"]: r["tokens"] for r in map(json.loads, out.read_text().splitlines())}
+
+
+def _tiny(arch):
+    from vqlab.selftest import synthetic_model as sm
+    return {"llama": sm.tiny_lm, "qwen3_5_moe": sm.tiny_hybrid_moe_lm}[arch]
+
+
+@pytest.mark.usefixtures("cpu")
+@pytest.mark.parametrize(("arch", "groups", "quantize"), [
+    ("llama", ("lora-attn", "lora-mlp"), False),
+    ("llama", ("affine",), True),
+    ("qwen3_5_moe", ("lora-attn", "lora-experts"), False),
+])
+def test_tuned_generation_equals_the_merged_export(tmp_path, monkeypatch, arch, groups,
+                                                   quantize):
+    """--tuned's in-place snapshot (adapters unmerged, or re-valued affine
+    scales) answers greedily what `fit distill export`'s artifact does,
+    through the generation path's KV caches, continuous batching and
+    recycling (the qwen3_5_moe's linear-attention caches and expert adapters
+    included), and not what the untuned base answers."""
+    import mlx.core as mx
+
+    from vqlab.fit import distill, selfgen
+    from vqlab.fit import vq_train as V
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    monkeypatch.setattr(selfgen, "RECYCLE_AFTER_STEPS", 4)
+    base, run, fresh = _tuned_run(tmp_path, _tiny(arch), frozenset(map(V.Group, groups)),
+                                  quantize)
+    out = tmp_path / "export"
+    assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    # an affine export keeps its format; a LoRA one is merged into plain weights
+    merged = _quantize(_tiny(arch)()) if quantize else _tiny(arch)()
+    merged.load_weights([(k, v) for f in sorted(out.glob("model*.safetensors"))
+                         for k, v in mx.load(str(f)).items()])
+    tuned = fresh()
+    a = G.parser().parse_args(["--model", str(base), "--out", "o", "--tuned", str(run)])
+    got = G.apply_tuned(tuned, a)
+    assert got["spec"] == str(run) and got["step"] == 0 and got["groups"] == sorted(groups)
+    want = _greedy(merged, tmp_path / "merged.jsonl")
+    assert _greedy(tuned, tmp_path / "tuned.jsonl") == want
+    assert _greedy(fresh(), tmp_path / "base.jsonl") != want
+
+
+def test_tuned_is_refused_before_loading(data_dir, tmp_path, monkeypatch):
+    """A run applies only to the bytes it trained on, needs its run record,
+    and never goes to a served model; each refuses before anything loads."""
+    from vqlab.fit import distill_train as T
+    from vqlab.records import provenance
+    from vqlab.selftest import synthetic_model as sm
+    from vqlab.util.fs import write_json
+    base = sm.save_tiny_artifact(sm.tiny_lm(), tmp_path / "base")
+    other = sm.save_tiny_artifact(sm.tiny_lm(seed=3), tmp_path / "other")
+    run = tmp_path / "run"
+    run.mkdir()
+    write_json(run / T.RUN_JSON, {"artifact": str(base), "config": {"groups": ["scales"]},
+                                  "artifact_fingerprint": provenance.shard_fingerprint(base)})
+
+    def never(p):
+        raise AssertionError("loaded before the --tuned refusal")
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", never)
+    rest = ["--out", str(tmp_path / "o.json"), "--data-dir", str(data_dir),
+            "--families", "gsm8k", "--limit", "1", "--tuned"]
+    with pytest.raises(SystemExit, match="does not hold the bytes"):
+        G.main(["--model", str(other), *rest, f"{run}:2"])
+    with pytest.raises(SystemExit, match="holds no run record"):
+        G.main(["--model", str(base), *rest, str(tmp_path)])
+    with pytest.raises(SystemExit, match="cannot take them"):
+        G.main(["--model", str(base), "--endpoint", "http://srv", *rest, str(run)])
+
+
+def test_main_records_the_tuned_run_and_prices_it(data_dir, monkeypatch):
+    """The results carry --tuned's spec and the run's identity, and the
+    memory guard adds the snapshot's tensors (distill_export.tuned_bytes)."""
+    from vqlab.fit import distill_export
+
+    class Tok:
+        def encode(self, s, add_special_tokens=False):
+            return s.split()
+
+    class Art:
+        @property
+        def config(self):
+            return {}
+
+        def size(self):
+            return 10
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda p: Tok())
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", lambda p: ("model", None))
+    monkeypatch.setattr("vqlab.family.version_stamp.build", lambda **kw: {})
+    monkeypatch.setattr("vqlab.core.artifacts.artifact.Artifact.open", lambda p: Art())
+    monkeypatch.setattr(distill_export, "check_tuned", lambda d, r: {})
+    monkeypatch.setattr(distill_export, "apply_tuned",
+                        lambda m, d, r, s: {"run": str(r), "step": s, "groups": ["scales"]})
+    monkeypatch.setattr(distill_export, "tuned_bytes", lambda d, spec: 23 if spec else 0)
+    monkeypatch.setattr(G, "local_generator", lambda *a: fake_generate)
+    monkeypatch.setattr(G.selfgen, "chat_prompt", lambda tok, m: [1])
+    monkeypatch.setattr(G.selfgen, "memory_estimate", lambda *a: 100)
+    seen = []
+    monkeypatch.setattr(G.memory, "guard", lambda need, *a: seen.append(need) or {})
+    out = data_dir / "gen.json"
+    assert G.main(["--model", "m", "--out", str(out), "--data-dir", str(data_dir),
+                   "--families", "tools", "--limit", "1", "--tuned", "/runs/a:4"]) == 0
+    doc = json.loads(out.read_text())
+    assert doc["tuned"] == {"spec": "/runs/a:4", "run": "/runs/a", "step": 4,
+                            "groups": ["scales"]}
+    assert seen == [123]

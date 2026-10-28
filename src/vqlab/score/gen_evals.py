@@ -28,12 +28,21 @@ elsewhere the humaneval family is refused.
 
     vqlab score gen-evals --model <build> --data-dir <dir> --out gen.json
     vqlab score gen-evals --model <build> --endpoint <url> --gsm8k <file> ...
+    vqlab score gen-evals --model <base> --tuned <run>[:<step>] --data-dir <dir> ...
 
 The datasets are LOCAL files (flags, or `--data-dir` holding the DATA_FILES
 names); nothing is downloaded. Generation is fit/selfgen's: a loaded build
 decodes through `generate_local`, a served Knurlogic model answers
 through `generate_served` (`--model` then supplies only the tokenizer). The
 two paths are different harnesses: never compare a number across them.
+
+`--tuned RUN[:STEP]` generates from a `fit distill train` snapshot without
+exporting it: the run's params are applied in place to the loaded --model
+(distill_export.apply_tuned, as score kl and kl-ladder do; refused unless
+--model holds the bytes the run trained on). LoRA adapters run unmerged
+beside the base's forward, which is not bit-for-bit what a merged export
+computes (its weights are rounded to the model dtype); the run, step and
+identity are recorded with the results.
 """
 from __future__ import annotations
 
@@ -381,14 +390,17 @@ def local_generator(model, tok, how: selfgen.Sampling, batch_size: int,
 def guard_memory(a: argparse.Namespace, items: dict[str, list[Item]], tok) -> dict:
     """Refuse a local run before the build loads when its generation peak
     (selfgen.memory_estimate at the longest prompt templated by `tok`, the
-    run's one tokenizer) does not fit, as `fit distill generate` does
-    (memory.guard) -> the guard's record."""
+    run's one tokenizer, plus a --tuned snapshot's tensors,
+    distill_export.tuned_bytes) does not fit, as `fit distill generate`
+    does (memory.guard) -> the guard's record."""
     from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.fit import distill_export
     convs = [it.messages for fam in items.values() for it in fam]
     longest = max((len(selfgen.chat_prompt(tok, m)) for m in convs), default=0)
     art = Artifact.open(a.model)
     need = selfgen.memory_estimate(art.size(), art.config, min(a.batch_size, len(convs) or 1),
                                    longest, a.max_tokens)
+    need += distill_export.tuned_bytes(Path(a.model), a.tuned)
     return memory.guard(need, "gen-evals generation", a.force_memory, log.info)
 
 
@@ -426,6 +438,35 @@ def reproduction(a: argparse.Namespace, paths: dict[str, Path], model) -> dict:
     if a.endpoint:
         out["served"] = served_identity(a.endpoint, a.served_name or Path(a.model).name)
     return out
+
+
+def check_tuned(a: argparse.Namespace) -> None:
+    """Refuse a --tuned run before anything loads: with --endpoint (a served
+    model cannot take params), or one distill_export.check_tuned refuses (a
+    run not applicable in place, or a --model without its base's bytes)."""
+    if not a.tuned:
+        return
+    if a.endpoint:
+        raise SystemExit("FAIL: --tuned applies a run's params to a LOADED --model; a "
+                         "served model (--endpoint) cannot take them")
+    from vqlab.fit import distill_export
+    from vqlab.fit.vq_train import DistillError
+    try:
+        distill_export.check_tuned(Path(a.model), distill_export.parse_tuned_spec(a.tuned)[0])
+    except DistillError as e:
+        raise SystemExit(f"FAIL: --tuned {a.tuned}: {e}") from e
+
+
+def apply_tuned(model, a: argparse.Namespace) -> dict | None:
+    """--tuned applied in place to the loaded `model` (distill_export's one
+    path) -> the results' record of it (the spec and the run's identity),
+    or None without one."""
+    from vqlab.fit import distill_export
+    tuned = distill_export.apply_tuned_spec(model, Path(a.model), a.tuned)
+    if tuned is None:
+        return None
+    log.info("tuned params applied: %s", tuned)
+    return {"spec": a.tuned, **tuned}
 
 
 # ------------------------------------------------------------------ cli
@@ -466,6 +507,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--served-name", help="the served model's name (default: --model's dir name)")
     ap.add_argument("--effort", default="auto", help="reasoning_effort sent with --endpoint")
     ap.add_argument("--concurrency", type=int, default=16, help="requests in flight (--endpoint)")
+    ap.add_argument("--tuned", default=None, metavar="RUN[:STEP]",
+                    help="generate with a fit distill run's params (STEP: a snapshot or "
+                         "retained checkpoint; default its final) applied in place to "
+                         "--model, the base the run trained on; no export is written")
     ap.add_argument("--out", required=True, help="the results JSON")
     ap.add_argument("--families", default=",".join(FAMILIES),
                     help=f"comma-separated subset of {','.join(FAMILIES)}")
@@ -499,6 +544,7 @@ def evaluate(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     if bad := set(a.families.split(",")) - set(FAMILIES):
         raise SystemExit(f"FAIL: unknown families {sorted(bad)}")
+    check_tuned(a)
     paths = data_paths(a)
     if "humaneval" in paths:
         try:
@@ -512,11 +558,12 @@ def evaluate(argv: list[str] | None = None) -> int:
     if a.endpoint:
         generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
                                     how, a.concurrency)
-        mem, model = None, None
+        mem, model, tuned = None, None, None
     else:
         from vqlab.family.model_loader import load_artifact
         mem = guard_memory(a, items, tok)
         model, _ = load_artifact(a.model)
+        tuned = apply_tuned(model, a)
         generate = local_generator(model, tok, how, a.batch_size,
                                    memory.step_watchdog("gen-evals generation",
                                                         a.force_memory, mem, log.info))
@@ -528,6 +575,7 @@ def evaluate(argv: list[str] | None = None) -> int:
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": vars(how),
         "batch_size": a.batch_size, "memory": mem, "args": vars(a), **made,
+        "tuned": tuned,
         "families": results})
     print(format_table(results))
     log.info("-> %s", a.out)
