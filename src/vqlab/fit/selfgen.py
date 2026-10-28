@@ -352,11 +352,68 @@ BATCHING = "continuous"    # answer records name it: refill as sequences finish
 
 @dataclass(frozen=True)
 class Sampling:
-    """How an answer is sampled (`distill generate`'s flags)."""
+    """How an answer is sampled (`distill generate`'s and `score gen-evals`'
+    flags). The filters' zeros are mlx-lm make_sampler's own "off", so a
+    record written before they existed reads as these defaults."""
     max_tokens: int
     temp: float
     seed: int             # -1: unseeded
     effort: str = "auto"  # reasoning_effort, served answers only
+    top_p: float = 0.0    # nucleus mass kept; 0 = off
+    top_k: int = 0        # most likely tokens kept; 0 = off
+    min_p: float = 0.0    # floor relative to the top token's probability; 0 = off
+
+    def sampler(self):
+        """The one mlx-lm sampler these settings name (every local answer)."""
+        from mlx_lm.sample_utils import make_sampler
+        return make_sampler(temp=self.temp, top_p=self.top_p, min_p=self.min_p,
+                            top_k=self.top_k)
+
+    def request_fields(self) -> dict:
+        """The OpenAI-style request fields for a served answer: the
+        temperature, and each filter only when it is on (an unfiltered
+        request stays the request it always was)."""
+        on = {k: v for k, v in dataclasses.asdict(self).items()
+              if k in FILTERS_OFF and v != FILTERS_OFF[k]}
+        return {"temperature": self.temp, **on}
+
+
+# the filters' "off" values (mlx-lm make_sampler's defaults)
+FILTERS_OFF: dict[str, float] = {"top_p": 0.0, "top_k": 0, "min_p": 0.0}
+
+
+# named --sampling presets, expanded into the flags (and recorded expanded).
+# qwen-thinking: Qwen3's documented thinking-mode recommendation
+# (Temperature=0.6, TopP=0.95, TopK=20, MinP=0; Qwen3 model cards,
+# "Best Practices"); greedy decoding is advised against in thinking mode.
+SAMPLING_PRESETS: dict[str, dict] = {
+    "qwen-thinking": {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+}
+
+
+def add_sampling_args(p, temp: float) -> None:
+    """--temp/--top-p/--top-k/--min-p/--sampling/--seed on `p`, `temp` its
+    default; read back with `sampling_of`."""
+    p.add_argument("--temp", type=float, default=None,
+                   help=f"sampling temperature (default {temp}; 0 = greedy)")
+    p.add_argument("--top-p", type=float, default=None, help="nucleus mass kept (0 = off)")
+    p.add_argument("--top-k", type=int, default=None, help="most likely tokens kept (0 = off)")
+    p.add_argument("--min-p", type=float, default=None,
+                   help="drop tokens below this fraction of the top one's probability (0 = off)")
+    p.add_argument("--sampling", choices=sorted(SAMPLING_PRESETS), default=None,
+                   help="a named preset of the four above (explicit flags override it); "
+                        "qwen-thinking = temp 0.6, top_p 0.95, top_k 20")
+    p.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    p.set_defaults(sampling_temp_default=temp)
+
+
+def sampling_of(a) -> Sampling:
+    """`add_sampling_args`' flags as one Sampling: the preset expanded, then
+    any explicit flag over it, then the command's defaults."""
+    base = {"temp": a.sampling_temp_default, **FILTERS_OFF,
+            **SAMPLING_PRESETS.get(a.sampling or "", {})}
+    given = {k: getattr(a, k) for k in base if getattr(a, k) is not None}
+    return Sampling(a.max_tokens, seed=a.seed, effort=a.effort, **{**base, **given})
 
 
 def shard_of(prompt_id: str, n: int) -> int:
@@ -379,7 +436,7 @@ def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> 
     (thinking, a forced think-end and the end token included)."""
     from vqlab.core.box import knurlogic_client as kc
     doc = {"model": served, "messages": row["messages"], "max_tokens": how.max_tokens,
-           "temperature": how.temp, "logprobs": True, "reasoning_effort": how.effort}
+           **how.request_fields(), "logprobs": True, "reasoning_effort": how.effort}
     if how.seed >= 0:
         doc["seed"] = request_seed(how.seed, row["id"])
     resp = kc.post(endpoint, doc, timeout=ANSWER_TIMEOUT_S, headers=NO_CACHE_KEEP)
@@ -473,6 +530,8 @@ def check_answer_record(out: Path, record: dict) -> None:
     f = answer_record_path(out)
     if f.exists() and Path(out).exists():
         old = read_json(f)
+        if "sampling" in old:      # a record from before the filters reads as them off
+            old = {**old, "sampling": {**FILTERS_OFF, **old["sampling"]}}
         diff = sorted(k for k in record if old.get(k) != record[k])
         if diff:
             raise DistillError(f"{out} was written with different {', '.join(diff)} "
@@ -874,13 +933,12 @@ def generate_local(model, tok, todo: list[Job], out: Path, how: Sampling, batch_
     raising memory.MemoryPressure) keeps every finished answer and a rerun
     resumes by id. `admission`: as continuous_answers."""
     import mlx.core as mx
-    from mlx_lm.sample_utils import make_sampler
     if how.seed >= 0:
         mx.random.seed(how.seed)
     prefixes = [[*j.prompt, *j.before] for j in todo]
     caps = [how.max_tokens - len(j.before) for j in todo]
     with _answer_sink(out, len(todo), log) as put:
-        for i, ids in continuous_answers(model, tok, prefixes, make_sampler(temp=how.temp),
+        for i, ids in continuous_answers(model, tok, prefixes, how.sampler(),
                                          caps, batch_size, check, admission):
             j, answer = todo[i], ids[len(todo[i].prompt):]
             stop = STOP_LENGTH if len(answer) >= how.max_tokens else STOP_EOS

@@ -133,7 +133,7 @@ def cmd_generate(a) -> int:
     carried over as they are; _continue_capped)."""
     out = Path(a.out)
     config.require_storage(out.parent)
-    how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
+    how = selfgen.sampling_of(a)
     record = selfgen.answer_record(how, Path(a.model), a.endpoint,
                                    a.served_name or Path(a.model).name,
                                    Path(a.prompts), a.shard, a.shards)
@@ -893,9 +893,7 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                    help="at a recycle, set apart live answers longer than N tokens (prompt "
                         "included) so the rest stop attending over their padding; they "
                         "run as their own batch at the end, their held caches priced")
-    g.add_argument("--temp", type=float, default=0.7)
-    g.add_argument("--seed", type=int, default=1234,
-                   help="sampling seed; -1 = unseeded")
+    selfgen.add_sampling_args(g, temp=0.7)
     g.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     g.add_argument("--force-memory", action="store_true",
                    help="skip the memory preflight, limit and watchdog (recorded in the "

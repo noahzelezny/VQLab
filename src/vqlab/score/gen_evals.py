@@ -529,8 +529,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-tokens", type=int, default=4096,
                     help="answer length cap, thinking included")
     ap.add_argument("--batch-size", type=int, default=16, help="sequences decoded at once")
-    ap.add_argument("--temp", type=float, default=0.0, help="0 = greedy")
-    ap.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    selfgen.add_sampling_args(ap, temp=0.0)
     ap.add_argument("--force-memory", action="store_true",
                     help="skip the memory preflight, limit and watchdog (local runs; "
                          "recorded in the results JSON)")
@@ -557,7 +556,7 @@ def evaluate(argv: list[str] | None = None) -> int:
         except code_sandbox.SandboxUnavailable as e:
             raise SystemExit(f"FAIL: humaneval: {e}") from e
     items = load_items(paths, a.limit)
-    how = selfgen.Sampling(a.max_tokens, a.temp, a.seed, a.effort)
+    how = selfgen.sampling_of(a)
     from mlx_lm.utils import load_tokenizer
     tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts
     if a.endpoint:

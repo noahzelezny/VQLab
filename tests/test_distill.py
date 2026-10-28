@@ -7,7 +7,7 @@ from typing import ClassVar
 import pytest
 
 from vqlab.commands import resolve, selftest_route
-from vqlab.fit import distill
+from vqlab.fit import distill, selfgen
 from vqlab.fit.vq_train import DistillError
 
 
@@ -40,6 +40,10 @@ def test_parser_defaults():
     a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o"])
     assert (a.batch_size, a.max_tokens, a.seed) == (32, 1024, 1234)
     assert a.force_memory is False
+    assert selfgen.sampling_of(a).temp == 0.7               # generate's own default
+    a = p.parse_args(["generate", "--model", "m", "--prompts", "p", "--out", "o",
+                      "--sampling", "qwen-thinking"])
+    assert (selfgen.sampling_of(a).top_p, selfgen.sampling_of(a).top_k) == (0.95, 20)
 
 
 def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(

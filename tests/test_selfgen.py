@@ -796,3 +796,55 @@ def test_the_longest_live_rows_are_set_apart_until_the_rest_fits_at_the_27b_shap
     admission.held = [len(m.answer) + 1 for m in apart]
     assert admission.fits([3000] * len(stay))
     assert [m.index for m in stay] == sorted(m.index for m in stay)   # order kept
+
+
+def test_the_sampler_receives_every_filter(monkeypatch):
+    import mlx_lm.sample_utils as su
+    got = {}
+    monkeypatch.setattr(su, "make_sampler", lambda **kw: got.update(kw) or "s")
+    how = selfgen.Sampling(8, 0.6, 1, top_p=0.95, top_k=20, min_p=0.05)
+    assert how.sampler() == "s"
+    assert got == {"temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.05}
+
+
+def test_a_served_request_carries_only_the_filters_that_are_on():
+    assert selfgen.Sampling(8, 0.7, 1).request_fields() == {"temperature": 0.7}
+    assert selfgen.Sampling(8, 0.6, 1, top_p=0.95, top_k=20).request_fields() == {
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20}
+
+
+def _sampling_args(*argv):
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("--max-tokens", type=int, default=8)
+    p.add_argument("--effort", default="auto")
+    selfgen.add_sampling_args(p, temp=0.7)
+    return selfgen.sampling_of(p.parse_args(list(argv)))
+
+
+def test_the_qwen_thinking_preset_expands_and_flags_override_it():
+    assert _sampling_args() == selfgen.Sampling(8, 0.7, 1234)
+    assert _sampling_args("--sampling", "qwen-thinking") == selfgen.Sampling(
+        8, 0.6, 1234, top_p=0.95, top_k=20, min_p=0.0)
+    assert _sampling_args("--sampling", "qwen-thinking", "--top-k", "40").top_k == 40
+
+
+def test_a_resume_with_other_filters_is_refused(tmp_path):
+    out = tmp_path / "a.jsonl"
+    selfgen.check_answer_record(out, _record(tmp_path, top_p=0.95))
+    assert json.loads(selfgen.answer_record_path(out).read_text())["sampling"]["top_p"] == 0.95
+    out.write_text("")
+    selfgen.check_answer_record(out, _record(tmp_path, top_p=0.95))
+    with pytest.raises(DistillError, match="different sampling"):
+        selfgen.check_answer_record(out, _record(tmp_path, top_p=0.9))
+
+
+def test_a_record_from_before_the_filters_resumes_unfiltered(tmp_path):
+    out = tmp_path / "a.jsonl"
+    old = _record(tmp_path)
+    old["sampling"] = {k: old["sampling"][k] for k in ("max_tokens", "temp", "seed", "effort")}
+    selfgen.answer_record_path(out).write_text(json.dumps(old))
+    out.write_text("")
+    selfgen.check_answer_record(out, _record(tmp_path))
+    with pytest.raises(DistillError, match="different sampling"):
+        selfgen.check_answer_record(out, _record(tmp_path, top_k=20))
