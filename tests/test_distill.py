@@ -663,11 +663,12 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     import mlx.core as mx
     import numpy as np
 
-    from vqlab.fit import distill_train
+    from vqlab.fit import distill_train, pipeline_launch
     from vqlab.selftest import synthetic_model as sm
-    launch = Path(sys.executable).with_name("mlx.launch")
-    if not launch.exists():
-        pytest.skip("mlx.launch is not installed beside this interpreter")
+    try:
+        launch = pipeline_launch.mlx_launch()
+    except DistillError:
+        pytest.skip("mlx.launch is not installed")
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     teacher, base = _plain_llama_artifact(tmp_path)
     rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (4, 16)).astype(np.int32)

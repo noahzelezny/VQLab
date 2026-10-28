@@ -5,7 +5,6 @@ two-rank step and training run themselves under mlx.launch
 (selftest/pipeline_check.py)."""
 import dataclasses
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +15,7 @@ import pytest
 from mlx.utils import tree_flatten
 
 from vqlab.core.box import memory
-from vqlab.fit import distill_train, vq_train
+from vqlab.fit import distill_train, pipeline_launch, vq_train
 from vqlab.fit import pipeline_train as P
 from vqlab.selftest import synthetic_model as sm
 
@@ -126,12 +125,12 @@ def test_stage_dir_names_the_stage_and_export_finds_it(tmp_path):
 
 def launch_argv(ranks: int, module: str, *args: str) -> list[str] | None:
     """`mlx.launch -n RANKS -- python -m MODULE ARGS` with this interpreter,
-    or None when mlx.launch is not installed beside it."""
-    launch = Path(sys.executable).with_name("mlx.launch")
-    if not launch.exists() and not shutil.which("mlx.launch"):
+    or None when mlx.launch is not installed (pipeline_launch.mlx_launch)."""
+    try:
+        launch = pipeline_launch.mlx_launch()
+    except vq_train.DistillError:
         return None
-    return [str(launch if launch.exists() else "mlx.launch"), "-n", str(ranks), "--",
-            sys.executable, "-m", module, *args]
+    return [launch, "-n", str(ranks), "--", sys.executable, "-m", module, *args]
 
 
 def run_launched(argv: list[str] | None, **kw) -> subprocess.CompletedProcess:
