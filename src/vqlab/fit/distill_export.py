@@ -87,6 +87,7 @@ from vqlab.fit import distill_train, stream_train, targets, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json
+from vqlab.util.hashing import sha256_file
 
 log = logging.getLogger(__name__)
 
@@ -193,6 +194,24 @@ def trained_on(model_dir: Path, rec: dict, run: Path) -> bool:
     return provenance.fingerprint_matches(model_dir, stamp)
 
 
+def check_tuned(model_dir: Path, run: Path) -> dict:
+    """Whether run `run` can be applied in place to `model_dir` (apply_tuned)
+    -> its run record; raises DistillError for a run whose export is not the
+    base's own tensors re-valued, or a `model_dir` that does not hold the
+    bytes it trained on. Reads no model, so a scorer refuses before it loads."""
+    run = Path(run)
+    if not (run / distill_train.RUN_JSON).exists():
+        raise DistillError(f"{run} holds no run record ({distill_train.RUN_JSON})")
+    rec = read_json(run / distill_train.RUN_JSON)
+    if not scores_in_place(rec):
+        raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
+                           f"base's own tensors re-valued; export it and score the export")
+    if not trained_on(model_dir, rec, run):
+        raise DistillError(f"{model_dir} does not hold the bytes {run} trained on "
+                           f"({rec['artifact']}, as it was)")
+    return rec
+
+
 def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     """A run's params at `step` (0: final) loaded onto `model`, the run's
     own base loaded from `model_dir`, cast to their storage dtypes exactly
@@ -201,15 +220,12 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     its bytes (provenance.fingerprint_matches), not its path, so a `vqlab
     pin` of it is measured too. Refuses other bytes, and runs whose export
     is not the base's own tensors (probe groups, vq-latent codes) -> what
-    was applied, for the record."""
+    was applied, for the record: the run, its step, the tensor count and
+    the run's identity (its groups, the sha256 of its run record, the
+    base's fingerprint it trained on), so a score of a snapshot names the
+    run it measured after the run dir is gone."""
     run = Path(run)
-    rec = read_json(run / distill_train.RUN_JSON)
-    if not scores_in_place(rec):
-        raise DistillError(f"{run} trained {sorted(_groups(rec))}: its export is not the "
-                           f"base's own tensors re-valued; export it and score the export")
-    if not trained_on(model_dir, rec, run):
-        raise DistillError(f"{model_dir} does not hold the bytes {run} trained on "
-                           f"({rec['artifact']}, as it was)")
+    rec = check_tuned(model_dir, run)
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
     params = distill_train.tuned_params(run, step, checkpointer(run))
     if lora_run(rec):
@@ -218,13 +234,16 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
                           cfg["lora_rank"], cfg["lora_alpha"], cfg.get("seed", 0),
                           cfg.get("lora_rank_experts", 0))
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
-    return {"run": str(run.resolve()), "step": step, "tensors": len(params)}
+    return {"run": str(run.resolve()), "step": step, "tensors": len(params),
+            "groups": sorted(_groups(rec)),
+            "run_json_sha256": sha256_file(run / distill_train.RUN_JSON),
+            "artifact_fingerprint": rec["artifact_fingerprint"]}
 
 
 def parse_tuned_spec(spec: str) -> tuple[Path, int]:
     """A scorer's `--tuned RUN[:STEP]` -> (run, step; 0: final). The one
     parser for every scorer that takes it (score kl, stream_score, so
-    kl-ladder)."""
+    kl-ladder, and score gen-evals)."""
     run, _, step = spec.partition(":")
     return Path(run), int(step or 0)
 

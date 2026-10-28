@@ -21,6 +21,7 @@ from vqlab.records import provenance
 from vqlab.selftest import stream_check
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import write_json_atomic
+from vqlab.util.hashing import sha256_file
 
 pytestmark = pytest.mark.usefixtures("cpu")
 
@@ -597,6 +598,10 @@ def test_apply_tuned_loads_what_the_export_would_hold(tmp_path, monkeypatch):
     params = dict(tree_flatten(model.parameters()))
     tuned = T.tuned_params(run, 2)
     assert got["tensors"] == len(tuned)
+    rec = json.loads((run / T.RUN_JSON).read_text())
+    assert got["groups"] == sorted(rec["config"]["groups"])
+    assert got["run_json_sha256"] == sha256_file(run / T.RUN_JSON)
+    assert got["artifact_fingerprint"] == rec["artifact_fingerprint"]
     assert all(mx.array_equal(params[k], exported[k]).item() for k in tuned)
     pin = tmp_path / "pin"            # a `vqlab pin`: links to the same bytes
     pin.mkdir()
