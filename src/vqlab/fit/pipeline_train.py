@@ -8,14 +8,19 @@ only traffic is the hidden state at the cut ([B, S, H] forward) and its
 cotangent (same shape, backward). Design: the lab notebook's pipeline-train
 design note (2026-10-21).
 
-THE STEP (GPipe over microbatches; with two stages 1F1B buys nothing a
-recomputing first stage does not already have):
+THE STEP (GPipe over microbatches, any number of stages in a chain):
   first stage  h = layers[0:k](embed(x)); send h          (every microbatch)
-  last stage   recv h; loss = KL(head(layers[k:](h))); grads of its params
-               and dL/dh by value_and_grad; send dL/dh
-  first stage  recv dL/dh; grads = vjp of its forward at dL/dh (recomputed:
-               stage-granular activation checkpointing, so nothing is held
-               across the wait)
+  middle       recv h (kept); send layers[k:m](h)         (every microbatch)
+  last stage   recv every h first; then per microbatch loss = KL(head(...)),
+               grads of its params and dL/dh by value_and_grad; send dL/dh
+  middle       recv dL/dout; grads and dL/dh by the pullback of its
+               recomputed forward; send dL/dh
+  first stage  recv dL/dh; grads by the pullback of its recomputed forward
+               (stage-granular activation checkpointing: nothing but the
+               received hiddens is held across the wait)
+The last stage takes every hidden before it sends a cotangent, so no rank
+ever blocks sending while its peer blocks sending back: a large tensor
+fills the socket and a crossed send would deadlock.
 Each stage then applies its own Adam (distill_train.adam_step) to its own
 params. Adam is elementwise, so the split run equals the one-process run up
 to the float summation order of a microbatched mean; at the same
@@ -35,17 +40,20 @@ state forward only; training needs the cotangent back across the cut and
 every layer in place for the whole-model reference, so the split here is a
 temporary view of `layers` the arch cannot tell from the whole.
 
-TRANSPORT. `Link` is send/recv of one array; `MxLink` is mx.distributed
-(ring backend over TCP; `mlx.launch -n 2` for two local ranks). Nothing
-here names a host: a cross-box launcher builds its ring hostfile from
-vqlab.config's [boxes] (not yet written; see the design note).
+TRANSPORT. `Link` is send/recv of one array between neighbours, plus
+`any` (a flag every rank agrees on: the coordinated memory pause) and
+`gather` (one number from every rank: the budgets an automatic cut is
+chosen against); `MxLink` is mx.distributed (ring backend over TCP;
+`mlx.launch -n N` for local ranks). Nothing here names a host: the
+cross-box launcher (pipeline_launch.py) builds its ring hostfile from
+vqlab.config's [boxes].
 """
 from __future__ import annotations
 
 import contextlib
 import itertools
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -55,6 +63,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab.core.box import memory
 from vqlab.fit import distill_train, vq_train
 from vqlab.fit.distill_train import (
     Batch,
@@ -129,23 +138,42 @@ def head_stage(n_layers: int, path: str = "model") -> Stage:
     return Stage(n_layers, n_layers, n_layers, path)
 
 
-def choose_cut(layer_bytes: Sequence[float], head_bytes: float,
-               budgets: tuple[float, float]) -> int:
-    """The two-stage cut that minimizes the larger stage's share of its own
-    box's budget (bytes a step holds per layer, plus the head on the last
-    stage) -> the first layer of the second stage. Raises if no cut fits."""
-    total = sum(layer_bytes)
-    best, best_load = 0, float("inf")
-    run = 0.0
-    for k in range(1, len(layer_bytes)):
-        run += layer_bytes[k - 1]
-        load = max(run / budgets[0], (total - run + head_bytes) / budgets[1])
-        if load < best_load:
-            best, best_load = k, load
-    if best_load > 1.0:
-        raise ValueError(f"no cut fits: the best ({best}) needs {best_load:.2f}x a "
-                         f"budget")
-    return best
+CUT_SEARCH_STEPS = 60      # bisections of the load: 2^-60 of the first bracket
+
+
+def choose_cuts(layer_bytes: Sequence[float], head_bytes: float,
+                budgets: Sequence[float]) -> list[int]:
+    """The cuts (first layer of every stage after the first) that split the
+    layers into len(budgets) contiguous stages minimizing the largest
+    stage's share of its own box's budget (bytes a step holds per layer,
+    plus the head on the last stage). Bisects the load; at a load, the
+    stages are filled greedily in order, which is optimal for contiguous
+    stages since filling an earlier one only helps the later ones. Raises
+    ValueError if no split fits every budget."""
+    n, k = len(layer_bytes), len(budgets)
+    if not 1 < k <= n:
+        raise ValueError(f"{k} stages cannot split {n} layers")
+
+    def fill(load: float) -> list[int] | None:
+        i, cuts = 0, []
+        for s, budget in enumerate(budgets[:-1]):
+            start, held = i, 0.0
+            while i < n - (k - 1 - s) and held + layer_bytes[i] <= load * budget:
+                held += layer_bytes[i]
+                i += 1
+            if i == start:
+                return None
+            cuts.append(i)
+        return cuts if sum(layer_bytes[i:]) + head_bytes <= load * budgets[-1] else None
+
+    lo, hi = 0.0, (sum(layer_bytes) + head_bytes) / min(budgets)
+    for _ in range(CUT_SEARCH_STEPS):
+        mid = (lo + hi) / 2
+        lo, hi = (lo, mid) if fill(mid) else (mid, hi)
+    cuts = fill(hi)
+    if cuts is None or hi > 1.0:
+        raise ValueError(f"no split fits: the best needs {hi:.2f}x a budget")
+    return cuts
 
 
 # ----------------------------------------------------------------- forward
@@ -229,15 +257,20 @@ def stage_parity(model: nn.Module, plan: Sequence[Stage], x: mx.array) -> float:
 
 # ------------------------------------------------------------- transport
 class Link(Protocol):
-    """Point-to-point transport between adjacent stages."""
+    """Transport between the ranks of a chain of stages: point-to-point
+    send/recv between neighbours, and two collectives every rank calls."""
 
     def send(self, x: mx.array, dst: int) -> None: ...
 
     def recv_like(self, x: mx.array, src: int) -> mx.array: ...
 
+    def any(self, flag: bool) -> bool: ...
+
+    def gather(self, value: float) -> list[float]: ...
+
 
 class MxLink:
-    """mx.distributed send/recv on the default group (ring backend)."""
+    """mx.distributed on a group (ring backend)."""
 
     def __init__(self, group: mx.distributed.Group) -> None:
         self.group = group
@@ -250,52 +283,72 @@ class MxLink:
         mx.eval(y)
         return y
 
+    def any(self, flag: bool) -> bool:
+        """Whether any rank's `flag` is set (every rank gets the answer)."""
+        return float(mx.distributed.all_sum(mx.array([float(flag)]),
+                                            group=self.group).item()) > 0
+
+    def gather(self, value: float) -> list[float]:
+        """Every rank's `value`, in rank order (float32 is exact to a GiB
+        count; callers pass budgets in GiB)."""
+        mine = mx.zeros(self.group.size()).at[self.group.rank()].add(value)
+        return mx.distributed.all_sum(mine, group=self.group).tolist()
+
 
 # ------------------------------------------------------------------ step
 def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
                 params: dict[str, mx.array], dtypes: dict, micro: Sequence[Batch],
                 objective: Objective) -> tuple[float | None, dict[str, mx.array]]:
-    """One GPipe step of a two-stage pipeline on this rank -> (mean loss on
+    """One GPipe step of a chain of stages on this rank -> (mean loss on
     the last stage else None, gradients of this stage's `params`, summed
-    over microbatches weighted by their share of the batch). The hidden
-    state received at the cut is shaped and typed by the embedding of the
-    microbatch's tokens (every stage holds the embedding's weights lazily)."""
+    over microbatches weighted by their share of the batch). A received
+    hidden state is shaped and typed by the embedding of the microbatch's
+    tokens, never evaluated (a stage need not hold the embedding)."""
     weights = shares(micro)
     acc: dict[str, mx.array] = {}
     embed = embedding(model)
+    keys = list(params)
+    prim = [params[k] for k in keys]
+    n = len(keys)
 
-    def fwd(p: dict[str, mx.array], x: mx.array) -> mx.array:
-        apply_params(model, p, dtypes)
-        return stage_forward(model, stage, x)
+    def body(v: list[mx.array], x: mx.array) -> mx.array:
+        """This stage's forward of v = its params (+ its received hidden on a
+        later stage, a primal so the pullback gives dL/dh). The first
+        stage's tokens are an ARGUMENT of the traced forward and of its
+        pullback, as the whole step's are: a layer with no trainable
+        parameter (qwen3_5's linear attention under lora-attn) otherwise
+        runs outside the transform on other kernels (traced_forward)."""
+        apply_params(model, dict(zip(keys, v[:n], strict=True)), dtypes)
+        return stage_forward(model, stage, x if stage.first else v[n])
 
-    if stage.first:
-        # the tokens are an ARGUMENT of the traced forward and of its
-        # pullback, as the whole step's are: a layer with no trainable
-        # parameter (qwen3_5's linear attention under lora-attn) otherwise
-        # runs outside the transform on other kernels (traced_forward)
-        keys = list(params)
-        prim = [params[k] for k in keys]
-
-        def body(v: list[mx.array], t: mx.array) -> mx.array:
-            return fwd(dict(zip(keys, v, strict=True)), t)
+    if not stage.last:
+        held = []
         for tokens, *_ in micro:
-            h = traced_forward(body, prim, tokens)
+            x = tokens if stage.first else link.recv_like(embed(tokens), rank - 1)
+            held.append(x)
+            pv = prim if stage.first else [*prim, x]
+            h = traced_forward(body, pv, x)
             mx.eval(h)
             link.send(h, rank + 1)
-        for (tokens, *_), w in zip(micro, weights, strict=True):
+        for (tokens, *_), x, w in zip(micro, held, weights, strict=True):
             ct = link.recv_like(embed(tokens), rank + 1)
-            g = mx.grad(lambda v, t, ct=ct: mx.sum(body(v, t) * ct))(prim, tokens)
-            accumulate(acc, dict(zip(keys, g, strict=True)), w)
+            pv = prim if stage.first else [*prim, x]
+            g = mx.grad(lambda v, t, ct=ct: mx.sum(body(v, t) * ct))(pv, x)
+            accumulate(acc, dict(zip(keys, g[:n], strict=True)), w)
+            if not stage.first:
+                mx.eval(g[n])
+                link.send(g[n], rank - 1)
         return None, acc
 
     def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array,
                 lw: mx.array | None):
-        return objective(fwd(p, h), t_idx, t_lp, lw)
+        apply_params(model, p, dtypes)
+        return objective(stage_forward(model, stage, h), t_idx, t_lp, lw)
 
     vg = mx.value_and_grad(loss_fn, argnums=(0, 1))
     loss = 0.0
-    for (tokens, t_idx, t_lp, lw), w in zip(micro, weights, strict=True):
-        h = link.recv_like(embed(tokens), rank - 1)
+    received = [link.recv_like(embed(m[0]), rank - 1) for m in micro]
+    for (tokens, t_idx, t_lp, lw), h, w in zip(micro, received, weights, strict=True):
         if objective.chunked(tokens.shape[1]):
             lv, g, dh = chunked_head_grads(model, stage, params, dtypes, h, t_idx, t_lp,
                                            lw, objective)
@@ -382,24 +435,54 @@ def check_pipelined(cfg: TrainConfig) -> None:
     bad = [k for k, ok in PIPELINE_REFUSED.items() if getattr(cfg, k) != ok]
     if vq_train.Group.VQ_LATENT in cfg.groups:
         bad.append("vq-latent")
-    if not cfg.pipeline_cut:
+    if not cfg.pipeline_cuts:
         bad.append("no --pipeline-cut")
     if bad:
         raise DistillError(f"a pipelined run cannot take: {', '.join(bad)}")
 
 
 def stage_of(model: nn.Module, cfg: TrainConfig, rank: int) -> Stage:
-    """This rank's stage of the two-stage split at cfg.pipeline_cut."""
+    """This rank's stage of the split at cfg.pipeline_cuts."""
     n = len(decoder_stack(model).layers)
-    return stages([cfg.pipeline_cut], n, decoder_path(model))[rank]
+    return stages(cfg.pipeline_cuts, n, decoder_path(model))[rank]
+
+
+def hold(model: nn.Module, stage: Stage) -> int:
+    """Read (evaluate) only the weights this stage runs, on a lazily loaded
+    model: its layers, the embedding on the first stage, the final norm and
+    head on the last. Every other tensor stays an unread lazy array, so a
+    rank holds its own layers only -> the bytes read."""
+    mine = [v for k, v in tree_flatten(model.parameters()) if stage.owns(k)]
+    mx.eval(mine)
+    return sum(v.nbytes for v in mine)
+
+
+def coordinated(watchdog: Callable[[], None], link: Link) -> Callable[[], None]:
+    """A step watchdog every rank calls between the same steps: each runs its
+    own check, then they agree (`Link.any`), so when one rank's memory is
+    under pressure every rank raises MemoryPressure at the same step
+    boundary and checkpoints it, and none is left waiting in a recv. A
+    thermal pause sleeps inside the check: the others wait in the collective
+    for it, which is a pause, not a deadlock."""
+    def check() -> None:
+        why = ""
+        try:
+            watchdog()
+        except memory.MemoryPressure as e:
+            why = str(e)
+        if link.any(bool(why)):
+            raise memory.MemoryPressure(why or "another pipeline rank is under memory "
+                                               "pressure")
+    return check
 
 
 class Pipelined:
-    """distill_train's Strategy (and Resumable) for one rank of a two-stage
-    pipeline: each step's batch split into microbatches of cfg.micro_rows
-    rows, `stage_grads` over them, this stage's own Adam on the params it
-    owns. The last stage sends the step's loss and the canaries' KLs back,
-    so both ranks log, keep best and stop on the same numbers."""
+    """distill_train's Strategy (and Resumable) for one rank of a pipeline:
+    each step's batch split into microbatches of cfg.micro_rows rows,
+    `stage_grads` over them, this stage's own Adam on the params it owns.
+    The last stage relays the step's loss and the canaries' KLs back down
+    the chain, so every rank logs, keeps best and stops on the same
+    numbers."""
 
     code_log_ahead = 0
 
@@ -413,24 +496,22 @@ class Pipelined:
         self.opt = cfg.adam(self.p)
         self.step_no = 0
 
-    @property
-    def peer(self) -> int:
-        return self.rank - 1 if self.stage.last else self.rank + 1
-
     def graph(self) -> contextlib.AbstractContextManager[None]:
         return vq_train.train_graph(self.model, self.cfg.grad_checkpoint,
                                     self.cfg.attn_chunk, self.cfg.scan_chunk)
 
     def _from_last(self, values: Sequence[float]) -> list[float]:
-        """`values` on the last stage, sent to the first; received there.
-        Sent as the float64s' bits (int32 pairs: the GPU has no float64),
-        so both ranks log, keep best and stop on the same number."""
+        """`values` on the last stage, relayed down the chain to the first
+        (neighbours only). Sent as the float64s' bits (int32 pairs: the GPU
+        has no float64), so every rank gets the same number."""
         if self.stage.last:
-            bits = np.asarray(values, np.float64).view(np.int32)
-            self.link.send(mx.array(bits), self.peer)
-            return list(values)
-        bits = self.link.recv_like(mx.zeros(2 * len(values), mx.int32), self.peer)
-        return np.asarray(bits, np.int32).view(np.float64).tolist()
+            bits = mx.array(np.asarray(values, np.float64).view(np.int32))
+        else:
+            bits = self.link.recv_like(mx.zeros(2 * len(values), mx.int32), self.rank + 1)
+        if not self.stage.first:
+            self.link.send(bits, self.rank - 1)
+        return list(values) if self.stage.last else (
+            np.asarray(bits, np.int32).view(np.float64).tolist())
 
     def step(self, batch: Batch) -> float:
         self.step_no += 1
@@ -462,21 +543,21 @@ class Pipelined:
         self.p, self.opt.state, self.step_no = dict(params), opt_state, step
 
     def evaluate(self, canaries: Sequence[Targets], batch_size: int) -> list[float]:
-        """Each canary's mean top-k KL through both stages: the first sends
-        every batch's hidden state at the cut, the last scores it."""
+        """Each canary's mean top-k KL through the chain: every stage but the
+        last forwards each batch's hidden state, the last scores it."""
         apply_params(self.model, self.p, self.dtypes)
-        if self.stage.first:
-            for t in canaries:
-                for s in range(0, len(t), batch_size):
-                    x = t.batch(range(s, min(s + batch_size, len(t))))[0]
-                    self.link.send(stage_forward(self.model, self.stage, x), self.peer)
-            return self._from_last([0.0] * len(canaries))
         embed = embedding(self.model)
 
         def forward(x: mx.array) -> mx.array:
-            h = self.link.recv_like(embed(x), self.peer)
+            h = x if self.stage.first else self.link.recv_like(embed(x), self.rank - 1)
             return stage_forward(self.model, self.stage, h)
-        return self._from_last([canary_kl(forward, t, batch_size) for t in canaries])
+        if self.stage.last:
+            return self._from_last([canary_kl(forward, t, batch_size) for t in canaries])
+        for t in canaries:
+            for s in range(0, len(t), batch_size):
+                x = t.batch(range(s, min(s + batch_size, len(t))))[0]
+                self.link.send(forward(x), self.rank + 1)
+        return self._from_last([0.0] * len(canaries))
 
 
 def pipelined(model: nn.Module, cfg: TrainConfig, run: Path, rank: int, link: Link

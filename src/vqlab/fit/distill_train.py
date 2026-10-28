@@ -114,7 +114,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
                "attn_chunk": 0, "scan_chunk": 0,
-               "mlp_chunk": 0, "no_save": False, "pipeline_cut": 0, "micro_rows": 0}
+               "mlp_chunk": 0, "no_save": False, "pipeline_cuts": [], "micro_rows": 0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -169,13 +169,14 @@ class TrainConfig:
     scan_chunk: int = 0              # linear attention's scan over segments of N (0: whole rows)
     mlp_chunk: int = 0               # each layer's MLP / MoE over position chunks of N (0: whole)
     no_save: bool = False            # a measurement: only the JSON records are written
-    pipeline_cut: int = 0            # pipelined: stage 2's first layer (0: one process)
+    pipeline_cuts: tuple[int, ...] = ()  # pipelined: each later stage's first layer
     micro_rows: int = 0              # pipelined: rows per microbatch (0: one row each)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
         d = dataclasses.asdict(self)
         d["groups"] = sorted(g.value for g in self.groups)
+        d["pipeline_cuts"] = list(self.pipeline_cuts)     # as JSON reads it back
         return {k: v for k, v in d.items() if k not in LATE_FIELDS or v != LATE_FIELDS[k]}
 
     @property
@@ -1519,7 +1520,7 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
 MEMORY_FIELDS = ("groups", "stream", "batch_size", "loss", "grad_checkpoint", "prefix",
                  "device", "cpu_stream_load", "latent_dtype", "latent_opt", "latent_layers",
                  "lora_rank", "lora_rank_experts", "loss_chunk", "attn_chunk", "scan_chunk",
-                 "mlp_chunk", "pipeline_cut", "micro_rows")
+                 "mlp_chunk", "pipeline_cuts", "micro_rows")
 
 
 def memory_signature(config: Mapping) -> dict:

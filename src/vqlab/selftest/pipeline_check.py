@@ -2,8 +2,11 @@
 step run whole, bit for bit, and a pipelined training run equals the
 one-process run.
 
-    mlx.launch -n 2 -- python -m vqlab.selftest.pipeline_check \\
-        [--cut N] [--micro N] [--lora] [--hybrid] [--loss-chunk N] [--loop]
+    mlx.launch -n R -- python -m vqlab.selftest.pipeline_check \\
+        [--cut N[,N...]] [--micro N] [--lora] [--hybrid] [--loss-chunk N] [--loop]
+
+R is one more than the cuts (two ranks for one cut, three for two: a
+middle stage, which receives and sends both ways, is exercised).
 
 The pipeline library (fit/pipeline_train.py) cannot import the tiny synthetic
 models (selftest sits above every stage), so the check lives here and the
@@ -74,14 +77,16 @@ from vqlab.selftest.stream_check import (
 )
 
 HYBRID_LAYERS = 4       # linear, full, linear, full: a cut at 1 or 2 starts each kind
+LLAMA_LAYERS = 4        # room for three stages
 
 
-def two_ranks() -> tuple[int, MxLink]:
-    """This process's rank and its link; refuses a group of any other size."""
+def ranks(cuts: Sequence[int]) -> tuple[int, MxLink]:
+    """This process's rank and its link; refuses a group that is not one
+    rank per stage of `cuts`."""
     group = mx.distributed.init(strict=True)
-    if group.size() != 2:
-        raise vq_train.DistillError(f"the check is two-stage; this group has "
-                                    f"{group.size()}")
+    if group.size() != len(cuts) + 1:
+        raise vq_train.DistillError(f"{len(cuts)} cut(s) make {len(cuts) + 1} stages; this "
+                                    f"group has {group.size()} ranks")
     return group.rank(), MxLink(group)
 
 
@@ -92,13 +97,13 @@ def fixture(lora: bool, hybrid: bool, rows: int, seq: int, n_micro: int
         student = with_lora(sm.tiny_hybrid_moe_lm(layers=HYBRID_LAYERS), LORA_MOE_CHECK,
                             LORA_RANK, moved=True)
         return student, hybrid_batch(rows, seq, n_micro)
-    student, micro = sm.tiny_distill_batch(rows, seq, n_micro, layers=2)
+    student, micro = sm.tiny_distill_batch(rows, seq, n_micro, layers=LLAMA_LAYERS)
     if lora:
         with_lora(student, LORA_CHECK, LORA_RANK, moved=True)
     return student, micro
 
 
-def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
+def check(cuts: Sequence[int] = (1,), n_micro: int = 2, rows: int = 4, seq: int = 32,
           temperature: float = 2.0, lora: bool = False, hybrid: bool = False,
           loss_chunk: int = 0, log: Callable[..., None] = print) -> float:
     """Run one pipelined step on this rank (two ranks, started by
@@ -106,10 +111,10 @@ def check(cut: int = 1, n_micro: int = 2, rows: int = 4, seq: int = 32,
     against the same step run whole in this process -> the max relative
     gradient error (raises DistillError unless it is exactly zero, or the
     loss differs by more than a chunked head's summation order)."""
-    rank, link = two_ranks()
+    rank, link = ranks(cuts)
     student, micro = fixture(lora, hybrid, rows, seq, n_micro)
     tokens = mx.concatenate([m[0] for m in micro])
-    plan = stages([cut], len(vq_train.decoder_stack(student).layers),
+    plan = stages(cuts, len(vq_train.decoder_stack(student).layers),
                   vq_train.decoder_path(student))
     stage = plan[rank]
     par = stage_parity(student, plan, tokens)
@@ -168,19 +173,19 @@ def loop_student(hybrid: bool) -> nn.Module:
     return fixture(lora=True, hybrid=hybrid, rows=1, seq=8, n_micro=1)[0]
 
 
-def loop_check(cut: int = 1, hybrid: bool = False, log: Callable[..., None] = print
+def loop_check(cuts: Sequence[int] = (1,), hybrid: bool = False, log: Callable[..., None] = print
                ) -> float:
     """The pipelined run (this rank's stage sub-run, resumed half-way) against
     the in-memory run of the same config -> the max final-param difference
     (raises DistillError unless every loss, canary and param is equal). The
     hybrid also runs its full attention over query chunks and its linear
     attention's scan in segments, inside the stages."""
-    rank, link = two_ranks()
+    rank, link = ranks(cuts)
     cfg = TrainConfig(groups=LORA_MOE_CHECK if hybrid else LORA_CHECK, steps=LOOP_STEPS,
                       lr=1e-3, batch_size=2,
                       ckpt_every=1, eval_every=2, canary_stop=False, snapshot_every=2,
                       lora_rank=LORA_RANK, lora_alpha=2.0 * LORA_RANK,
-                      loss_chunk=LOOP_CHUNK, pipeline_cut=cut,
+                      loss_chunk=LOOP_CHUNK, pipeline_cuts=tuple(cuts),
                       # one microbatch a step: the in-memory step takes the batch whole
                       micro_rows=2,
                       attn_chunk=LOOP_CHUNK if hybrid else 0,
@@ -192,7 +197,7 @@ def loop_check(cut: int = 1, hybrid: bool = False, log: Callable[..., None] = pr
         ref_run = root / "whole"
         ref_run.mkdir()
         ref = distill_train.train(loop_student(hybrid), targets, ref_run,
-                                  dataclasses.replace(cfg, pipeline_cut=0, micro_rows=0),
+                                  dataclasses.replace(cfg, pipeline_cuts=(), micro_rows=0),
                                   [canary], quiet)
         ref_final = dict(mx.load(str(ref_run / distill_train.FINAL)))
         student = loop_student(hybrid)
@@ -223,7 +228,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="vqlab fit pipeline-check",
         description="two-stage pipeline step (or run) of a tiny model vs the same "
                     "whole; run under `mlx.launch -n 2` (CPU, no model)")
-    ap.add_argument("--cut", type=int, default=1, help="first layer of stage 2")
+    ap.add_argument("--cut", default="1",
+                    help="first layer of every stage after the first, comma-separated "
+                         "(one rank per stage)")
     ap.add_argument("--micro", type=int, default=2, help="microbatches per step")
     ap.add_argument("--lora", action="store_true",
                     help="train LoRA adapters on the attention instead of the VQ groups")
@@ -237,11 +244,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                          "canaries, resume) vs the in-memory run")
     a = ap.parse_args(argv)
     mx.set_default_device(mx.cpu)
+    cuts = [int(c) for c in a.cut.split(",")]
     try:
         if a.loop:
-            loop_check(cut=a.cut, hybrid=a.hybrid)
+            loop_check(cuts=cuts, hybrid=a.hybrid)
         else:
-            check(cut=a.cut, n_micro=a.micro, lora=a.lora, hybrid=a.hybrid,
+            check(cuts=cuts, n_micro=a.micro, lora=a.lora, hybrid=a.hybrid,
                   loss_chunk=a.loss_chunk)
     except vq_train.DistillError as e:
         sys.exit(f"FAIL: {e}")

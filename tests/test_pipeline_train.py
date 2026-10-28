@@ -13,7 +13,9 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
+from vqlab.core.box import memory
 from vqlab.fit import distill_train, vq_train
 from vqlab.fit import pipeline_train as P
 from vqlab.selftest import synthetic_model as sm
@@ -37,10 +39,15 @@ def test_stages_and_ownership():
 
 
 def test_choose_cut_balances_by_budget():
-    assert P.choose_cut([1.0] * 40, 0.0, (10.0, 30.0)) == 10
-    assert P.choose_cut([1.0] * 40, 0.0, (100.0, 100.0)) == 20
+    assert P.choose_cuts([1.0] * 40, 0.0, (10.0, 30.0)) == [10]
+    assert P.choose_cuts([1.0] * 40, 0.0, (100.0, 100.0)) == [20]
+    assert P.choose_cuts([1.0] * 40, 10.0, (100.0, 100.0)) == [25]     # the head is last's
+    assert P.choose_cuts([1.0] * 30, 0.0, (10.0, 10.0, 10.0)) == [10, 20]
+    assert P.choose_cuts([1.0] * 4, 0.0, (100.0, 1.0, 100.0)) == [2, 3]  # never empty
     with pytest.raises(ValueError):
-        P.choose_cut([1.0] * 40, 0.0, (5.0, 5.0))
+        P.choose_cuts([1.0] * 40, 0.0, (5.0, 5.0))
+    with pytest.raises(ValueError):
+        P.choose_cuts([1.0] * 2, 0.0, (5.0, 5.0, 5.0))
 
 
 def test_embedding_shapes_the_hidden_state():
@@ -99,11 +106,11 @@ def test_hybrid_stages_equal_the_whole_model_at_every_cut(cut):
 
 
 @pytest.mark.parametrize("change", [{"anchor": 0.1}, {"stream": "resident"},
-                                    {"mlp_chunk": 8}, {"pipeline_cut": 0},
+                                    {"mlp_chunk": 8}, {"pipeline_cuts": ()},
                                     {"groups": frozenset({vq_train.Group.VQ_LATENT})}])
 def test_a_pipelined_run_refuses_what_the_step_cannot_split(change):
     cfg = dataclasses.replace(
-        distill_train.TrainConfig(groups=vq_train.DEFAULT_GROUPS, pipeline_cut=1), **change)
+        distill_train.TrainConfig(groups=vq_train.DEFAULT_GROUPS, pipeline_cuts=(1,)), **change)
     with pytest.raises(vq_train.DistillError, match="pipelined run cannot take"):
         P.check_pipelined(cfg)
 
@@ -117,24 +124,74 @@ def test_stage_dir_names_the_stage_and_export_finds_it(tmp_path):
                                                   P.stage_dir(tmp_path, b)]
 
 
-@pytest.mark.parametrize("arm", [[], ["--lora"], ["--hybrid"], ["--hybrid", "--cut", "2"],
-                                 ["--lora", "--loss-chunk", "8"],
-                                 ["--hybrid", "--loss-chunk", "8", "--cut", "3"],
-                                 ["--loop"], ["--loop", "--hybrid"]])
-def test_two_rank_pipeline_step_under_mlx_launch(arm):
-    """The whole check, two processes on the CPU: bit-exact or it exits 1;
-    VQ groups, LoRA adapters, the hybrid MoE at a cut on either attention
-    kind, the head over position chunks, and a whole resumed training run
-    over length buckets."""
+def launch_argv(ranks: int, module: str, *args: str) -> list[str] | None:
+    """`mlx.launch -n RANKS -- python -m MODULE ARGS` with this interpreter,
+    or None when mlx.launch is not installed beside it."""
     launch = Path(sys.executable).with_name("mlx.launch")
     if not launch.exists() and not shutil.which("mlx.launch"):
+        return None
+    return [str(launch if launch.exists() else "mlx.launch"), "-n", str(ranks), "--",
+            sys.executable, "-m", module, *args]
+
+
+def run_launched(argv: list[str] | None, **kw) -> subprocess.CompletedProcess:
+    """Run a launch_argv on this tree's vqlab (not whichever one the
+    interpreter has installed); skips the test without mlx.launch."""
+    if argv is None:
         pytest.skip("mlx.launch is not installed beside this interpreter")
-    proc = subprocess.run(
-        [str(launch if launch.exists() else "mlx.launch"), "-n", "2", "--",
-         sys.executable, "-m", "vqlab.selftest.pipeline_check", *arm],
-        capture_output=True, text=True, timeout=300, check=False,
-        # this tree's vqlab, not whichever one the interpreter has installed
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+           **kw.pop("env", {})}
+    return subprocess.run(argv, capture_output=True, text=True, timeout=300, check=False,
+                          env=env, **kw)
+
+
+@pytest.mark.parametrize(("ranks", "arm"), [
+    (2, []), (2, ["--lora"]), (2, ["--hybrid"]), (2, ["--hybrid", "--cut", "2"]),
+    (2, ["--lora", "--loss-chunk", "8"]), (2, ["--hybrid", "--loss-chunk", "8", "--cut", "3"]),
+    (2, ["--loop"]), (2, ["--loop", "--hybrid"]),
+    (3, ["--cut", "1,3"]), (3, ["--hybrid", "--cut", "1,2", "--loss-chunk", "8"]),
+    (3, ["--loop", "--hybrid", "--cut", "1,2"])])
+def test_pipeline_check_under_mlx_launch(ranks, arm):
+    """The whole check, one CPU process per stage: bit-exact or it exits 1;
+    VQ groups, LoRA adapters, the hybrid MoE at a cut on either attention
+    kind, the head over position chunks, a whole resumed training run over
+    length buckets, and three stages (a middle one sends both ways)."""
+    proc = run_launched(launch_argv(ranks, "vqlab.selftest.pipeline_check", *arm))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     exact = "equal to the in-memory run" if "--loop" in arm else "max rel grad err 0.00e+00"
-    assert proc.stdout.count(exact) == 2, proc.stdout
+    assert proc.stdout.count(exact) == ranks, proc.stdout
+
+
+class FakeLink:
+    """`Link.any` against a fixed answer from the other ranks."""
+
+    def __init__(self, others: bool) -> None:
+        self.others, self.asked = others, []
+
+    def any(self, flag: bool) -> bool:
+        self.asked.append(flag)
+        return flag or self.others
+
+
+def test_one_ranks_memory_pause_pauses_every_rank():
+    def calm() -> None:
+        pass
+
+    def pressed() -> None:
+        raise memory.MemoryPressure("critical")
+    assert P.coordinated(calm, FakeLink(False))() is None
+    with pytest.raises(memory.MemoryPressure, match="another pipeline rank"):
+        P.coordinated(calm, FakeLink(True))()
+    link = FakeLink(False)
+    with pytest.raises(memory.MemoryPressure, match="critical"):
+        P.coordinated(pressed, link)()
+    assert link.asked == [True]          # it still joined the vote, so no peer hangs
+
+
+def test_hold_reads_only_the_stages_weights():
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    a, b = P.stages([1], 2, vq_train.decoder_path(student))
+    flat = dict(tree_flatten(student.parameters()))
+    for st in (a, b):
+        assert P.hold(student, st) == sum(v.nbytes for k, v in flat.items() if st.owns(k))
+    assert P.hold(student, a) + P.hold(student, b) == sum(v.nbytes for v in flat.values())
