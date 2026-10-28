@@ -524,14 +524,43 @@ def resume_facts(how: Sampling, answered: int) -> dict:
     return {"resumed_after": answered, "same_text_as_unkilled": how.temp == 0}
 
 
+def recorded_sampling(record: dict) -> dict:
+    """An answer record's `sampling` block, a record from before the filters
+    read as them off."""
+    return {**FILTERS_OFF, **record.get("sampling", {})}
+
+
+# what decides a continued answer's distribution (max_tokens only caps it)
+DISTRIBUTION_KEYS = ("temp", "top_p", "top_k", "min_p", "effort")
+
+
+def check_continuable(src: Path, how: Sampling) -> None:
+    """Refuse continuing `src`'s answers under sampling other than they were
+    drawn at: a continuation is a draw from the source's distribution only
+    when every DISTRIBUTION_KEYS value matches (greedy both: the filters
+    cannot move an argmax, so only the temperature is compared)."""
+    f = answer_record_path(src)
+    if not f.exists():
+        raise DistillError(f"{src} has no record ({f}): its sampling is unknown, so a "
+                           "continuation cannot be a draw from it")
+    was, now = recorded_sampling(read_json(f)), dataclasses.asdict(how)
+    keys = ("temp",) if was.get("temp") == 0 and how.temp == 0 else DISTRIBUTION_KEYS
+    diff = [k for k in keys if was.get(k) != now[k]]
+    if diff:
+        raise DistillError(f"{src} was sampled with "
+                           f"{', '.join(f'{k}={was.get(k)}' for k in diff)}; continue it "
+                           f"under the same sampling (this run: "
+                           f"{', '.join(f'{k}={now[k]}' for k in diff)})")
+
+
 def check_answer_record(out: Path, record: dict) -> None:
     """Write `out`'s record, or refuse a resume whose record differs (the
     file would mix two writers), naming the keys."""
     f = answer_record_path(out)
     if f.exists() and Path(out).exists():
         old = read_json(f)
-        if "sampling" in old:      # a record from before the filters reads as them off
-            old = {**old, "sampling": {**FILTERS_OFF, **old["sampling"]}}
+        if "sampling" in old:
+            old = {**old, "sampling": recorded_sampling(old)}
         diff = sorted(k for k in record if old.get(k) != record[k])
         if diff:
             raise DistillError(f"{out} was written with different {', '.join(diff)} "

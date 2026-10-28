@@ -848,3 +848,11 @@ def test_a_record_from_before_the_filters_resumes_unfiltered(tmp_path):
     selfgen.check_answer_record(out, _record(tmp_path))
     with pytest.raises(DistillError, match="different sampling"):
         selfgen.check_answer_record(out, _record(tmp_path, top_k=20))
+
+
+def test_a_greedy_source_continues_greedy_whatever_the_filters(tmp_path):
+    src = tmp_path / "a.jsonl"
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"temp": 0.0}}))
+    selfgen.check_continuable(src, selfgen.Sampling(8, 0.0, 1, top_k=20))
+    with pytest.raises(DistillError, match="same sampling"):
+        selfgen.check_continuable(src, selfgen.Sampling(8, 0.7, 1))

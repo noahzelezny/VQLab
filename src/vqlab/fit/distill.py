@@ -142,7 +142,7 @@ def cmd_generate(a) -> int:
             raise DistillError("--continue-capped decodes here: it cannot use --endpoint")
         src = Path(a.continue_capped)
         record["continued_from"] = {"file": str(src.resolve()), "sha256": sha256_file(src)}
-        finished, jobs = _capped_source(a)
+        finished, jobs = _capped_source(a, how)
     selfgen.check_answer_record(out, record)
     selfgen.drop_torn_tail(out)
     done = {r["id"] for r in read_jsonl(out)}
@@ -165,9 +165,11 @@ def cmd_generate(a) -> int:
     return 0
 
 
-def _capped_source(a) -> tuple[list[dict], list[selfgen.Job]]:
+def _capped_source(a, how: selfgen.Sampling) -> tuple[list[dict], list[selfgen.Job]]:
     """--continue-capped's file split (selfgen.continuation), refused before
-    --out's record is written when an answer's id is not in --prompts."""
+    --out's record is written when the file was sampled otherwise than `how`
+    (selfgen.check_continuable) or an answer's id is not in --prompts."""
+    selfgen.check_continuable(Path(a.continue_capped), how)
     finished, jobs = selfgen.continuation(Path(a.continue_capped), a.max_tokens)
     asked = {r["id"] for r in read_jsonl(Path(a.prompts), strict=True)}
     stray = sorted(({r["id"] for r in finished} | {j.row["id"] for j in jobs}) - asked)

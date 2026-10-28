@@ -57,7 +57,9 @@ def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
     recs = [{"id": i, "messages": [], "tokens": [1] * (1 + n), "prompt_tokens": 1}
             for i, n in (("done", 1), ("cut", 4), ("cut2", 4))]
     src.write_text("".join(json.dumps(r) + "\n" for r in recs))
-    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"max_tokens": 4}}))
+    # an F217-shaped record: written before the filters existed
+    selfgen.answer_record_path(src).write_text(json.dumps(
+        {"sampling": {"max_tokens": 4, "temp": 0.7, "seed": 1234, "effort": "auto"}}))
     ran = []
 
     def here(_a, jobs, o, how, answered):
@@ -78,6 +80,9 @@ def test_continue_capped_carries_finished_answers_continues_capped_and_resumes(
     assert rec["continued_from"]["sha256"] and rec["sampling"]["max_tokens"] == 16
     assert distill.cmd_generate(a) == 0                     # resumes: only cut2 is left
     assert ran[-1] == (["cut2"], 2, 16)
+    with pytest.raises(DistillError, match="same sampling"):     # another distribution
+        distill.cmd_generate(distill.parser().parse_args([*argv, "--sampling",
+                                                          "qwen-thinking"]))
     with pytest.raises(DistillError, match="cannot use --endpoint"):
         distill.cmd_generate(distill.parser().parse_args([*argv, "--endpoint", "http://x"]))
 
