@@ -89,6 +89,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import time
 from pathlib import Path
 
@@ -304,7 +305,7 @@ def cmd_score(args):
         print(f"  {m['num_samples']}x{m['seq_len']} top-{m['top_k']}, "
               f"{'chat-wrapped' if m.get('chat_wrapped') else 'raw'}, "
               f"captured_mass {m.get('captured_mass')}"
-              + (f" ({c.name})" if len(caches) > 1 else ""))
+              + (f" ({os.path.relpath(c, cache)})" if len(caches) > 1 else ""))
     print(f"student: {args.model}\n", flush=True)
 
     mem, check = _memory_preflight(args, list(zip(batches, (m["seq_len"] for m in metas),

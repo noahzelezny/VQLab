@@ -351,6 +351,33 @@ def test_a_merge_refuses_another_objective_and_leaves_both_untouched(tmp_path):
         T.merge_split(main / T.bucket_dir(8), add, "more")
 
 
+def test_a_merge_killed_after_its_move_is_finished_by_a_rerun(tmp_path):
+    main, add = _merge_pair(tmp_path)
+    add.rename(main / "more")                    # the move landed, no manifest did
+    with pytest.raises(DistillError, match="not a length-bucketed"):
+        T.merge_split(main, add, "elsewhere")    # nothing under that name to resume
+    assert T.merge_split(main, add, "more") == main / "more"
+    m = json.loads((main / T.BUCKETS).read_text())
+    assert m["caches"]["8"] == ["b8", "more/b8"] and len(m["sources"]) == 2
+    v = json.loads((main / T.VALID / T.BUCKETS).read_text())
+    assert v["caches"]["32"] == ["../more/valid/b32"]
+    with pytest.raises(DistillError, match="already merged"):
+        T.merge_split(main, add, "more")
+
+
+def test_a_merge_refuses_the_split_itself_and_a_single_cache_valid(tmp_path):
+    main, add = _merge_pair(tmp_path)
+    with pytest.raises(DistillError, match="holds it"):
+        T.merge_split(main, main, "self")
+    with pytest.raises(DistillError, match="holds it"):
+        T.merge_split(main / T.VALID, main, "up")       # the added folder holds the main
+    shutil.rmtree(main / T.VALID)
+    sm.tiny_targets(sm.tiny_lm(), np.full((1, 8), 2, dtype=np.int32), main / T.VALID)
+    with pytest.raises(DistillError, match="valid splits cannot join"):
+        T.merge_split(main, add, "more")
+    assert add.exists()
+
+
 def test_a_main_split_without_valid_takes_the_added_one(tmp_path):
     main, add = _merge_pair(tmp_path)
     shutil.rmtree(main / T.VALID)

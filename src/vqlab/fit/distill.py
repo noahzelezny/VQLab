@@ -857,6 +857,9 @@ def cmd_targets_merge(a) -> int:
     m = read_json(into / targets.BUCKETS)
     _log(f"{add} -> {dest}; {into} rows per bucket {m['rows']}, "
          f"{len(m['sources'])} sources")
+    if not targets.valid_split(dest):
+        _log(f"{dest} has no {targets.VALID}/: {into}'s held-out split is as it was and "
+             f"holds none of the added conversations")
     return 0
 
 

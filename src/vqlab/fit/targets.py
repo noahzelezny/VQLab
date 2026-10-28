@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -251,7 +251,10 @@ def size_caches(path: Path) -> dict[int, list[Path]]:
     manifest entry is one dir, or a list of them after `merge_split`."""
     path = Path(path)
     caches = read_json(path / BUCKETS)["caches"]
-    return {int(b): [path / c for c in ([v] if isinstance(v, str) else v)]
+    # a merged valid/'s entries climb out (`../<name>/valid/b<size>`); they
+    # were written lexically, so they are read lexically (normpath), not
+    # through whatever a symlinked split dir's parent happens to be
+    return {int(b): [Path(os.path.normpath(path / c)) for c in ([v] if isinstance(v, str) else v)]
             for b, v in sorted(caches.items(), key=lambda kv: int(kv[0]))}
 
 
@@ -274,10 +277,14 @@ def write_manifest(d: Path, identity: dict, buckets: Sequence[int], rows: Mappin
          "rows": {str(b): rows.get(b, 0) for b in buckets},
          "dropped_too_long": dropped, "longest_dropped": longest_dropped,
          "refused": dict(refused), "caches": caches,
-         "meta_sha256": {b: sha256_file(Path(d) / c / topk_cache.META)
-                         for b, c in caches.items()}}
+         "meta_sha256": dict(zip(caches, _meta_shas(d, caches.values()), strict=True))}
     write_json_atomic(Path(d) / BUCKETS, m)
     return m
+
+
+def _meta_shas(d: Path, caches: Iterable[str]) -> list[str]:
+    """Each cache's meta sha256, the caches relative to the split `d`."""
+    return [sha256_file(Path(d) / c / topk_cache.META) for c in caches]
 
 
 def cache_disk_bytes(rows: int, seq_len: int, top_k: int) -> int:
@@ -366,6 +373,7 @@ def _merged_manifest(d: Path, added: Path) -> dict:
     for split in ([d] if m["caches"] else []) + [added]:
         for b, ds in size_caches(split).items():
             caches.setdefault(str(b), []).extend(os.path.relpath(c, d) for c in ds)
+    flat = [c for cs in caches.values() for c in cs]
     refused = dict(m["refused"])
     for k, v in a["refused"].items():
         refused[k] = refused.get(k, 0) + v
@@ -377,35 +385,49 @@ def _merged_manifest(d: Path, added: Path) -> dict:
             "refused": refused,
             "sources": [*m.get("sources", [m["identity"]]), a["identity"]],
             "caches": {b: caches[b] for b in sorted(caches, key=int)},
-            "meta_sha256": {c: sha256_file(d / c / topk_cache.META)
-                            for cs in caches.values() for c in cs}}
+            "meta_sha256": dict(zip(flat, _meta_shas(d, flat), strict=True))}
 
 
-def merge_split(main: Path, added: Path, name: str) -> Path:
-    """Fold the bucketed split `added` (and its valid/) into `main`, no
-    tensor rewritten: every pair checked first, `added` moved to
-    `main/name` (a rename: same volume, nothing copied), then valid/'s
-    manifest and LAST the main one rewritten atomically, so a crash
-    before that leaves `main` reading as it was. Refuses a non-bucketed
-    side, a taken `name`, an already merged folder or a differing
-    objective (`_merge_refusals`) -> where `added` now lives."""
-    main, added = Path(main), Path(added)
-    dest = main / name
+def _merge_pairs(main: Path, added: Path, dest: Path) -> list[tuple[Path, Path]]:
+    """The (split, split joining it) pairs a merge rewrites, checked: the
+    main pair and, when `added` has a valid/, the valid pair. Refuses a
+    non-bucketed side (or a non-bucketed valid/ on either), `main` itself
+    or a folder holding it, a taken `name`, an already merged folder or a
+    differing objective (`_merge_refusals`)."""
     for d in (main, added):
         if not is_bucketed(d):
             raise DistillError(f"{d} is not a length-bucketed split (no {BUCKETS})")
+    if main.resolve() == added.resolve() or main.resolve().is_relative_to(added.resolve()):
+        raise DistillError(f"{added} cannot join {main}: it is {main} or holds it")
     if dest.exists() and added.resolve() != dest.resolve():
         raise DistillError(f"{dest} exists: give another --name")
     if _holds(main, dest):
         raise DistillError(f"{dest} is already merged into {main}")
     pairs = [(main, added)]
     if valid_split(added):
-        if valid_split(main) and not is_bucketed(main / VALID):
-            raise DistillError(f"{main / VALID} is not bucketed: {added / VALID} cannot join it")
+        for v in (added / VALID, *valid_split(main)):
+            if not is_bucketed(v):
+                raise DistillError(f"{v} is not length-bucketed: the valid splits cannot join")
         pairs.append((main / VALID, added / VALID))
     for d, a in pairs:
         if (d / BUCKETS).exists() and (why := _merge_refusals(d, a)):
             raise DistillError(f"{a} cannot join {d}: {', '.join(why)} differ")
+    return pairs
+
+
+def merge_split(main: Path, added: Path, name: str) -> Path:
+    """Fold the bucketed split `added` (and its valid/) into `main`, no
+    tensor rewritten: every pair checked first (`_merge_pairs`), `added`
+    moved to `main/name` (a rename: same volume, nothing copied), then
+    valid/'s manifest and LAST the main one rewritten atomically, so a
+    crash before that leaves `main` reading as it was. A rerun after such
+    a crash finishes the merge: `added` is gone, and the split already
+    under `main/name` is taken as it -> where `added` now lives."""
+    main, added = Path(main), Path(added)
+    dest = main / name
+    if not added.exists() and is_bucketed(dest):
+        added = dest                 # moved by a run that died before its manifests
+    pairs = _merge_pairs(main, added, dest)
     if added.resolve() != dest.resolve():
         try:
             added.rename(dest)
