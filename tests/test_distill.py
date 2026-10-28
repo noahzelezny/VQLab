@@ -332,6 +332,13 @@ def test_library_refusals_become_exits(tmp_path, monkeypatch):
         distill.main(["export", "--run", str(tmp_path), "--out", str(tmp_path / "o")])
 
 
+def test_targets_merge_refuses_a_split_that_is_not_bucketed(tmp_path):
+    (tmp_path / "a").mkdir()
+    with pytest.raises(SystemExit, match="not a length-bucketed"):
+        distill.main(["targets-merge", "--into", str(tmp_path / "a"),
+                      "--add", str(tmp_path / "b")])
+
+
 def test_export_refuses_an_unfinished_run(tmp_path):
     (tmp_path / "run.json").write_text("{}")
     (tmp_path / "state.json").write_text(json.dumps({"step": 3, "done": False}))

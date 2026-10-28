@@ -29,9 +29,23 @@ longer than the largest dropped and counted, never clipped; `buckets.json`
 (BUCKETS, written last) names the buckets, the rule, the counts and each
 bucket meta's sha256. The valid split is bucketed the same way under
 `valid/`. `open_targets` reads either layout; `Bucketed` is the set.
+
+MERGING (`fit distill targets-merge`). New conversations join a finished
+bucketed split without rewriting a byte of top-k: the added split (built
+with its own --out, any buckets) is moved inside the main one and the
+manifest maps a row length to EVERY cache of it (`caches`: a dir, or a
+list of dirs relative to the split). A size's caches open as one
+`Targets` (`Targets.join`), so a step samples across them as if they
+were one cache. `merge_split` refuses an added split whose teacher,
+numerics, top-k, student template, dropped ids or loss weights differ
+(`MERGE_KEYS`): a run trains on one objective. The manifest keeps the
+main identity (what an export names, and what keeps a rerun of
+`targets` into the folder refused) and lists every merged identity
+under `sources`.
 """
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -60,6 +74,10 @@ PARTIAL_ROWS = "teacher_rows.safetensors"
 KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SELFGEN_TEXT)).name}
 
 BUCKETS = "buckets.json"     # a bucketed split's manifest
+# identity keys every merged split must share: what a run's objective and
+# vocabulary depend on (each cache meta's top_k is compared besides)
+MERGE_KEYS = ("teacher", "numerics", "source", "chat_wrapped", "student_template_sha256",
+              "loss_weights", "drop_ids")
 BUCKET_RULE = ("each conversation whole in the smallest bucket whose row holds its "
                "prompt + answer under both templates; longer than the largest: dropped "
                "and counted, never clipped")
@@ -104,6 +122,28 @@ class Targets:
         return cls(toks[:n, :s], idx[:n], topk_cache.mapped(top, "logprobs")[:n], meta,
                    None if w is None else w[:n, :s])
 
+    @classmethod
+    def join(cls, parts: Sequence[Targets]) -> Targets:
+        """Caches of one row length as one: tokens and weights concatenated
+        (small), the top-k maps read through `RowConcat` (nothing copied).
+        The meta is the first part's; `merge_split` refused any part whose
+        objective differs."""
+        if len(parts) == 1:
+            return parts[0]
+        if len({p.seq_len for p in parts}) != 1:
+            raise DistillError("joined caches must share a row length")
+        if len({p.weights is None for p in parts}) != 1:
+            raise DistillError("joined caches must all carry loss weights, or none")
+        w = None if parts[0].weights is None else np.concatenate([p.weights for p in parts])
+        return cls(np.concatenate([p.tokens for p in parts]),
+                   RowConcat([p.indices for p in parts]),
+                   RowConcat([p.logprobs for p in parts]), parts[0].meta, w)
+
+    def head(self, rows: int) -> Targets:
+        """The first `rows` rows (a canary's cap)."""
+        return Targets(self.tokens[:rows], self.indices[:rows], self.logprobs[:rows],
+                       self.meta, None if self.weights is None else self.weights[:rows])
+
     def __len__(self) -> int:
         return len(self.tokens)
 
@@ -128,6 +168,37 @@ class Targets:
     def max_index(self) -> int:
         """The largest teacher token id in row 0 (a vocabulary check)."""
         return int(np.asarray(self.indices[0, :self.seq_len]).max())
+
+
+class RowConcat:
+    """Memory-mapped [N_i, S, k] arrays read as one [sum N_i, S, k] along
+    rows, so caches of one size join without a copy. Supports what a run
+    indexes with: `[rows]` or `[rows, cols]` (rows an int, a slice or an
+    array; a bare row slice stays lazy) and `.shape`."""
+
+    def __init__(self, parts: Sequence[np.ndarray | RowConcat]) -> None:
+        self.parts = list(parts)
+        self.starts = np.cumsum([0] + [len(p) for p in self.parts])
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (len(self), *self.parts[0].shape[1:])
+
+    def __len__(self) -> int:
+        return int(self.starts[-1])
+
+    def __getitem__(self, key):
+        rows, rest = (key[0], key[1:]) if isinstance(key, tuple) else (key, ())
+        if isinstance(rows, slice) and not rest and rows.indices(len(self))[2] == 1:
+            lo, hi, _ = rows.indices(len(self))
+            return RowConcat([p[max(0, lo - s):max(0, hi - s)]
+                              for p, s in zip(self.parts, self.starts, strict=False)])
+        picked = np.arange(len(self))[rows]
+        flat = np.atleast_1d(picked)
+        which = np.searchsorted(self.starts, flat, side="right") - 1
+        out = np.stack([np.asarray(self.parts[i][(int(r - self.starts[i]), *rest)])
+                        for i, r in zip(which, flat, strict=True)])
+        return out[0] if np.ndim(picked) == 0 else out
 
 
 def parse_buckets(spec: str) -> tuple[int, ...]:
@@ -171,17 +242,26 @@ def read_meta(path: Path) -> dict:
     if not is_bucketed(path):
         return read_json(Path(path) / topk_cache.META)
     m = read_json(Path(path) / BUCKETS)
-    return {**m["identity"], "buckets": m["buckets"]}
+    return {**m["identity"], "buckets": m["buckets"],
+            **({"sources": m["sources"]} if "sources" in m else {})}
+
+
+def size_caches(path: Path) -> dict[int, list[Path]]:
+    """A bucketed split's caches by row length, shortest first: a size's
+    manifest entry is one dir, or a list of them after `merge_split`."""
+    path = Path(path)
+    caches = read_json(path / BUCKETS)["caches"]
+    return {int(b): [path / c for c in ([v] if isinstance(v, str) else v)]
+            for b, v in sorted(caches.items(), key=lambda kv: int(kv[0]))}
 
 
 def cache_dirs(path: Path) -> list[Path]:
     """The caches a split is made of: itself, or a bucketed split's
-    non-empty buckets, shortest first."""
+    non-empty buckets, shortest first (a merged size's caches in order)."""
     path = Path(path)
     if not is_bucketed(path):
         return [path]
-    m = read_json(path / BUCKETS)
-    return [path / m["caches"][str(b)] for b in m["buckets"] if str(b) in m["caches"]]
+    return [c for cs in size_caches(path).values() for c in cs]
 
 
 def write_manifest(d: Path, identity: dict, buckets: Sequence[int], rows: Mapping[int, int],
@@ -223,14 +303,14 @@ class Bucketed:
     @classmethod
     def load(cls, path: Path, rows: int | None = None) -> Bucketed:
         """`rows` caps the TOTAL row count (a canary's): shared among the
-        buckets in proportion to their rows, at least one each."""
-        m = read_json(Path(path) / BUCKETS)
-        dirs = cache_dirs(path)
-        caps: list[int | None] = [None] * len(dirs)
+        buckets in proportion to their rows, at least one each. A size
+        with several caches (`merge_split`) opens as one joined cache."""
+        sets = [Targets.join([Targets.load(d) for d in ds])
+                for ds in size_caches(path).values()]
         if rows is not None:
-            n = [m["rows"][d.name.removeprefix("b")] for d in dirs]
-            caps = [max(1, rows * k // sum(n)) for k in n]
-        return cls(tuple(Targets.load(d, c) for d, c in zip(dirs, caps, strict=True)), m)
+            n = [len(t) for t in sets]
+            sets = [t.head(max(1, rows * k // sum(n))) for t, k in zip(sets, n, strict=True)]
+        return cls(tuple(sets), read_json(Path(path) / BUCKETS))
 
     @property
     def sizes(self) -> list[int]:
@@ -261,6 +341,88 @@ def open_targets(path: Path, rows: int | None = None, prefix: int = 0,
     if prefix:
         raise DistillError(f"{path} is length-bucketed: --prefix would clip its rows")
     return Bucketed.load(path, rows)
+
+
+def _merge_refusals(main: Path, added: Path) -> list[str]:
+    """Why `added` cannot join `main` (empty: it can): a MERGE_KEYS
+    identity key, or the cache metas' top-k, that differs."""
+    mi, ai = read_json(main / BUCKETS)["identity"], read_json(added / BUCKETS)["identity"]
+    why = [k for k in MERGE_KEYS if mi.get(k) != ai.get(k)]
+    ks = {read_json(c / topk_cache.META)["top_k"] for c in cache_dirs(main) + cache_dirs(added)}
+    return why + (["top_k"] if len(ks) > 1 else [])
+
+
+def _merged_manifest(d: Path, added: Path) -> dict:
+    """`d`'s manifest with `added`'s caches (already inside the folder)
+    joined: buckets united, rows, drops and refusals summed (the longest
+    drop the larger), cache paths relative to `d`, each cache meta's
+    sha256 by path. With no manifest at `d` yet, `added`'s becomes it."""
+    a = read_json(added / BUCKETS)
+    m = read_json(d / BUCKETS) if (d / BUCKETS).exists() else {
+        **a, "buckets": [], "rows": {}, "dropped_too_long": 0, "longest_dropped": 0,
+        "refused": {}, "caches": {}, "sources": []}
+    sizes = sorted({*m["buckets"], *a["buckets"]})
+    caches: dict[str, list[str]] = {}
+    for split in ([d] if m["caches"] else []) + [added]:
+        for b, ds in size_caches(split).items():
+            caches.setdefault(str(b), []).extend(os.path.relpath(c, d) for c in ds)
+    refused = dict(m["refused"])
+    for k, v in a["refused"].items():
+        refused[k] = refused.get(k, 0) + v
+    return {**m, "buckets": sizes,
+            "rows": {str(b): m["rows"].get(str(b), 0) + a["rows"].get(str(b), 0)
+                     for b in sizes},
+            "dropped_too_long": m["dropped_too_long"] + a["dropped_too_long"],
+            "longest_dropped": max(m["longest_dropped"], a["longest_dropped"]),
+            "refused": refused,
+            "sources": [*m.get("sources", [m["identity"]]), a["identity"]],
+            "caches": {b: caches[b] for b in sorted(caches, key=int)},
+            "meta_sha256": {c: sha256_file(d / c / topk_cache.META)
+                            for cs in caches.values() for c in cs}}
+
+
+def merge_split(main: Path, added: Path, name: str) -> Path:
+    """Fold the bucketed split `added` (and its valid/) into `main`, no
+    tensor rewritten: every pair checked first, `added` moved to
+    `main/name` (a rename: same volume, nothing copied), then valid/'s
+    manifest and LAST the main one rewritten atomically, so a crash
+    before that leaves `main` reading as it was. Refuses a non-bucketed
+    side, a taken `name`, an already merged folder or a differing
+    objective (`_merge_refusals`) -> where `added` now lives."""
+    main, added = Path(main), Path(added)
+    dest = main / name
+    for d in (main, added):
+        if not is_bucketed(d):
+            raise DistillError(f"{d} is not a length-bucketed split (no {BUCKETS})")
+    if dest.exists() and added.resolve() != dest.resolve():
+        raise DistillError(f"{dest} exists: give another --name")
+    if _holds(main, dest):
+        raise DistillError(f"{dest} is already merged into {main}")
+    pairs = [(main, added)]
+    if valid_split(added):
+        if valid_split(main) and not is_bucketed(main / VALID):
+            raise DistillError(f"{main / VALID} is not bucketed: {added / VALID} cannot join it")
+        pairs.append((main / VALID, added / VALID))
+    for d, a in pairs:
+        if (d / BUCKETS).exists() and (why := _merge_refusals(d, a)):
+            raise DistillError(f"{a} cannot join {d}: {', '.join(why)} differ")
+    if added.resolve() != dest.resolve():
+        try:
+            added.rename(dest)
+        except OSError as e:
+            raise DistillError(f"cannot move {added} into {main} ({e}): it must be on "
+                               f"the same volume, nothing is copied") from e
+    for d, a in reversed(pairs):
+        if not _holds(d, dest):      # a rerun after a crash: valid/ may be done
+            d.mkdir(exist_ok=True)
+            write_json_atomic(d / BUCKETS, _merged_manifest(d, dest / a.relative_to(added)))
+    return dest
+
+
+def _holds(d: Path, dest: Path) -> bool:
+    """Whether the split `d`'s manifest already names a cache under `dest`."""
+    return is_bucketed(d) and any(c.resolve().is_relative_to(dest.resolve())
+                                  for c in cache_dirs(d))
 
 
 def distinct_ngrams(ids: list[int], n: int) -> float:

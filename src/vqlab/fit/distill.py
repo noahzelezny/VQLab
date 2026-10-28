@@ -4,6 +4,7 @@
     vqlab fit distill generate --model M --prompts P.jsonl --out TEXT.jsonl
     vqlab fit distill targets --teacher T --out CACHE [--text TEXT.jsonl] [--tokens N]
         [--student-template DIR [--buckets 4096,8192,16384]]
+    vqlab fit distill targets-merge --into CACHE --add NEW_CACHE [--name DIR]
     vqlab fit distill train --artifact A --targets CACHE --out RUN [--train +affine]
     vqlab fit distill export --run RUN --out NEW [--step N | --init]
     vqlab fit distill selftest                CPU synthetic check, no model
@@ -81,7 +82,7 @@ from vqlab import config
 from vqlab.core.artifacts.artifact import moe_layout, text_config
 from vqlab.core.box import memory
 from vqlab.core.box.device import default_device
-from vqlab.core.source import mem_estimate, topk_cache
+from vqlab.core.source import mem_estimate
 from vqlab.fit import (
     cross_template,
     distill_export,
@@ -745,7 +746,7 @@ def _init_latents(model, cfg, cache: Path, deferred: bool) -> Callable | None:
     empty for the disk pager), their lr checked against their magnitude
     (distill_train.check_latent_lr) -> the pager's latent source when
     deferred."""
-    teacher = cfg.latent_teacher or read_json(cache / topk_cache.META).get("teacher")
+    teacher = cfg.latent_teacher or targets.read_meta(cache).get("teacher")
     how = vq_train.LatentInit(cfg.latent_init)
     teacher = Path(teacher) if teacher else None
     dtype = vq_train.LATENT_DTYPES[cfg.latent_dtype]
@@ -845,6 +846,18 @@ def _write_guard(cfg: distill_train.TrainConfig, sizes: distill_train.RunSizes, 
          f"{a.max_write_gb:g} GB{', OVERRIDDEN by --allow-heavy-writes' if over else ''}), "
          f"up to {rec['per_step_bytes'] / 1e9:,.2f} GB in one step")
     return rec
+
+
+def cmd_targets_merge(a) -> int:
+    """targets.merge_split: a separately built bucketed split (new
+    conversations, any buckets) joins --into, moved inside it, no tensor
+    rewritten; `train --targets` on --into then trains on both."""
+    into, add = Path(a.into), Path(a.add)
+    dest = targets.merge_split(into, add, a.name or add.name)
+    m = read_json(into / targets.BUCKETS)
+    _log(f"{add} -> {dest}; {into} rows per bucket {m['rows']}, "
+         f"{len(m['sources'])} sources")
+    return 0
 
 
 # ================================================================= export
@@ -1168,6 +1181,15 @@ def parser() -> argparse.ArgumentParser:
         "generate", help="answer a prompt file (any model writes the text)"))
     _targets_args(sub.add_parser(
         "targets", help="the teacher's top-k over its self-generations or --text"))
+    g = sub.add_parser("targets-merge", help="join a bucketed targets split into another "
+                                             "(moved inside it, no tensor rewritten)")
+    g.add_argument("--into", required=True, help="the bucketed targets split to grow")
+    g.add_argument("--add", required=True,
+                   help="a bucketed split built with its own --out, same teacher, top-k "
+                        "and student template; moved inside --into")
+    g.add_argument("--name", default=None,
+                   help="its folder name inside --into (default: its own name)")
+    g.set_defaults(device="cpu")              # only files move; nothing is computed
     _train_args(sub.add_parser(
         "train", help="tune the selected groups against a targets cache"))
     e = sub.add_parser("export", help="write the tuned artifact into a NEW dir")
@@ -1189,8 +1211,8 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-COMMANDS = {"generate": cmd_generate, "targets": cmd_targets, "train": cmd_train,
-            "export": cmd_export}
+COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,
+            "targets-merge": cmd_targets_merge, "train": cmd_train, "export": cmd_export}
 
 
 def main(argv=None) -> int:

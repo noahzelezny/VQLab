@@ -2,6 +2,7 @@
 per-batch reads, the prefix), the split identity a retry must match, and
 the partial-then-rename write_split does."""
 import json
+import shutil
 
 import mlx.core as mx
 import numpy as np
@@ -292,6 +293,78 @@ def test_a_bucketed_row_cap_is_a_total_shared_by_the_buckets(tmp_path):
     assert [len(c) for c in t.caches] == [3, 1]
     assert [len(c) for c in T.Bucketed.load(root, rows=1).caches] == [1, 1]
     assert t.caches[0].positions() == 3 * 8
+
+
+def _merge_pair(tmp_path, ident=None):
+    """A main split (buckets 8, 16) with a valid/ at 8, and an added one at
+    (8, 32) with a valid/ at 32, built under its own folder."""
+    main = _bucketed(tmp_path / "m", (8, 16), (3, 2))
+    teacher = sm.tiny_lm()
+    sm.tiny_targets(teacher, np.full((1, 8), 2, dtype=np.int32), main / T.VALID / "b8")
+    T.write_manifest(main / T.VALID, {"teacher": "t", "source": T.SCORED_TEXT}, (8,),
+                     {8: 1}, 0, 0, {})
+    add = tmp_path / "new"
+    for d, sizes, rows in ((add, (8, 32), (2, 1)), (add / T.VALID, (32,), (1,))):
+        for s, n in zip(sizes, rows, strict=True):
+            sm.tiny_targets(teacher, np.full((n, s), 5, dtype=np.int32), d / T.bucket_dir(s))
+        T.write_manifest(d, ident or {"teacher": "t", "source": T.SCORED_TEXT,
+                                      "text_sha256": "other"},
+                         sizes, dict(zip(sizes, rows, strict=True)), 2, 50, {"x": 1})
+    return main, add
+
+
+def test_a_merged_split_trains_on_every_cache_of_a_size_as_one(tmp_path):
+    main, add = _merge_pair(tmp_path)
+    before = (main / T.bucket_dir(8) / topk_cache.TOPK).stat().st_mtime_ns
+    dest = T.merge_split(main, add, "more")
+    assert dest == main / "more" and not add.exists()
+    m = json.loads((main / T.BUCKETS).read_text())
+    assert m["buckets"] == [8, 16, 32] and m["rows"] == {"8": 5, "16": 2, "32": 1}
+    assert m["caches"]["8"] == ["b8", "more/b8"] and m["dropped_too_long"] == 3
+    assert m["longest_dropped"] == 50 and m["refused"] == {"x": 1}
+    assert "text_sha256" not in m["identity"]           # the main identity is kept
+    assert [s.get("text_sha256") for s in m["sources"]] == [None, "other"]
+    assert set(m["meta_sha256"]) == {"b8", "b16", "more/b8", "more/b32"}
+    assert (main / T.bucket_dir(8) / topk_cache.TOPK).stat().st_mtime_ns == before
+    t = T.open_targets(main)
+    assert t.sizes == [8, 16, 32] and len(t) == 8 and t.seq_len == 32
+    toks, idx, _, _ = t.caches[0].batch(np.array([4, 0, 3]))   # both caches, one batch
+    assert np.asarray(toks)[:, 0].tolist() == [5, 1, 5] and idx.shape[:2] == (3, 8)
+    one = T.Targets.load(main / "more" / T.bucket_dir(8))
+    assert (np.asarray(idx)[0] == np.asarray(one.indices[1])).all()
+    assert len(T.cache_dirs(main)) == 4 and T.read_meta(main)["buckets"] == [8, 16, 32]
+    v = json.loads((main / T.VALID / T.BUCKETS).read_text())
+    assert v["caches"] == {"8": ["b8"], "32": ["../more/valid/b32"]}
+    assert len(T.open_targets(main / T.VALID)) == 2
+    assert [len(c) for c in T.Bucketed.load(main, rows=4).caches] == [2, 1, 1]
+    with pytest.raises(DistillError, match="already merged"):
+        T.merge_split(main, main / "more", "more")
+
+
+def test_a_merge_refuses_another_objective_and_leaves_both_untouched(tmp_path):
+    main, add = _merge_pair(tmp_path, {"teacher": "other", "source": T.SCORED_TEXT})
+    before = (main / T.BUCKETS).read_text()
+    with pytest.raises(DistillError, match="teacher"):
+        T.merge_split(main, add, "more")
+    assert add.exists() and (main / T.BUCKETS).read_text() == before
+    with pytest.raises(DistillError, match="not a length-bucketed"):
+        T.merge_split(main / T.bucket_dir(8), add, "more")
+
+
+def test_a_main_split_without_valid_takes_the_added_one(tmp_path):
+    main, add = _merge_pair(tmp_path)
+    shutil.rmtree(main / T.VALID)
+    T.merge_split(main, add, "more")
+    assert T.valid_split(main) == [main / T.VALID]
+    assert len(T.open_targets(main / T.VALID)) == 1
+
+
+def test_row_concat_reads_like_one_array():
+    a, b = np.arange(12).reshape(3, 2, 2), np.arange(12, 20).reshape(2, 2, 2)
+    whole, rc = np.concatenate([a, b]), T.RowConcat([a, b])
+    assert rc.shape == whole.shape and len(rc[:4]) == 4
+    assert (rc[[4, 0, 2], :1] == whole[[4, 0, 2], :1]).all() and (rc[3] == whole[3]).all()
+    assert (np.asarray(rc[1:4][0, :2]) == whole[1, :2]).all()
 
 
 def test_rows_for_holds_padded_tokens_with_a_floor_of_one():
