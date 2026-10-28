@@ -47,6 +47,10 @@ def test_choose_cut_balances_by_budget():
         P.choose_cuts([1.0] * 40, 0.0, (5.0, 5.0))
     with pytest.raises(ValueError):
         P.choose_cuts([1.0] * 2, 0.0, (5.0, 5.0, 5.0))
+    with pytest.raises(ValueError, match="no room"):
+        P.choose_cuts([1.0] * 4, 0.0, (5.0, -1.0))
+    # not fit (--force-memory): the shares still balance, over budget
+    assert P.choose_cuts([1.0] * 40, 0.0, (5.0, 5.0), fit=False) == [20]
 
 
 def test_embedding_shapes_the_hidden_state():
@@ -162,14 +166,86 @@ def test_pipeline_check_under_mlx_launch(ranks, arm):
 
 
 class FakeLink:
-    """`Link.any` against a fixed answer from the other ranks."""
+    """`Link.any` against a fixed answer from the other ranks, `gather`
+    against their fixed values."""
 
-    def __init__(self, others: bool) -> None:
-        self.others, self.asked = others, []
+    def __init__(self, others: bool = False, theirs: tuple[float, ...] = ()) -> None:
+        self.others, self.theirs, self.asked = others, theirs, []
 
     def any(self, flag: bool) -> bool:
         self.asked.append(flag)
         return flag or self.others
+
+    def gather(self, value: float) -> list[float]:
+        return [value, *self.theirs]
+
+
+class Recorder:
+    """A Resumable that records what the checkpointer restores."""
+
+    def __init__(self) -> None:
+        self.p, self.restored = {"w": mx.ones(2)}, None
+
+    def params(self) -> dict:
+        return self.p
+
+    def opt_state(self) -> dict:
+        return {}
+
+    def codes(self) -> dict:
+        return {}
+
+    def restore(self, params, opt_state, step, codes) -> None:
+        self.restored = step
+
+
+def _stage_run(tmp_path: Path, steps: int, best_step: int = 0) -> Path:
+    """A stage sub-run committed at `steps`, a checkpoint and snapshot per
+    step, a canary record at 0 and every step."""
+    run = tmp_path / "stage"
+    (run / distill_train.SNAPSHOT_DIR).mkdir(parents=True)
+    ckpt = distill_train.WholeCheckpointer(run, Recorder(), keep=steps)
+    state = distill_train.State(canary=[[0, [1.0]]], best_step=best_step)
+    for s in range(1, steps + 1):
+        state.step = s
+        state.canary.append([s, [1.0]])
+        ckpt.save(state)
+        distill_train.save_tensors(distill_train.snapshot(run, s), {"w": mx.ones(2)})
+    return run
+
+
+def test_ranks_resume_at_the_lowest_committed_step(tmp_path):
+    """One rank committed step 3, another 2: the first rolls back to its
+    step-2 checkpoint, dropping the newer checkpoint, snapshot and canary
+    record, so both draw step 3's batch next."""
+    run = _stage_run(tmp_path, 3)
+    rec = Recorder()
+    state = P.StageCheckpointer(run, rec, 3, FakeLink(theirs=(2.0, 3.0))).resume()
+    assert (state.step, rec.restored) == (2, 2)
+    assert [c[0] for c in state.canary] == [0, 1, 2]
+    assert not (run / distill_train.CKPT_DIR / "step_000003.safetensors").exists()
+    assert not distill_train.snapshot(run, 3).exists() and distill_train.snapshot(run, 2).exists()
+    assert distill_train.State.read(run).step == 2
+    # in step: nothing moves
+    assert P.StageCheckpointer(run, Recorder(), 3, FakeLink(theirs=(2.0,))).resume().step == 2
+    # a rank that never committed: the others start over from their init
+    state = P.StageCheckpointer(run, Recorder(), 3, FakeLink(theirs=(0.0,))).resume()
+    assert state.step == 0 and not state.canary
+    assert not list((run / distill_train.CKPT_DIR).glob("step_*"))
+    assert not list((run / distill_train.SNAPSHOT_DIR).glob("step_*"))
+
+
+@pytest.mark.parametrize(("steps", "best", "theirs", "match"), [
+    (3, 0, (1.0,), "no longer kept"),          # only step 3 retained
+    (3, 3, (2.0,), "best params are step 3"),
+])
+def test_ranks_apart_refuse_when_they_cannot_rejoin(tmp_path, steps, best, theirs, match):
+    run = _stage_run(tmp_path, steps, best)
+    if "kept" in match:
+        for s in range(1, steps):
+            (run / distill_train.CKPT_DIR / f"step_{s:06d}.safetensors").unlink()
+    with pytest.raises(vq_train.DistillError, match=match):
+        P.StageCheckpointer(run, Recorder(), steps, FakeLink(theirs=theirs)).resume()
 
 
 def test_one_ranks_memory_pause_pauses_every_rank():

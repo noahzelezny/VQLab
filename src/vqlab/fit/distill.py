@@ -604,16 +604,24 @@ def cmd_train(a) -> int:
          + f", {len(canaries)} canary caches; teacher {tg.meta.get('teacher')}")
     build = (stream_train.streamed(model, cfg, run, artifact, latent_start)
              if cfg.stream else None)
+    _run_loop(model, tg, run, cfg, canaries, build,
+              memory.step_watchdog("training", a.force_memory, mem, _log), mem, writes, start)
+    return 0
+
+
+def _run_loop(model, tg, run: Path, cfg: distill_train.TrainConfig, canaries: list, build,
+              watchdog: Callable[[], None], mem: dict, writes: dict, start,
+              owns: Callable[[str], bool] | None = None) -> None:
+    """distill_train.train under the guard's MLX limit: an allocation it
+    refuses is a memory pause (exit 75), and the run resumes from its last
+    checkpoint."""
     try:
-        distill_train.train(model, tg, run, cfg, canaries, _log, build,
-                            memory.step_watchdog("training", a.force_memory, mem, _log),
-                            mem, writes, start)
+        distill_train.train(model, tg, run, cfg, canaries, _log, build, watchdog, mem, writes,
+                            start, owns=owns)
     except RuntimeError as e:
-        # the MLX limit set above: the run resumes from its last checkpoint
         if memory.is_allocation_failure(e):
             raise memory.MemoryPressure(f"an allocation failed ({e})") from e
         raise
-    return 0
 
 
 
@@ -651,6 +659,22 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     return memory.guard(max(est), "this training step", a.force_memory, _log)
 
 
+def _stage_parity_bytes(a, cfg: distill_train.TrainConfig, art, tg, stage) -> int:
+    """The parity gate's peak on `stage` (pipeline_train.parity: its layers'
+    graph a layer at a time on its weights), priced as the whole gate is
+    (`parity_bytes`) over the weights the stage holds, the logits terms on
+    every stage (an over-price on all but the last)."""
+    from vqlab.core.artifacts.artifact import text_layer_bytes
+    from vqlab.family.model_loader import vocab_size
+    weights = text_layer_bytes(art.dir)
+    held = sum(weights.get(i, 0) for i in range(stage.lo, stage.hi))
+    held += weights.get(-1, 0) if stage.first or stage.last else 0
+    return distill_train.parity_bytes(
+        held, distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len),
+        vocab_size(art.config), distill_train.activation_scale(art.config),
+        moe_layout(art.config) is None)
+
+
 def _stage_costs(cfg: distill_train.TrainConfig, art, tg, sched,
                  trained: distill_train.TrainedSizes) -> distill_train.StageCosts:
     """The per-layer, head and boundary bytes of the dearest step shape this
@@ -685,7 +709,8 @@ def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple
         return tuple(recorded)
     free = [g * GIB - costs.boundary for g in link.gather(memory.usable_bytes() / GIB)]
     try:
-        cuts = pipeline_train.choose_cuts(costs.layers, costs.head, free)
+        # under --force-memory the split still balances the shares, over budget
+        cuts = pipeline_train.choose_cuts(costs.layers, costs.head, free, fit=not a.force_memory)
     except ValueError as e:
         raise memory.TooLargeForMachine(f"no pipeline split fits these machines: {e}") from e
     _log(f"pipeline: auto cuts {cuts} for free memory "
@@ -768,6 +793,8 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     peak = prior.memory.get("step_peak_bytes") if prior else None
     need = (distill_train.memory_estimate(0, 0, measured_peak=peak) if peak
             else costs.stage(lo, hi, plan[rank].last))
+    # the chained parity forward too, before the first step (as _train_guard)
+    need = max(need, _stage_parity_bytes(a, cfg, art, tg, plan[rank]))
     mem = memory.guard(need, f"pipeline stage [{lo},{hi})", a.force_memory, _log)
     model, _ = load_artifact(Path(a.artifact), lazy=True)
     if cfg.lora_rank:
@@ -790,9 +817,8 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
          f"{[f'{st.lo}-{st.hi}' for st in plan]}, micro-rows {cfg.micro_rows}")
     watch = pipeline_train.coordinated(
         memory.step_watchdog("training", a.force_memory, mem, _log), link)
-    distill_train.train(model, tg, sub, cfg, canaries, _log,
-                        pipeline_train.pipelined(model, cfg, sub, rank, link), watch, mem,
-                        writes, start, owns=stage.owns)
+    _run_loop(model, tg, sub, cfg, canaries, pipeline_train.pipelined(model, cfg, sub, rank, link),
+              watch, mem, writes, start, owns=stage.owns)
     return 0
 
 
@@ -1394,15 +1420,31 @@ def parser() -> argparse.ArgumentParser:
 
 
 def cmd_launch(a) -> int:
-    """A pipelined `train` started on every box at once (pipeline_launch)."""
+    """A pipelined `train` started on every box at once (pipeline_launch).
+    mlx.launch exits 0 whatever its ranks did, so the exit is the run's own
+    record: 0 once every stage is done, else 1 naming the stages that are
+    not (a paused or killed rank; the same launch resumes them)."""
+    import shlex
     import subprocess
 
     from vqlab.fit import pipeline_launch
     args = a.train_args[1:] if a.train_args[:1] == ["--"] else a.train_args
     argv = pipeline_launch.command(a.boxes.split(","), args,
                                    pipeline_launch.Backend(a.backend))
-    _log(f"pipeline launch: {' '.join(argv)}")
-    return 0 if a.dry_run else subprocess.run(argv, check=False).returncode
+    _log(f"pipeline launch: {shlex.join(argv)}")
+    if a.dry_run:
+        return 0
+    rc = subprocess.run(argv, check=False).returncode
+    if rc:
+        return rc
+    run = Path(pipeline_launch.out_dir(args))
+    undone = [sub.name for sub in distill_train.stage_runs(run)
+              if not (distill_train.State.read(sub) or distill_train.State()).done]
+    if undone:
+        _log(f"pipeline: {run} is not finished (stages {', '.join(undone)}); rerun the same "
+             f"launch to resume")
+        return 1
+    return 0
 
 
 COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,

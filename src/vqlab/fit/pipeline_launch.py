@@ -108,13 +108,33 @@ def launch_argv(hostfile: Path, backend: Backend, python: str, cwd: Path,
             "-m", "vqlab.fit.distill", "train", *train_args]
 
 
+def flag_value(train_args: Sequence[str], flag: str) -> str | None:
+    """`flag`'s value in the train args (`--flag V` or `--flag=V`), or None."""
+    for i, arg in enumerate(train_args):
+        if arg == flag and i + 1 < len(train_args):
+            return train_args[i + 1]
+        if arg.startswith(flag + "="):
+            return arg[len(flag) + 1:]
+    return None
+
+
+def out_dir(train_args: Sequence[str]) -> str:
+    """The run's --out in the train args (every rank writes its stage under
+    it; the launch reads the stages' records for its exit)."""
+    out = flag_value(train_args, "--out")
+    if out is None:
+        raise DistillError("give the train args --out RUN")
+    return out
+
+
 def command(names: Sequence[str], train_args: Sequence[str],
             backend: Backend = Backend.RING) -> list[str]:
     """Write the hostfile for the boxes `names` (rank order = stage order)
     -> the mlx.launch command that starts the run from this directory.
-    Refuses train args without --pipeline-cut."""
-    if "--pipeline-cut" not in train_args:
+    Refuses train args without --pipeline-cut or --out."""
+    if flag_value(train_args, "--pipeline-cut") is None:
         raise DistillError("give the train args --pipeline-cut N[,N...] or auto")
+    out_dir(train_args)
     boxes = config.boxes()
     return launch_argv(write_hostfile(names, hosts(names, boxes, backend), backend), backend,
                        interpreter(names, boxes), Path.cwd(), train_args)

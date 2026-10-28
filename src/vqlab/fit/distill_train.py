@@ -1762,6 +1762,25 @@ def stage_runs(run: Path) -> list[Path]:
     return subs or [Path(run)]
 
 
+def init_files(run: Path) -> list[Path]:
+    """The init.safetensors holding `run`'s initial values: its stage
+    sub-runs' (each its own params), else its own."""
+    return [sub / INIT for sub in stage_runs(run)]
+
+
+def initial_params(run: Path) -> dict[str, mx.array]:
+    """The fp32 values `run` started from (`initial`): a pipelined run's
+    stages unioned, as export and the build record read them."""
+    return {k: v for f in init_files(run) for k, v in mx.load(str(f)).items()}
+
+
+def run_state(run: Path) -> State:
+    """The State of `run` (an empty one when none is written): a pipelined
+    run's is its first stage's, since every stage logs the same steps,
+    canaries and stop (the last stage relays them)."""
+    return State.read(stage_runs(run)[0]) or State()
+
+
 def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
                  ) -> dict[str, mx.array]:
     """The params `fit distill export` writes: the final ones (step 0, a

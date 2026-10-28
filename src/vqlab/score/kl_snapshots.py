@@ -71,8 +71,9 @@ def rung(step: int) -> str:
 
 
 def kept_steps(run: Path) -> list[int]:
-    """The steps `run` kept snapshots of, in order."""
-    d = run / distill_train.SNAPSHOT_DIR
+    """The steps `run` kept snapshots of, in order (a pipelined run's stages
+    keep the same steps: its first stage's)."""
+    d = distill_train.stage_runs(run)[0] / distill_train.SNAPSHOT_DIR
     found = (_SNAPSHOT.fullmatch(f.name) for f in d.iterdir()) if d.is_dir() else ()
     return sorted(int(m.group(1)) for m in found if m)
 

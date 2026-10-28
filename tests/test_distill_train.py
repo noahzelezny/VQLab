@@ -229,6 +229,14 @@ def test_tuned_params_unions_a_pipelined_runs_stages(tmp_path):
     with pytest.raises(DistillError, match="not finished"):
         T.tuned_params(tmp_path, 0)
     assert T.stage_runs(tmp_path / "plain") == [tmp_path / "plain"]
+    # the initial values and the state read the same way: the stages' union,
+    # the first stage's state (every stage logs the same steps)
+    for name, key in (("10-20", "model.layers.10.w"), ("0-10", "model.layers.0.w")):
+        T.save_tensors(tmp_path / T.STAGES_DIR / name / T.INIT, {key: mx.zeros(2)})
+    assert [f.parent.name for f in T.init_files(tmp_path)] == ["0-10", "10-20"]
+    assert sorted(T.initial_params(tmp_path)) == ["model.layers.0.w", "model.layers.10.w"]
+    assert T.run_state(tmp_path).step == 3 and T.run_state(tmp_path / "plain").step == 0
+    assert T.init_files(tmp_path / "plain") == [tmp_path / "plain" / T.INIT]
 
 
 def test_resume_refuses_a_state_checkpoint_mismatch(tmp_path):

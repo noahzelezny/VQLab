@@ -613,13 +613,16 @@ def test_pipeline_cuts_are_given_chosen_by_free_memory_or_read_back(tmp_path, mo
     from vqlab.fit import distill_train
     from vqlab.util.fs import GIB
     costs = distill_train.StageCosts([GIB] * 40, 0, 0)
-    a = argparse.Namespace(pipeline_cut="12,30")
+    a = argparse.Namespace(pipeline_cut="12,30", force_memory=False)
     assert distill._pipeline_cuts(a, tmp_path, costs, None) == (12, 30)
     a.pipeline_cut = "auto"
     monkeypatch.setattr("vqlab.core.box.memory.usable_bytes", lambda: 0)
     assert distill._pipeline_cuts(a, tmp_path, costs, GatherLink([10, 30])) == (10,)
     with pytest.raises(distill.memory.TooLargeForMachine, match="no pipeline split"):
         distill._pipeline_cuts(a, tmp_path, costs, GatherLink([5, 5]))
+    a.force_memory = True           # still balanced, over budget
+    assert distill._pipeline_cuts(a, tmp_path, costs, GatherLink([5, 5])) == (20,)
+    a.force_memory = False
     (tmp_path / distill_train.RUN_JSON).write_text(json.dumps(
         {"config": {"pipeline_cuts": [17]}}))
     assert distill._pipeline_cuts(a, tmp_path, costs, None) == (17,)     # a resume
@@ -637,6 +640,29 @@ def test_launch_routes_its_train_args(tmp_path, monkeypatch):
                          "--", "--pipeline-cut", "1"]) == 0
     assert seen == [(["a", "b"], ["--out", "o", "--pipeline-cut", "auto"], "ring"),
                     (["a", "b"], ["--pipeline-cut", "1"], "jaccl")]
+
+
+def test_launch_exits_by_the_runs_own_record(tmp_path, monkeypatch):
+    """mlx.launch exits 0 whatever its ranks did: the launch is done only
+    when every stage's state says so, else 1 (a rerun resumes)."""
+    import subprocess
+
+    from vqlab.fit import distill_train, pipeline_launch
+    monkeypatch.setattr(pipeline_launch, "command", lambda names, args, backend: ["mlx.launch"])
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, check: subprocess.CompletedProcess(argv, 0))
+    argv = ["launch", "--boxes", "a,b", "--", "--out", str(tmp_path), "--pipeline-cut", "1"]
+    assert distill.main(argv) == 1                      # no stage ever started
+    for name in ("0-1", "1-2"):
+        (tmp_path / distill_train.STAGES_DIR / name).mkdir(parents=True)
+        distill_train.State(step=2, done=name == "0-1").write(
+            tmp_path / distill_train.STAGES_DIR / name)
+    assert distill.main(argv) == 1                      # one stage unfinished
+    distill_train.State(step=2, done=True).write(tmp_path / distill_train.STAGES_DIR / "1-2")
+    assert distill.main(argv) == 0
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, check: subprocess.CompletedProcess(argv, 3))
+    assert distill.main(argv) == 3                      # mlx.launch's own failure
 
 
 def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(

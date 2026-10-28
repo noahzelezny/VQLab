@@ -80,6 +80,12 @@ def test_snapshots_score_in_place_in_one_ladder_and_pair_against_the_base(
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     run = _run(tmp_path)
     assert KS.kept_steps(run) == [2, 4]
+    # a pipelined run keeps its snapshots in its stage sub-runs (the same steps in each)
+    pipe = tmp_path / "pipe" / distill_train.STAGES_DIR
+    for name in ("0-1", "1-2"):
+        (pipe / name / distill_train.SNAPSHOT_DIR).mkdir(parents=True)
+        (pipe / name / distill_train.SNAPSHOT_DIR / "step_000003.safetensors").touch()
+    assert KS.kept_steps(tmp_path / "pipe") == [3]
     cache = _caches(tmp_path)
     calls = _fake_ladder(monkeypatch, cache)
     assert KS.main(_argv(run, cache, tmp_path, "--split", "copy")) == 0

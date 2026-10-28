@@ -65,3 +65,14 @@ def test_command_writes_the_hostfile_and_starts_train(tmp_path, monkeypatch, bac
                                            "--pipeline-cut", "auto"]
     with pytest.raises(DistillError, match="--pipeline-cut"):
         L.command(["first", "second"], ["--out", "o"], backend)
+    with pytest.raises(DistillError, match="--out"):
+        L.command(["first", "second"], ["--pipeline-cut=auto"], backend)
+
+
+def test_flag_values_read_both_spellings():
+    args = ["--out=the run", "--pipeline-cut", "auto", "--micro-rows"]
+    assert L.out_dir(args) == "the run"
+    assert L.flag_value(args, "--pipeline-cut") == "auto"
+    assert L.flag_value(args, "--micro-rows") is None        # no value follows
+    with pytest.raises(DistillError, match="--out"):
+        L.out_dir(["--pipeline-cut", "1"])

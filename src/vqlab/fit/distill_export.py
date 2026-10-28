@@ -335,8 +335,8 @@ def tuned_bytes(model_dir: Path, spec: str | None) -> int:
     run, _ = parse_tuned_spec(spec)
     rec = read_json(run / distill_train.RUN_JSON)
     base = Artifact.open(model_dir)
-    init = run / distill_train.INIT
-    init_head = read_header(init) if init.exists() else {}
+    init_head = {k: v for f in distill_train.init_files(run) if f.exists()
+                 for k, v in read_header(f).items()}
     total = 0
     for k, name in rec["dtypes"].items():
         size = getattr(mx, name).size
@@ -630,12 +630,12 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     they all pass, before the first byte."""
     run, out = Path(run), Path(out)
     rec = read_json(run / distill_train.RUN_JSON)
-    state = distill_train.State.read(run) or distill_train.State()
+    state = distill_train.run_state(run)
     plain = materialized(rec)
     if at_init and not plain:
         raise DistillError("--init exports the step-0 params, which are the base itself "
                            "unless the run is materialized (a probe group)")
-    final = (dict(mx.load(str(run / distill_train.INIT))) if at_init
+    final = (distill_train.initial_params(run) if at_init
              else distill_train.tuned_params(run, step, checkpointer(run)))
     base = Path(base or rec["artifact"])
     if not trained_on(base, rec, run):
@@ -648,7 +648,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     if before_write is not None:
         before_write()
     dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
-    init = dict(mx.load(str(run / distill_train.INIT)))
+    init = distill_train.initial_params(run)
     # a disk-streamed vq-latent run's latents, already codes (stream_train)
     coded = {k: final.pop(k) for k in list(final) if k not in dtypes}
     new = distill_train.storage_cast(final, dtypes)

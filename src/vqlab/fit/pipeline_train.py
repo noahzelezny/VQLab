@@ -142,17 +142,20 @@ CUT_SEARCH_STEPS = 60      # bisections of the load: 2^-60 of the first bracket
 
 
 def choose_cuts(layer_bytes: Sequence[float], head_bytes: float,
-                budgets: Sequence[float]) -> list[int]:
+                budgets: Sequence[float], fit: bool = True) -> list[int]:
     """The cuts (first layer of every stage after the first) that split the
     layers into len(budgets) contiguous stages minimizing the largest
     stage's share of its own box's budget (bytes a step holds per layer,
     plus the head on the last stage). Bisects the load; at a load, the
     stages are filled greedily in order, which is optimal for contiguous
     stages since filling an earlier one only helps the later ones. Raises
-    ValueError if no split fits every budget."""
+    ValueError if no split fits every budget, unless not `fit` (a run under
+    --force-memory: the split still balances the shares, over budget)."""
     n, k = len(layer_bytes), len(budgets)
     if not 1 < k <= n:
         raise ValueError(f"{k} stages cannot split {n} layers")
+    if min(budgets) <= 0:
+        raise ValueError(f"a budget is {min(budgets):.2f}: a machine has no room for a stage")
 
     def fill(load: float) -> list[int] | None:
         i, cuts = 0, []
@@ -171,7 +174,7 @@ def choose_cuts(layer_bytes: Sequence[float], head_bytes: float,
         mid = (lo + hi) / 2
         lo, hi = (lo, mid) if fill(mid) else (mid, hi)
     cuts = fill(hi)
-    if cuts is None or hi > 1.0:
+    if cuts is None or (fit and hi > 1.0):
         raise ValueError(f"no split fits: the best needs {hi:.2f}x a budget")
     return cuts
 
@@ -600,16 +603,57 @@ class Pipelined:
         return self._from_last([0.0] * len(canaries))
 
 
+class StageCheckpointer(distill_train.WholeCheckpointer):
+    """A stage sub-run's WholeCheckpointer whose resume is agreed across the
+    ranks: the ranks checkpoint the same steps, but a kill (a crash on one
+    rank ends every other, mlx.launch; a queue stop) lands between one
+    rank's commit and the next's, so one stage can hold step s+1 and
+    another s. Resumed apart, the ranks would draw different batches and
+    train on each other's hiddens silently. Every rank takes the lowest
+    committed step; a rank past it rolls back to that step's retained
+    checkpoint (its newer checkpoints, snapshots and canary records
+    dropped; to step 0, the run's start), or refuses when the checkpoint is
+    gone or its best params are past the step."""
+
+    def __init__(self, run: Path, strategy: distill_train.Resumable, keep: int, link: Link
+                 ) -> None:
+        super().__init__(run, strategy, keep)
+        self.link = link
+
+    def resume(self) -> distill_train.State:
+        state = distill_train.State.read(self.run) or distill_train.State()
+        agreed = int(min(self.link.gather(float(state.step))))
+        if agreed < state.step:
+            self._roll_back(state, agreed)
+        return super().resume()
+
+    def _roll_back(self, state: distill_train.State, step: int) -> None:
+        """Commit `step` in place of state.step (super().resume then drops
+        the newer checkpoints and loads this one)."""
+        where = f"{self.run}: committed step {state.step}, another pipeline rank {step}"
+        if step and step not in self._files():
+            raise DistillError(f"{where}; its checkpoint is no longer kept, so the ranks "
+                               f"cannot resume together; give a new --out")
+        if state.best_step > step:
+            raise DistillError(f"{where}; its best params are step {state.best_step}'s, "
+                               f"which the ranks cannot re-reach together; give a new --out")
+        for s in range(step + 1, state.step + 1):
+            distill_train.snapshot(self.run, s).unlink(missing_ok=True)
+        state.step, state.stopped, state.done = step, None, False
+        state.canary = [c for c in state.canary if c[0] <= step]
+        state.write(self.run)
+
+
 def pipelined(model: nn.Module, cfg: TrainConfig, run: Path, rank: int, link: Link
               ) -> distill_train.Build:
     """distill_train.train's Build for this rank: `Pipelined` saved by a
-    WholeCheckpointer in its stage's own sub-run (stage_dir), which holds
+    StageCheckpointer in its stage's own sub-run (stage_dir), which holds
     its params, Adam state, snapshots, best and final; export unions them
     (distill_train.tuned_params)."""
     def build(init: dict[str, mx.array], dtypes: dict
-              ) -> tuple[Pipelined, distill_train.WholeCheckpointer]:
+              ) -> tuple[Pipelined, StageCheckpointer]:
         s = Pipelined(model, cfg, init, dtypes, rank, link)
-        return s, distill_train.WholeCheckpointer(run, s, cfg.keep_ckpts)
+        return s, StageCheckpointer(run, s, cfg.keep_ckpts, link)
     return build
 
 
