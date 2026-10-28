@@ -193,6 +193,10 @@ def boxes() -> dict:
         hostname  = "box-b"                         # optional: its short hostname, if
                                                     # neither NAME nor the ssh host
                                                     # (vision-smoke --knurlogic NAME needs it)
+        ips       = ["192.0.2.2"]                   # optional: the address(es) a pipelined
+                                                    # run's ring connects over (`fit distill
+                                                    # launch`; default: the ssh host when it
+                                                    # is an address)
 
     `teachers` makes `teachers()` resolve to the box's local copy when
     running ON that box (see `this_box`), so minibase / fit-moe read local
@@ -229,12 +233,13 @@ def _box_keys(name: str, b: dict) -> set[str]:
     remote = str(b.get("ssh", "")).lower()
     host = remote.split("@")[-1]
     keys = {name.lower(), str(b.get("hostname", "")).lower(), remote, host}
-    if not _is_ip(host):                     # 192.0.2.2 has no short name
+    if not is_ip(host):                     # 192.0.2.2 has no short name
         keys.add(host.split(".")[0])
     return {k for k in keys if k}
 
 
-def _is_ip(host: str) -> bool:
+def is_ip(host: str) -> bool:
+    """Whether `host` is an IP address (bracketed IPv6 too), not a name."""
     try:
         ipaddress.ip_address(host.strip("[]"))
     except ValueError:

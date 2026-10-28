@@ -1,0 +1,94 @@
+"""Start a pipelined `fit distill train` across machines: mlx.launch's ring
+hostfile built from vqlab.config's [boxes], one rank per stage, in stage
+order.
+
+    vqlab fit distill launch --boxes NAME,NAME [--dry-run] -- <train args>
+
+Each named box needs, in its [boxes.NAME] table, `ssh` (what mlx.launch
+connects to) and the address the ring talks over: `ips` (a list), else the
+`ssh` host itself when that is an address. The interpreter is the boxes'
+shared `python` (one path for all, since mlx.launch takes one), else this
+process's own. Nothing here names a machine: every value comes from the
+config. Every path in the train args must resolve the same on every box
+(configured shared storage), since each rank opens the artifact, the
+targets and its stage's sub-run under --out itself.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from vqlab import config
+from vqlab.fit.vq_train import DistillError
+
+HOSTFILE_DIR = "pipeline-launch"     # under the scratch root: the hostfiles written
+
+
+def ring_hosts(names: Sequence[str], boxes: Mapping[str, dict]) -> list[dict]:
+    """mlx.launch's host entries for the boxes `names`, in rank order
+    (rank r runs stage r): {"ssh": ..., "ips": [...]}. Refuses a box the
+    config lacks, one without `ssh`, and one with no address to ring over."""
+    if len(names) < 2:
+        raise DistillError("a pipelined run needs two or more --boxes, one per stage")
+    hosts = []
+    for name in names:
+        b = boxes.get(name)
+        if b is None or not b.get("ssh"):
+            raise DistillError(f"box {name!r} has no [boxes.{name}] ssh in "
+                               f"{config.config_file()}")
+        host = str(b["ssh"]).split("@")[-1]
+        ips = list(b.get("ips") or ([host] if config.is_ip(host) else []))
+        if not ips:
+            raise DistillError(f"[boxes.{name}] needs `ips`, the address(es) the ring "
+                               f"connects over (its ssh host {host!r} is a name)")
+        hosts.append({"ssh": str(b["ssh"]), "ips": ips})
+    return hosts
+
+
+def interpreter(names: Sequence[str], boxes: Mapping[str, dict]) -> str:
+    """The python every rank runs: the boxes' one `python`, else this
+    process's (refused when the boxes name different ones)."""
+    named = {boxes[n].get("python") for n in names} - {None}
+    if len(named) > 1:
+        raise DistillError(f"--boxes {','.join(names)} name different `python`s; "
+                           f"mlx.launch starts every rank with one")
+    return named.pop() if named else sys.executable
+
+
+def mlx_launch() -> str:
+    """mlx.launch beside this interpreter, else on PATH."""
+    beside = Path(sys.executable).with_name("mlx.launch")
+    found = str(beside) if beside.exists() else shutil.which("mlx.launch")
+    if not found:
+        raise DistillError("mlx.launch is not installed beside this interpreter or on PATH")
+    return found
+
+
+def write_hostfile(names: Sequence[str], hosts: list[dict]) -> Path:
+    """The ring hostfile under the scratch root, named for its boxes."""
+    path = config.scratch() / HOSTFILE_DIR / f"{'-'.join(names)}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"backend": "ring", "hosts": hosts}, indent=1))
+    return path
+
+
+def launch_argv(hostfile: Path, python: str, cwd: Path, train_args: Sequence[str]
+                ) -> list[str]:
+    """The mlx.launch command starting `fit distill train` on every host."""
+    return [mlx_launch(), "--backend", "ring", "--hostfile", str(hostfile),
+            "--python", python, "--cwd", str(cwd), "--",
+            "-m", "vqlab.fit.distill", "train", *train_args]
+
+
+def command(names: Sequence[str], train_args: Sequence[str]) -> list[str]:
+    """Write the ring hostfile for the boxes `names` (rank order = stage
+    order) -> the mlx.launch command that starts the run from this
+    directory. Refuses train args without --pipeline-cut."""
+    if "--pipeline-cut" not in train_args:
+        raise DistillError("give the train args --pipeline-cut N[,N...] or auto")
+    boxes = config.boxes()
+    return launch_argv(write_hostfile(names, ring_hosts(names, boxes)),
+                       interpreter(names, boxes), Path.cwd(), train_args)

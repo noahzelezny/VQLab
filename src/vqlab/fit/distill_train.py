@@ -1066,7 +1066,8 @@ class WholeCheckpointer:
 
 
 def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = None,
-            save: bool = True) -> tuple[dict[str, mx.array], dict]:
+            save: bool = True, owns: Callable[[str], bool] | None = None
+            ) -> tuple[dict[str, mx.array], dict]:
     """The run's fp32 initial values (init.safetensors, written on the first
     call) and the storage dtypes of the model's trainable parameters. A
     latent is in neither the file nor the dict: its start is recomputed
@@ -1077,11 +1078,13 @@ def initial(model: nn.Module, run: Path, start: Mapping[str, mx.array] | None = 
     holds; every other trainable starts from the base. Every strategy takes
     its masters from these values, so the run's step 0 is the source's
     tuned model, and the file keeps them for a resume (not `save`: a
-    --no-save run has no resume to keep them for)."""
+    --no-save run has no resume to keep them for). `owns` keeps only the
+    keys it accepts (a pipeline stage's: the others are never read)."""
     params, dtypes = masters(model)
     if (run / INIT).exists():
         return {k: v for k, v in mx.load(str(run / INIT)).items() if not is_latent(k)}, dtypes
-    params = {k: v for k, v in {**params, **(start or {})}.items() if not is_latent(k)}
+    params = {k: v for k, v in {**params, **(start or {})}.items()
+              if not is_latent(k) and (owns is None or owns(k))}
     if save:
         save_tensors(run / INIT, params)
     return params, dtypes
@@ -1187,7 +1190,8 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
           canaries: Sequence[Targets | Bucketed], log: Callable[..., None],
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
           memory_record: dict | None = None, write_record: dict | None = None,
-          start: Mapping[str, mx.array] | None = None) -> State:
+          start: Mapping[str, mx.array] | None = None,
+          owns: Callable[[str], bool] | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` (one cache, or a length-bucketed set drawn by its
     `BucketSchedule`) into `run`, resuming from its latest checkpoint, with the
@@ -1202,11 +1206,12 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     begins from in place of the base's (`initial`, `--init-from`). Such a
     run's Adam starts fresh: a snapshot, best and final keep no moments, and
     the ones a retained checkpoint keeps describe the source's data and lr,
-    not this run's; bias-corrected Adam needs no warm state."""
+    not this run's; bias-corrected Adam needs no warm state. `owns` limits
+    the run to the params it accepts (`initial`: a pipeline stage's)."""
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
-    init, dtypes = initial(model, run, start, save=not cfg.no_save)
+    init, dtypes = initial(model, run, start, save=not cfg.no_save, owns=owns)
     strategy, ckpt = (build or in_memory(model, cfg, run))(init, dtypes)
     ckpt = StateCheckpointer(run) if cfg.no_save else ckpt
     state = ckpt.resume()
@@ -1612,6 +1617,45 @@ def memory_estimate(artifact_bytes: int, tokens: int, stream: str = "",
     seeded = (int(artifact_bytes * fixed + per_1k * GIB * shape * tokens / 1024)
               + latent_bytes + trained + extra)
     return int(seeded * MEASURED_MARGIN) if stream in MARGINED_SEEDS else seeded
+
+
+class StageCosts(NamedTuple):
+    """The in-memory step's seeded estimate (`memory_estimate`, mode "")
+    apportioned for a pipeline split (pipeline_train.choose_cuts prices a
+    stage by these): each decoder layer its weights x the fixed
+    coefficient plus its share of the activation and trained-state terms;
+    the head (the top-level tensors' weights x the coefficient, plus the
+    `extra` terms: the head's logits and loss) on the last stage; and the
+    boundary every stage holds besides, the received hiddens of a whole
+    batch and one microbatch's cotangent."""
+    layers: list[int]
+    head: int
+    boundary: int
+
+    def stage(self, lo: int, hi: int, last: bool) -> int:
+        """Bytes the stage of layers [lo, hi) holds at its step's peak."""
+        return sum(self.layers[lo:hi]) + (self.head if last else 0) + self.boundary
+
+
+def pipeline_boundary_bytes(hidden: int, rows: int, seq: int, micro_rows: int) -> int:
+    """What a pipeline stage holds at its cut besides its layers: a whole
+    batch's received hiddens (a later stage keeps them across the GPipe
+    wait) and one microbatch's cotangent, bf16."""
+    return (rows + min(rows, max(1, micro_rows))) * seq * hidden * mem_estimate.BF16_BYTES
+
+
+def stage_costs(layer_weights: Mapping[int, int], tokens: int, shape: float, extra: int,
+                trained: int, boundary: int) -> StageCosts:
+    """`layer_weights` (text weight bytes per decoder layer, -1 the top
+    level: core.artifacts.artifact.text_layer_bytes) priced as the in-memory
+    step at `tokens` positions -> StageCosts. Activations and the trained
+    state are spread evenly over the layers (the seeds measure only their
+    sum); a run's measured step peak replaces this once a stage has one."""
+    fixed, per_1k = ESTIMATE_COEFFS[""]
+    n = max(layer_weights) + 1
+    body = (per_1k * GIB * shape * tokens / 1024 + trained) / n
+    return StageCosts([int(layer_weights.get(i, 0) * fixed + body) for i in range(n)],
+                      int(layer_weights.get(-1, 0) * fixed) + extra, boundary)
 
 
 # ---------------------------------------------------------------- writes

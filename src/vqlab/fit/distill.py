@@ -510,14 +510,11 @@ def _report(d: Path, meta: dict | None) -> None:
 
 
 # ================================================================== train
-def cmd_train(a) -> int:
-    """One distillation run (distill_train.train) into --out, resumed by
-    re-running the same command: the run record is checked or written, the
-    trainable tensors proven exportable, the graph's parity with the runtime
-    gated, then the loop runs."""
+def _train_config(a) -> distill_train.TrainConfig:
+    """The run's TrainConfig from `fit distill train`'s flags."""
     groups = vq_train.parse_groups(a.train)
     rank = (a.lora_rank or DEFAULT_LORA_RANK) if groups & vq_train.LORA_GROUPS else 0
-    cfg = distill_train.TrainConfig(
+    return distill_train.TrainConfig(
         groups=groups, steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         lora_rank=rank, lora_alpha=(a.lora_alpha or 2.0 * rank) if rank else 0.0,
         lora_lr=(DEFAULT_LORA_LR if a.lora_lr is None else a.lora_lr) if rank else 0.0,
@@ -535,7 +532,15 @@ def cmd_train(a) -> int:
         reassign_every=a.reassign_every, latent_lr=a.latent_lr, page_dir=a.page_dir or "",
         latent_dtype=a.latent_dtype, latent_opt=a.latent_opt,
         latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "",
-        no_save=a.no_save)
+        no_save=a.no_save, micro_rows=a.micro_rows if a.pipeline_cut else 0)
+
+
+def cmd_train(a) -> int:
+    """One distillation run (distill_train.train) into --out, resumed by
+    re-running the same command: the run record is checked or written, the
+    trainable tensors proven exportable, the graph's parity with the runtime
+    gated, then the loop runs."""
+    cfg = _train_config(a)
     latent = vq_train.Group.VQ_LATENT in cfg.groups
     deferred = latent and cfg.stream == "disk"
     _refuse_train(cfg, a)
@@ -558,6 +563,8 @@ def cmd_train(a) -> int:
     sizes, largest = (_latent_sizes(art, vq_train.parse_layers(cfg.latent_layers))
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     trained = _trained_sizes(art, cfg)
+    if a.pipeline_cut:
+        return _train_pipelined(a, cfg, art, tg, sched, canaries, trained)
     mem = _train_guard(a, cfg, art, tg, sched, canaries,
                        distill_train.State.read(run) if run.exists() else None,
                        largest if cfg.stream == "disk" else sizes.latent_weights, trained)
@@ -641,6 +648,140 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
         art.size(), distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len), vocab,
         distill_train.activation_scale(art.config), dense))
     return memory.guard(max(est), "this training step", a.force_memory, _log)
+
+
+def _stage_costs(cfg: distill_train.TrainConfig, art, tg, sched,
+                 trained: distill_train.TrainedSizes) -> distill_train.StageCosts:
+    """The per-layer, head and boundary bytes of the dearest step shape this
+    run can take (`step_shapes`), priced as the in-memory step is
+    (distill_train.stage_costs): what choose_cuts splits and each stage's
+    guard checks."""
+    from vqlab.core.artifacts.artifact import text_layer_bytes
+    from vqlab.family.model_loader import vocab_size
+    vocab, hidden = vocab_size(art.config), text_config(art.config)["hidden_size"]
+    weights = text_layer_bytes(art.dir)
+    state = distill_train.trained_bytes(*trained.held(""))
+    costs = [distill_train.stage_costs(
+        weights, seq * rows, distill_train.activation_scale(art.config),
+        distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config,
+                                  seq, vocab, trained.upcast_width),
+        state, distill_train.pipeline_boundary_bytes(hidden, rows, seq, cfg.micro_rows))
+        for seq, rows in distill_train.step_shapes(tg, sched, cfg.batch_size)]
+    return max(costs, key=lambda c: sum(c.layers) + c.head + c.boundary)
+
+
+def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple[int, ...]:
+    """--pipeline-cut's cuts: as given, else the recorded ones of the run
+    being resumed, else choose_cuts against every rank's free memory
+    (gathered, so every rank picks the same cuts)."""
+    from vqlab.fit import pipeline_train
+    if a.pipeline_cut != "auto":
+        return tuple(int(c) for c in a.pipeline_cut.split(","))
+    top = run / distill_train.RUN_JSON
+    recorded = read_json(top)["config"].get("pipeline_cuts") if top.exists() else None
+    if recorded:
+        _log(f"pipeline: resuming at the recorded cuts {recorded}")
+        return tuple(recorded)
+    free = [g * GIB - costs.boundary for g in link.gather(memory.usable_bytes() / GIB)]
+    try:
+        cuts = pipeline_train.choose_cuts(costs.layers, costs.head, free)
+    except ValueError as e:
+        raise memory.TooLargeForMachine(f"no pipeline split fits these machines: {e}") from e
+    _log(f"pipeline: auto cuts {cuts} for free memory "
+         f"{', '.join(f'{f / GIB:.1f}' for f in free)} GiB")
+    return tuple(cuts)
+
+
+def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int,
+                   every: dict, flat: dict, sched) -> None:
+    """A pipelined run's records, checked or written as a run's are: the
+    top-level run.json (every trainable; `stages` names the sub-runs; rank 0
+    writes it) and this rank's stage's own (its trainables and `stage`),
+    which a resume, require_saved and export read per stage."""
+    from vqlab.family.model_loader import vocab_size
+    from vqlab.fit import pipeline_train
+    run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
+    n_layers, (lo, hi) = plan[0].n_layers, (plan[rank].lo, plan[rank].hi)
+    data = sched.as_json() if sched else None
+    canary_paths = [Path(c) for c in a.canary_cache]
+    top, rec = (distill_train.run_record(artifact, cache, canary_paths, cfg,
+                                         {k: v.dtype for k, v in d.items()}, n_layers, None,
+                                         data) for d in (every, flat))
+    top["stages"] = [pipeline_train.stage_dir(Path(), st).as_posix() for st in plan]
+    rec["stage"] = [lo, hi]
+    if not distill_train.check_run_record(run, top) and rank == 0:
+        run.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(run / distill_train.RUN_JSON, top)
+    sub = pipeline_train.stage_dir(run, plan[rank])
+    if not distill_train.check_run_record(sub, rec):
+        distill_train.check_exportable(artifact, flat, rec["trainable"])
+        heads = [targets.Targets.load(c, rows=1, prefix=cfg.prefix)
+                 for c in targets.cache_dirs(cache)]
+        if max(h.max_index() for h in heads) >= vocab_size(art.config):
+            raise DistillError("the targets index tokens beyond the student's "
+                               "vocabulary (a different tokenizer?)")
+        rec["parity"] = {"skipped": "pipelined: no whole model on one rank"}
+        sub.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(sub / distill_train.RUN_JSON, rec)
+
+
+def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: list,
+                     trained: distill_train.TrainedSizes) -> int:
+    """This rank's stage of a pipelined run (pipeline_train.Pipelined),
+    started under mlx.launch: the cuts chosen or read back, the stage's
+    step priced and guarded before anything loads, the model loaded lazily
+    and only this stage's weights read (`hold`), the top-level run record
+    (rank 0 writes it; it names the stages) and the stage's own record
+    checked or written, then the loop into the stage's sub-run, its memory
+    pause agreed with every rank (`coordinated`)."""
+    import mlx.core as mx
+
+    from vqlab.family.model_loader import load_artifact
+    from vqlab.fit import pipeline_train
+    if a.parity_tokens:
+        raise DistillError("a pipelined run holds no whole model to take the parity gate "
+                           "on: give --parity-tokens 0, after taking the gate on one machine "
+                           "(--steps 0 --parity-tokens N into another --out)")
+    if a.init_from:
+        raise DistillError("--init-from is not taken by a pipelined run yet")
+    run = Path(a.out)
+    group = mx.distributed.init(strict=True)
+    link, rank = pipeline_train.MxLink(group), group.rank()
+    costs = _stage_costs(cfg, art, tg, sched, trained)
+    cfg = dataclasses.replace(cfg, pipeline_cuts=_pipeline_cuts(a, run, costs, link))
+    pipeline_train.check_pipelined(cfg)
+    n_layers = text_config(art.config)["num_hidden_layers"]
+    plan = pipeline_train.stages(cfg.pipeline_cuts, n_layers)
+    if len(plan) != group.size():
+        raise DistillError(f"--pipeline-cut makes {len(plan)} stages; mlx.launch started "
+                           f"{group.size()} ranks")
+    sub = pipeline_train.stage_dir(run, plan[rank])
+    lo, hi = plan[rank].lo, plan[rank].hi
+    prior = distill_train.State.read(sub) if sub.exists() else None
+    peak = prior.memory.get("step_peak_bytes") if prior else None
+    need = (distill_train.memory_estimate(0, 0, measured_peak=peak) if peak
+            else costs.stage(lo, hi, plan[rank].last))
+    mem = memory.guard(need, f"pipeline stage [{lo},{hi})", a.force_memory, _log)
+    model, _ = load_artifact(Path(a.artifact), lazy=True)
+    if cfg.lora_rank:
+        _add_lora(model, cfg, art, trained.held("")[0])
+    vq_train.unfreeze(model, cfg.groups)
+    stage = pipeline_train.stage_of(model, cfg, rank)
+    _log(f"rank {rank}/{group.size()}: stage [{lo},{hi}) read "
+         f"{pipeline_train.hold(model, stage) / GIB:.2f} GiB of weights")
+    every = distill_train.flat_trainable(model)          # lazy: names and dtypes only
+    flat = {k: v for k, v in every.items() if stage.owns(k)}
+    writes = _write_guard(cfg, distill_train.RunSizes(4 * sum(v.size for v in flat.values()),
+                                                     0, 0, 0), a)
+    _stage_records(a, cfg, art, plan, rank, every, flat, sched)
+    _log(f"{len(tg)} target rows x {tg.seq_len}, stages "
+         f"{[f'{st.lo}-{st.hi}' for st in plan]}, micro-rows {cfg.micro_rows}")
+    watch = pipeline_train.coordinated(
+        memory.step_watchdog("training", a.force_memory, mem, _log), link)
+    distill_train.train(model, tg, sub, cfg, canaries, _log,
+                        pipeline_train.pipelined(model, cfg, sub, rank, link), watch, mem,
+                        writes, owns=stage.owns)
+    return 0
 
 
 def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State | None,
@@ -1018,6 +1159,19 @@ def _train_write_args(r: argparse.ArgumentParser) -> None:
                         "exports or scores from it")
 
 
+def _train_pipeline_args(r: argparse.ArgumentParser) -> None:
+    """`fit distill train`'s pipeline-parallel flags."""
+    r.add_argument("--pipeline-cut", metavar="N[,N...]|auto",
+                   help="pipeline-parallel: one rank per stage under mlx.launch (`fit "
+                        "distill launch` starts it across [boxes]); the first layer of "
+                        "every stage after the first, or auto: cut where each stage's "
+                        "priced step bytes take the same share of its own machine's "
+                        "free memory (a resume keeps the recorded cut)")
+    r.add_argument("--micro-rows", type=int, default=1, metavar="N",
+                   help="pipelined: rows per microbatch (the GPipe schedule's unit; "
+                        "fewer rows, less memory per stage, more sends)")
+
+
 def _train_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s flags."""
     r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
@@ -1166,7 +1320,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "(FINDINGS IV.1; opt-in per family)")
     r.add_argument("--parity-tokens", type=int, default=16,
                    help="tokens for the graph-vs-runtime logit check (0: skip, e.g. on "
-                        "CPU)")
+                        "CPU; a pipelined run needs 0)")
     r.add_argument("--parity-tol", type=float, default=1e-2,
                    help="max |logit diff| / max |logit| allowed")
     r.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
@@ -1174,6 +1328,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="skip the memory preflight, limit and watchdog (recorded in "
                         "state.json)")
     _train_write_args(r)
+    _train_pipeline_args(r)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1210,12 +1365,33 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--allow-heavy-writes", action="store_true",
                    help="export past --max-write-gb anyway")
     e.set_defaults(device="gpu")              # export writes; it has no --device
+    la = sub.add_parser("launch", help="start a pipelined `train` across [boxes] "
+                                       "(mlx.launch, ring backend)")
+    la.add_argument("--boxes", required=True, metavar="NAME,NAME[,...]",
+                    help="the [boxes] that run the stages, in stage order")
+    la.add_argument("--dry-run", action="store_true",
+                    help="write the hostfile and print the command; start nothing")
+    la.add_argument("train_args", nargs=argparse.REMAINDER,
+                    help="-- then the `train` args (with --pipeline-cut)")
+    la.set_defaults(device="gpu")             # the ranks pick their own; launch has none
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 
 
+def cmd_launch(a) -> int:
+    """A pipelined `train` started on every box at once (pipeline_launch)."""
+    import subprocess
+
+    from vqlab.fit import pipeline_launch
+    args = a.train_args[1:] if a.train_args[:1] == ["--"] else a.train_args
+    argv = pipeline_launch.command(a.boxes.split(","), args)
+    _log(f"pipeline launch: {' '.join(argv)}")
+    return 0 if a.dry_run else subprocess.run(argv, check=False).returncode
+
+
 COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,
-            "targets-merge": cmd_targets_merge, "train": cmd_train, "export": cmd_export}
+            "targets-merge": cmd_targets_merge, "train": cmd_train, "export": cmd_export,
+            "launch": cmd_launch}
 
 
 def main(argv=None) -> int:

@@ -591,6 +591,119 @@ def test_a_lora_train_run_through_the_command(tmp_path, monkeypatch):
     assert {k.rsplit(".", 1)[-1] for k in rec["trainable"]} == {"lora_a", "lora_b"}
 
 
+PIPE_TRAIN = ["--train", "lora-attn", "--steps", "3", "--lora-rank", "2", "--lr", "1e-3",
+              "--device", "cpu", "--parity-tokens", "0", "--batch-size", "2"]
+
+
+class GatherLink:
+    """`Link.gather` with fixed free memory per rank, in GiB."""
+
+    def __init__(self, free_gib):
+        self.free = free_gib
+
+    def gather(self, value):
+        del value
+        return self.free
+
+
+def test_pipeline_cuts_are_given_chosen_by_free_memory_or_read_back(tmp_path, monkeypatch):
+    import argparse
+
+    from vqlab.fit import distill_train
+    from vqlab.util.fs import GIB
+    costs = distill_train.StageCosts([GIB] * 40, 0, 0)
+    a = argparse.Namespace(pipeline_cut="12,30")
+    assert distill._pipeline_cuts(a, tmp_path, costs, None) == (12, 30)
+    a.pipeline_cut = "auto"
+    monkeypatch.setattr("vqlab.core.box.memory.usable_bytes", lambda: 0)
+    assert distill._pipeline_cuts(a, tmp_path, costs, GatherLink([10, 30])) == (10,)
+    with pytest.raises(distill.memory.TooLargeForMachine, match="no pipeline split"):
+        distill._pipeline_cuts(a, tmp_path, costs, GatherLink([5, 5]))
+    (tmp_path / distill_train.RUN_JSON).write_text(json.dumps(
+        {"config": {"pipeline_cuts": [17]}}))
+    assert distill._pipeline_cuts(a, tmp_path, costs, None) == (17,)     # a resume
+
+
+def test_a_pipelined_train_takes_no_parity_gate(tmp_path, monkeypatch):
+    import numpy as np
+
+    from vqlab.selftest import synthetic_model as sm
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    cache = sm.tiny_targets(teacher, np.zeros((2, 16), dtype=np.int32), tmp_path / "t")
+    with pytest.raises(SystemExit, match="REFUSED: a pipelined run holds no whole model"):
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache), "--out",
+                      str(tmp_path / "run"), "--train", "lora-attn", "--device", "cpu",
+                      "--pipeline-cut", "1"])
+
+
+def test_launch_routes_its_train_args(tmp_path, monkeypatch):
+    from vqlab.fit import pipeline_launch
+    seen = []
+    monkeypatch.setattr(pipeline_launch, "command",
+                        lambda names, args: seen.append((names, args)) or ["mlx.launch"])
+    assert distill.main(["launch", "--boxes", "a,b", "--dry-run", "--", "--out", "o",
+                         "--pipeline-cut", "auto"]) == 0
+    assert seen == [(["a", "b"], ["--out", "o", "--pipeline-cut", "auto"])]
+
+
+def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
+        tmp_path, monkeypatch):
+    """`fit distill train --pipeline-cut auto` as two CPU ranks under
+    mlx.launch (tests/pipeline_rank.py: the CLI with the test loader):
+    the cut chosen and recorded, a top-level run.json naming the stages,
+    each stage's own run.json and an init holding only its params, and the
+    params export reads (the stages' union) equal to the same command run
+    in one process, bit for bit (one microbatch a step)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import mlx.core as mx
+    import numpy as np
+
+    from vqlab.fit import distill_train
+    from vqlab.selftest import synthetic_model as sm
+    launch = Path(sys.executable).with_name("mlx.launch")
+    if not launch.exists():
+        pytest.skip("mlx.launch is not installed beside this interpreter")
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    teacher, base = _plain_llama_artifact(tmp_path)
+    rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (4, 16)).astype(np.int32)
+    cache = sm.tiny_targets(teacher, rows, tmp_path / "targets")
+    common = ["train", "--artifact", str(base), "--targets", str(cache), *PIPE_TRAIN]
+
+    def load(path, lazy=False):
+        m = sm.tiny_lm()
+        m.load_weights(str(path / "model.safetensors"))
+        return m, None
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", load)
+    whole = tmp_path / "whole"
+    assert distill.main([*common, "--out", str(whole)]) == 0
+    pipe = tmp_path / "pipe"
+    tests = Path(__file__).resolve().parent
+    proc = subprocess.run(
+        [str(launch), "-n", "2", "--", sys.executable, str(tests / "pipeline_rank.py"),
+         *common, "--out", str(pipe), "--pipeline-cut", "auto", "--micro-rows", "2"],
+        capture_output=True, text=True, timeout=300, check=False,
+        env={**os.environ, "PYTHONPATH": str(tests.parent / "src"),
+             "VQLAB_SCRATCH": str(tmp_path)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    top = json.loads((pipe / distill_train.RUN_JSON).read_text())
+    assert top["config"]["pipeline_cuts"] == [1] and top["config"]["micro_rows"] == 2
+    assert top["stages"] == ["stages/0-1", "stages/1-2"]
+    for name, lo in (("0-1", 0), ("1-2", 1)):
+        sub = pipe / distill_train.STAGES_DIR / name
+        rec = json.loads((sub / distill_train.RUN_JSON).read_text())
+        assert rec["stage"][0] == lo and all(f"layers.{lo}." in k for k in rec["trainable"])
+        assert set(mx.load(str(sub / distill_train.INIT))) == set(rec["trainable"])
+    got = distill_train.tuned_params(pipe, 0)
+    ref = dict(mx.load(str(whole / distill_train.FINAL)))
+    assert set(got) == set(ref)
+    assert all(mx.array_equal(got[k], ref[k]).item() for k in ref)
+
+
 def test_latent_sizes_count_the_band_and_the_stored_codes():
     """_latent_sizes: weights per layer from the config, code bytes as the
     shards store them (packed K512 at 9 bits, not a uint16 per code; a

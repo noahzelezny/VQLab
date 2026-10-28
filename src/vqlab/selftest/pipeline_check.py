@@ -207,13 +207,16 @@ def loop_check(cuts: Sequence[int] = (1,), hybrid: bool = False, log: Callable[.
         for steps in (LOOP_RESUME, LOOP_STEPS):
             leg = dataclasses.replace(cfg, steps=steps)
             state = distill_train.train(student, targets, run, leg, [canary], quiet,
-                                        build=pipelined(student, leg, run, rank, link))
+                                        build=pipelined(student, leg, run, rank, link),
+                                        owns=stage.owns)
             student = loop_student(hybrid)  # the resume starts from a fresh process's model
         final = dict(mx.load(str(run / distill_train.FINAL)))
         losses = distill_train.losses(run)
         diff = param_diff(final, {k: ref_final[k] for k in final})
+        # the stage's init holds only its own params (`owns`), as its final does
+        init = set(mx.load(str(run / distill_train.INIT)))
         same = (losses == distill_train.losses(ref_run) and state.canary == ref.canary
-                and diff == 0.0 and len(final) > 0)
+                and diff == 0.0 and len(final) > 0 and init == set(final))
     log(f"rank {rank} stage [{stage.lo},{stage.hi}) loop: {len(final)} params, "
         f"{len(losses)} losses, max final param diff {diff:.2e}, "
         f"{'equal' if same else 'DIFFERENT'} to the in-memory run")

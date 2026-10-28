@@ -198,6 +198,22 @@ def test_tuned_params_refuses_an_unfinished_run(tmp_path):
         T.tuned_params(tmp_path, 0)
 
 
+def test_stage_costs_apportion_the_in_memory_estimate():
+    """The layers, head and boundary sum to the in-memory step's seeded
+    estimate plus the boundary; a layer costs its own weights' share."""
+    weights = {-1: 100 * GIB, 0: 10 * GIB, 1: 30 * GIB}
+    c = T.stage_costs(weights, 4096, 1.0, extra=GIB, trained=2 * GIB, boundary=7)
+    whole = T.memory_estimate(140 * GIB, 4096, "", extra=GIB, trained=2 * GIB)
+    assert abs(sum(c.layers) + c.head - whole) <= 3          # int rounding per term
+    fixed = T.ESTIMATE_COEFFS[""][0]
+    assert abs(c.layers[1] - c.layers[0] - 20 * GIB * fixed) <= 1
+    assert c.stage(0, 1, last=False) == c.layers[0] + 7
+    assert c.stage(1, 2, last=True) == c.layers[1] + c.head + 7
+    # a batch's hiddens kept plus one microbatch's cotangent, bf16
+    assert T.pipeline_boundary_bytes(64, rows=4, seq=10, micro_rows=1) == (4 + 1) * 10 * 64 * 2
+    assert T.pipeline_boundary_bytes(64, rows=2, seq=10, micro_rows=8) == (2 + 2) * 10 * 64 * 2
+
+
 def test_tuned_params_unions_a_pipelined_runs_stages(tmp_path):
     """A pipelined run's params are its stage sub-runs' together (each holds
     only its own layers'), the stages read in layer order; one unfinished
