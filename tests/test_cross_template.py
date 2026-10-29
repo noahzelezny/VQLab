@@ -55,10 +55,16 @@ def test_align_keeps_the_answer_ids_and_each_templates_prompt():
     assert a.answer == [10, 11, 12]
 
 
+def test_align_takes_the_students_own_answers_scored_under_the_teachers_template():
+    a = X.align(_rec("s", [10, 11], tok=STUDENT), TEACHER, STUDENT)   # on-policy text
+    assert a.teacher_prompt == [1, 2, 8, 3, 4] and a.student_prompt == [8, 3, 4]
+    assert a.answer == [10, 11]
+
+
 def test_align_refuses_what_does_not_line_up():
     assert "no messages" in X.align({"id": "x", "tokens": [1]}, TEACHER, STUDENT)
     bad_prompt = {**_rec("b", [10]), "tokens": [9, 9, 9, 9, 9, 10]}
-    assert "does not reproduce" in X.align(bad_prompt, TEACHER, STUDENT)
+    assert "neither template reproduces" in X.align(bad_prompt, TEACHER, STUDENT)
     assert "differ" in X.align(_rec("c", [10, 30]), TEACHER, STUDENT)   # an audio id
     other = Tok(system=False, opener=[3, 6])
     assert "assistant turn" in X.align(_rec("d", [10]), TEACHER, other)

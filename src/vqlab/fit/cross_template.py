@@ -4,10 +4,13 @@ template, the student trains on the same conversation under ITS OWN.
 `fit distill targets --text FILE --student-template DIR` (F215 did this by
 hand). A `generate` record carries its messages, the writer-template ids
 (`tokens`, the first `prompt_tokens` of them the prompt) and the answer.
-The teacher scores `prompt_w + answer` (its own template: how it was
-written); the student's row is `prompt_s + answer`, the same answer ids
-after its own prompt. Two templates of one tokenizer family share the
-vocabulary and merges, so the answer span is the SAME ids in both rows:
+The writer is the teacher (its own answers) or the student (on-policy: the
+student's answers, graded by the teacher); the stored prompt must be one of
+the two templates' renderings. The teacher scores `prompt_t + answer` under
+its own template whoever wrote it; the student's row is `prompt_s + answer`,
+the same answer ids after its own prompt. Two templates of one tokenizer
+family share the vocabulary and merges, so the answer span is the SAME ids
+in both rows:
 `align` asserts it token by token (an id the two vocabularies spell
 differently is a misaligned row, refused, never silently re-tokenized), and
 the teacher's top-k at the position predicting answer token i is copied to
@@ -80,21 +83,23 @@ class Aligned:
 
 def align(rec: dict, teacher_tok, student_tok) -> Aligned | str:
     """A `generate` record under both templates -> Aligned, or why it is
-    refused: no messages (written before records carried them), a writer
-    prompt the teacher's template does not reproduce, the two templates
-    opening the assistant turn differently (different thinking markup), or
-    an answer id the two vocabularies spell differently."""
+    refused: no messages (written before records carried them), a stored
+    prompt neither template reproduces (the writer is the teacher or the
+    student), the two templates opening the assistant turn differently
+    (different thinking markup), or an answer id the two vocabularies spell
+    differently."""
     if "messages" not in rec or "prompt_tokens" not in rec:
         return "no messages/prompt_tokens (re-run generate)"
     msgs, n = rec["messages"], int(rec["prompt_tokens"])
     pw, ans = [int(t) for t in rec["tokens"][:n]], [int(t) for t in rec["tokens"][n:]]
-    if chat_prompt(teacher_tok, msgs) != pw:
-        return "the teacher's template does not reproduce the stored prompt"
+    pt, ps = chat_prompt(teacher_tok, msgs), chat_prompt(student_tok, msgs)
+    if pw not in (pt, ps):
+        return "neither template reproduces the stored prompt"
     if generation_suffix(teacher_tok, msgs) != generation_suffix(student_tok, msgs):
         return "the templates open the assistant turn differently"
     if (teacher_tok.convert_ids_to_tokens(ans) != student_tok.convert_ids_to_tokens(ans)):
         return "an answer id differs between the vocabularies"
-    return Aligned(rec["id"], pw, chat_prompt(student_tok, msgs), ans)
+    return Aligned(rec["id"], pt, ps, ans)
 
 
 @dataclass
