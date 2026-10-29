@@ -934,13 +934,22 @@ def continuation(src: Path, cap: int) -> tuple[list[dict], list[Job]]:
     return finished, jobs
 
 
+def stamped_answers(path: Path) -> list[dict]:
+    """An answer file's answers, each carrying its `stop` (stop_of against
+    the file record's --max-tokens); one nothing says the stop of keeps
+    none, and a consumer that needs it refuses the record."""
+    cap = file_cap(path)
+    return [r if (s := stop_of(r, cap)) is None else {**r, "stop": s}
+            for r in read_answers(path)]
+
+
 def finished_answers(path: Path) -> tuple[list[dict], list[dict]]:
-    """An answer file's answers -> (the ones that did not stop at their cap,
-    the ones that did), by stop_of against the file record's --max-tokens
-    (one nothing says the stop of is kept)."""
-    cap, recs = file_cap(path), read_answers(path)
-    capped = [r for r in recs if stop_of(r, cap) == STOP_LENGTH]
-    return [r for r in recs if stop_of(r, cap) != STOP_LENGTH], capped
+    """An answer file's answers (`stamped_answers`) -> (the ones that did not
+    stop at their cap, the ones that did); one nothing says the stop of is
+    kept."""
+    recs = stamped_answers(path)
+    capped = [r for r in recs if r.get("stop") == STOP_LENGTH]
+    return [r for r in recs if r.get("stop") != STOP_LENGTH], capped
 
 
 def file_cap(path: Path) -> int | None:

@@ -25,7 +25,7 @@ A new directory (never in place) carrying `vqlab_provenance.json`: the fitter se
 
 ## Files
 - `additive_codebooks.py`: additive (residual) VQ library: M small codebooks whose sum replaces one large one
-- `cross_template.py`: cross-template targets (`targets --text --student-template`; answers that stopped at their cap are skipped and counted unless `--include-capped`): a conversation scored under the teacher's chat template, cached on the student's: answer span aligned and asserted id for id, prompt and framing at loss weight 0, the teacher's extra ids dropped and their mass refused past 1e-3
+- `cross_template.py`: cross-template targets (`targets --text --student-template`; answers that stopped at their cap are skipped and counted unless `--include-capped`; a finished answer gets its end-of-turn id back so the stop is a target, identity `answer_end`; one whose stop nothing says is refused): a conversation scored under the teacher's chat template, cached on the student's: answer span aligned and asserted id for id, prompt and framing at loss weight 0, the teacher's extra ids dropped and their mass refused past 1e-3
 - `distill.py`: `fit distill`: the command surface only (generate / targets / train / export), DistillError -> exit
 - `distill_export.py`: `fit distill export`: a run's tuned params into a NEW artifact, built in `<out>.partial` and renamed only after its build record (a stale partial is removed on rerun)
 - `distill_train.py`: THE distillation run: the loop, TrainConfig, State and loss log, fp32 masters, Adam, the tempered loss, canaries, Strategy / Checkpointer protocols with the in-memory pair, tuned_params, run record, export checks, parity gate

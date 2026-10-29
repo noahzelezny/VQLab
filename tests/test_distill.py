@@ -460,7 +460,7 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     for i, hold in enumerate([False, False, False, True]):
         msgs = [{"role": "user", "content": "x" * (i + 1)}]
         prompt = teacher.apply_chat_template(msgs, True, True)
-        recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs,
+        recs.append({"id": f"q{i}", "holdout": hold, "messages": msgs, "stop": "eos",
                      "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
     recs.append({**recs[0], "id": "cut", "stop": "length"})   # unfinished: skipped
     text.write_text("".join(json.dumps(r) + "\n" for r in recs))
@@ -473,10 +473,13 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     distill._score_cross(a, sm.tiny_lm(), teacher, text, out, None, {"teacher": "t"},
                          {"forced": True})
     t = targets.Targets.load(out)
-    assert t.tokens.shape == (3, 12) and t.tokens[0, :6].tolist() == [6, 3, 4, 20, 30, 40]
-    assert t.weights[0].tolist() == [0, 0, 1, 1, 1] + [0] * 7
+    eos = student.eos_token_id      # a finished answer's end-of-turn id is a target
+    assert t.tokens.shape == (3, 12)
+    assert t.tokens[0, :7].tolist() == [6, 3, 4, 20, 30, 40, eos]
+    assert t.weights[0].tolist() == [0, 0, 1, 1, 1, 1] + [0] * 6
     meta = json.loads((out / topk_cache.META).read_text())
-    assert meta["batch_sums"]["answer_positions"] == 9 and meta["loss_weights"] == "answer"
+    assert meta["batch_sums"]["answer_positions"] == 12 and meta["loss_weights"] == "answer"
+    assert meta["answer_end"] == "eos"
     # ids 94, 95 the student's vocabulary lacks, 21 named
     assert meta["drop_ids"] == [21, 94, 95]
     assert not np.isin(np.array(t.batch(range(3))[1]), [21, 94, 95])[
@@ -485,8 +488,8 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
     assert any("3 conversations" in m and "(1 stopped at their cap skipped" in m
                for m in said)
     lp = t.batch(range(1))[2]
-    assert float(mx.min(lp[0, 2:5])) > -100      # answer positions carry the teacher's top-k
-    assert np.all(np.array(lp[0, 5:]) == np.float16(-65504))
+    assert float(mx.min(lp[0, 2:6])) > -100      # answer positions carry the teacher's top-k
+    assert np.all(np.array(lp[0, 6:]) == np.float16(-65504))
 
 
 def test_latent_flags_need_vq_latent(tmp_path):
@@ -835,9 +838,10 @@ class _ChatTok:
 
 
 def _bucketed_cross(tmp_path, monkeypatch, answers, buckets=(8, 12), model=None):
-    """`_score_cross` under `buckets` over conversations of the given
-    (answer length, holdout) -> the out dir. The teacher's prompt is 5
-    ids, so a row needs 4 + answer positions."""
+    """`_score_cross` under `buckets` over finished conversations of the
+    given (answer targets, holdout) -> the out dir; the last target is the
+    end-of-turn id align appends. The teacher's prompt is 5 ids, so a row
+    needs 4 + answer positions."""
     import argparse
 
     import mlx_lm.utils
@@ -853,7 +857,8 @@ def _bucketed_cross(tmp_path, monkeypatch, answers, buckets=(8, 12), model=None)
     prompt = teacher.apply_chat_template(msgs, True, True)
     text.write_text("".join(json.dumps({
         "id": f"q{i}", "holdout": hold, "messages": msgs, "prompt_tokens": len(prompt),
-        "tokens": [*prompt, *range(20, 20 + n)]}) + "\n" for i, (n, hold) in enumerate(answers)))
+        "stop": "eos", "tokens": [*prompt, *range(20, 19 + n)]}) + "\n"
+        for i, (n, hold) in enumerate(answers)))
     a = argparse.Namespace(seq_len=1024, top_k=8, batch_size=2, seed=1234,
                            student_template=str(student_dir), force_memory=True,
                            drop_ids=None, include_capped=False)
@@ -880,7 +885,7 @@ def test_bucketed_cross_template_targets_keep_every_conversation_whole(tmp_path,
     assert long_.weights[0].sum() == 6                     # the whole answer, not clipped
     # the student's prompt is 3 ids: its last predicts answer token 0
     assert long_.weights[0].tolist() == [0, 0] + [1] * 6 + [0] * 4
-    assert long_.tokens[0, :9].tolist() == [6, 3, 4, *range(20, 26)]
+    assert long_.tokens[0, :9].tolist() == [6, 3, 4, *range(20, 25), _ChatTok.eos_token_id]
     for c, size in ((short, 8), (long_, 12)):
         meta = c.meta
         assert meta["seq_len"] == size and meta["buckets"] == [8, 12]

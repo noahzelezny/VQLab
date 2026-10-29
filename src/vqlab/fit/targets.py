@@ -77,7 +77,7 @@ BUCKETS = "buckets.json"     # a bucketed split's manifest
 # identity keys every merged split must share: what a run's objective and
 # vocabulary depend on (each cache meta's top_k is compared besides)
 MERGE_KEYS = ("teacher", "numerics", "source", "chat_wrapped", "student_template_sha256",
-              "loss_weights", "drop_ids")
+              "loss_weights", "drop_ids", "answer_end")
 BUCKET_RULE = ("each conversation whole in the smallest bucket whose row holds its "
                "prompt + answer under both templates; longer than the largest: dropped "
                "and counted, never clipped")

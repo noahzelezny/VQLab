@@ -16,6 +16,16 @@ differently is a misaligned row, refused, never silently re-tokenized), and
 the teacher's top-k at the position predicting answer token i is copied to
 the student's position predicting it (`Rows.remap`).
 
+END OF TURN. A locally generated answer is stored without the end-of-turn
+id it stopped on (a served one carries it), so an answer that ended there
+(`stop` eos) gets that id back unless it already ends on it (`ANSWER_END`):
+the position predicting it is a target like any other, and the student
+learns where the teacher stops. Without it no row ever trained the stop,
+and both F217 LoRA runs (teacher- and student-written) began looping by
+step 50 (HumanEval+ cap hits 1 -> 20-22). A capped answer keeps no end id:
+it did not stop; a record whose stop nothing says (written before `stop`,
+no file record naming its cap) is refused rather than trained either way.
+
 MASK. Every other position (the prompt, the template's framing, the row's
 padding) gets loss weight 0 (topk_cache.WEIGHTS). One conversation per row,
 never packed with another, so no position sees a second conversation
@@ -42,7 +52,7 @@ import mlx.core as mx
 import numpy as np
 
 from vqlab.core.source import topk_cache
-from vqlab.fit.selfgen import chat_prompt
+from vqlab.fit.selfgen import STOP_EOS, chat_prompt, stop_of
 from vqlab.fit.vq_train import DistillError
 
 log = logging.getLogger(__name__)
@@ -51,6 +61,7 @@ MAX_DROPPED_MASS = 1e-3     # the plan's refusal threshold, mean per answer posi
 MAX_REFUSED_FRAC = 0.02     # the plan's stop condition for misaligned rows
 FP16_MIN = -65504.0         # a dropped id's logprob: exp() is exactly 0
 PROMPT_FILLS = "the prompt fills the row"
+ANSWER_END = "eos"          # the targets identity's answer_end: finished answers end on EOS
 
 
 def drop_ids(teacher_tok, student_tok, also: Iterable[int] = ()) -> np.ndarray:
@@ -87,11 +98,19 @@ def align(rec: dict, teacher_tok, student_tok) -> Aligned | str:
     prompt neither template reproduces (the writer is the teacher or the
     student), the two templates opening the assistant turn differently
     (different thinking markup), or an answer id the two vocabularies spell
-    differently."""
+    differently (the end-of-turn id included: a finished answer ends on
+    it, see END OF TURN), or no `stop` (selfgen.stamped_answers fills it
+    from the file's cap)."""
     if "messages" not in rec or "prompt_tokens" not in rec:
         return "no messages/prompt_tokens (re-run generate)"
+    stop = stop_of(rec, None)
+    if stop is None:
+        return "no stop: finished or capped unknown (re-run generate)"
     msgs, n = rec["messages"], int(rec["prompt_tokens"])
     pw, ans = [int(t) for t in rec["tokens"][:n]], [int(t) for t in rec["tokens"][n:]]
+    eos = int(student_tok.eos_token_id)
+    if stop == STOP_EOS and ans[-1:] != [eos]:
+        ans.append(eos)
     pt, ps = chat_prompt(teacher_tok, msgs), chat_prompt(student_tok, msgs)
     if pw not in (pt, ps):
         return "neither template reproduces the stored prompt"

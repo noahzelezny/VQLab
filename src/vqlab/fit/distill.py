@@ -397,11 +397,12 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
               "student_template_sha256": {f.name: sha256_file(f) for f in (
                   student_dir / "chat_template.jinja", student_dir / "tokenizer_config.json")
                   if f.exists()},
-              "loss_weights": "answer", "drop_ids": drop.tolist()}
+              "loss_weights": "answer", "drop_ids": drop.tolist(),
+              "answer_end": cross_template.ANSWER_END}
     if buckets:
         source["buckets"] = list(buckets)
     if a.include_capped:
-        recs, capped = selfgen.read_answers(text), []
+        recs, capped = selfgen.stamped_answers(text), []
     else:
         recs, capped = selfgen.finished_answers(text)
     if capped:      # in the identity only when some were left out: older caches still match

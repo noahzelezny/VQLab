@@ -37,10 +37,12 @@ STUDENT = Tok(system=False)
 MSGS = [{"role": "user", "content": "hey"}]
 
 
-def _rec(rid, answer, holdout=False, msgs=MSGS, tok=TEACHER):
+def _rec(rid, answer, holdout=False, msgs=MSGS, tok=TEACHER, stop="length"):
+    """A generate record; capped by default, so `answer` is the whole span
+    (a finished one, stop "eos", gets the end-of-turn id appended)."""
     prompt = tok.apply_chat_template(msgs, True, True)
     return {"id": rid, "holdout": holdout, "messages": msgs, "prompt_tokens": len(prompt),
-            "tokens": prompt + answer}
+            "tokens": prompt + answer, "stop": stop}
 
 
 def test_drop_ids_are_the_teachers_ids_the_student_lacks_plus_those_named():
@@ -59,6 +61,19 @@ def test_align_takes_the_students_own_answers_scored_under_the_teachers_template
     a = X.align(_rec("s", [10, 11], tok=STUDENT), TEACHER, STUDENT)   # on-policy text
     assert a.teacher_prompt == [1, 2, 8, 3, 4] and a.student_prompt == [8, 3, 4]
     assert a.answer == [10, 11]
+
+
+def test_a_finished_answer_gets_its_end_of_turn_id_back_a_capped_one_does_not():
+    eos = STUDENT.eos_token_id
+    done = X.align(_rec("e", [10, 11], stop="eos"), TEACHER, STUDENT)
+    capped = X.align(_rec("l", [10, 11], stop="length"), TEACHER, STUDENT)
+    assert done.answer == [10, 11, eos] and capped.answer == [10, 11]
+    served = X.align(_rec("s", [10, 11, eos], stop="eos"), TEACHER, STUDENT)
+    assert served.answer == [10, 11, eos]            # stored with it: not doubled
+    unknown = {k: v for k, v in _rec("u", [10]).items() if k != "stop"}
+    assert "no stop" in X.align(unknown, TEACHER, STUDENT)
+    assert "no stop" in X.align({**unknown, "finish": None}, TEACHER, STUDENT)
+    assert X.align({**unknown, "finish": "stop"}, TEACHER, STUDENT).answer == [10, eos]
 
 
 def test_align_refuses_what_does_not_line_up():
@@ -135,3 +150,11 @@ def test_a_conversation_exactly_filling_a_bucket_is_kept_whole():
     b = X.bucket_rows([_rec("a", [10] * 4)], TEACHER, STUDENT, (8,), 0, 0)
     t0, _, n = b.rows[8].spans[0]
     assert n == 4 and t0 + n == 8 and b.too_long == 0
+    # finished: its end-of-turn id is one more target, and the row holds it
+    done = _rec("d", [10] * 4, stop="eos")
+    assert X.row_need(X.align(done, TEACHER, STUDENT)) == 9
+    assert X.bucket_rows([done], TEACHER, STUDENT, (8,), 0, 0).too_long == 1
+    b = X.bucket_rows([done], TEACHER, STUDENT, (9,), 0, 0)
+    t0, s0, n = b.rows[9].spans[0]
+    assert n == 5 and t0 + n == 9 and b.rows[9].weights[0, s0 + 4] == 1
+    assert b.rows[9].teacher[0, -1] == 10         # the end id is a target, never an input
