@@ -643,7 +643,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
                                                               cfg.stream, cfg.mlp_chunk > 0))
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
     shapes = distill_train.step_shapes(tg, sched, cfg.batch_size)
-    dearest = max(shapes, key=lambda s: s[0] * s[1])
+    dearest = distill_train.dearest_shape(shapes)     # the shape a run measures its peak at
     est = [distill_train.memory_estimate(
         art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
         _measured_peak(a, cfg, prior, seq, rows, (seq, rows) == dearest), latent,
@@ -829,8 +829,9 @@ def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State
                    seq: int, rows: int, dearest: bool) -> int | None:
     """The measured step peak the guard prices a step shape with, logged with
     where it came from: this run's own (a resume), else for the `dearest`
-    shape the --price-from run's (`named_peak`: refused unless it measured
-    exactly this step), else a sibling run's on the same artifact and shape
+    shape (`dearest_shape`: the longest row's, the one a run records its
+    peak at) the --price-from run's (`named_peak`: refused unless it
+    measured exactly this step), else a sibling run's on the same artifact and shape
     (`sibling_peak`), else None (the seeds)."""
     margin = distill_train.MEASURED_MARGIN
     if prior and prior.memory.get("step_peak_bytes"):
@@ -840,9 +841,8 @@ def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State
         return peak
     if a.price_from and dearest:
         named = distill_train.named_peak(Path(a.price_from), Path(a.artifact), cfg, (seq, rows))
-        commit = read_json(named.run / distill_train.RUN_JSON).get("code", {}).get("commit")
-        _log(f"memory: priced from --price-from {named.run} (commit {commit}), measured "
-             f"{named.peak / GIB:.2f} GiB x {margin} ({seq} tokens x {rows} rows)")
+        _log(f"memory: priced from --price-from {named.run} (commit {named.commit}), "
+             f"measured {named.peak / GIB:.2f} GiB x {margin} ({seq} tokens x {rows} rows)")
         return named.peak
     real = config.preflight_real_out(a.out)   # a queue preflight: beside the real --out too
     sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows),

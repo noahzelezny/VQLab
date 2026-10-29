@@ -1088,3 +1088,18 @@ def test_a_second_run_says_it_was_priced_from_its_sibling(tmp_path, monkeypatch,
     got = capsys.readouterr()
     said = got.out + got.err
     assert "memory: priced from sibling run" in said and str(tmp_path / "runs" / "a") in said
+    # a run named by --price-from prices the dearest shape, the log naming it and its commit
+    assert distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                         "--out", str(tmp_path / "elsewhere" / "c"), "--train", "lora-attn",
+                         "--steps", "1", "--lora-rank", "2", "--device", "cpu",
+                         "--parity-tokens", "0", "--price-from", str(tmp_path / "runs" / "a")]) == 0
+    got = capsys.readouterr()
+    said = got.out + got.err
+    assert (f"memory: priced from --price-from {tmp_path / 'runs' / 'a'} (commit " in said
+            and "16 tokens x 1 rows" in said)
+    # one that measured another step (here another batch) is refused before anything loads
+    with pytest.raises(SystemExit, match="memory signature"):
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                      "--out", str(tmp_path / "elsewhere" / "d"), "--train", "lora-attn",
+                      "--steps", "1", "--lora-rank", "2", "--device", "cpu", "--batch-size", "2",
+                      "--parity-tokens", "0", "--price-from", str(tmp_path / "runs" / "a")])

@@ -14,6 +14,7 @@ from vqlab.fit import distill_train as T
 from vqlab.fit import vq_train
 from vqlab.fit.targets import Targets
 from vqlab.fit.vq_train import DistillError
+from vqlab.records import provenance
 from vqlab.selftest import distill_checks
 from vqlab.selftest import synthetic_model as sm
 from vqlab.util.fs import GIB
@@ -778,6 +779,9 @@ def test_step_shapes_price_every_bucket_and_the_longest_is_dearest(tmp_path):
     tg = targets.open_targets(root)
     shapes = T.step_shapes(tg, T.schedule(tg, 2), 2)
     assert shapes == [(8, 2), (64, 1)]
+    # the step peak is recorded on the longest row, not the most padded tokens
+    assert T.dearest_shape(shapes) == (64, 1)
+    assert T.dearest_shape([(2048, 16), (4096, 8), (8192, 4), (18432, 1)]) == (18432, 1)
     est = [T.memory_estimate(GIB, seq * rows) for seq, rows in shapes]
     assert max(est) == est[-1] > est[0]
     streamed = [T.memory_estimate(GIB, seq, "resident") for seq, _ in shapes]
@@ -1142,7 +1146,7 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert st.memory["step_shape"] == [16, 2]
     new = tmp_path / "runs" / "b"
     peak = T.sibling_peak(new, base, cfg, (16, 2))
-    assert peak == (st.memory["step_peak_bytes"], first)
+    assert peak == (st.memory["step_peak_bytes"], first, provenance.code_state().get("commit"))
     assert T.sibling_peak(new, base, cfg, (32, 2)) is None                 # another shape
     other = dataclasses.replace(cfg, mlp_chunk=8)
     assert T.sibling_peak(new, base, other, (16, 2)) is None               # another signature
@@ -1158,11 +1162,15 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
                                         tmp_path / "other")
     assert T.sibling_peak(new, other_bytes, cfg, (16, 2)) is None
     assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0
+    # the anchor counts as on or off; a bf16 latent's rounding draws noise of its size
+    assert T.memory_signature({"anchor": 0.1}) == T.memory_signature({"anchor": 0.5})
+    assert T.memory_signature({"anchor": 0.1}) != T.memory_signature({})
+    assert T.memory_signature({"latent_rounding": "nearest"}) != T.memory_signature({})
     # another commit: a search refuses it, a run named by --price-from may price it
     rec = json.loads((first / T.RUN_JSON).read_text())
     (first / T.RUN_JSON).write_text(json.dumps({**rec, "code": {"commit": "0" * 40}}))
     assert T.sibling_peak(new, base, cfg, (16, 2)) is None
-    assert T.named_peak(first, base, cfg, (16, 2)) == peak
+    assert T.named_peak(first, base, cfg, (16, 2)) == (peak.peak, first, "0" * 40)
     # ...but every other field must agree, and the refusal names the field
     for args, why in (((base, cfg, (32, 2)), "step shape"),
                       ((base, other, (16, 2)), "memory signature"),

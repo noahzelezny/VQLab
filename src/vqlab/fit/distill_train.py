@@ -657,6 +657,15 @@ def step_shapes(targets: Targets | Bucketed, sched: BucketSchedule | None,
     return list(zip(sched.sizes, sched.rows, strict=True))
 
 
+def dearest_shape(shapes: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    """The step shape of `shapes` (`step_shapes`) a run records its step
+    peak at and a named run must have measured: the longest row's
+    (`_take_step` records the first step at the targets' seq_len; its rows
+    are the fewest, and attention grows faster than linearly, so the
+    shape with the most padded tokens is NOT the dearest)."""
+    return max(shapes, key=lambda s: s[0])
+
+
 def step_batch(targets: Targets | Bucketed, sched: BucketSchedule | None,
                batch_size: int, seed: int, step: int) -> tuple[Batch, int]:
     """Step `step`'s batch and its row length: one cache's rows by
@@ -1524,25 +1533,34 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
 
 
 # TrainConfig fields that decide a step's memory: two runs of one artifact
-# agreeing on these (and on the step's row length and rows) peak alike
+# agreeing on these (and on the step's row length and rows) peak alike. The
+# anchor counts as on or off (its penalty holds param-sized arrays, whatever
+# its weight); a bf16 latent's stochastic rounding draws a latent-sized noise
+# array. Not here: the lrs, temperature, seed, steps, the write cadence, the
+# canary and parity settings (the peak is reset after the gate and a canary,
+# and the canaries are priced apart), lora_alpha.
 MEMORY_FIELDS = ("groups", "stream", "batch_size", "loss", "grad_checkpoint", "prefix",
                  "device", "cpu_stream_load", "latent_dtype", "latent_opt", "latent_layers",
-                 "lora_rank", "lora_rank_experts", "loss_chunk", "attn_chunk", "scan_chunk",
-                 "mlp_chunk", "pipeline_cuts", "micro_rows")
+                 "latent_rounding", "anchor", "lora_rank", "lora_rank_experts", "loss_chunk",
+                 "attn_chunk", "scan_chunk", "mlp_chunk", "pipeline_cuts", "micro_rows")
 
 
 def memory_signature(config: Mapping) -> dict:
     """A run record's config (as_json: late fields only when set) reduced to
-    MEMORY_FIELDS, every absent field at its default."""
+    MEMORY_FIELDS, every absent field at its default, the anchor as on/off."""
     defaults = {f.name: f.default for f in dataclasses.fields(TrainConfig)
                 if f.default is not dataclasses.MISSING}
-    return {k: config.get(k, defaults.get(k)) for k in MEMORY_FIELDS}
+    sig = {k: config.get(k, defaults.get(k)) for k in MEMORY_FIELDS}
+    sig["anchor"] = bool(sig["anchor"])
+    return sig
 
 
 class SiblingPeak(NamedTuple):
-    """A step peak another run measured, and the run that measured it."""
+    """A step peak another run measured, the run that measured it and the
+    vqlab commit it ran (run.json `code`)."""
     peak: int
     run: Path
+    commit: str | None
 
 
 def peak_mismatch(other: Path, artifact: Path, cfg: TrainConfig,
@@ -1573,7 +1591,8 @@ def peak_mismatch(other: Path, artifact: Path, cfg: TrainConfig,
 
 
 def _peak_of(other: Path) -> SiblingPeak:
-    return SiblingPeak(int(read_json(other / STATE)["memory"]["step_peak_bytes"]), other)
+    return SiblingPeak(int(read_json(other / STATE)["memory"]["step_peak_bytes"]), other,
+                       read_json(other / RUN_JSON).get("code", {}).get("commit"))
 
 
 def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int],
@@ -1586,11 +1605,9 @@ def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, 
     exists."""
     commit = provenance.code_state().get("commit")
     parents = dict.fromkeys(Path(r).parent for r in (run, *beside))
-    found = [_peak_of(rec_f.parent)
-             for rec_f in (f for parent in parents for f in parent.glob(f"*/{RUN_JSON}"))
-             if rec_f.parent != Path(run)
-             and peak_mismatch(rec_f.parent, artifact, cfg, shape) is None
-             and read_json(rec_f).get("code", {}).get("commit") == commit]
+    others = (f.parent for parent in parents for f in parent.glob(f"*/{RUN_JSON}")
+              if f.parent != Path(run) and peak_mismatch(f.parent, artifact, cfg, shape) is None)
+    found = [peak for peak in map(_peak_of, others) if peak.commit == commit]
     return max(found) if found else None
 
 
