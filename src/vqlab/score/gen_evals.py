@@ -29,8 +29,11 @@ and reports per family the score, the mean thinking length (tokens inside
 the item and every checker-covered instruction fail, ids without a checker
 stay unscored), as a JSON file and a table. `--samples N` answers every
 item N times, sample k seeded --seed + k (sample 0 is the --samples 1
-run); `pass_at_1` is the mean of the items' solve fractions, which a run
-of more than one sample lists. Code runs only under macOS sandbox-exec
+run, so a killed run is finished sample by sample with --samples 1
+--seed <seed + k>; there is no resume, the results JSON is written once at
+the end), refused at temperature 0 (greedy repeats one answer);
+`pass_at_1` is the mean of the items' solve fractions, which a run of more
+than one sample lists. Code runs only under macOS sandbox-exec
 (code_sandbox); elsewhere the code families are refused.
 
     vqlab score gen-evals --model <build> --data-dir <dir> --out gen.json
@@ -638,6 +641,10 @@ def evaluate(argv: list[str] | None = None) -> int:
         raise SystemExit(f"FAIL: unknown families {sorted(bad)}")
     if a.samples < 1:
         raise SystemExit("FAIL: --samples must be at least 1")
+    how = selfgen.sampling_of(a, DEFAULT_TEMP)
+    if a.samples > 1 and how.temp == 0:
+        raise SystemExit(f"FAIL: --samples {a.samples} at temperature 0 is one greedy "
+                         "answer repeated; pass --temp or --sampling")
     check_tuned(a)
     paths = data_paths(a)
     for fam in sorted(CODE_FAMILIES & set(paths)):
@@ -647,7 +654,6 @@ def evaluate(argv: list[str] | None = None) -> int:
             raise SystemExit(f"FAIL: {fam}: {e}") from e
     items = load_items(paths, a.limit,
                        lambda it: lcb_selected(it, a.lcb_difficulty, a.lcb_after))
-    how = selfgen.sampling_of(a, DEFAULT_TEMP)
     hows = sample_samplings(how, a.samples)
     from mlx_lm.utils import load_tokenizer
     tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts

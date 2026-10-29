@@ -88,8 +88,9 @@ def test_a_stdin_problem_solved_and_failed():
     p = L.problem_of(stdin_row())
     good = L.grade(p, "a, b = map(int, input().split())\nprint(a + b)\n")
     assert good["pass"] and good["tests_passed"] == good["tests"] == 2, good
-    buffered = "import sys\na, b = map(int, sys.stdin.buffer.read().split())\nprint(a + b)\n"
-    assert L.grade(p, buffered)["pass"]
+    # sys.stdin's buffer, the fd, and `stdin` bare (upstream's `from sys import *`)
+    for read in ("sys.stdin.buffer.read()", "open(0).read()", "stdin.read()"):
+        assert L.grade(p, f"a, b = map(int, {read}.split())\nprint(a + b)\n")["pass"], read
     bad = L.grade(p, "print(3)\n")   # passes the public test, fails the private one
     assert not bad["pass"] and bad["tests_passed"] == 1
 
@@ -104,6 +105,8 @@ def test_a_functional_problem_solved_and_failed():
     assert not L.grade(p, wrong)["pass"]
     raises = "class Solution:\n    def twice(self, xs):\n        raise ValueError\n"
     assert not L.grade(p, raises)["pass"]
+    bare = "def twice(xs):\n    return [2 * x for x in xs]\n"   # no Solution class
+    assert L.grade(p, bare)["pass"]
 
 
 @needs_sandbox

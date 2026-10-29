@@ -534,6 +534,12 @@ def test_sample_seeds_are_distinct_and_sample_zero_is_the_run():
     assert [h.seed for h in G.sample_samplings(G.selfgen.Sampling(64, 0.6, -1), 2)] == [-1, -1]
 
 
+def test_samples_at_temperature_zero_are_refused(tmp_path):
+    with pytest.raises(SystemExit, match="temperature 0"):
+        G.evaluate(["--model", "m", "--out", "o", "--families", "livecodebench",
+                    "--livecodebench", str(_lcb_file(tmp_path)), "--samples", "2"])
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="code evals need sandbox-exec")
 def test_lcb_end_to_end_with_samples(tmp_path, monkeypatch):
     class Tok:

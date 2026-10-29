@@ -38,7 +38,9 @@ from enum import StrEnum
 
 from vqlab.score import code_sandbox
 
-# lcb_runner/evaluation/compute_code_generation_metrics.py: codegen_metrics(timeout=6)
+# lcb_runner/evaluation/compute_code_generation_metrics.py: codegen_metrics(timeout=6).
+# Wall time of the whole sandbox run: the interpreter's start and PREAMBLE
+# (~0.07 s measured) count against it, where upstream times the call alone.
 TEST_TIMEOUT_S = 6.0
 
 SYSTEM_MESSAGE = ("You are an expert Python programmer. You will be given a question "
@@ -51,12 +53,14 @@ FORMAT_STDIN = ("Read the inputs from stdin solve the problem and write the answ
                 "delimiters as follows. Ensure that when the python program runs, it reads "
                 "the inputs, runs the algorithm and writes output to STDOUT.")
 
-# testing_util.py's import preamble (the names a solution may use unimported)
+# testing_util.py's import_string, verbatim (the names a solution may use
+# unimported: `stdin.readline()` bare passes upstream, so it passes here)
 PREAMBLE = ("from string import *\nfrom re import *\nfrom datetime import *\n"
             "from collections import *\nfrom heapq import *\nfrom bisect import *\n"
             "from copy import *\nfrom math import *\nfrom random import *\n"
             "from statistics import *\nfrom itertools import *\nfrom functools import *\n"
-            "from operator import *\nfrom typing import *\n"
+            "from operator import *\nfrom io import *\nfrom sys import *\n"
+            "from json import *\nfrom builtins import *\nfrom typing import *\n"
             "import string, re, datetime, collections, heapq, bisect, copy, math, random, "
             "statistics, itertools, functools, operator, io, sys, json\n"
             "sys.setrecursionlimit(50000)\n")
@@ -171,12 +175,15 @@ def stdout_matches(got: str, want: str) -> bool:
 
 
 def functional_program(code: str, func_name: str, test_input: str) -> str:
-    """The solution, then a call of Solution().func_name on the test's input
-    lines (one JSON value each), its result printed as JSON after RESULT_MARK."""
+    """The solution, then a call of func_name on the test's input lines (one
+    JSON value each): a method of Solution() when the code defines that
+    class, else a module-level function (testing_util.compile_code); the
+    result printed as JSON after RESULT_MARK."""
     args = [json.loads(line) for line in test_input.split("\n")]
     return (f"{PREAMBLE}\n{code}\n\n"
-            f"_result = Solution().{func_name}(*{args!r})\n"
-            f"print({RESULT_MARK!r} + json.dumps(_result))\n")
+            f"_fn = (getattr(Solution(), {func_name!r}) if 'Solution' in globals()\n"
+            f"       else {func_name})\n"
+            f"print({RESULT_MARK!r} + json.dumps(_fn(*{args!r})))\n")
 
 
 def functional_result(stdout: str) -> object:
