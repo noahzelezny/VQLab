@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vqlab score gen-evals: what a build GENERATES, on four quick families.
+"""vqlab score gen-evals: what a build GENERATES, on quick families.
 
 KL and ppl say how far a build's next-token distribution moved; they do not
 say whether its answers still work. This runs greedy, thinking-on
@@ -17,14 +17,21 @@ generation over
   tools      a `<tool_call>{"name", "arguments"}</tool_call>` whose JSON
              parses and validates strictly against the call's schema
              (the house prompts in referee/tool_calls.json)
+  livecodebench  every public and private test of a LiveCodeBench
+             code_generation_lite problem (livecodebench: its own prompts,
+             timeout and comparison) in code_sandbox; added by
+             --livecodebench FILE, never a default family, selected with
+             --lcb-difficulty / --lcb-after
 
 and reports per family the score, the mean thinking length (tokens inside
 <think>...</think>), a refusal-phrase rate and the truncated-thinking count
 (a reply whose think block never closed: no answer, a fail; on IFEval
 the item and every checker-covered instruction fail, ids without a checker
-stay unscored), as a JSON
-file and a table. Code runs only under macOS sandbox-exec (code_sandbox);
-elsewhere the humaneval family is refused.
+stay unscored), as a JSON file and a table. `--samples N` answers every
+item N times, sample k seeded --seed + k (sample 0 is the --samples 1
+run); `pass_at_1` is the mean of the items' solve fractions, which a run
+of more than one sample lists. Code runs only under macOS sandbox-exec
+(code_sandbox); elsewhere the code families are refused.
 
     vqlab score gen-evals --model <build> --data-dir <dir> --out gen.json
     vqlab score gen-evals --model <build> --endpoint <url> --gsm8k <file> ...
@@ -61,14 +68,17 @@ from pathlib import Path
 
 from vqlab.core.box import memory
 from vqlab.fit import selfgen
-from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema
+from vqlab.score import code_sandbox, humaneval_plus, ifeval_checks, json_schema, livecodebench
 from vqlab.util.fs import read_jsonl, write_json_atomic
 from vqlab.util.hashing import sha256_file
 
 log = logging.getLogger(__name__)
 
-FAMILIES = ("gsm8k", "humaneval", "ifeval", "tools")
-DEFAULT_LIMITS = {"gsm8k": 200, "humaneval": 164, "ifeval": 200, "tools": None}
+FAMILIES = ("gsm8k", "humaneval", "ifeval", "tools", "livecodebench")
+DEFAULT_FAMILIES = ("gsm8k", "humaneval", "ifeval", "tools")   # livecodebench is asked for
+CODE_FAMILIES = frozenset({"humaneval", "livecodebench"})       # graded in code_sandbox
+DEFAULT_LIMITS = {"gsm8k": 200, "humaneval": 164, "ifeval": 200, "tools": None,
+                  "livecodebench": None}
 DATA_FILES = {"gsm8k": "gsm8k_test.jsonl", "humaneval": "HumanEvalPlus.jsonl.gz",
               "ifeval": "ifeval_input_data.jsonl"}
 TOOLS_PATH = Path(__file__).parent / "referee" / "tool_calls.json"   # shipped with the package
@@ -194,9 +204,26 @@ def tool_items(path: Path) -> list[Item]:
             for r in rows]
 
 
+def livecodebench_items(path: Path) -> list[Item]:
+    """LiveCodeBench code_generation_lite JSONL; gold holds the Problem."""
+    probs = [livecodebench.problem_of(r) for r in read_jsonl(path, strict=True)]
+    return [Item("livecodebench", f"livecodebench/{p.id}", livecodebench.messages(p),
+                 {"problem": p}) for p in probs]
+
+
 LOADERS: dict[str, Callable[[Path], list[Item]]] = {
     "gsm8k": gsm8k_items, "humaneval": humaneval_items, "ifeval": ifeval_items,
-    "tools": tool_items}
+    "tools": tool_items, "livecodebench": livecodebench_items}
+
+
+def lcb_selected(item: Item, difficulty: str | None, after: str | None) -> bool:
+    """--lcb-difficulty / --lcb-after (contest_date on or after an ISO date)
+    for a LiveCodeBench item; every other family's items pass."""
+    if item.family != "livecodebench":
+        return True
+    p: livecodebench.Problem = item.gold["problem"]
+    return ((difficulty is None or p.difficulty == difficulty)
+            and (after is None or p.contest_date[:10] >= after))
 
 
 # -------------------------------------------------------------- grading
@@ -276,9 +303,13 @@ def grade_tools(item: Item, answer: str) -> dict:
     return {"pass": True}
 
 
+def grade_livecodebench(item: Item, answer: str) -> dict:
+    return livecodebench.grade(item.gold["problem"], extract_code(answer))
+
+
 GRADERS: dict[str, Callable[[Item, str], dict]] = {
     "gsm8k": grade_gsm8k, "humaneval": grade_humaneval, "ifeval": grade_ifeval,
-    "tools": grade_tools}
+    "tools": grade_tools, "livecodebench": grade_livecodebench}
 
 
 # -------------------------------------------------------------- harness
@@ -297,28 +328,45 @@ def grade_split(family: str, item: Item, split: Split) -> dict:
     return GRADERS[family](item, split.answer)
 
 
-def run_family(family: str, items: Sequence[Item], generate: Generate,
+def run_family(family: str, items: Sequence[Item], generates: Sequence[Generate],
                count_tokens: CountTokens) -> dict:
-    """Generate every item's answer, grade it, and summarize the family."""
-    texts = generate([it.messages for it in items])
-    splits = [split_thinking(t) for t in texts]
+    """Every item answered once per sample (`generates[k]` answers sample k),
+    graded, and the family summarized."""
     def grade(it: Item, s: Split) -> dict:
-        if family == "humaneval":   # sandboxed programs run beside a resident build
-            memory.watchdog("gen-evals humaneval sandbox")
+        if family in CODE_FAMILIES:   # sandboxed programs run beside a resident build
+            memory.watchdog(f"gen-evals {family} sandbox")
         return grade_split(family, it, s)
 
-    with ThreadPoolExecutor(SANDBOX_WORKERS if family == "humaneval" else 1) as pool:
-        grades = list(pool.map(grade, items, splits))
-    rows = [{"id": it.id, **g, "think_tokens": count_tokens(s.thinking) if s.thinking else 0,
-             "refusal": is_refusal(s.answer), "truncated_thinking": s.truncated, "text": t}
-            for it, s, g, t in zip(items, splits, grades, texts, strict=True)]
+    rows = []
+    for k, generate in enumerate(generates):
+        texts = generate([it.messages for it in items])
+        splits = [split_thinking(t) for t in texts]
+        with ThreadPoolExecutor(SANDBOX_WORKERS if family in CODE_FAMILIES else 1) as pool:
+            grades = list(pool.map(grade, items, splits))
+        rows += [{"id": it.id, "sample": k, **g,
+                  "think_tokens": count_tokens(s.thinking) if s.thinking else 0,
+                  "refusal": is_refusal(s.answer), "truncated_thinking": s.truncated,
+                  "text": t}
+                 for it, s, g, t in zip(items, splits, grades, texts, strict=True)]
     return {"summary": summarize(family, rows, items), "items": rows}
 
 
+def solve_fractions(rows: Sequence[dict]) -> dict[str, float]:
+    """Each item's passed share of its scored samples (an item with none
+    scored is left out)."""
+    by_id: dict[str, list[bool]] = {}
+    for r in rows:
+        if r["pass"] is not None:
+            by_id.setdefault(r["id"], []).append(r["pass"])
+    return {i: sum(v) / len(v) for i, v in by_id.items()}
+
+
 def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict:
-    """Score over the scored items, mean thinking tokens, refusal rate and
-    truncated-thinking count (a truncated item is scored a fail, never
-    skipped; an IFEval one fails each checker-covered instruction);
+    """Score over the scored answers (every sample's), mean thinking tokens,
+    refusal rate and truncated-thinking count (a truncated answer is scored
+    a fail, never skipped; an IFEval one fails each checker-covered
+    instruction); pass_at_1 is the mean of the items' solve fractions
+    (listed as solve_fraction when there is more than one sample);
     HumanEval names the tests `items` ran (its `metric`), IFEval adds
     instruction-level accuracy, the unscored ids and whether its checkers are the official ones."""
     scored = [r["pass"] for r in rows if r["pass"] is not None]
@@ -326,7 +374,12 @@ def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict
            "score": sum(scored) / len(scored) if scored else None,
            "think_tokens_mean": sum(r["think_tokens"] for r in rows) / len(rows) if rows else 0.0,
            "refusal_rate": sum(r["refusal"] for r in rows) / len(rows) if rows else 0.0,
-           "truncated_thinking": sum(r["truncated_thinking"] for r in rows)}
+           "truncated_thinking": sum(r["truncated_thinking"] for r in rows),
+           "samples": len({r.get("sample", 0) for r in rows}) or 1}
+    fractions = solve_fractions(rows)
+    out["pass_at_1"] = sum(fractions.values()) / len(fractions) if fractions else None
+    if out["samples"] > 1:
+        out["solve_fraction"] = fractions
     if family == "humaneval":
         out["metric"] = humaneval_plus.metric_name(
             {humaneval_plus.Mode(it.gold["mode"]) for it in items})
@@ -339,22 +392,26 @@ def summarize(family: str, rows: list[dict], items: Sequence[Item] = ()) -> dict
     return out
 
 
-def run(items: dict[str, list[Item]], generate: Generate, count_tokens: CountTokens) -> dict:
-    """Every family in `items`, in FAMILIES order."""
+def run(items: dict[str, list[Item]], generates: Sequence[Generate],
+        count_tokens: CountTokens) -> dict:
+    """Every family in `items`, in FAMILIES order, one answer per sample."""
     out = {}
     for fam in (f for f in FAMILIES if f in items):
-        log.info("%s: %d items", fam, len(items[fam]))
-        out[fam] = run_family(fam, items[fam], generate, count_tokens)
+        log.info("%s: %d items x %d samples", fam, len(items[fam]), len(generates))
+        out[fam] = run_family(fam, items[fam], generates, count_tokens)
     return out
 
 
 def format_table(results: dict) -> str:
-    lines = [f"{'family':<15} {'n':>5} {'scored':>6} {'score':>7} {'think':>8} "
-             f"{'refusal':>8} {'cut':>4}"]
+    def num(x: float | None) -> str:
+        return f"{x:.3f}" if x is not None else "-"
+
+    lines = [f"{'family':<15} {'n':>5} {'scored':>6} {'score':>7} {'pass@1':>7} "
+             f"{'think':>8} {'refusal':>8} {'cut':>4}"]
     for fam, r in results.items():
         s = r["summary"]
-        score = f"{s['score']:.3f}" if s["score"] is not None else "-"
-        lines.append(f"{s.get('metric', fam):<15} {s['n']:>5} {s['scored']:>6} {score:>7} "
+        lines.append(f"{s.get('metric', fam):<15} {s['n']:>5} {s['scored']:>6} "
+                     f"{num(s['score']):>7} {num(s['pass_at_1']):>7} "
                      f"{s['think_tokens_mean']:>8.1f} {s['refusal_rate']:>8.3f} "
                      f"{s['truncated_thinking']:>4}")
         if s.get("unscored_ids"):
@@ -363,6 +420,17 @@ def format_table(results: dict) -> str:
 
 
 # ----------------------------------------------------------- generators
+def sample_seed(seed: int, k: int) -> int:
+    """Sample k's seed: --seed + k (sample 0 is the --samples 1 run), masked
+    to 31 bits; -1 (unseeded) stays unseeded."""
+    return seed if seed < 0 else (seed + k) & selfgen.SEED_MASK
+
+
+def sample_samplings(how: selfgen.Sampling, samples: int) -> list[selfgen.Sampling]:
+    """One Sampling per --samples, each under its own seed."""
+    return [dataclasses.replace(how, seed=sample_seed(how.seed, k)) for k in range(samples)]
+
+
 Answer = Callable[[list[dict], Path], None]   # (rows, answers file) -> lines appended
 
 
@@ -477,31 +545,40 @@ def apply_tuned(model, a: argparse.Namespace) -> dict | None:
 
 
 # ------------------------------------------------------------------ cli
+def families_of(a: argparse.Namespace) -> list[str]:
+    """--families, else DEFAULT_FAMILIES plus livecodebench when its file was given."""
+    if a.families:
+        return a.families.split(",")
+    return [*DEFAULT_FAMILIES, *(["livecodebench"] if a.livecodebench else [])]
+
+
 def data_paths(a: argparse.Namespace) -> dict[str, Path]:
     """Each requested family's dataset file: its flag, else --data-dir's
     DATA_FILES name; the tool prompts default to the shipped file."""
     out: dict[str, Path] = {}
-    for fam in a.families.split(","):
+    for fam in families_of(a):
         flag = getattr(a, fam)
         if flag:
             out[fam] = Path(flag)
         elif fam == "tools":
             out[fam] = TOOLS_PATH
-        elif a.data_dir:
+        elif a.data_dir and fam in DATA_FILES:
             out[fam] = Path(a.data_dir) / DATA_FILES[fam]
         else:
-            raise SystemExit(f"FAIL: no dataset for {fam}: pass --{fam} or --data-dir")
+            raise SystemExit(f"FAIL: no dataset for {fam}: pass --{fam}"
+                             + (" or --data-dir" if fam in DATA_FILES else ""))
         if not out[fam].is_file():
             raise SystemExit(f"FAIL: {fam} dataset {out[fam]} does not exist")
     return out
 
 
-def load_items(paths: dict[str, Path], limit: int | None) -> dict[str, list[Item]]:
-    """Each family's items, cut to --limit or the family's default."""
+def load_items(paths: dict[str, Path], limit: int | None,
+               keep: Callable[[Item], bool] | None = None) -> dict[str, list[Item]]:
+    """Each family's items `keep` selects, cut to --limit or the family's default."""
     out = {}
     for fam, path in paths.items():
         cap = limit if limit is not None else DEFAULT_LIMITS[fam]
-        out[fam] = LOADERS[fam](path)[:cap]
+        out[fam] = [it for it in LOADERS[fam](path) if keep is None or keep(it)][:cap]
     return out
 
 
@@ -519,15 +596,24 @@ def parser() -> argparse.ArgumentParser:
                          "retained checkpoint; default its final) applied in place to "
                          "--model, the base the run trained on; no export is written")
     ap.add_argument("--out", required=True, help="the results JSON")
-    ap.add_argument("--families", default=",".join(FAMILIES),
-                    help=f"comma-separated subset of {','.join(FAMILIES)}")
+    ap.add_argument("--families", default=None,
+                    help=f"comma-separated subset of {','.join(FAMILIES)} (default "
+                         f"{','.join(DEFAULT_FAMILIES)}, plus livecodebench with --livecodebench)")
     ap.add_argument("--data-dir", help=f"a dir holding {', '.join(DATA_FILES.values())}")
     ap.add_argument("--gsm8k", help="GSM8K test JSONL")
     ap.add_argument("--humaneval", help="EvalPlus HumanEvalPlus JSONL (.gz ok)")
     ap.add_argument("--ifeval", help="IFEval input_data JSONL")
     ap.add_argument("--tools", help="tool-call prompts JSON (default: the shipped set)")
+    ap.add_argument("--livecodebench", metavar="FILE",
+                    help="LiveCodeBench code_generation_lite JSONL (e.g. test6.jsonl)")
+    ap.add_argument("--lcb-difficulty", choices=("easy", "medium", "hard"),
+                    help="LiveCodeBench problems of this difficulty only")
+    ap.add_argument("--lcb-after", metavar="YYYY-MM-DD",
+                    help="LiveCodeBench problems whose contest_date is on or after this")
     ap.add_argument("--limit", type=int, default=None,
                     help=f"items per family (default {DEFAULT_LIMITS})")
+    ap.add_argument("--samples", type=int, default=1,
+                    help="answers per item, sample k seeded --seed + k (pass@1 is their mean)")
     ap.add_argument("--max-tokens", type=int, default=4096,
                     help="answer length cap, thinking included")
     ap.add_argument("--batch-size", type=int, default=16, help="sequences decoded at once")
@@ -548,38 +634,42 @@ def main(argv: list[str] | None = None) -> int:
 def evaluate(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     a = parser().parse_args(argv)
-    if bad := set(a.families.split(",")) - set(FAMILIES):
+    if bad := set(families_of(a)) - set(FAMILIES):
         raise SystemExit(f"FAIL: unknown families {sorted(bad)}")
+    if a.samples < 1:
+        raise SystemExit("FAIL: --samples must be at least 1")
     check_tuned(a)
     paths = data_paths(a)
-    if "humaneval" in paths:
+    for fam in sorted(CODE_FAMILIES & set(paths)):
         try:
             code_sandbox.sandbox_exec()
         except code_sandbox.SandboxUnavailable as e:
-            raise SystemExit(f"FAIL: humaneval: {e}") from e
-    items = load_items(paths, a.limit)
+            raise SystemExit(f"FAIL: {fam}: {e}") from e
+    items = load_items(paths, a.limit,
+                       lambda it: lcb_selected(it, a.lcb_difficulty, a.lcb_after))
     how = selfgen.sampling_of(a, DEFAULT_TEMP)
+    hows = sample_samplings(how, a.samples)
     from mlx_lm.utils import load_tokenizer
     tok = load_tokenizer(Path(a.model))    # the one tokenizer: guard, prompts, counts
     if a.endpoint:
-        generate = served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
-                                    how, a.concurrency)
+        generates = [served_generator(a.endpoint, a.served_name or Path(a.model).name, tok,
+                                      h, a.concurrency) for h in hows]
         mem, model, tuned = None, None, None
     else:
         from vqlab.family.model_loader import load_artifact
         mem = guard_memory(a, items, tok)
         model, _ = load_artifact(a.model)
         tuned = apply_tuned(model, a)
-        generate = local_generator(model, tok, how, a.batch_size,
-                                   memory.step_watchdog("gen-evals generation",
-                                                        a.force_memory, mem, log.info))
+        check = memory.step_watchdog("gen-evals generation", a.force_memory, mem, log.info)
+        generates = [local_generator(model, tok, h, a.batch_size, check) for h in hows]
     # provenance BEFORE the generation: a server gone or a dataset moved by
     # the time it finishes must not cost the results
     made = reproduction(a, paths, model)
-    results = run(items, generate,
+    results = run(items, generates,
                   lambda s: len(tok.encode(s, add_special_tokens=False)))
     write_json_atomic(Path(a.out), {
         "model": str(a.model), "endpoint": a.endpoint, "sampling": dataclasses.asdict(how),
+        "samples": a.samples, "sample_seeds": [h.seed for h in hows],
         "batch_size": a.batch_size, "memory": mem, "args": vars(a), **made,
         "tuned": tuned,
         "families": results})

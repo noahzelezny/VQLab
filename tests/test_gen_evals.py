@@ -69,13 +69,13 @@ def data_dir(tmp_path):
 def _results(data_dir, monkeypatch):
     monkeypatch.setattr(G.code_sandbox, "TIMEOUT_S", 3.0)
     a = G.parser().parse_args(["--model", "m", "--out", "o", "--data-dir", str(data_dir)])
-    return G.run(G.load_items(G.data_paths(a), None), fake_generate, _count)
+    return G.run(G.load_items(G.data_paths(a), None), [fake_generate], _count)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="code evals need sandbox-exec")
 def test_end_to_end(data_dir, monkeypatch):
     r = _results(data_dir, monkeypatch)
-    assert list(r) == list(G.FAMILIES)
+    assert list(r) == list(G.DEFAULT_FAMILIES)
     gsm = r["gsm8k"]["summary"]
     assert (gsm["n"], gsm["score"], gsm["truncated_thinking"]) == (4, 0.25, 1)
     assert gsm["think_tokens_mean"] == pytest.approx((3 + 3 + 0 + 3) / 4)
@@ -261,7 +261,7 @@ def test_humaneval_programs_stop_on_memory_pressure(monkeypatch):
     item = G.Item("humaneval", "h0", [], {"prompt": "", "entry_point": "f", "tests": "",
                                           "mode": "base"})
     with pytest.raises(G.memory.MemoryPressure):
-        G.run_family("humaneval", [item], lambda msgs: ["```python\npass\n```"], len)
+        G.run_family("humaneval", [item], [lambda msgs: ["```python\npass\n```"]], len)
 
 
 def test_humaneval_refused_without_a_sandbox(data_dir, monkeypatch):
@@ -485,3 +485,80 @@ def test_main_records_the_tuned_run_and_prices_it(data_dir, monkeypatch):
     assert doc["tuned"] == {"spec": "/runs/a:4", "run": "/runs/a", "step": 4,
                             "groups": ["scales"], "path": "in-place"}
     assert seen == [123]
+
+
+# ---------------------------------------------------------- livecodebench
+def _lcb_file(tmp_path):
+    from test_livecodebench import functional_row, stdin_row
+    rows = [stdin_row(), functional_row(),
+            stdin_row(question_id="old_hard", difficulty="hard",
+                      contest_date="2023-01-01T00:00:00")]
+    path = tmp_path / "test6.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+LCB_ANSWERS = {   # by sample: the stdin problem solved once in two, the functional cut off
+    "Print a+b.": ["<think>add</think>```python\na, b = map(int, input().split())\n"
+                   "print(a + b)\n```", "</think>```python\nprint(3)\n```"],
+    "Return 2*x.": ["<think>never closes", "<think>still thinking"],
+}
+
+
+def _lcb_generator(k):
+    def gen(convs):
+        return [next(v[k] for q, v in LCB_ANSWERS.items() if q in c[-1]["content"])
+                for c in convs]
+    return gen
+
+
+def test_lcb_selection_by_difficulty_and_date(tmp_path):
+    a = G.parser().parse_args(["--model", "m", "--out", "o",
+                               "--livecodebench", str(_lcb_file(tmp_path))])
+    assert G.families_of(a) == [*G.DEFAULT_FAMILIES, "livecodebench"]
+    paths = {"livecodebench": Path(a.livecodebench)}
+
+    def ids(diff, after):
+        got = G.load_items(paths, None, lambda it: G.lcb_selected(it, diff, after))
+        return [it.id for it in got["livecodebench"]]
+    assert ids(None, None) == ["livecodebench/abc000_a", "livecodebench/9001",
+                               "livecodebench/old_hard"]
+    assert ids("hard", None) == ["livecodebench/9001", "livecodebench/old_hard"]
+    assert ids("hard", "2024-01-01") == ["livecodebench/9001"]
+    assert ids(None, "2024-09-01") == ["livecodebench/abc000_a", "livecodebench/9001"]
+
+
+def test_sample_seeds_are_distinct_and_sample_zero_is_the_run():
+    how = G.selfgen.Sampling(64, 0.6, 1234)
+    assert [h.seed for h in G.sample_samplings(how, 3)] == [1234, 1235, 1236]
+    assert [h.seed for h in G.sample_samplings(G.selfgen.Sampling(64, 0.6, -1), 2)] == [-1, -1]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="code evals need sandbox-exec")
+def test_lcb_end_to_end_with_samples(tmp_path, monkeypatch):
+    class Tok:
+        def encode(self, s, add_special_tokens=False):
+            return s.split()
+    seeds = []
+
+    def local(model, tok, how, batch, check):
+        seeds.append(how.seed)
+        return _lcb_generator(len(seeds) - 1)
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda p: Tok())
+    monkeypatch.setattr("vqlab.family.model_loader.load_artifact", lambda p: (None, None))
+    monkeypatch.setattr(G, "local_generator", local)
+    monkeypatch.setattr(G, "guard_memory", lambda a, items, tok: {"estimate_gib": 1.0})
+    monkeypatch.setattr("vqlab.family.version_stamp.build", lambda **kw: {"mlx": "x"})
+    out = tmp_path / "gen.json"
+    assert G.main(["--model", "m", "--out", str(out), "--families", "livecodebench",
+                   "--livecodebench", str(_lcb_file(tmp_path)), "--lcb-after", "2024-01-01",
+                   "--samples", "2", "--seed", "7", "--temp", "0.6"]) == 0
+    doc = json.loads(out.read_text())
+    assert seeds == [7, 8] and doc["sample_seeds"] == [7, 8] and doc["samples"] == 2
+    s = doc["families"]["livecodebench"]["summary"]
+    assert s["solve_fraction"] == {"livecodebench/abc000_a": 0.5, "livecodebench/9001": 0.0}
+    assert s["pass_at_1"] == 0.25 and s["truncated_thinking"] == 2 and s["n"] == 4
+    rows = doc["families"]["livecodebench"]["items"]
+    assert [(r["id"], r["sample"]) for r in rows][:2] == [("livecodebench/abc000_a", 0),
+                                                          ("livecodebench/9001", 0)]
+    assert doc["datasets"]["livecodebench"]["sha256"]

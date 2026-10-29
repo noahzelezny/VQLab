@@ -1,6 +1,7 @@
 """Run model-written Python in a throwaway, allow-listed subprocess.
 
-`score gen-evals` executes each HumanEval+ completion with its tests here.
+`score gen-evals` executes each HumanEval+ completion with its tests, and
+each LiveCodeBench test of a solution (its input on stdin), here.
 The program runs as `python -I` (isolated mode: no user site, no PYTHON*
 env, the script's directory not on sys.path) in a fresh temp dir, in its
 own process group (killed whole on timeout), with an emptied environment,
@@ -173,21 +174,26 @@ def _command(tmp: Path, script: Path) -> list[str]:
             "-c", BOOT.format(limits=LIMITS), str(script)]
 
 
-def run_program(source: str, timeout_s: float | None = None) -> RunResult:
-    """Execute `source` as a script in the sandbox described above."""
+def run_program(source: str, timeout_s: float | None = None,
+                stdin: str | None = None) -> RunResult:
+    """Execute `source` as a script in the sandbox described above, `stdin`
+    (when given) as its standard input."""
     timeout_s = TIMEOUT_S if timeout_s is None else timeout_s
     with tempfile.TemporaryDirectory(prefix="vqlab-sandbox-") as tmp:
         script = Path(tmp) / "program.py"
         script.write_text(source)
         proc = subprocess.Popen(_command(Path(tmp), script), cwd=tmp, env=SANDBOX_ENV,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
         deadline = time.monotonic() + timeout_s
+        feed = stdin   # sent by the first communicate; a retry may not resend it
         while True:
             try:
-                out, err = proc.communicate(timeout=min(MEMORY_POLL_S, timeout_s))
+                out, err = proc.communicate(feed, timeout=min(MEMORY_POLL_S, timeout_s))
                 break
             except subprocess.TimeoutExpired:
+                feed = None
                 if group_rss_bytes(proc.pid) > MEMORY_LIMIT_BYTES:
                     _kill_group(proc)
                     return RunResult(False, False, None, "", memory_killed=True)

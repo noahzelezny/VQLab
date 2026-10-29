@@ -25,6 +25,14 @@ def test_pass_and_fail():
 
 
 @needs_sandbox
+def test_stdin_reaches_the_program():
+    big = "x" * (1 << 20)   # past a pipe buffer: fed across communicate's polls
+    r = S.run_program("import sys\nprint(len(sys.stdin.read()))\n", stdin=big)
+    assert r.passed and r.stdout == f"{len(big)}\n", r.stderr_tail
+    assert S.run_program("import sys\nassert sys.stdin.read() == ''\n").passed
+
+
+@needs_sandbox
 def test_timeout_kills_the_group():
     r = S.run_program("while True:\n    pass\n", timeout_s=0.5)
     assert r.timed_out and not r.passed
