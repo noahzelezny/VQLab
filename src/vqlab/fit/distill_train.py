@@ -1543,34 +1543,66 @@ class SiblingPeak(NamedTuple):
     run: Path
 
 
+def peak_mismatch(other: Path, artifact: Path, cfg: TrainConfig,
+                  shape: tuple[int, int]) -> str | None:
+    """Why the step peak run `other` measured cannot price a step of `cfg`
+    at `shape` on `artifact`, or None when it can: a recorded
+    step_peak_bytes, the same mlx / mlx-lm / knurlogic versions (another mlx
+    allocates another step), the same memory signature, the same step shape
+    (row length, rows) and the same artifact bytes (run.json's
+    artifact_fingerprint, wherever the artifact lives). The vqlab commit is
+    the callers' to judge: a search accepts no drift, a named run any."""
+    if not (other / RUN_JSON).exists() or not (other / STATE).exists():
+        return f"no {RUN_JSON} and {STATE} in it"
+    rec = read_json(other / RUN_JSON)
+    mem = read_json(other / STATE).get("memory", {})
+    checks = (
+        (bool(mem.get("step_peak_bytes")), "it recorded no step_peak_bytes"),
+        (rec.get("versions") == version_stamp.versions(),
+         f"versions {rec.get('versions')}, here {version_stamp.versions()}"),
+        (memory_signature(rec.get("config", {})) == memory_signature(cfg.as_json()),
+         "another memory signature (MEMORY_FIELDS)"),
+        (mem.get("step_shape") == list(shape),
+         f"step shape {mem.get('step_shape')}, here {list(shape)}"),
+        (bool(rec.get("artifact_fingerprint"))
+         and provenance.fingerprint_matches(artifact, rec["artifact_fingerprint"]),
+         "another artifact (its bytes)"))
+    return next((why for ok, why in checks if not ok), None)
+
+
+def _peak_of(other: Path) -> SiblingPeak:
+    return SiblingPeak(int(read_json(other / STATE)["memory"]["step_peak_bytes"]), other)
+
+
 def sibling_peak(run: Path, artifact: Path, cfg: TrainConfig, shape: tuple[int, int],
                  beside: Sequence[Path] = ()) -> SiblingPeak | None:
     """The largest step peak another run beside `run` (or beside any of
-    `beside`: a queue preflight's real --out) measured on the same
-    artifact (its bytes: run.json's artifact_fingerprint, wherever the
-    artifact lives) with the same memory signature at the same step shape (row
-    length, rows), under the same vqlab commit and mlx / mlx-lm versions
-    (code that changed what a step holds measured another step): the
-    per-artifact measurement a new run's guard prices with in place of the
-    seeds; None when no such run exists."""
-    want = memory_signature(cfg.as_json())
-    commit, versions = provenance.code_state().get("commit"), version_stamp.versions()
-    found = []
+    `beside`: a queue preflight's real --out) measured that can price this
+    step (`peak_mismatch`) under the same vqlab commit (a search vouches for
+    nothing, so no code drift is accepted): the per-artifact measurement a
+    new run's guard prices with in place of the seeds; None when no such run
+    exists."""
+    commit = provenance.code_state().get("commit")
     parents = dict.fromkeys(Path(r).parent for r in (run, *beside))
-    for rec_f in (f for parent in parents for f in parent.glob(f"*/{RUN_JSON}")):
-        other = rec_f.parent
-        if other == Path(run) or not (other / STATE).exists():
-            continue
-        rec = read_json(rec_f)
-        mem = read_json(other / STATE).get("memory", {})
-        if (rec.get("artifact_fingerprint")     # the same bytes, wherever they live
-                and rec.get("code", {}).get("commit") == commit
-                and rec.get("versions") == versions
-                and memory_signature(rec.get("config", {})) == want
-                and mem.get("step_shape") == list(shape) and mem.get("step_peak_bytes")
-                and provenance.fingerprint_matches(artifact, rec["artifact_fingerprint"])):
-            found.append(SiblingPeak(int(mem["step_peak_bytes"]), other))
+    found = [_peak_of(rec_f.parent)
+             for rec_f in (f for parent in parents for f in parent.glob(f"*/{RUN_JSON}"))
+             if rec_f.parent != Path(run)
+             and peak_mismatch(rec_f.parent, artifact, cfg, shape) is None
+             and read_json(rec_f).get("code", {}).get("commit") == commit]
     return max(found) if found else None
+
+
+def named_peak(other: Path, artifact: Path, cfg: TrainConfig,
+               shape: tuple[int, int]) -> SiblingPeak:
+    """The step peak run `other` measured (--price-from), for a step of `cfg`
+    at `shape` on `artifact`. Named by the operator, so it may come from any
+    vqlab commit (the operator vouches the step's code is unchanged; the
+    guard logs the commit that measured it); every `peak_mismatch` field must
+    agree, else DistillError names the first that does not."""
+    why = peak_mismatch(other, artifact, cfg, shape)
+    if why:
+        raise DistillError(f"--price-from {other} cannot price this step: {why}")
+    return _peak_of(other)
 
 
 class TrainedSizes(NamedTuple):

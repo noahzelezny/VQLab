@@ -630,8 +630,9 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
                  trained: distill_train.TrainedSizes) -> dict:
     """memory.guard before the model loads, on the dearest of: every shape
     a training step can take (`step_shapes`: each bucket's rows and length;
-    priced from this run's measured peak, else a sibling run's on the same
-    artifact and shape, `sibling_peak`, else the seeds),
+    priced from this run's measured peak, else for the dearest shape the
+    --price-from run's, else a sibling run's on the same artifact and shape,
+    `sibling_peak`, else the seeds),
     every canary cache's forward at the canary batch (`canary_bytes`,
     beside the training state), so a long canary cannot outgrow the step,
     and the parity gate's forward (`parity_bytes`)."""
@@ -641,13 +642,15 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
     latent = int(held * distill_train.latent_bytes_per_weight(cfg.latent_dtype, cfg.latent_opt,
                                                               cfg.stream, cfg.mlp_chunk > 0))
     state = distill_train.trained_bytes(*trained.held(cfg.stream))
+    shapes = distill_train.step_shapes(tg, sched, cfg.batch_size)
+    dearest = max(shapes, key=lambda s: s[0] * s[1])
     est = [distill_train.memory_estimate(
         art.size(), seq * (1 if cfg.stream else rows), cfg.stream,
-        _measured_peak(a, cfg, prior, seq, rows), latent,
+        _measured_peak(a, cfg, prior, seq, rows, (seq, rows) == dearest), latent,
         distill_train.activation_scale(art.config),
         distill_train.extra_bytes(dataclasses.replace(cfg, batch_size=rows), art.config, seq,
                                   vocab, trained.upcast_width), state, dense)
-        for seq, rows in distill_train.step_shapes(tg, sched, cfg.batch_size)]
+        for seq, rows in shapes]
     rows = distill_train.canary_batch(sched, cfg.batch_size)
     est += [distill_train.canary_bytes(art.size(), min(rows, len(t)), t.seq_len, vocab,
                                        latent + state)
@@ -823,16 +826,24 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
 
 
 def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State | None,
-                   seq: int, rows: int) -> int | None:
+                   seq: int, rows: int, dearest: bool) -> int | None:
     """The measured step peak the guard prices a step shape with, logged with
-    where it came from: this run's own (a resume), else a sibling run's on
-    the same artifact and shape (`sibling_peak`), else None (the seeds)."""
+    where it came from: this run's own (a resume), else for the `dearest`
+    shape the --price-from run's (`named_peak`: refused unless it measured
+    exactly this step), else a sibling run's on the same artifact and shape
+    (`sibling_peak`), else None (the seeds)."""
     margin = distill_train.MEASURED_MARGIN
     if prior and prior.memory.get("step_peak_bytes"):
         peak = int(prior.memory["step_peak_bytes"])
         _log(f"memory: priced from this run's measured step peak, {peak / GIB:.2f} GiB "
              f"x {margin}")
         return peak
+    if a.price_from and dearest:
+        named = distill_train.named_peak(Path(a.price_from), Path(a.artifact), cfg, (seq, rows))
+        commit = read_json(named.run / distill_train.RUN_JSON).get("code", {}).get("commit")
+        _log(f"memory: priced from --price-from {named.run} (commit {commit}), measured "
+             f"{named.peak / GIB:.2f} GiB x {margin} ({seq} tokens x {rows} rows)")
+        return named.peak
     real = config.preflight_real_out(a.out)   # a queue preflight: beside the real --out too
     sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows),
                                      (real,) if real else ())
@@ -1232,6 +1243,11 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="start from another run's trained params (its snapshot at STEP, "
                         "else its final) instead of the base's, on the same --artifact; "
                         "groups it did not train start from the base, Adam starts fresh")
+    r.add_argument("--price-from", metavar="RUN",
+                   help="price the step from the peak RUN measured (x the measured margin) "
+                        "instead of a sibling's or the seeds: RUN may be under any vqlab "
+                        "commit and anywhere, but its artifact bytes, memory settings, step "
+                        "shape and mlx versions must equal this run's, else refused")
     r.add_argument("--steps", type=int, default=200,
                    help="steps to train (0 with --no-save: the parity gate alone, recorded "
                         "in run.json; the memory guard still prices a full training step)")

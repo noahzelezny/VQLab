@@ -1157,7 +1157,21 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
                                         tmp_path / "other")
     assert T.sibling_peak(new, other_bytes, cfg, (16, 2)) is None
     assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0
-    # another commit or another mlx measured another step
+    # another commit: a search refuses it, a run named by --price-from may price it
     rec = json.loads((first / T.RUN_JSON).read_text())
+    (first / T.RUN_JSON).write_text(json.dumps({**rec, "code": {"commit": "0" * 40}}))
+    assert T.sibling_peak(new, base, cfg, (16, 2)) is None
+    assert T.named_peak(first, base, cfg, (16, 2)) == peak
+    # ...but every other field must agree, and the refusal names the field
+    for args, why in (((base, cfg, (32, 2)), "step shape"),
+                      ((base, other, (16, 2)), "memory signature"),
+                      ((other_bytes, cfg, (16, 2)), "another artifact")):
+        with pytest.raises(T.DistillError, match=why):
+            T.named_peak(first, *args)
+    with pytest.raises(T.DistillError, match="no run.json"):
+        T.named_peak(tmp_path / "nowhere", base, cfg, (16, 2))
+    # another mlx measured another step, named or not
     (first / T.RUN_JSON).write_text(json.dumps({**rec, "versions": {"mlx": "0.0.0"}}))
     assert T.sibling_peak(new, base, cfg, (16, 2)) is None
+    with pytest.raises(T.DistillError, match="versions"):
+        T.named_peak(first, base, cfg, (16, 2))
