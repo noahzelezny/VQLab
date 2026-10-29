@@ -745,12 +745,14 @@ def canary_batch(sched: BucketSchedule | None, batch_size: int) -> int:
     return batch_size if sched is None else sched.rows[-1]
 
 
-def canary_bytes(artifact_bytes: int, rows: int, seq: int, vocab: int, held: int = 0) -> int:
+def canary_bytes(artifact_bytes: int, rows: int, seq: int, vocab: int, cfg: dict,
+                 held: int = 0) -> int:
     """A canary forward's peak: the same top-k forward score kl prices
-    (mem_estimate.topk_forward_bytes: the weights and the rows' logits;
+    (mem_estimate.topk_forward_bytes: the weights, the rows' logits and MLP
+    activations, `cfg` a config.json dict;
     outside the gradient transform sdpa runs fused, no T^2 scores), plus
     the training state `held` beside it (masters, Adam, latents)."""
-    return mem_estimate.topk_forward_bytes(artifact_bytes, rows, seq, vocab) + held
+    return mem_estimate.topk_forward_bytes(artifact_bytes, rows, seq, vocab, cfg) + held
 
 
 def canary_kl(model: Callable[[mx.array], mx.array], t: Targets, batch_size: int

@@ -896,8 +896,9 @@ def test_schedule_warnings_name_a_thin_long_bucket_and_a_wide_gap():
 
 def test_a_canary_forward_is_priced_at_its_rows_and_length_beside_the_state():
     from vqlab.core.source import mem_estimate
-    want = mem_estimate.topk_forward_bytes(GIB, 2, 64, 100) + 5
-    assert T.canary_bytes(GIB, 2, 64, 100, 5) == want
+    cfg = {"hidden_size": 8, "intermediate_size": 16}
+    want = mem_estimate.topk_forward_bytes(GIB, 2, 64, 100, cfg) + 5
+    assert T.canary_bytes(GIB, 2, 64, 100, cfg, 5) == want
     assert T.canary_batch(None, 3) == 3
     assert T.canary_batch(T.BucketSchedule.plan([8, 32], [4, 4], 8), 8) == 2
 
@@ -1168,7 +1169,7 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
                       ((other_bytes, cfg, (16, 2)), "another artifact")):
         with pytest.raises(T.DistillError, match=why):
             T.named_peak(first, *args)
-    with pytest.raises(T.DistillError, match="no run.json"):
+    with pytest.raises(T.DistillError, match="no run\\.json"):
         T.named_peak(tmp_path / "nowhere", base, cfg, (16, 2))
     # another mlx measured another step, named or not
     (first / T.RUN_JSON).write_text(json.dumps({**rec, "versions": {"mlx": "0.0.0"}}))

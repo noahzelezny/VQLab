@@ -238,7 +238,7 @@ def memory_need(model_dir, batch_size: int, seq_len: int) -> int:
     from vqlab.family.model_loader import vocab_size
     art = Artifact.open(model_dir)
     return mem_estimate.topk_forward_bytes(art.size(), batch_size, seq_len,
-                                           vocab_size(art.config))
+                                           vocab_size(art.config), art.config)
 
 
 def _memory_preflight(args, shapes: list[tuple[int, int]]):

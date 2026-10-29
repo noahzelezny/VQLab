@@ -1,10 +1,30 @@
 """core/source/mem_estimate.py: the shared memory pricing primitives."""
 from vqlab.core.source import mem_estimate
 
+GIB = 2**30
+# the 27B dense teacher's text config (Qwen3.8-27B: the shapes the pricing reads)
+DENSE_27B = {"hidden_size": 5120, "intermediate_size": 17408, "vocab_size": 248320}
 
-def test_topk_forward_is_weights_plus_one_batchs_logits():
-    assert mem_estimate.topk_forward_bytes(100, 1, 1024, 10) == \
-        100 + 1024 * 10 * 2 + 512 * 10 * 4 * 2
+
+def test_topk_forward_is_weights_logits_mlp_activations_and_slices():
+    cfg = {"hidden_size": 8, "intermediate_size": 16}
+    assert mem_estimate.mlp_width(cfg) == 8 + 3 * 16
+    assert mem_estimate.topk_forward_bytes(100, 1, 1024, 10, cfg) == \
+        100 + 1024 * 10 * 2 + 1024 * 56 * 2 + 512 * 10 * 4 * 4
+
+
+def test_the_27b_targets_pass_at_32768_prices_at_or_over_its_measured_peak():
+    """The 27B teacher's targets pass at 32768 tokens x 1 row was priced
+    67.9 GiB without the MLP activations and with two slice copies, and
+    measured 71.6 (2026-10-24): the corrected terms price it at or above."""
+    vocab, tokens = DENSE_27B["vocab_size"], 32768
+    old_terms = (mem_estimate.logits_bytes(tokens, vocab, mem_estimate.BF16_BYTES)
+                 + mem_estimate.logits_bytes(512, vocab, copies=2))
+    weights = int(67.9 * GIB) - old_terms
+    got = mem_estimate.topk_forward_bytes(weights, 1, tokens, vocab, DENSE_27B)
+    assert got - int(67.9 * GIB) == (tokens * (5120 + 3 * 17408) * 2
+                                     + mem_estimate.logits_bytes(512, vocab, copies=2))
+    assert got >= 71.6 * GIB
 
 
 def test_logits_bytes_counts_copies_of_the_vocabulary():

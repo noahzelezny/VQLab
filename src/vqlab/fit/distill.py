@@ -329,7 +329,7 @@ def cmd_targets(a) -> int:
     shapes = (list(zip(targets.rows_for(a.batch_size, buckets), buckets, strict=True))
               if buckets else [(a.batch_size, a.seq_len)])
     mem = memory.guard(max(mem_estimate.topk_forward_bytes(
-        teacher.size(), b, s, vocab_size(teacher.config)) for b, s in shapes),
+        teacher.size(), b, s, vocab_size(teacher.config), teacher.config) for b, s in shapes),
         "the targets pass", a.force_memory, _log)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
@@ -653,7 +653,7 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
         for seq, rows in shapes]
     rows = distill_train.canary_batch(sched, cfg.batch_size)
     est += [distill_train.canary_bytes(art.size(), min(rows, len(t)), t.seq_len, vocab,
-                                       latent + state)
+                                       art.config, latent + state)
             for c in canaries for t in (c.caches if isinstance(c, targets.Bucketed) else (c,))]
     # the parity forward, before the first step (its tokens as the gate raises them)
     est.append(distill_train.parity_bytes(
@@ -1194,7 +1194,13 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
 
 
 def _train_write_args(r: argparse.ArgumentParser) -> None:
-    """`fit distill train`'s write guard and its measurement mode."""
+    """`fit distill train`'s write guard, its measurement mode and the
+    memory guard's named price."""
+    r.add_argument("--price-from", metavar="RUN",
+                   help="price the step from the peak RUN measured (x the measured margin) "
+                        "instead of a sibling's or the seeds: RUN may be under any vqlab "
+                        "commit and anywhere, but its artifact bytes, memory settings, step "
+                        "shape and mlx versions must equal this run's, else refused")
     r.add_argument("--max-write-gb", type=float, default=distill_train.MAX_WRITE_GB,
                    help="refuse a run estimated to write more than this many GB in "
                         "total (checkpoints, pages, snapshots, final)")
@@ -1243,11 +1249,6 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                    help="start from another run's trained params (its snapshot at STEP, "
                         "else its final) instead of the base's, on the same --artifact; "
                         "groups it did not train start from the base, Adam starts fresh")
-    r.add_argument("--price-from", metavar="RUN",
-                   help="price the step from the peak RUN measured (x the measured margin) "
-                        "instead of a sibling's or the seeds: RUN may be under any vqlab "
-                        "commit and anywhere, but its artifact bytes, memory settings, step "
-                        "shape and mlx versions must equal this run's, else refused")
     r.add_argument("--steps", type=int, default=200,
                    help="steps to train (0 with --no-save: the parity gate alone, recorded "
                         "in run.json; the memory guard still prices a full training step)")

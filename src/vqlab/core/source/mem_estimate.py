@@ -19,9 +19,19 @@ BF16_BYTES = 2
 KV_DTYPE_BYTES = BF16_BYTES          # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = FP32_BYTES   # mlx-lm keeps the gated-delta state in fp32
 KV_STEP = 256                        # tokens: mlx-lm's KV caches grow in steps of this many
-# a top-k forward's fp32 position-slice work (topk_cache.teacher_topk): the
-# slice's logprobs and their partition, beside the batch's bf16 logits
-TOPK_SLICE_COPIES = 2
+# a top-k forward's fp32 position-slice work (topk_cache._batch_topk), all
+# alive at the slice's eval beside the batch's bf16 logits: the fp32 cast,
+# its logprobs, their negation and argpartition's index array of the same
+# size (2 until 2026-10-29, which left two out)
+TOPK_SLICE_COPIES = 4
+# bf16 [tokens, MLP width] arrays a top-k forward holds beside its logits
+# (the last layer's activations, still in MLX's buffer cache when the head
+# writes the logits): set by the 27B dense teacher's targets pass at 32768
+# tokens x 1 row, priced 67.9 GiB with no such term and TOPK_SLICE_COPIES 2,
+# measured 71.6 and swapped a 96 GB box (2026-10-24). The two slice copies
+# left out explain 0.95 GiB of the 3.7; the rest is 0.79 of a copy of the
+# MLP width (5120 + 3 x 17408) over 32768 tokens, rounded up to one
+FORWARD_MLP_COPIES = 1
 
 
 ADAM_MOMENTS = 2                     # Adam's m and v, each in its master's dtype
@@ -49,12 +59,17 @@ def logits_bytes(positions: int, vocab: int, dtype_bytes: int = FP32_BYTES,
     return copies * positions * vocab * dtype_bytes
 
 
-def topk_forward_bytes(weights_bytes: int, batch_size: int, seq_len: int, vocab: int) -> int:
+def topk_forward_bytes(weights_bytes: int, batch_size: int, seq_len: int, vocab: int,
+                       cfg: dict) -> int:
     """A batched top-k forward's peak (the targets pass over its teacher,
     score kl over its student: the same forward over the same rows): the
-    weights, one batch's bf16 logits and topk_cache's fp32 position slices
-    (POSITION_SLICE x vocab, TOPK_SLICE_COPIES)."""
-    return (weights_bytes + logits_bytes(batch_size * seq_len, vocab, BF16_BYTES)
+    weights, one batch's bf16 logits, the forward's MLP activations beside
+    them (FORWARD_MLP_COPIES of `mlp_width`, `cfg` a config.json dict) and
+    topk_cache's fp32 position slices (POSITION_SLICE x vocab,
+    TOPK_SLICE_COPIES)."""
+    tokens = batch_size * seq_len
+    return (weights_bytes + logits_bytes(tokens, vocab, BF16_BYTES)
+            + FORWARD_MLP_COPIES * tokens * mlp_width(cfg) * BF16_BYTES
             + logits_bytes(batch_size * min(seq_len, topk_cache.POSITION_SLICE), vocab,
                            copies=TOPK_SLICE_COPIES))
 
@@ -115,8 +130,14 @@ MLP_SAVED_COPIES = 3
 
 def mlp_bytes_per_token(cfg: dict) -> int:
     """Bytes per token per layer that chunking the MLP / MoE saves
-    (MLP_SAVED_COPIES of its per-token width: a dense MLP's input and three
-    projections, or each of the top-k experts' plus the shared expert's)."""
+    (MLP_SAVED_COPIES of its fp32 `mlp_width`)."""
+    return MLP_SAVED_COPIES * mlp_width(cfg) * FP32_BYTES
+
+
+def mlp_width(cfg: dict) -> int:
+    """Elements per token one MLP / MoE layer's activations span: a dense
+    MLP's input and three projections, or each of the top-k experts' plus
+    the shared expert's."""
     t = text_config(cfg)
     h = t["hidden_size"]
     moe = moe_layout(t)
@@ -126,7 +147,7 @@ def mlp_bytes_per_token(cfg: dict) -> int:
         width = moe.top_k * (h + 3 * moe.intermediate)
         if moe.shared_intermediate:
             width += h + 3 * moe.shared_intermediate
-    return MLP_SAVED_COPIES * width * FP32_BYTES
+    return width
 
 
 def full_attention_layers(cfg: dict) -> int:

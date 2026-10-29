@@ -104,11 +104,13 @@ def test_score_memory_need_is_the_targets_pass_price(tmp_path):
     from vqlab.core.source import mem_estimate
     from vqlab.score import kl_damage
 
-    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 10}))
+    cfg = {"vocab_size": 10, "hidden_size": 8, "intermediate_size": 16}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
     (tmp_path / "model.safetensors").write_bytes(b"\0" * 100)
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"w": "model.safetensors"}}))
-    assert kl_damage.memory_need(tmp_path, 2, 64) == mem_estimate.topk_forward_bytes(100, 2, 64, 10)
+    want = mem_estimate.topk_forward_bytes(100, 2, 64, 10, cfg)
+    assert kl_damage.memory_need(tmp_path, 2, 64) == want
 
 
 def test_score_pauses_before_loading_when_memory_is_busy(monkeypatch, tmp_path):
