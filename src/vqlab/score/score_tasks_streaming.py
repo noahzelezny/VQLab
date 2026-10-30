@@ -44,6 +44,8 @@ import time
 
 import mlx.core as mx
 
+from vqlab.core.box import memory
+
 # Positions scored per lm_head chunk. vocab is 248320, so a chunk of 512 in
 # fp32 is ~0.5 GB of logits — the largest transient in the whole scorer.
 _LOGIT_CHUNK = 512
@@ -558,7 +560,7 @@ def main():
                     help="reproduce the referee wikitext ppl and exit")
     args = ap.parse_args()
 
-    mx.set_cache_limit(8 << 30)
+    memory.cap_cache()
 
     if args.selftest:
         selftest(args.model, args.batch_seqs)

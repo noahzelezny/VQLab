@@ -61,6 +61,8 @@ import time
 
 import mlx.core as mx
 
+from vqlab.core.box import memory
+
 
 def _module_globals(obj):
     """The namespace the object's class was defined in.
@@ -252,7 +254,7 @@ def main():
                          "one corpus.")
     args = ap.parse_args()
 
-    mx.set_cache_limit(8 << 30)
+    memory.cap_cache()
 
     from vqlab.family.model_loader import load_artifact
     # NOT `with mx.stream(mx.cpu)`. Running load() on the CPU stream was a

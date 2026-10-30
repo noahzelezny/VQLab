@@ -51,6 +51,7 @@ from vqlab.family.registry import FAMILY  # shared registry (family/registry.py)
 from vqlab.core.source import expert_src  # shared source-layout loader (incl. unfused)
 from vqlab.core.artifacts import codepack  # --pack: the same packing rule as `vqlab pack`
 from vqlab.core.artifacts.artifact import Artifact, read_header
+from vqlab.core.box import memory
 from vqlab import config as _cfg
 from vqlab.core.source import fit_store as fitstore
 from vqlab.records import provenance
@@ -237,7 +238,7 @@ def stored_bpw(d, k, G):
 
 
 def main(argv=None) -> int:
-    mx.set_cache_limit(8 << 30)
+    memory.cap_cache()
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--src", required=True)

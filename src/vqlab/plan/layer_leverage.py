@@ -40,6 +40,7 @@ import time
 
 import mlx.core as mx
 
+from vqlab.core.box import memory
 from vqlab.core.source.mem_budget import eval_params_budgeted
 from vqlab.family import model_loader as runtime_load
 from vqlab.util.fs import GIB, read_json
@@ -298,7 +299,7 @@ def main():
     entry = PROBES[mt]
     # Cap MLX's buffer cache: with three forwards per layer the cache can
     # hold a layer's worth of freed intermediates between clear_cache calls.
-    mx.set_cache_limit(8 << 30)
+    memory.cap_cache()
     # IMPORT THE ARCH FIRST, OUTSIDE ANY CPU-STREAM BLOCK (fix 2026-08-30).
     # mlx-vlm's hyper_connection builds its fused sinkhorn Metal kernel AT
     # IMPORT TIME behind `if mx.default_device() != mx.gpu: return None`, and

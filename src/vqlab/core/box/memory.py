@@ -35,6 +35,12 @@ PAUSED_EXIT = os.EX_TEMPFAIL      # 75: "try again later": paused for memory, no
 # the margin at which swap took over on 2026-10-21)
 CRITICAL_AVAILABLE_FRACTION = 0.05
 HEADROOM_BYTES = 4 * GIB          # left free beyond a job's estimate
+# MLX keeps freed buffers for reuse, outside the active peak a job measures
+# (get_peak_memory counts active bytes only) and, by default, up to the
+# memory limit itself; uncapped, a long job's cache grows until macOS pages
+# (F217, 2026-10-30: a 35B LoRA run measuring an 83.4 GB peak swapped 19 GB
+# out in 48 steps on a 128 GB box). `cap_cache` holds it at this.
+CACHE_LIMIT_BYTES = 8 * GIB
 MAX_PAUSES = 24                   # memory pauses one job may take before it counts as failed
 PAUSE_SLEEP_S = 300               # between memory checks while a job is paused
 _PRESSURE = {1: "normal", 2: "warn", 4: "critical"}   # kern.memorystatus_vm_pressure_level
@@ -179,10 +185,13 @@ def guard(need: int, what: str, force: bool, log: Callable[[str], None]) -> dict
     (gpu_working_set_bytes), as a last stop for an estimate that missed. The swap
     protection is the pressure watchdog (step_watchdog) a job checks between
     steps; the limit only bounds MLX's own allocations. `force` (a job's
-    --force-memory) skips both, logged. The [thermal] limits the step
+    --force-memory) skips both, logged; MLX's buffer cache is capped either
+    way (cap_cache: it holds no part of the job's estimate). The [thermal]
+    limits the step
     watchdog will use are read here too, so a bad table refuses before the
     load (thermal.BadLimits). -> the record a job keeps."""
     thermal.Limits.from_config()
+    cap_cache()
     rec = {"estimate_gib": round(need / GIB, 2), "forced": force, "limit_applied": False}
     if force:
         log(f"--force-memory: {what} needs ~{need / GIB:.1f} GiB; the memory "
@@ -247,6 +256,14 @@ def gpu_working_set_bytes() -> int:
     except (ImportError, AttributeError, RuntimeError):
         return ram_bytes()
     return int(info.get("max_recommended_working_set_size") or ram_bytes())
+
+
+def cap_cache() -> None:
+    """Hold MLX's freed-buffer cache at CACHE_LIMIT_BYTES: past it, freed
+    memory goes back to the system on the next allocation instead of
+    staying resident beside the job's active peak."""
+    import mlx.core as mx
+    mx.set_cache_limit(CACHE_LIMIT_BYTES)
 
 
 def apply_limit(limit: int) -> None:

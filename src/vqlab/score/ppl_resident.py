@@ -26,6 +26,7 @@ import math
 import pathlib
 
 from vqlab import _layout
+from vqlab.core.box import memory
 from vqlab.util.fs import write_json
 
 
@@ -45,7 +46,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     a.corpus = str(_layout.corpus(a.corpus))
 
-    mx.set_cache_limit(8 << 30)
+    memory.cap_cache()
     model, tok = load_artifact(a.model)
 
     text = pathlib.Path(a.corpus).read_text(errors="replace")
