@@ -124,9 +124,9 @@ _NAMED = re.compile(r"^[\w.+-]+=(?=[/.~]|src/|scripts/)")
 
 
 # flags whose value is PATH:NAME (kl-snapshots --ref-per-pos DIR:NAME, score kl
-# --tuned RUN[:STEP]): only there is a trailing `:NAME` not part of the path,
-# which elsewhere may hold a colon of its own
-SUFFIX_NAMED_FLAGS = frozenset({"--ref-per-pos", "--tuned"})
+# --tuned RUN[:STEP], train --init-from RUN[:STEP]): only there is a trailing
+# `:NAME` not part of the path, which elsewhere may hold a colon of its own
+SUFFIX_NAMED_FLAGS = frozenset({"--ref-per-pos", "--tuned", "--init-from"})
 _SUFFIX_NAMED = re.compile(r"(?<=[^/:]):[\w.+-]+$")
 
 

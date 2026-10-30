@@ -31,6 +31,7 @@ def test_a_colon_in_any_other_path_is_part_of_the_path():
     assert steps.path_args(["--model", "/V/a:b", "/V/c:d"], "score") == (["/V/a:b", "/V/c:d"], [])
     assert steps.bare_path("/V/run:40") == "/V/run:40"
     assert steps.bare_path("/V/run:40", "--tuned") == "/V/run"
+    assert steps.bare_path("/V/run:150", "--init-from") == "/V/run"   # train --init-from RUN[:STEP]
 
 
 def test_a_flag_owns_only_its_own_value():
