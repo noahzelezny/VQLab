@@ -270,3 +270,8 @@ def test_hold_reads_only_the_stages_weights():
     for st in (a, b):
         assert P.hold(student, st) == sum(v.nbytes for k, v in flat.items() if st.owns(k))
     assert P.hold(student, a) + P.hold(student, b) == sum(v.nbytes for v in flat.values())
+
+
+def test_a_pipeline_stage_steps_through_the_scheduled_optimizer_step():
+    """One home for the lr schedule: each stage's update is distill_train's."""
+    assert P.optimizer_step is distill_train.optimizer_step

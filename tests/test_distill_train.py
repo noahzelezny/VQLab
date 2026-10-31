@@ -1184,3 +1184,57 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
     assert T.sibling_peak(new, base, cfg, (16, 2)) is None
     with pytest.raises(T.DistillError, match="versions"):
         T.named_peak(first, base, cfg, (16, 2))
+
+
+@pytest.mark.parametrize(("schedule", "expect"), [
+    ("constant", {1: 0.25, 4: 1.0, 7: 1.0, 10: 1.0}),
+    ("linear", {1: 0.25, 4: 1.0, 7: 0.55, 10: 0.1}),
+    ("cosine", {1: 0.25, 4: 1.0, 7: 0.55, 10: 0.1}),
+])
+def test_lr_multiplier_warms_up_then_follows_its_schedule_to_the_floor(schedule, expect):
+    got = {s: T.lr_multiplier(s, 10, 4, schedule, 0.1) for s in expect}
+    assert got == pytest.approx(expect)
+    assert T.lr_multiplier(5, 10, 4, "cosine") > T.lr_multiplier(5, 10, 4, "linear")
+    assert T.lr_multiplier(3, 10) == 1.0          # the default: constant, no warmup
+
+
+def test_the_default_schedule_is_not_recorded_and_bad_ones_are_refused():
+    base = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
+    assert not {"lr_schedule", "warmup_steps", "lr_min_frac"} & set(base.as_json())
+    assert not base.scheduled
+    rec = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr_schedule="cosine",
+                        warmup_steps=5).as_json()
+    assert rec["lr_schedule"] == "cosine" and rec["warmup_steps"] == 5
+    with pytest.raises(DistillError):
+        T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, lr_schedule="step")
+
+
+def test_the_schedule_scales_the_optimizer_lr_at_the_step():
+    """At multiplier m (here 0.5, warmup step 2 of 4) the update is Adam's at lr x m."""
+    p = {"w": mx.array([1.0, 2.0])}
+    g = {"w": mx.array([0.5, -0.5])}
+    cfg = _cfg(10, lr=1e-2, lr_schedule="linear", warmup_steps=4)
+    out = T.optimizer_step(p, g, cfg.adam(p), cfg, 2)
+    ref = T.adam_step(p, g, T.make_adam(1e-2 * 0.5, p))
+    assert mx.allclose(out["w"], ref["w"]).item()
+
+
+def test_a_scheduled_run_resumes_bit_exact(tmp_path):
+    student, tg = _student_and_targets(tmp_path)
+    whole, run, const = tmp_path / "whole", tmp_path / "run", tmp_path / "const"
+    for d in (whole, run, const):
+        d.mkdir()
+    init = T.masters(student)[0]
+    cfg = _cfg(4, lr_schedule="cosine", warmup_steps=2, keep_ckpts=4)
+    T.train(student, tg, whole, cfg, [], lambda *_a: None)
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    T.State(step=2).write(run)      # as if stopped after step 2
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, run, cfg, [], lambda *_a: None)
+    a, b = mx.load(str(whole / T.FINAL)), mx.load(str(run / T.FINAL))
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+    T.apply_params(student, init, T.masters(student)[1])
+    T.train(student, tg, const, _cfg(4), [], lambda *_a: None)
+    c = mx.load(str(const / T.FINAL))
+    assert not all(mx.array_equal(a[k], c[k]).item() for k in a)

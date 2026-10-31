@@ -534,7 +534,8 @@ def _train_config(a) -> distill_train.TrainConfig:
         reassign_every=a.reassign_every, latent_lr=a.latent_lr, page_dir=a.page_dir or "",
         latent_dtype=a.latent_dtype, latent_opt=a.latent_opt,
         latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "",
-        no_save=a.no_save, micro_rows=a.micro_rows if a.pipeline_cut else 0)
+        no_save=a.no_save, micro_rows=a.micro_rows if a.pipeline_cut else 0,
+        lr_schedule=a.lr_schedule, warmup_steps=a.warmup_steps, lr_min_frac=a.lr_min_frac)
 
 
 def cmd_train(a) -> int:
@@ -1194,6 +1195,18 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                         "student never trained on")
 
 
+def _train_lr_args(r: argparse.ArgumentParser) -> None:
+    """`fit distill train`'s lr and its schedule (distill_train.lr_multiplier)."""
+    r.add_argument("--lr", type=float, default=1e-5)
+    r.add_argument("--lr-schedule", choices=distill_train.LR_SCHEDULES, default="constant",
+                   help="every group's lr after warmup: constant, or a linear / cosine "
+                        "decay to --lr-min-frac at the last step")
+    r.add_argument("--warmup-steps", type=int, default=0,
+                   help="linear lr warmup from 0 over the run's first N steps")
+    r.add_argument("--lr-min-frac", type=float, default=0.1,
+                   help="linear / cosine: the lr multiplier the decay reaches")
+
+
 def _train_write_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s write guard, its measurement mode and the
     memory guard's named price."""
@@ -1253,7 +1266,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--steps", type=int, default=200,
                    help="steps to train (0 with --no-save: the parity gate alone, recorded "
                         "in run.json; the memory guard still prices a full training step)")
-    r.add_argument("--lr", type=float, default=1e-5)
+    _train_lr_args(r)
     r.add_argument("--affine-lr", type=float, default=0.0,
                    help="the affine group's own lr (0: --lr); its scales are sharp "
                         "along Adam's step, so give it ~1e-7 to 3e-7 beside a 1e-5 --lr")

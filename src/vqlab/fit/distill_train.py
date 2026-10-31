@@ -64,6 +64,7 @@ import dataclasses
 import enum
 import functools
 import json
+import math
 import time
 import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -115,7 +116,8 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "latent_layers": "", "lora_rank": 0, "lora_alpha": 0.0, "lora_lr": 0.0,
                "lora_rank_experts": 0, "loss_chunk": 0,
                "attn_chunk": 0, "scan_chunk": 0,
-               "mlp_chunk": 0, "no_save": False, "pipeline_cuts": [], "micro_rows": 0}
+               "mlp_chunk": 0, "no_save": False, "pipeline_cuts": [], "micro_rows": 0,
+               "lr_schedule": "constant", "warmup_steps": 0, "lr_min_frac": 0.1}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -123,6 +125,23 @@ LATENT_OPTS = ("adam", "sgd", "sign")
 # rounding keeps an update below half a bf16 ulp (~2^-9 relative) alive in
 # expectation; nearest drops it
 LATENT_ROUNDINGS = ("stochastic", "nearest")
+# `--lr-schedule`: the lr multiplier after warmup (lr_multiplier)
+LR_SCHEDULES = ("constant", "linear", "cosine")
+
+
+def lr_multiplier(step: int, steps: int, warmup: int = 0, schedule: str = "constant",
+                  min_frac: float = 0.1) -> float:
+    """The lr multiplier at (1-based) `step` of a `steps`-step run: linear
+    warmup to 1 over `warmup` steps (step / warmup), then 1 (constant), or
+    a linear or cosine decay reaching `min_frac` at the last step. A pure
+    function of the step, so a resumed run continues the curve exactly."""
+    if step <= warmup:
+        return step / warmup
+    if schedule == "constant":
+        return 1.0
+    progress = min(1.0, (step - warmup) / max(1, steps - warmup))
+    shape = 1.0 - progress if schedule == "linear" else 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_frac + (1.0 - min_frac) * shape
 
 
 @dataclass(frozen=True)
@@ -172,6 +191,25 @@ class TrainConfig:
     no_save: bool = False            # a measurement: only the JSON records are written
     pipeline_cuts: tuple[int, ...] = ()  # pipelined: each later stage's first layer
     micro_rows: int = 0              # pipelined: rows per microbatch (0: one row each)
+    lr_schedule: str = "constant"    # every group's lr multiplier after warmup (LR_SCHEDULES)
+    warmup_steps: int = 0            # linear warmup from 0 over N steps (0: none)
+    lr_min_frac: float = 0.1         # linear / cosine: the multiplier at the last step
+
+    def __post_init__(self) -> None:
+        if self.lr_schedule not in LR_SCHEDULES:
+            raise DistillError(f"lr_schedule {self.lr_schedule!r}: one of {LR_SCHEDULES}")
+        if self.warmup_steps < 0 or not 0.0 <= self.lr_min_frac <= 1.0:
+            raise DistillError("warmup_steps must be >= 0 and lr_min_frac in [0, 1]")
+
+    @property
+    def scheduled(self) -> bool:
+        """Whether the lr moves during the run (else every step is at lr)."""
+        return self.lr_schedule != "constant" or self.warmup_steps > 0
+
+    def lr_mult(self, step: int) -> float:
+        """Every group's lr multiplier at (1-based) `step` (lr_multiplier)."""
+        return lr_multiplier(step, self.steps, self.warmup_steps, self.lr_schedule,
+                             self.lr_min_frac)
 
     def as_json(self) -> dict:
         """The run record's config (fields added later only when set)."""
@@ -388,10 +426,14 @@ def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
     update below half an ulp (`check_latent_lr`)."""
     adam = cfg.adam_keys(params)
     out = dict(params)
+    mult = cfg.lr_mult(step) if cfg.scheduled else 1.0
+    if cfg.scheduled:
+        # each group's own lr is a multiple of this one (lr_scale): all move together
+        opt.learning_rate = cfg.lr * mult
     if adam:
         out.update(adam_step({k: params[k].astype(mx.float32) for k in adam},
                              {k: grads[k] for k in adam}, opt, cfg.lr_scale(adam)))
-    lr, sign = cfg.latent_lr or cfg.lr, cfg.latent_opt == "sign"
+    lr, sign = (cfg.latent_lr or cfg.lr) * mult, cfg.latent_opt == "sign"
     for k in set(params) - set(adam):
         g = grads[k].astype(mx.float32)
         out[k] = params[k].astype(mx.float32) - lr * (mx.sign(g) if sign else g)
@@ -1260,6 +1302,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
             last = state.step == cfg.steps
             if state.step % 10 == 0 or last:
                 log(f"step {state.step}/{cfg.steps} loss {loss:.5f} "
+                    f"lr {cfg.lr * cfg.lr_mult(state.step):.3g} "
                     + (f"latent moved {moved:.2%} " if moved is not None else "")
                     + f"({(time.time() - t0) / (state.step - first):.2f}s/step wall, peak "
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
