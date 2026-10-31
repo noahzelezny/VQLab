@@ -1200,7 +1200,8 @@ def _train_lr_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--lr", type=float, default=1e-5)
     r.add_argument("--lr-schedule", choices=distill_train.LR_SCHEDULES, default="constant",
                    help="every group's lr after warmup: constant, or a linear / cosine "
-                        "decay to --lr-min-frac at the last step")
+                        "decay to --lr-min-frac at this run's last --steps step (a resume "
+                        "keeps the curve; a run continued with --init-from starts its own)")
     r.add_argument("--warmup-steps", type=int, default=0,
                    help="linear lr warmup from 0 over the run's first N steps")
     r.add_argument("--lr-min-frac", type=float, default=0.1,

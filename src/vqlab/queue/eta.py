@@ -11,8 +11,9 @@ order, and is "ETA unknown" when neither applies (never a guess):
      cell, ``(resumed from saved record)`` for a cell it did not recompute;
      the cell count is --rung x --cache from the step's args (1 under
      --preflight). Resumed cells are excluded from the rate.
-   * distill (`fit distill train`) prints ``step i/N loss L (Ss/step wall, peak
-     ...)`` every 10 steps, S this attempt's mean seconds per step
+   * distill (`fit distill train`) prints ``step i/N loss L lr X (Ss/step wall,
+     peak ...)`` every 10 steps (a vq-latent run adds ``latent moved P%``
+     before the parenthesis), S this attempt's mean seconds per step
      (fit/distill_train.py); `fit distill targets` prints ``generated N/M
      sequences, T tokens, X tok/s`` while it self-generates (fit/selfgen.py),
      M an estimate, so the rest is (M - N) x T/N tokens at X tok/s.
@@ -35,7 +36,9 @@ from vqlab.util.clock import slug
 _FIT = re.compile(r"^\[(\d+)/(\d+)\]\s+\S+\s+\((\d+(?:\.\d+)?)s\)\s*$", re.M)
 _KL_CELL = re.compile(r"^[ \t]+KL[ \t]", re.M)
 _KL_RESUMED = re.compile(r"^[ \t]+\(resumed from saved record\)", re.M)
-_DISTILL = re.compile(r"\bstep (\d+)/(\d+) loss \S+ \((\d+(?:\.\d+)?)s/step\b")
+# `step i/N loss L [lr X] [latent moved P%] (Ss/step ...`: the fields between
+# the loss and the timing vary by run, so none is matched by name
+_DISTILL = re.compile(r"\bstep (\d+)/(\d+) loss \S+ [^\n(]*\((\d+(?:\.\d+)?)s/step\b")
 _SELFGEN = re.compile(r"\bgenerated (\d+)/(\d+) sequences, (\d+) tokens, (\d+(?:\.\d+)?) tok/s")
 
 
@@ -107,7 +110,7 @@ def _fit_moe(o: _Output):
 
 
 def _distill(o: _Output):
-    """distill train's `step i/N loss L (Ss/step, ...)` lines, or targets'
+    """distill train's `step i/N loss L ... (Ss/step, ...)` lines, or targets'
     `generated N/M sequences, T tokens, X tok/s` while it self-generates."""
     ms = _DISTILL.findall(o.text)
     if not ms:

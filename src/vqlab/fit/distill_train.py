@@ -134,8 +134,12 @@ def lr_multiplier(step: int, steps: int, warmup: int = 0, schedule: str = "const
     """The lr multiplier at (1-based) `step` of a `steps`-step run: linear
     warmup to 1 over `warmup` steps (step / warmup), then 1 (constant), or
     a linear or cosine decay reaching `min_frac` at the last step. A pure
-    function of the step, so a resumed run continues the curve exactly."""
-    if step <= warmup:
+    function of the step and of THIS run's `steps`, so a resumed run
+    continues the curve exactly; a run resumes only at its recorded --steps
+    (`check_run_record`), so the curve is never reshaped by raising it, and
+    a run continued with --init-from is a new run whose curve starts at its
+    own step 1."""
+    if warmup and step <= warmup:
         return step / warmup
     if schedule == "constant":
         return 1.0
@@ -200,6 +204,9 @@ class TrainConfig:
             raise DistillError(f"lr_schedule {self.lr_schedule!r}: one of {LR_SCHEDULES}")
         if self.warmup_steps < 0 or not 0.0 <= self.lr_min_frac <= 1.0:
             raise DistillError("warmup_steps must be >= 0 and lr_min_frac in [0, 1]")
+        if self.steps and self.warmup_steps >= self.steps:
+            raise DistillError(f"warmup_steps {self.warmup_steps} must be below --steps "
+                               f"{self.steps}: the run would never reach its lr")
 
     @property
     def scheduled(self) -> bool:
@@ -426,9 +433,12 @@ def optimizer_step(params: dict[str, mx.array], grads: dict[str, mx.array],
     update below half an ulp (`check_latent_lr`)."""
     adam = cfg.adam_keys(params)
     out = dict(params)
-    mult = cfg.lr_mult(step) if cfg.scheduled else 1.0
+    mult = 1.0
     if cfg.scheduled:
-        # each group's own lr is a multiple of this one (lr_scale): all move together
+        # each group's own lr is a multiple of this one (lr_scale), and the
+        # latent lr below takes the same multiplier: all move together. An
+        # unscheduled run never assigns, so its optimizer is untouched.
+        mult = cfg.lr_mult(step)
         opt.learning_rate = cfg.lr * mult
     if adam:
         out.update(adam_step({k: params[k].astype(mx.float32) for k in adam},

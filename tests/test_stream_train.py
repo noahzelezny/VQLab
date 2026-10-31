@@ -777,3 +777,8 @@ def test_a_chunked_mlp_equals_the_whole_row_up_to_summation_order(tmp_path):
     assert {"in-memory-5", "resident-5", "disk-5", "moe-in-memory-5", "moe-resident-5"} <= set(res)
     assert all(stream_check.rounding_only(r, stream_check.MLP_ROUNDING) for r in res.values())
     assert all(r.loss == r.ref_loss for k, r in res.items() if not k.startswith("moe"))
+
+
+def test_a_streamed_layer_steps_through_the_scheduled_optimizer_step():
+    """One home for the lr schedule: each paged layer's update is distill_train's."""
+    assert S.optimizer_step is T.optimizer_step

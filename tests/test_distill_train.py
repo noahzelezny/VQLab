@@ -1219,6 +1219,59 @@ def test_the_schedule_scales_the_optimizer_lr_at_the_step():
     assert mx.allclose(out["w"], ref["w"]).item()
 
 
+def test_the_schedule_reaches_a_group_with_its_own_lr():
+    """lr_scale is a ratio to cfg.lr and the Adam delta is linear in the
+    optimizer's lr, so a LoRA adapter under --lora-lr moves at lora_lr x m
+    (here m = 0.5), not at lora_lr: one curve for every group."""
+    a = "m.layers.0.self_attn.q_proj.lora_a"
+    p = {a: mx.array([[1.0, 2.0], [3.0, 4.0]]), "m.layers.0.mlp.codebook": mx.array([0.3, 0.6])}
+    g = {a: mx.array([[0.5, -0.5], [0.25, 0.1]]), "m.layers.0.mlp.codebook": mx.array([0.1, 0.2])}
+    cfg = _cfg(10, lr=1e-3, lora_lr=1e-1, lora_rank=2, lr_schedule="linear", warmup_steps=4,
+               groups=vq_train.DEFAULT_GROUPS | {vq_train.Group.LORA_ATTN})
+    assert cfg.lr_scale(p) == {a: 100.0}
+    out = T.optimizer_step(p, g, cfg.adam(p), cfg, 2)
+    ref = T.adam_step(p, g, T.make_adam(1e-1 * 0.5, p))
+    assert mx.allclose(out[a], ref[a]).item()
+    unscaled = T.adam_step(p, g, T.make_adam(1e-1, p))
+    assert not mx.allclose(out[a], unscaled[a]).item()
+
+
+def test_an_unscheduled_step_is_the_plain_update_and_leaves_the_optimizer_alone():
+    """The default run is bit-identical to one with no schedule code: no lr
+    is assigned (the optimizer's own stays), Adam keys take adam_step at
+    cfg.lr, and a stateless latent takes p - lr * g with lr x 1.0 exact."""
+    cb, lat = "m.layers.0.mlp.codebook", "m.layers.0.mlp.vq_latent"
+    p = {cb: mx.array([0.3, 0.6]), lat: mx.array([1.0, -1.0], mx.bfloat16)}
+    g = {cb: mx.array([0.1, 0.2]), lat: mx.array([0.5, 0.25])}
+    cfg = _cfg(10, lr=1e-2, latent_opt="sgd", latent_lr=1e-1,
+               groups=vq_train.DEFAULT_GROUPS | {vq_train.Group.VQ_LATENT})
+    opt, ref_opt = cfg.adam(p), T.make_adam(1e-2, {cb: p[cb]})
+    before = opt.state["learning_rate"]
+    for step in (1, 2, 3):
+        out = T.optimizer_step(p, g, opt, cfg, step)
+        ref = T.adam_step({cb: p[cb]}, {cb: g[cb]}, ref_opt)
+        assert mx.array_equal(out[cb], ref[cb]).item()
+        want = (p[lat].astype(mx.float32) - 1e-1 * g[lat]).astype(mx.bfloat16)
+        assert mx.array_equal(out[lat], want).item()
+        p = out
+    assert opt.state["learning_rate"] is before
+
+
+def test_warmup_past_the_run_and_a_resume_at_other_steps_are_refused(tmp_path):
+    with pytest.raises(DistillError, match="below --steps"):
+        _cfg(4, warmup_steps=4)
+    student, _ = _student_and_targets(tmp_path)
+    base, tg = sm.save_tiny_artifact(student, tmp_path / "base"), tmp_path / "targets"
+    dtypes = T.masters(student)[1]
+    run = tmp_path / "run"
+    run.mkdir()
+    cfg = _cfg(4, lr_schedule="cosine")
+    (run / T.RUN_JSON).write_text(json.dumps(T.run_record(base, tg, [], cfg, dtypes)))
+    longer = T.run_record(base, tg, [], dataclasses.replace(cfg, steps=8), dtypes)
+    with pytest.raises(DistillError, match="config differ"):
+        T.check_run_record(run, longer)     # the curve is never reshaped under a run
+
+
 def test_a_scheduled_run_resumes_bit_exact(tmp_path):
     student, tg = _student_and_targets(tmp_path)
     whole, run, const = tmp_path / "whole", tmp_path / "run", tmp_path / "const"
