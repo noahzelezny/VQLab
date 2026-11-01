@@ -20,6 +20,13 @@ machine: every value comes from the config. Every path in the train args
 must resolve the same on every box (configured shared storage), since each
 rank opens the artifact, the targets and its stage's sub-run under --out
 itself.
+
+The box this launch runs on (`config.this_box()`) is started without SSH:
+its entry's `ssh` is LOCAL_SSH, the one value mlx.launch runs as a local
+subprocess (it compares the host to "127.0.0.1" and ssh-es to anything
+else, "localhost" and this machine's own name included, which fails where
+that host key is not in known_hosts). Its `ips` and `rdma` are unchanged:
+the backends connect over those, never over `ssh`.
 """
 from __future__ import annotations
 
@@ -34,6 +41,7 @@ from vqlab import config
 from vqlab.fit.vq_train import DistillError
 
 HOSTFILE_DIR = "pipeline-launch"     # under the scratch root: the hostfiles written
+LOCAL_SSH = "127.0.0.1"              # the one host mlx.launch starts without ssh
 
 
 class Backend(enum.StrEnum):
@@ -42,12 +50,14 @@ class Backend(enum.StrEnum):
     JACCL = "jaccl"      # RDMA over Thunderbolt, devices per peer from `rdma`
 
 
-def hosts(names: Sequence[str], boxes: Mapping[str, dict], backend: Backend = Backend.RING
-          ) -> list[dict]:
+def hosts(names: Sequence[str], boxes: Mapping[str, dict],
+          backend: Backend = Backend.RING, local: str | None = None) -> list[dict]:
     """mlx.launch's host entries for the boxes `names`, in rank order (rank
     r runs stage r): {"ssh", "ips"}, plus under JACCL "rdma", the device
-    to each rank (None for itself). Refuses a box the config lacks, one
-    without `ssh` or an address, and under JACCL a pair with no device."""
+    to each rank (None for itself). The box `local` (this machine) gets
+    `ssh` LOCAL_SSH, so mlx.launch starts it without SSH. Refuses a box the
+    config lacks, one without `ssh` or an address, and under JACCL a pair
+    with no device."""
     if len(names) < 2:
         raise DistillError("a pipelined run needs two or more --boxes, one per stage")
     out = []
@@ -61,7 +71,7 @@ def hosts(names: Sequence[str], boxes: Mapping[str, dict], backend: Backend = Ba
         if not ips:
             raise DistillError(f"[boxes.{name}] needs `ips`, the address(es) the ranks "
                                f"reach it at (its ssh host {host!r} is a name)")
-        entry = {"ssh": str(b["ssh"]), "ips": ips}
+        entry = {"ssh": LOCAL_SSH if name == local else str(b["ssh"]), "ips": ips}
         if backend is Backend.JACCL:
             devices = b.get("rdma") or {}
             missing = [p for p in names if p != name and not devices.get(p)]
@@ -88,7 +98,8 @@ def mlx_launch() -> str:
     beside = Path(sys.executable).with_name("mlx.launch")
     found = str(beside) if beside.exists() else shutil.which("mlx.launch")
     if not found:
-        raise DistillError("mlx.launch is not installed beside this interpreter or on PATH")
+        raise DistillError("mlx.launch is not installed beside this interpreter "
+                           "or on PATH")
     return found
 
 
@@ -136,5 +147,6 @@ def command(names: Sequence[str], train_args: Sequence[str],
         raise DistillError("give the train args --pipeline-cut N[,N...] or auto")
     out_dir(train_args)
     boxes = config.boxes()
-    return launch_argv(write_hostfile(names, hosts(names, boxes, backend), backend), backend,
+    entries = hosts(names, boxes, backend, local=config.this_box())
+    return launch_argv(write_hostfile(names, entries, backend), backend,
                        interpreter(names, boxes), Path.cwd(), train_args)

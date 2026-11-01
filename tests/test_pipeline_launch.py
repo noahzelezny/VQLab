@@ -28,19 +28,32 @@ def test_hosts_take_ips_or_an_address_ssh_host_in_stage_order():
 def test_jaccl_hosts_carry_each_boxs_device_to_every_rank():
     """rdma[j] is the device a host reaches rank j through (None: itself),
     looked up by the peer's box NAME, so stage order is free."""
-    assert [h["rdma"] for h in L.hosts(["second", "first"], BOXES, L.Backend.JACCL)] == [
-        [None, "rdma_en4"], ["rdma_en2", None]]
+    entries = L.hosts(["second", "first"], BOXES, L.Backend.JACCL)
+    assert [h["rdma"] for h in entries] == [[None, "rdma_en4"], ["rdma_en2", None]]
 
 
 @pytest.mark.parametrize(("names", "backend", "match"), [
     (["first"], L.Backend.RING, "two or more"),
     (["first", "missing"], L.Backend.RING, "no \\[boxes.missing\\] ssh"),
     (["first", "nameonly"], L.Backend.RING, "needs `ips`"),
-    (["first", "otherpy"], L.Backend.JACCL, "first\\] rdma names no device for otherpy"),
-    (["first", "second", "third"], L.Backend.JACCL, "second\\] rdma names no device for third")])
+    (["first", "otherpy"], L.Backend.JACCL,
+     "first\\] rdma names no device for otherpy"),
+    (["first", "second", "third"], L.Backend.JACCL,
+     "second\\] rdma names no device for third")])
 def test_hosts_refuse_what_cannot_connect(names, backend, match):
     with pytest.raises(DistillError, match=match):
         L.hosts(names, BOXES, backend)
+
+
+@pytest.mark.parametrize("backend", list(L.Backend))
+def test_the_local_box_starts_without_ssh_and_keeps_its_addresses(backend):
+    """mlx.launch runs a host locally only when its ssh is 127.0.0.1; the
+    backends connect over ips/rdma, so those stay the box's own."""
+    remote, here = L.hosts(["second", "first"], BOXES, backend)
+    local, again = L.hosts(["second", "first"], BOXES, backend, local="first")
+    assert remote == local
+    assert again == {**here, "ssh": L.LOCAL_SSH}
+    assert again["ips"] == ["192.0.2.10"]
 
 
 def test_every_rank_runs_one_interpreter():
@@ -55,14 +68,18 @@ def test_command_writes_the_hostfile_and_starts_train(tmp_path, monkeypatch, bac
     monkeypatch.setattr(config, "boxes", lambda: BOXES)
     monkeypatch.setattr(config, "scratch", lambda: tmp_path)
     monkeypatch.setattr(L, "mlx_launch", lambda: "mlx.launch")
-    argv = L.command(["first", "second"], ["--out", "o", "--pipeline-cut", "auto"], backend)
+    monkeypatch.setattr(config, "this_box", lambda: "second")
+    train = ["--out", "o", "--pipeline-cut", "auto"]
+    argv = L.command(["first", "second"], train, backend)
     hostfile = tmp_path / L.HOSTFILE_DIR / f"first-second.{backend}.json"
     assert json.loads(hostfile.read_text()) == {
-        "backend": str(backend), "hosts": L.hosts(["first", "second"], BOXES, backend)}
-    assert argv[:5] == ["mlx.launch", "--backend", str(backend), "--hostfile", str(hostfile)]
+        "backend": str(backend),
+        "hosts": L.hosts(["first", "second"], BOXES, backend, local="second")}
+    assert json.loads(hostfile.read_text())["hosts"][1]["ssh"] == L.LOCAL_SSH
+    assert argv[:5] == ["mlx.launch", "--backend", str(backend),
+                        "--hostfile", str(hostfile)]
     assert argv[argv.index("--python") + 1] == "/env/bin/python"
-    assert argv[argv.index("--") + 1:] == ["-m", "vqlab.fit.distill", "train", "--out", "o",
-                                           "--pipeline-cut", "auto"]
+    assert argv[argv.index("--") + 1:] == ["-m", "vqlab.fit.distill", "train", *train]
     with pytest.raises(DistillError, match="--pipeline-cut"):
         L.command(["first", "second"], ["--out", "o"], backend)
     with pytest.raises(DistillError, match="--out"):
