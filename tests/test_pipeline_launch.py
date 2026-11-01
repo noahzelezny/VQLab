@@ -54,6 +54,9 @@ def test_the_local_box_starts_without_ssh_and_keeps_its_addresses(backend):
     assert remote == local
     assert again == {**here, "ssh": L.LOCAL_SSH}
     assert again["ips"] == ["192.0.2.10"]
+    # this machine outside the run (or the home box, None): every rank over ssh
+    assert L.hosts(["second", "first"], BOXES, backend, local="third") == [remote, here]
+    assert L.hosts(["second", "first"], BOXES, backend, local=None) == [remote, here]
 
 
 def test_every_rank_runs_one_interpreter():
@@ -80,6 +83,8 @@ def test_command_writes_the_hostfile_and_starts_train(tmp_path, monkeypatch, bac
                         "--hostfile", str(hostfile)]
     assert argv[argv.index("--python") + 1] == "/env/bin/python"
     assert argv[argv.index("--") + 1:] == ["-m", "vqlab.fit.distill", "train", *train]
+    spelled = L.command(["first", "second"], ["train", *train], backend)
+    assert spelled == argv                  # `-- train --out ...` starts the same run
     with pytest.raises(DistillError, match="--pipeline-cut"):
         L.command(["first", "second"], ["--out", "o"], backend)
     with pytest.raises(DistillError, match="--out"):

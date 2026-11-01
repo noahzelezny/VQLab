@@ -141,8 +141,12 @@ def out_dir(train_args: Sequence[str]) -> str:
 def command(names: Sequence[str], train_args: Sequence[str],
             backend: Backend = Backend.RING) -> list[str]:
     """Write the hostfile for the boxes `names` (rank order = stage order)
-    -> the mlx.launch command that starts the run from this directory.
-    Refuses train args without --pipeline-cut or --out."""
+    -> the mlx.launch command that starts the run from this directory. The
+    train args may start with `train` itself (the command adds it, so
+    `-- train --out ...` and `-- --out ...` start the same run). Refuses
+    train args without --pipeline-cut or --out."""
+    if train_args[:1] == ["train"]:
+        train_args = train_args[1:]
     if flag_value(train_args, "--pipeline-cut") is None:
         raise DistillError("give the train args --pipeline-cut N[,N...] or auto")
     out_dir(train_args)
