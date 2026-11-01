@@ -74,7 +74,7 @@ def test_attention_scores_bytes_is_quadratic_in_the_row():
     assert mem_estimate.attention_scores_bytes(cfg, 2, 20, layers_live=3) == 3 * 3 * 2 * 2 * 400 * 4
 
 
-# a hybrid ~27B teacher (Qwen3.6-27B's text config: every 4th layer full)
+# the 27B teacher's hybrid layout (Qwen3.8-27B's text config: every 4th layer full)
 HYBRID_27B = {**DENSE_27B, "num_hidden_layers": 64, "num_attention_heads": 24,
               "num_key_value_heads": 4, "head_dim": 256, "full_attention_interval": 4,
               "linear_num_key_heads": 16, "linear_num_value_heads": 48,

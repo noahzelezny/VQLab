@@ -420,24 +420,26 @@ def test_a_token_file_longer_than_the_topk_is_cut_to_the_scored_positions(tmp_pa
     assert t.seq_len == 16 and x.shape[1] == idx.shape[1] == 16
 
 
-def test_score_chunk_joins_the_identity_only_when_set_and_is_a_merge_key():
-    src = {"source": T.SCORED_TEXT}
-    assert "score_chunk" not in T.split_identity(src, "train", 8, 5, 1)
-    assert T.split_identity(src, "train", 8, 5, 1, 2048)["score_chunk"] == 2048
-    assert "score_chunk" in T.MERGE_KEYS
+def test_score_chunk_is_a_source_field_of_the_identity_not_a_merge_key():
+    ident = T.split_identity({"source": T.SCORED_TEXT, "score_chunk": 2048}, "train", 8, 5, 1)
+    assert ident["score_chunk"] == 2048 and "score_chunk" not in T.MERGE_KEYS
 
 
-def test_a_merge_of_a_chunked_split_into_a_one_pass_one_is_refused(tmp_path):
+def test_a_chunked_split_merges_into_a_one_pass_one_and_its_chunk_stays_traceable(tmp_path):
     main, add = _merge_pair(tmp_path, {"teacher": "t", "source": T.SCORED_TEXT,
                                        "score_chunk": 512})
-    with pytest.raises(DistillError, match="score_chunk"):
-        T.merge_split(main, add, "more")
+    T.merge_split(main, add, "more")
+    m = json.loads((main / T.BUCKETS).read_text())
+    assert "score_chunk" not in m["identity"]            # the main identity is kept
+    assert [s.get("score_chunk") for s in m["sources"]] == [None, 512]
+    assert T.read_meta(main)["sources"][1]["score_chunk"] == 512
 
 
 def test_write_split_scores_in_the_identitys_chunk(tmp_path):
     teacher = sm.tiny_lm()
     rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (2, 12)).astype(np.int32)
-    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 12, 5, 1, 4)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0, "score_chunk": 4},
+                             "train", 12, 5, 1)
     meta = T.write_split(teacher, tmp_path / "c", ident, 2, lambda: rows)
     assert meta["score_chunk"] == 4
     one = topk_cache.teacher_topk(teacher, rows, 5, 1)

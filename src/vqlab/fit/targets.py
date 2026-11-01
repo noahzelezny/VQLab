@@ -75,9 +75,12 @@ KEPT = {VALID, selfgen.SELFGEN_TEXT, selfgen.answer_record_path(Path(selfgen.SEL
 
 BUCKETS = "buckets.json"     # a bucketed split's manifest
 # identity keys every merged split must share: what a run's objective and
-# vocabulary depend on (each cache meta's top_k is compared besides)
+# vocabulary depend on (each cache meta's top_k is compared besides). NOT
+# score_chunk: a prefill in pieces is the same causal forward (bit-identical
+# on the tiny models), so a split scored chunked joins a one-pass one; each
+# source's own chunk stays readable under the manifest's `sources`
 MERGE_KEYS = ("teacher", "numerics", "source", "chat_wrapped", "student_template_sha256",
-              "loss_weights", "drop_ids", "answer_end", "score_chunk")
+              "loss_weights", "drop_ids", "answer_end")
 BUCKET_RULE = ("each conversation whole in the smallest bucket whose row holds its "
                "prompt + answer under both templates; longer than the largest: dropped "
                "and counted, never clipped")
@@ -454,16 +457,14 @@ def distinct_ngrams(ids: list[int], n: int) -> float:
 
 
 def split_identity(source_fields: dict, split: str, seq_len: int, top_k: int,
-                   batch_size: int, score_chunk: int = 0) -> dict:
+                   batch_size: int) -> dict:
     """Everything that decides a split's numbers: the source's fields
-    (teacher, seeds or text hash, temp, numerics, ...), which split, its
-    row length, the top-k, the teacher's batch size (batch composition
-    shifts logits, F87) and, when non-zero, the prefill chunk the teacher
-    scored in (F111: not chunk-invariant in the last bits; absent at 0, so
-    a cache written before it still matches). `split_done` compares every
-    key of it."""
+    (teacher, seeds or text hash, temp, numerics, the prefill `score_chunk`
+    when the teacher scored in pieces, ...), which split, its row length,
+    the top-k and the teacher's batch size (batch composition shifts
+    logits, F87). `split_done` compares every key of it."""
     return {**source_fields, "split": split, "seq_len": seq_len, "top_k": top_k,
-            "batch_size": batch_size, **({"score_chunk": score_chunk} if score_chunk else {})}
+            "batch_size": batch_size}
 
 
 def _unseeded(identity: dict) -> bool:

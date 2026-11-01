@@ -126,8 +126,15 @@ def _batch_topk(model, batch: np.ndarray, top_k: int, chunk: int = 0
     parts_idx, parts_lp = [], []
     mass, n_pos = 0.0, 0
     for s in range(0, x.shape[1], step):
-        logits = model(x[:, s:s + step], cache=cache) if chunk else model(x)
-        mx.eval(logits)
+        if chunk:
+            logits = model(x[:, s:s + step], cache=cache)
+            # the cache's state too, as mlx-lm's prefill does: a hybrid's
+            # recurrent state is not an input of this piece's logits, and
+            # left lazy it would hold the piece's graph into the next
+            mx.eval(logits, [c.state for c in cache])
+        else:
+            logits = model(x)
+            mx.eval(logits)
         for _, lp in logprob_slices(logits):
             idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
             top = mx.take_along_axis(lp, idx, axis=-1)
@@ -141,6 +148,8 @@ def _batch_topk(model, batch: np.ndarray, top_k: int, chunk: int = 0
             n_pos += m.size
             del lp, idx, top
         del logits
+        if chunk:
+            mx.clear_cache()     # one piece's buffers, not a row's worth, kept between pieces
     idx, lp = mx.concatenate(parts_idx, axis=1), mx.concatenate(parts_lp, axis=1)
     mx.eval(idx, lp)
     del parts_idx, parts_lp, cache

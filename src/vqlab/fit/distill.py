@@ -343,9 +343,13 @@ def cmd_targets(a) -> int:
     with mx.stream(mx.cpu):
         model, tok = load_artifact(a.teacher, lazy=True)
         mx.eval(model.parameters())
+    # score_chunk only when set, so a cache written before the flag still
+    # matches; a bucketed split's manifest carries it (and a merge's
+    # `sources` keep each source's own), the same forward in pieces
     common = {"teacher": a.teacher, "seed": a.seed, "chat_wrapped": bool(text),
               "numerics": version_stamp.build(model_dir=a.teacher, model=model,
-                                              variant=None)}
+                                              variant=None),
+              **({"score_chunk": a.score_chunk} if a.score_chunk else {})}
     if text and a.student_template:
         _score_cross(a, model, tok, text, out, n_train, common, mem, buckets)
     elif text:
@@ -375,7 +379,7 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         _log(f"{d}: using {len(rows)} of {available} available "
              f"{'held-out' if holdout else 'training'} rows")
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
-                                          a.seq_len, a.top_k, a.batch_size, a.score_chunk)
+                                          a.seq_len, a.top_k, a.batch_size)
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
                                        _forward_progress, *_split_watch(a, mem)))
 
@@ -465,8 +469,7 @@ def _write_cross_parts(a, model, parts: list, source: dict, split: str, what: st
         _log(f"{part}: {len(r.spans)} conversations, "
              f"{int(r.weights.sum())} answer positions{note}, cache "
              f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
-        identity = targets.split_identity(source, split, seq, a.top_k, batch,
-                                          a.score_chunk)
+        identity = targets.split_identity(source, split, seq, a.top_k, batch)
         student = targets.StudentRows(
             r.student, r.weights, r.remap(drop),
             lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
@@ -493,7 +496,7 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
                   "max_tokens_per_seed": a.max_per_seed, "gen_batch_size": a.gen_batch_size,
                   "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
         identity = targets.split_identity(source, targets.VALID if d != out else "train",
-                                          a.seq_len, a.top_k, a.batch_size, a.score_chunk)
+                                          a.seq_len, a.top_k, a.batch_size)
 
         def rows(n_rows=n_rows, gen_seed=gen_seed, d=d, identity=identity) -> np.ndarray:
             text = d / selfgen.SELFGEN_TEXT
@@ -1186,8 +1189,9 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--score-chunk", type=int, default=0, metavar="N",
                    help="score each row as a prefill of N-token pieces through the "
                         "teacher's own KV cache (memory: weights + the cache + one "
-                        "piece's forward, not the whole row's); 0 = one pass. Recorded "
-                        "in the identity: caches scored at different chunks do not merge")
+                        "piece's forward, not the whole row's); 0 = one pass. Part of the "
+                        "cache's identity (a rerun into --out at another chunk is refused); "
+                        "the same forward in pieces, so targets-merge joins any chunks")
     t.add_argument("--student-template",
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "
