@@ -72,3 +72,29 @@ def test_attention_scores_bytes_is_quadratic_in_the_row():
     cfg = {"hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 2}
     assert mem_estimate.attention_scores_bytes(cfg, 1, 10) == 3 * 2 * 100 * 4
     assert mem_estimate.attention_scores_bytes(cfg, 2, 20, layers_live=3) == 3 * 3 * 2 * 2 * 400 * 4
+
+
+# a hybrid ~27B teacher (Qwen3.6-27B's text config: every 4th layer full)
+HYBRID_27B = {**DENSE_27B, "num_hidden_layers": 64, "num_attention_heads": 24,
+              "num_key_value_heads": 4, "head_dim": 256, "full_attention_interval": 4,
+              "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+              "linear_key_head_dim": 128, "linear_value_head_dim": 128}
+
+
+def test_a_chunked_targets_pass_is_one_chunks_forward_beside_the_rows_cache():
+    cfg = {"hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 2,
+           "num_attention_heads": 2}
+    cache = mem_estimate.batch_cache_bytes(cfg, [1024, 1024])
+    assert mem_estimate.topk_forward_bytes(100, 2, 1024, 10, cfg, chunk=256) == \
+        100 + cache + 512 * 10 * 2 + 512 * 56 * 2 + 512 * 10 * 4 * 4
+    # a chunk at or past the row is one pass plus the cache
+    assert mem_estimate.topk_forward_bytes(100, 1, 64, 10, cfg, chunk=4096) == \
+        mem_estimate.topk_forward_bytes(100, 1, 64, 10, cfg) \
+        + mem_estimate.batch_cache_bytes(cfg, [64])
+
+
+def test_a_27b_row_of_32768_fits_a_96_gib_box_only_when_chunked():
+    weights, vocab = int(51.7 * GIB), DENSE_27B["vocab_size"]
+    whole = mem_estimate.topk_forward_bytes(weights, 1, 32768, vocab, HYBRID_27B)
+    chunked = mem_estimate.topk_forward_bytes(weights, 1, 32768, vocab, HYBRID_27B, 2048)
+    assert whole > 72 * GIB and chunked < 58 * GIB

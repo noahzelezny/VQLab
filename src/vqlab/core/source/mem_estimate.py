@@ -60,17 +60,21 @@ def logits_bytes(positions: int, vocab: int, dtype_bytes: int = FP32_BYTES,
 
 
 def topk_forward_bytes(weights_bytes: int, batch_size: int, seq_len: int, vocab: int,
-                       cfg: dict) -> int:
+                       cfg: dict, chunk: int = 0) -> int:
     """A batched top-k forward's peak (the targets pass over its teacher,
     score kl over its student: the same forward over the same rows): the
-    weights, one batch's bf16 logits, the forward's MLP activations beside
-    them (FORWARD_MLP_COPIES of `mlp_width`, `cfg` a config.json dict) and
+    weights, one forward's bf16 logits, its MLP activations beside them
+    (FORWARD_MLP_COPIES of `mlp_width`, `cfg` a config.json dict) and
     topk_cache's fp32 position slices (POSITION_SLICE x vocab,
-    TOPK_SLICE_COPIES)."""
-    tokens = batch_size * seq_len
-    return (weights_bytes + logits_bytes(tokens, vocab, BF16_BYTES)
+    TOPK_SLICE_COPIES). With `chunk` > 0 (a prefill, topk_cache._batch_topk)
+    one forward is `chunk` positions, plus the cache at the whole row's
+    length (`batch_cache_bytes`: KV and a hybrid's recurrent state)."""
+    step = min(chunk, seq_len) if chunk else seq_len
+    tokens = batch_size * step
+    held = batch_cache_bytes(cfg, [seq_len] * batch_size) if chunk else 0
+    return (weights_bytes + held + logits_bytes(tokens, vocab, BF16_BYTES)
             + FORWARD_MLP_COPIES * tokens * mlp_width(cfg) * BF16_BYTES
-            + logits_bytes(batch_size * min(seq_len, topk_cache.POSITION_SLICE), vocab,
+            + logits_bytes(batch_size * min(step, topk_cache.POSITION_SLICE), vocab,
                            copies=TOPK_SLICE_COPIES))
 
 

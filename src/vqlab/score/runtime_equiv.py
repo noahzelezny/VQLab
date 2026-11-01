@@ -56,11 +56,8 @@ def worker(model, out, tokens, chunk, knurlogic=False) -> int:
         m, tok = load_artifact(mp, lazy=True, vendored_arch=False)
         mx.eval(m.parameters())
     ids = tok.encode(pathlib.Path(_layout.corpus("prose")).read_text())[:tokens]
-    if hasattr(m, "make_cache"):
-        cache = m.make_cache()
-    else:
-        from mlx_lm.models.cache import make_prompt_cache
-        cache = make_prompt_cache(m)
+    from vqlab.core.source import topk_cache
+    cache = topk_cache.prompt_cache(m)
     x = mx.array([ids])
     lg = []
     for s in range(0, len(ids), chunk):

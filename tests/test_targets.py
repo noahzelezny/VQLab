@@ -418,3 +418,28 @@ def test_a_token_file_longer_than_the_topk_is_cut_to_the_scored_positions(tmp_pa
     t = T.Targets.load(cache)
     x, idx, _, _ = t.batch(range(2))
     assert t.seq_len == 16 and x.shape[1] == idx.shape[1] == 16
+
+
+def test_score_chunk_joins_the_identity_only_when_set_and_is_a_merge_key():
+    src = {"source": T.SCORED_TEXT}
+    assert "score_chunk" not in T.split_identity(src, "train", 8, 5, 1)
+    assert T.split_identity(src, "train", 8, 5, 1, 2048)["score_chunk"] == 2048
+    assert "score_chunk" in T.MERGE_KEYS
+
+
+def test_a_merge_of_a_chunked_split_into_a_one_pass_one_is_refused(tmp_path):
+    main, add = _merge_pair(tmp_path, {"teacher": "t", "source": T.SCORED_TEXT,
+                                       "score_chunk": 512})
+    with pytest.raises(DistillError, match="score_chunk"):
+        T.merge_split(main, add, "more")
+
+
+def test_write_split_scores_in_the_identitys_chunk(tmp_path):
+    teacher = sm.tiny_lm()
+    rows = np.random.default_rng(3).integers(0, sm.DISTILL_VOCAB, (2, 12)).astype(np.int32)
+    ident = T.split_identity({"source": T.SELFGEN, "gen_seed": 0}, "train", 12, 5, 1, 4)
+    meta = T.write_split(teacher, tmp_path / "c", ident, 2, lambda: rows)
+    assert meta["score_chunk"] == 4
+    one = topk_cache.teacher_topk(teacher, rows, 5, 1)
+    _, idx, _, _ = topk_cache.read(tmp_path / "c")
+    assert np.array_equal(np.sort(np.array(idx), -1), np.sort(np.array(one.indices), -1))

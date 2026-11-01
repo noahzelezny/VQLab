@@ -101,42 +101,63 @@ def topk_scores(logits: mx.array, t_idx: mx.array, t_lp: mx.array
     return mx.concatenate(kls, axis=1), mx.concatenate(agree, axis=1)
 
 
-def _batch_topk(model, batch: np.ndarray, top_k: int
+def prompt_cache(model) -> list:
+    """The model's own prefill cache: its `make_cache` when it has one,
+    else mlx-lm's `make_prompt_cache` (a KVCache per full-attention layer,
+    an ArraysCache per linear-attention layer of a hybrid)."""
+    if hasattr(model, "make_cache"):
+        return model.make_cache()
+    from mlx_lm.models.cache import make_prompt_cache
+    return make_prompt_cache(model)
+
+
+def _batch_topk(model, batch: np.ndarray, top_k: int, chunk: int = 0
                 ) -> tuple[mx.array, mx.array, float, int]:
     """One forward over `batch` -> (indices, logprobs, sum over positions of
-    the top-k's probability, positions)."""
-    logits = model(mx.array(batch))
-    mx.eval(logits)
+    the top-k's probability, positions). `chunk` > 0 runs it as a prefill:
+    `chunk`-token pieces through the model's own cache (`prompt_cache`),
+    each piece's top-k taken before the next, so only one piece's logits
+    are alive; every position still attends to every earlier one (rows of
+    one batch share a length, so no padding mask is needed: the same
+    causal forward, in pieces). Only float rounding order differs (F111)."""
+    cache = prompt_cache(model) if chunk else None
+    x = mx.array(batch)
+    step = chunk or x.shape[1]
     parts_idx, parts_lp = [], []
     mass, n_pos = 0.0, 0
-    for _, lp in logprob_slices(logits):
-        idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
-        top = mx.take_along_axis(lp, idx, axis=-1)
-        parts_idx.append(idx.astype(mx.int32))
-        parts_lp.append(top.astype(mx.float16))
-        # every position weighs the same: a short last slice is not a
-        # whole slice's worth of the mean
-        m = mx.sum(mx.exp(top), axis=-1)
-        mx.eval(parts_idx[-1], parts_lp[-1], m)
-        mass += float(mx.sum(m).item())
-        n_pos += m.size
-        del lp, idx, top
+    for s in range(0, x.shape[1], step):
+        logits = model(x[:, s:s + step], cache=cache) if chunk else model(x)
+        mx.eval(logits)
+        for _, lp in logprob_slices(logits):
+            idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
+            top = mx.take_along_axis(lp, idx, axis=-1)
+            parts_idx.append(idx.astype(mx.int32))
+            parts_lp.append(top.astype(mx.float16))
+            # every position weighs the same: a short last slice is not a
+            # whole slice's worth of the mean
+            m = mx.sum(mx.exp(top), axis=-1)
+            mx.eval(parts_idx[-1], parts_lp[-1], m)
+            mass += float(mx.sum(m).item())
+            n_pos += m.size
+            del lp, idx, top
+        del logits
     idx, lp = mx.concatenate(parts_idx, axis=1), mx.concatenate(parts_lp, axis=1)
     mx.eval(idx, lp)
-    del logits, parts_idx, parts_lp
+    del parts_idx, parts_lp, cache
     gc.collect()
     mx.clear_cache()
     return idx, lp, mass, n_pos
 
 
 def teacher_topk(model, rows: np.ndarray, top_k: int, batch_size: int,
-                 progress: Progress | None = None) -> TopK:
+                 progress: Progress | None = None, chunk: int = 0) -> TopK:
     """One batched forward of `model` over `rows`, keeping the top-k
-    logprobs per position. `progress(done, total)` is called per batch."""
+    logprobs per position (in `chunk`-token prefill pieces when > 0,
+    `_batch_topk`). `progress(done, total)` is called per batch."""
     all_idx, all_lp = [], []
     mass, n_pos = 0.0, 0
     for s in range(0, len(rows), batch_size):
-        idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k)
+        idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k, chunk)
         all_idx.append(idx)
         all_lp.append(lp)
         mass, n_pos = mass + m, n_pos + n
@@ -162,13 +183,13 @@ def _batch_file(work: Path, start: int) -> Path:
 def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Path,
                   progress: Progress | None = None,
                   check: Callable[[], None] | None = None,
-                  transform: Transform | None = None
+                  transform: Transform | None = None, chunk: int = 0
                   ) -> tuple[list[Path], float, dict[str, float]]:
     """The teacher pass of `write_sharded`: each batch's top-k (rewritten by
     `transform` when given) saved whole under `work`/batches, a batch
     already there kept (a killed pass resumes); `check()` runs before each
-    batch computed (a memory watchdog) -> (the batch files in row order,
-    captured mass, the transform's sums over every batch)."""
+    batch computed (a memory watchdog); `chunk` is `_batch_topk`'s ->
+    (the batch files in row order, captured mass, the transform's sums over every batch)."""
     (Path(work) / BATCH_DIR).mkdir(parents=True, exist_ok=True)
     files, mass, n_pos, sums = [], 0.0, 0, {}
     for s in range(0, len(rows), batch_size):
@@ -176,7 +197,7 @@ def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Pa
         if not f.exists():
             if check is not None:
                 check()
-            idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k)
+            idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k, chunk)
             got = transform(s, idx, lp) if transform is not None else (idx, lp, {})
             idx, lp = got[0], got[1]
             md = {"mass": repr(m), "positions": str(n),
@@ -199,17 +220,18 @@ def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Pa
 def write_sharded(model, rows: np.ndarray, top_k: int, batch_size: int, out: Path,
                   meta: dict, progress: Progress | None = None,
                   check: Callable[[], None] | None = None,
-                  transform: Transform | None = None) -> dict:
+                  transform: Transform | None = None, chunk: int = 0) -> dict:
     """`teacher_topk` + `write`, one batch at a time (`score_batches`), the
     cache file then assembled from the batch files by copying bytes and
     the batches removed. `transform` rewrites each batch's top-k before it
     is saved (its sums land in the meta under `batch_sums`); the tokens
     file is `rows` either way, so a transform that moves positions onto
     other rows is paired with a caller that rewrites TOKENS after. Returns
-    the meta written."""
+    the meta written. `chunk` > 0 scores each batch as a prefill
+    (`_batch_topk`)."""
     out = Path(out)
     files, mass, sums = score_batches(model, rows, top_k, batch_size, out, progress, check,
-                                      transform)
+                                      transform, chunk)
     _concat_safetensors(out / TOPK, files, ("indices", "logprobs"))
     for f in files:
         f.unlink()

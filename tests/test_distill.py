@@ -464,7 +464,7 @@ def test_cross_template_targets_cache_the_students_rows_masked(tmp_path, monkeyp
                      "prompt_tokens": len(prompt), "tokens": [*prompt, 20 + i, 30, 40]})
     recs.append({**recs[0], "id": "cut", "stop": "length"})   # unfinished: skipped
     text.write_text("".join(json.dumps(r) + "\n" for r in recs))
-    a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234,
+    a = argparse.Namespace(seq_len=12, top_k=8, batch_size=2, seed=1234, score_chunk=0,
                            student_template=str(student_dir), force_memory=True,
                            drop_ids="21", include_capped=False)
     out = tmp_path / "cache"
@@ -859,7 +859,7 @@ def _bucketed_cross(tmp_path, monkeypatch, answers, buckets=(8, 12), model=None)
         "id": f"q{i}", "holdout": hold, "messages": msgs, "prompt_tokens": len(prompt),
         "stop": "eos", "tokens": [*prompt, *range(20, 19 + n)]}) + "\n"
         for i, (n, hold) in enumerate(answers)))
-    a = argparse.Namespace(seq_len=1024, top_k=8, batch_size=2, seed=1234,
+    a = argparse.Namespace(seq_len=1024, top_k=8, batch_size=2, seed=1234, score_chunk=0,
                            student_template=str(student_dir), force_memory=True,
                            drop_ids=None, include_capped=False)
     out = tmp_path / "cache"

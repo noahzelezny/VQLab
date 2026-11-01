@@ -296,6 +296,9 @@ def cmd_targets(a) -> int:
     if buckets and a.seq_len is not None:
         raise DistillError("--buckets gives the row lengths: drop --seq-len")
     a.seq_len = a.seq_len or DEFAULT_SEQ_LEN
+    if a.score_chunk < 0:
+        raise DistillError(f"--score-chunk {a.score_chunk}: give 0 (one pass) or a positive "
+                           f"piece length")
     if buckets and a.tokens is not None:
         raise DistillError("--buckets keeps every conversation that fits: drop --tokens")
     tokens = a.tokens if a.tokens is not None else (None if text else SELFGEN_TOKENS)
@@ -306,7 +309,7 @@ def cmd_targets(a) -> int:
             "valid_rows": n_valid if not text else "the file's held-out rows",
             "seq_len": a.seq_len, "top_k": a.top_k, "seeds": a.seeds_file or a.seeds,
             "seed_framing": a.seed_framing, "temp": a.temp,
-            "gen_seed": a.seed, "text": a.text}
+            "gen_seed": a.seed, "text": a.text, "score_chunk": a.score_chunk}
     if buckets:
         plan.update(seq_len=None, buckets=list(buckets), bucket_rule=targets.BUCKET_RULE,
                     rows_per_bucket="unknown in a dry run: the conversations are aligned "
@@ -329,7 +332,8 @@ def cmd_targets(a) -> int:
     shapes = (list(zip(targets.rows_for(a.batch_size, buckets), buckets, strict=True))
               if buckets else [(a.batch_size, a.seq_len)])
     mem = memory.guard(max(mem_estimate.topk_forward_bytes(
-        teacher.size(), b, s, vocab_size(teacher.config), teacher.config) for b, s in shapes),
+        teacher.size(), b, s, vocab_size(teacher.config), teacher.config, a.score_chunk)
+        for b, s in shapes),
         "the targets pass", a.force_memory, _log)
     import mlx.core as mx
     # read on the CPU stream, evaluated inside the block (FINDINGS IV.1): a
@@ -371,7 +375,7 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
         _log(f"{d}: using {len(rows)} of {available} available "
              f"{'held-out' if holdout else 'training'} rows")
         identity = targets.split_identity(source, targets.VALID if holdout else "train",
-                                          a.seq_len, a.top_k, a.batch_size)
+                                          a.seq_len, a.top_k, a.batch_size, a.score_chunk)
         _report(d, targets.write_split(model, d, identity, len(rows), lambda r=rows: r,
                                        _forward_progress, *_split_watch(a, mem)))
 
@@ -461,7 +465,8 @@ def _write_cross_parts(a, model, parts: list, source: dict, split: str, what: st
         _log(f"{part}: {len(r.spans)} conversations, "
              f"{int(r.weights.sum())} answer positions{note}, cache "
              f"~{targets.cache_disk_bytes(len(r.spans), seq, a.top_k) / 1e9:,.1f} GB")
-        identity = targets.split_identity(source, split, seq, a.top_k, batch)
+        identity = targets.split_identity(source, split, seq, a.top_k, batch,
+                                          a.score_chunk)
         student = targets.StudentRows(
             r.student, r.weights, r.remap(drop),
             lambda m, w=f"{what} {part.name}": cross_template.check_dropped(
@@ -488,7 +493,7 @@ def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
                   "max_tokens_per_seed": a.max_per_seed, "gen_batch_size": a.gen_batch_size,
                   "gen_seed": gen_seed if gen_seed >= 0 else "unseeded"}
         identity = targets.split_identity(source, targets.VALID if d != out else "train",
-                                          a.seq_len, a.top_k, a.batch_size)
+                                          a.seq_len, a.top_k, a.batch_size, a.score_chunk)
 
         def rows(n_rows=n_rows, gen_seed=gen_seed, d=d, identity=identity) -> np.ndarray:
             text = d / selfgen.SELFGEN_TEXT
@@ -1178,6 +1183,11 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                         "smallest that holds it, longer than the largest dropped and "
                         "counted, never clipped; --batch-size is the teacher's rows at "
                         "the shortest, max(1, batch x shortest // size) at the others")
+    t.add_argument("--score-chunk", type=int, default=0, metavar="N",
+                   help="score each row as a prefill of N-token pieces through the "
+                        "teacher's own KV cache (memory: weights + the cache + one "
+                        "piece's forward, not the whole row's); 0 = one pass. Recorded "
+                        "in the identity: caches scored at different chunks do not merge")
     t.add_argument("--student-template",
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "

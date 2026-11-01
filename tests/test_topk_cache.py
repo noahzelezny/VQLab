@@ -166,3 +166,20 @@ def test_the_tempered_loss_gathers_before_its_fp32_cast_bit_for_bit():
     (a, ga), (b, gb) = new(logits), ref(logits)
     assert mx.array_equal(a, b).item() and mx.array_equal(ga, gb).item()
     assert ga.dtype == mx.bfloat16
+
+
+@pytest.mark.parametrize("make", [sm.tiny_lm, sm.tiny_hybrid_moe_lm], ids=["dense", "hybrid"])
+@pytest.mark.parametrize("chunk", [5, 16])
+def test_a_chunked_prefill_scores_the_one_pass_top_k(make, chunk):
+    """--score-chunk: the row in pieces through the model's own cache (KV,
+    and a hybrid's ArraysCache) gives the one-pass top-k, two rows a batch."""
+    model = make()
+    rows = np.random.default_rng(2).integers(0, sm.DISTILL_VOCAB, (2, 37)).astype(np.int32)
+    one = topk_cache.teacher_topk(model, rows, top_k=8, batch_size=2)
+    got = topk_cache.teacher_topk(model, rows, top_k=8, batch_size=2, chunk=chunk)
+    a, b = np.array(one.indices), np.array(got.indices)
+    assert np.array_equal(np.sort(a, -1), np.sort(b, -1))
+    la = np.take_along_axis(np.array(one.logprobs, np.float32), np.argsort(a, -1), -1)
+    lb = np.take_along_axis(np.array(got.logprobs, np.float32), np.argsort(b, -1), -1)
+    assert np.abs(la - lb).max() < 2e-3
+    assert abs(one.captured_mass - got.captured_mass) < 1e-4
