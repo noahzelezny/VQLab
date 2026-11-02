@@ -1304,10 +1304,10 @@ def bounded_chunks(fn: Callable[[slice, mx.array, list[mx.array]], mx.array],
     def chained(x: mx.array, *rest: mx.array) -> mx.array:
         out: list[mx.array] = []
         for c in cuts:
-            xc = x[(*lead, c)]
-            if out:
-                xc = mx.depends(xc, out[-1])
-            out.append(part(c, xc, *rest))
+            ins = [x[(*lead, c)], *rest]
+            if out:     # every input gated: an op on `rest` alone waits too
+                ins = mx.depends(ins, out[-1])
+            out.append(part(c, *ins))
         return mx.concatenate(out, axis=axis)
     bounded = mx.custom_function(chained)
 
@@ -1317,10 +1317,10 @@ def bounded_chunks(fn: Callable[[slice, mx.array, list[mx.array]], mx.array],
         dx: list[mx.array] = []
         acc = [mx.zeros(v.shape, mx.float32) for v in rest]
         for c in cuts:
-            xc = x[(*lead, c)]
+            ins = [x[(*lead, c)], *rest]
             if dx:
-                xc = mx.depends(xc, [dx[-1], *acc])
-            _, g = mx.vjp(lambda *v, c=c: part(c, *v), [xc, *rest], [cotangent[(*lead, c)]])
+                ins = mx.depends(ins, [dx[-1], *acc])
+            _, g = mx.vjp(lambda *v, c=c: part(c, *v), ins, [cotangent[(*lead, c)]])
             dx.append(g[0])
             acc = [a + gi.astype(mx.float32) for a, gi in zip(acc, g[1:], strict=True)]
         return (mx.concatenate(dx, axis=axis),
@@ -1350,14 +1350,18 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
         names, values = [n for n, _ in flat], [v for _, v in flat]
 
         def inner(_cut: slice, xc: mx.array, params: list[mx.array]) -> mx.array:
-            if names:
-                module.update(tree_unflatten(list(zip(names, params, strict=True))))
-            return fn(module, xc, *args, **kwargs)
+            if not names:
+                return fn(module, xc, *args, **kwargs)
+            # the chunk's params in for its call only, the real values back
+            # after it: the forward AND each backward vjp call this, so the
+            # module never keeps a vjp's tracers
+            module.update(tree_unflatten(list(zip(names, params, strict=True))))
+            try:
+                return fn(module, xc, *args, **kwargs)
+            finally:
+                module.update(tree_unflatten(flat))
 
-        out = bounded_chunks(inner, x, values, chunk, axis=1)
-        if names:
-            module.update(tree_unflatten(flat))
-        return out
+        return bounded_chunks(inner, x, values, chunk, axis=1)
     return call
 
 

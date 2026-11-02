@@ -1127,15 +1127,15 @@ def test_a_segmented_scan_is_the_whole_scan(segment):
     state = mx.random.normal((B, H, D, D))
     mask = mx.arange(T)[None] < mx.array([[T], [150]])
     for m in (None, mask):
-        def loss(q, k, v, state, f, m=m):
+        def loss(q, k, v, lg, beta, state, f, m=m):
             y, s = f(q, k, v, lg, beta, state, m)
             return mx.sum(y ** 2) + mx.sum(s)
         def segmented(*b):
             return vq_train.segmented_scan(*b, segment)
         whole = mx.value_and_grad(lambda *a, loss=loss: loss(*a, gdn.gated_delta_chunked),
-                                  argnums=(0, 1, 2, 3))(q, k, v, state)
+                                  argnums=(0, 1, 2, 3, 4, 5))(q, k, v, lg, beta, state)
         got = mx.value_and_grad(lambda *a, loss=loss: loss(*a, segmented),
-                                argnums=(0, 1, 2, 3))(q, k, v, state)
+                                argnums=(0, 1, 2, 3, 4, 5))(q, k, v, lg, beta, state)
         y_w, s_w = gdn.gated_delta_chunked(q, k, v, lg, beta, state, m)
         y_s, s_s = vq_train.segmented_scan(q, k, v, lg, beta, state, m, segment)
         assert mx.array_equal(y_s, y_w).item() and mx.array_equal(s_s, s_w).item()
@@ -1367,6 +1367,22 @@ def test_chunked_attention_backward_holds_one_chunks_scores():
     assert whole > 3 * scores                       # 54.5 MiB measured
     assert small < 0.7 * whole                      # 33.1 at chunk 256
     assert smaller < scores                         # 10.0 at chunk 64
+
+
+def test_a_chunked_mlp_leaves_the_modules_own_values_after_a_backward():
+    """Each chunk's call (forward and every backward vjp) swaps its params
+    in and the real ones back, so after a step the module holds its own
+    concrete values, not a vjp's tracers."""
+    m = _ToyMLP()
+    real = dict(tree_flatten(m.parameters()))
+    before = {k: mx.array(v) for k, v in real.items()}
+    x = mx.random.normal((1, 11, 4))
+    g = mx.grad(lambda x: mx.sum(vq_train.chunked_mlp(_ToyMLP, 4)(m, x) ** 2))(x)
+    mx.eval(g)
+    after = dict(tree_flatten(m.parameters()))
+    assert set(after) == set(before)
+    assert all(after[k] is real[k] for k in real)         # the module's own arrays
+    assert all(mx.array_equal(after[k], v).item() for k, v in before.items())
 
 
 def test_a_chunked_moe_forward_equals_the_whole_rows_across_the_pair_threshold():
