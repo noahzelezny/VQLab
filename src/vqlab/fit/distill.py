@@ -721,16 +721,21 @@ def _stage_costs(cfg: distill_train.TrainConfig, art, tg, sched,
 
 def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple[int, ...]:
     """--pipeline-cut's cuts: as given, else the recorded ones of the run
-    being resumed, else choose_cuts against every rank's free memory
+    being resumed, else the --price-from run's (its stages measured those
+    cuts, `_stage_peak`), else choose_cuts against every rank's free memory
     (gathered, so every rank picks the same cuts)."""
     from vqlab.fit import pipeline_train
     if a.pipeline_cut != "auto":
         return tuple(int(c) for c in a.pipeline_cut.split(","))
-    top = run / distill_train.RUN_JSON
-    recorded = read_json(top)["config"].get("pipeline_cuts") if top.exists() else None
-    if recorded:
-        _log(f"pipeline: resuming at the recorded cuts {recorded}")
-        return tuple(recorded)
+    sources = [(run, "resuming at the recorded cuts")]
+    if a.price_from:
+        sources.append((Path(a.price_from), f"the cuts --price-from {a.price_from} measured"))
+    for source, why in sources:
+        top = source / distill_train.RUN_JSON
+        recorded = read_json(top)["config"].get("pipeline_cuts") if top.exists() else None
+        if recorded:
+            _log(f"pipeline: {why} {recorded}")
+            return tuple(recorded)
     free = [g * GIB - costs.boundary for g in link.gather(memory.usable_bytes() / GIB)]
     try:
         # under --force-memory the split still balances the shares, over budget
@@ -813,8 +818,7 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
                            f"{group.size()} ranks")
     sub = pipeline_train.stage_dir(run, plan[rank])
     lo, hi = plan[rank].lo, plan[rank].hi
-    prior = distill_train.State.read(sub) if sub.exists() else None
-    peak = prior.memory.get("step_peak_bytes") if prior else None
+    peak = _stage_peak(a, cfg, tg, sched, sub, plan[rank])
     need = (distill_train.memory_estimate(0, 0, measured_peak=peak) if peak
             else costs.stage(lo, hi, plan[rank].last))
     # the chained parity forward too, before the first step (as _train_guard)
@@ -844,6 +848,27 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     _run_loop(model, tg, sub, cfg, canaries, pipeline_train.pipelined(model, cfg, sub, rank, link),
               watch, mem, writes, start, owns=stage.owns)
     return 0
+
+
+def _stage_peak(a, cfg: distill_train.TrainConfig, tg, sched, sub: Path, stage) -> int | None:
+    """The measured step peak a pipeline stage's guard prices with: its own
+    sub-run's (a resume), else the --price-from run's same stage (a
+    pipelined run at these cuts; `named_peak` at the dearest step shape,
+    refused unless that stage measured exactly this step), else None (the
+    apportioned seeds, `_stage_costs`)."""
+    from vqlab.fit import pipeline_train
+    prior = distill_train.State.read(sub) if sub.exists() else None
+    if prior and prior.memory.get("step_peak_bytes"):
+        return int(prior.memory["step_peak_bytes"])
+    if not a.price_from:
+        return None
+    shape = distill_train.dearest_shape(distill_train.step_shapes(tg, sched, cfg.batch_size))
+    named = distill_train.named_peak(pipeline_train.stage_dir(Path(a.price_from), stage),
+                                     Path(a.artifact), cfg, shape)
+    _log(f"memory: stage [{stage.lo},{stage.hi}) priced from --price-from {named.run} "
+         f"(commit {named.commit}), measured {named.peak / GIB:.2f} GiB "
+         f"x {distill_train.MEASURED_MARGIN}")
+    return named.peak
 
 
 def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State | None,
@@ -1515,8 +1540,6 @@ COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,
 
 
 def main(argv=None) -> int:
-    from vqlab.fit.pipeline_launch import apply_rank_env
-    apply_rank_env()        # a pipelined rank: its own box's config, before any is read
     a = parser().parse_args(argv)
     if a.cmd == "selftest":
         # the check is vqlab.selftest.distill_checks; the CLI routes

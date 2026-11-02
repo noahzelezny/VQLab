@@ -3,13 +3,16 @@ only) for the ring and JACCL backends, the interpreter every rank runs, and
 the mlx.launch command, each rank's own environment and the clones the
 remote ranks import."""
 import json
+import os
+import subprocess
 import sys
 
 import pytest
 
-from vqlab import config
+from vqlab import _layout, config
 from vqlab.fit import pipeline_launch as L
 from vqlab.fit.vq_train import DistillError
+from vqlab.queue.files import CloneError
 
 BOXES = {"first": {"ssh": "user@192.0.2.10", "python": "/env/bin/python",
                    "rdma": {"second": "rdma_en2", "third": "rdma_en3"}},
@@ -75,31 +78,35 @@ def test_command_writes_the_hostfile_and_starts_train(tmp_path, monkeypatch, bac
     monkeypatch.setattr(L, "mlx_launch", lambda: "mlx.launch")
     monkeypatch.setattr(config, "this_box", lambda: "first")
     monkeypatch.setattr(config, "config_file", lambda: tmp_path / "here.toml")
-    monkeypatch.setattr(L, "git", lambda *a, **k: "c0ffee")
     checked = []
     monkeypatch.setattr(L, "check_clones", lambda *a: checked.append(a))
     train = ["--out", "o", "--pipeline-cut", "auto"]
     argv = L.command(["first", "second"], train, backend)
-    assert checked == [(["first", "second"], BOXES, "first", "c0ffee")]
+    assert checked == [(["first", "second"], BOXES, "first")]
     hostfile = tmp_path / L.HOSTFILE_DIR / f"first-second.{backend}.json"
     hosts = L.hosts(["first", "second"], BOXES, backend, local="first")
     assert json.loads(hostfile.read_text()) == {"backend": str(backend), "hosts": [
-        {**hosts[0], L.RANK_ENV_KEY: {"VQLAB_BOX": "first",
-                                      "VQLAB_CONFIG": str(tmp_path / "here.toml")}},
-        {**hosts[1], L.RANK_ENV_KEY: {"VQLAB_BOX": "second",
-                                      "VQLAB_CONFIG": "/shared/second.toml"}}]}
+        {**hosts[0], L.RANK_ENV_KEY: {config.BOX_ENV: "first",
+                                      config.CONFIG_ENV: str(tmp_path / "here.toml")},
+         L.RANK_SRC_KEY: str(_layout.SRC)},
+        {**hosts[1], L.RANK_ENV_KEY: {config.BOX_ENV: "second",
+                                      config.CONFIG_ENV: "/shared/second.toml"},
+         L.RANK_SRC_KEY: "/shared/second-clone/src"}]}
     assert json.loads(hostfile.read_text())["hosts"][0]["ssh"] == L.LOCAL_SSH
     assert argv[:5] == ["mlx.launch", "--backend", str(backend),
                         "--hostfile", str(hostfile)]
     assert argv[argv.index("--python") + 1] == "/env/bin/python"
     assert argv[argv.index("--env") + 1] == f"{L.HOSTFILE_ENV}={hostfile}"
-    assert argv[argv.index("--") + 1:] == ["-m", "vqlab.fit.distill", "train", *train]
+    assert argv[argv.index("--") + 1:] == ["-c", L.BOOT, "train", *train]
     spelled = L.command(["first", "second"], ["train", *train], backend)
     assert spelled == argv                  # `-- train --out ...` starts the same run
     with pytest.raises(DistillError, match="--pipeline-cut"):
         L.command(["first", "second"], ["--out", "o"], backend)
     with pytest.raises(DistillError, match="--out"):
         L.command(["first", "second"], ["--pipeline-cut=auto"], backend)
+    with pytest.raises(DistillError, match="missing"):
+        L.command(["first", "missing"], train, backend)
+    assert len(checked) == 2                # refused before any clone was checked
 
 
 def test_flag_values_read_both_spellings():
@@ -111,49 +118,66 @@ def test_flag_values_read_both_spellings():
         L.out_dir(["--pipeline-cut", "1"])
 
 
-def test_each_rank_gets_its_own_box_and_config():
+def test_each_rank_gets_its_own_box_config_and_clone():
     """A box's own `config` wins; this machine falls back to the file this
-    process reads; a remote box naming none keeps its own default."""
+    process reads (a remote box names one: check_clones). A remote rank
+    imports its clone's src, this machine this checkout's."""
     here = str(config.config_file())
     assert L.rank_env("second", BOXES["second"], local="first") == {
-        "VQLAB_BOX": "second", "VQLAB_CONFIG": "/shared/second.toml"}
+        config.BOX_ENV: "second", config.CONFIG_ENV: "/shared/second.toml"}
     assert L.rank_env("first", BOXES["first"], local="first") == {
-        "VQLAB_BOX": "first", "VQLAB_CONFIG": here}
-    assert L.rank_env("third", BOXES["third"], local="first") == {"VQLAB_BOX": "third"}
+        config.BOX_ENV: "first", config.CONFIG_ENV: here}
+    assert L.rank_src("second", BOXES["second"], local="first") == "/shared/second-clone/src"
+    assert L.rank_src("first", BOXES["first"], local="first") == str(_layout.SRC)
 
 
-def test_a_rank_applies_its_own_host_entry(tmp_path, monkeypatch):
+def test_boot_applies_the_ranks_entry_before_vqlab_is_imported(tmp_path):
+    """BOOT under `python -I` (stdlib only, no PYTHONPATH): it reads its
+    entry by MLX_RANK, sets its environment and import path, and runs the
+    distill module from THAT src with the train args, so a remote rank runs
+    its own clone under its own config."""
+    src = tmp_path / "clone" / "src"
+    (src / "vqlab" / "fit").mkdir(parents=True)
+    (src / "vqlab" / "__init__.py").write_text("")
+    (src / "vqlab" / "fit" / "__init__.py").write_text("")
+    (src / "vqlab" / "fit" / "distill.py").write_text(
+        "import json, os, sys\n"
+        "import vqlab\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'box': os.environ.get('VQLAB_BOX'),\n"
+        "                  'config': os.environ.get('VQLAB_CONFIG'), 'name': __name__,\n"
+        "                  'vqlab': vqlab.__file__}))\n")
     hostfile = tmp_path / "h.json"
     hostfile.write_text(json.dumps({"hosts": [
-        {"ssh": L.LOCAL_SSH, L.RANK_ENV_KEY: {"VQLAB_BOX": "first"}},
-        {"ssh": "user@second-box", L.RANK_ENV_KEY: {"VQLAB_BOX": "second",
-                                                     "VQLAB_CONFIG": "/shared/second.toml"}}]}))
-    monkeypatch.delenv("VQLAB_CONFIG", raising=False)
-    monkeypatch.setenv("VQLAB_BOX", "unset")
-    monkeypatch.setenv(L.HOSTFILE_ENV, str(hostfile))
-    monkeypatch.setenv("MLX_RANK", "1")
-    L.apply_rank_env()
-    assert (L.os.environ["VQLAB_BOX"], L.os.environ["VQLAB_CONFIG"]) == (
-        "second", "/shared/second.toml")
+        {"ssh": L.LOCAL_SSH, L.RANK_ENV_KEY: {config.BOX_ENV: "first"},
+         L.RANK_SRC_KEY: "/nowhere"},
+        {"ssh": "user@second-box", L.RANK_ENV_KEY: {config.BOX_ENV: "second",
+                                                     config.CONFIG_ENV: "/shared/second.toml"},
+         L.RANK_SRC_KEY: str(src)}]}))
+    env = {"PATH": os.environ.get("PATH", ""), L.HOSTFILE_ENV: str(hostfile), "MLX_RANK": "1",
+           config.BOX_ENV: "unset"}
+    out = subprocess.run([sys.executable, "-I", "-c", L.BOOT, "train", "--out", "o"],
+                         env=env, capture_output=True, text=True, check=True, cwd=tmp_path)
+    assert json.loads(out.stdout) == {
+        "argv": ["train", "--out", "o"], "box": "second", "config": "/shared/second.toml",
+        "name": "__main__", "vqlab": str(src / "vqlab" / "__init__.py")}
 
 
-def test_outside_a_launch_the_environment_is_untouched(monkeypatch):
-    monkeypatch.delenv(L.HOSTFILE_ENV, raising=False)
-    monkeypatch.setenv("VQLAB_BOX", "mine")
-    L.apply_rank_env()
-    assert L.os.environ["VQLAB_BOX"] == "mine"
+def test_remote_clones_must_name_what_they_run_and_run_this_commit(monkeypatch):
+    seen = []
 
-
-def test_remote_clones_must_run_this_commit(tmp_path, monkeypatch):
-    clone = tmp_path / "second-clone"
-    clone.mkdir()
-    boxes = {**BOXES, "second": {**BOXES["second"], "repo": str(clone)}}
-    at = {str(clone): "c0ffee"}
-    monkeypatch.setattr(L, "git", lambda *a, cwd: at[cwd])
-    L.check_clones(["first", "second"], boxes, "first", "c0ffee")
-    with pytest.raises(DistillError, match="second's clone .* is at"):
-        L.check_clones(["first", "second"], boxes, "first", "beef00")
-    with pytest.raises(DistillError, match="not reachable"):
-        L.check_clones(["first", "second"], BOXES, "first", "c0ffee")
-    with pytest.raises(DistillError, match=r"\[boxes.first\] needs `repo`"):
-        L.check_clones(["first", "second"], BOXES, "second", "c0ffee")
+    def at_head(clone):
+        seen.append(str(clone))
+        if str(clone) != "/shared/second-clone":
+            raise CloneError(f"{clone} is at beef00")
+    monkeypatch.setattr(L, "clone_at_head", at_head)
+    L.check_clones(["first", "second"], BOXES, "first")
+    assert seen == ["/shared/second-clone"]                  # this machine is not checked
+    moved = {**BOXES, "second": {**BOXES["second"], "repo": "/shared/old-clone"}}
+    with pytest.raises(DistillError, match="second: /shared/old-clone is at beef00"):
+        L.check_clones(["first", "second"], moved, "first")
+    for missing in ("repo", "python", "config"):
+        box = {k: v for k, v in BOXES["second"].items() if k != missing}
+        with pytest.raises(DistillError, match=f"\\[boxes.second\\] names no {missing}"):
+            L.check_clones(["first", "second"], {**BOXES, "second": box}, "first")
+    with pytest.raises(DistillError, match="names no repo, config"):
+        L.check_clones(["first", "second"], BOXES, "second")

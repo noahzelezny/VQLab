@@ -21,9 +21,10 @@ def _box_state(name: str, b: Dict[str, Any]) -> Dict[str, Any]:
     """Another box's lease holder and GPU-heavy processes, over ssh, from its
     own clone and config (the [boxes.NAME] table). Never raises; a box with
     no `repo` (reachable, but no vqlab clone there) says so."""
-    if not b.get("repo") or not b.get("config"):
-        return {"error": f"[boxes.{name}] names no vqlab clone (repo, config)"}
-    remote = (f"cd {shlex.quote(b['repo'])} && VQLAB_CONFIG={shlex.quote(b['config'])} "
+    missing = config.missing_keys(b)
+    if missing:
+        return {"error": f"[boxes.{name}] names no vqlab clone ({', '.join(missing)} unset)"}
+    remote = (f"cd {shlex.quote(b['repo'])} && {config.CONFIG_ENV}={shlex.quote(b['config'])} "
               f"PYTHONPATH=src {shlex.quote(b['python'])} -c "
               + shlex.quote("import json; from vqlab.core.box.gpu_lease import lease_holder; "
                             "from vqlab.bench import box_quiet as q; s=q.state(); "

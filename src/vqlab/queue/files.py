@@ -35,6 +35,32 @@ def git(*a, cwd=REPO):
     return r.stdout.strip()
 
 
+class CloneError(RuntimeError):
+    """A box's clone of this repo is not (and could not be brought) at this
+    repo's HEAD."""
+
+
+def clone_at_head(clone: pathlib.Path, fast_forward: bool = False) -> str:
+    """Box clone `clone` (on shared storage) at this repo's HEAD -> that
+    commit; `fast_forward` first pulls it there (refused over local
+    changes). Raises CloneError when it is missing or not at HEAD."""
+    clone = pathlib.Path(clone)
+    if not clone.is_dir():
+        raise CloneError(f"the clone {clone} is not reachable from this machine")
+    if fast_forward:
+        if git("status", "--porcelain", "--untracked-files=no", cwd=clone):
+            raise CloneError(f"{clone} has local changes; refusing to fast-forward it")
+        br = git("rev-parse", "--abbrev-ref", "HEAD")
+        r = subprocess.run(["git", "-C", str(clone), "pull", "-q", "--ff-only", str(REPO), br],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise CloneError(f"fast-forward of {clone} failed: {r.stderr.strip()}")
+    head, here = git("rev-parse", "HEAD", cwd=clone), git("rev-parse", "HEAD")
+    if head != here:
+        raise CloneError(f"{clone} is at {head[:10]}, not this repo's HEAD {here[:10]}")
+    return head
+
+
 def load_state(qdir) -> dict:
     return json.loads((pathlib.Path(qdir) / "state.json").read_text())
 

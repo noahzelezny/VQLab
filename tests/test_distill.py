@@ -709,7 +709,7 @@ def test_pipeline_cuts_are_given_chosen_by_free_memory_or_read_back(tmp_path, mo
     from vqlab.fit import distill_train
     from vqlab.util.fs import GIB
     costs = distill_train.StageCosts([GIB] * 40, 0, 0)
-    a = argparse.Namespace(pipeline_cut="12,30", force_memory=False)
+    a = argparse.Namespace(pipeline_cut="12,30", force_memory=False, price_from=None)
     assert distill._pipeline_cuts(a, tmp_path, costs, None) == (12, 30)
     a.pipeline_cut = "auto"
     monkeypatch.setattr("vqlab.core.box.memory.usable_bytes", lambda: 0)
@@ -722,6 +722,14 @@ def test_pipeline_cuts_are_given_chosen_by_free_memory_or_read_back(tmp_path, mo
     (tmp_path / distill_train.RUN_JSON).write_text(json.dumps(
         {"config": {"pipeline_cuts": [17]}}))
     assert distill._pipeline_cuts(a, tmp_path, costs, None) == (17,)     # a resume
+    # a new run priced from a measured pipelined run takes the cuts it measured
+    measured = tmp_path / "measured"
+    measured.mkdir()
+    (measured / distill_train.RUN_JSON).write_text(json.dumps(
+        {"config": {"pipeline_cuts": [9]}}))
+    a.price_from = str(measured)
+    assert distill._pipeline_cuts(a, tmp_path / "new", costs, None) == (9,)
+    assert distill._pipeline_cuts(a, tmp_path, costs, None) == (17,)     # a resume first
 
 
 def test_launch_routes_its_train_args(tmp_path, monkeypatch):
@@ -802,7 +810,7 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
     assert distill.main([*common, "--out", str(whole)]) == 0
     tests = Path(__file__).resolve().parent
 
-    def pipelined(out: Path, *extra: str) -> None:
+    def pipelined(out: Path, *extra: str) -> str:
         proc = subprocess.run(
             [launch, "-n", "2", "--", sys.executable, str(tests / "pipeline_rank.py"),
              *common, "--out", str(out), "--pipeline-cut", "auto", "--micro-rows", "2",
@@ -811,6 +819,7 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
             env={**os.environ, "PYTHONPATH": str(tests.parent / "src"),
                  "VQLAB_SCRATCH": str(tmp_path)})
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        return proc.stdout + proc.stderr
 
     def equal(run: Path, ref_run: Path) -> bool:
         got = distill_train.tuned_params(run, 0)
@@ -839,6 +848,17 @@ def test_a_pipelined_train_run_through_the_command_equals_the_one_process_run(
         assert top["init_from"] == json.loads(
             (ref_run / distill_train.RUN_JSON).read_text())["init_from"]
         assert equal(run, ref_run), name
+    _priced_from_its_stages(pipelined(tmp_path / "priced", "--price-from", str(pipe)), pipe)
+
+
+def _priced_from_its_stages(said: str, measured) -> None:
+    """A pipelined run under --price-from a measured pipelined run took its
+    cuts, and each stage was priced from the same stage's step peak."""
+    from vqlab.fit import distill_train
+    for name in ("0,1", "1,2"):
+        assert (f"memory: stage [{name}) priced from --price-from "
+                f"{measured / distill_train.STAGES_DIR}") in said
+    assert f"the cuts --price-from {measured} measured [1]" in said
 
 
 def test_latent_sizes_count_the_band_and_the_stored_codes():

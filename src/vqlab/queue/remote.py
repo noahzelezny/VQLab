@@ -13,7 +13,7 @@ import subprocess
 from vqlab import config as _config
 from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
-from vqlab.queue.files import REPO, git
+from vqlab.queue.files import CloneError, clone_at_head
 
 # Runs ON the remote with that box's python: for each path, does it exist,
 # list, and READ? An SMB mount can list directories while every read returns
@@ -128,17 +128,10 @@ def remote_check(name, b, paths) -> list[str]:
 
 def _fast_forward(clone: pathlib.Path) -> str:
     """Fast-forward the box's clone to this repo's HEAD; its new HEAD."""
-    if git("status", "--porcelain", "--untracked-files=no", cwd=clone):
-        raise SystemExit(f"{clone} has local changes; refusing to fast-forward it")
-    br = git("rev-parse", "--abbrev-ref", "HEAD")
-    r = subprocess.run(["git", "-C", str(clone), "pull", "-q", "--ff-only", str(REPO), br],
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(f"fast-forward of {clone} failed: {r.stderr.strip()}")
-    head = git("rev-parse", "HEAD", cwd=clone)
-    if head != git("rev-parse", "HEAD"):
-        raise SystemExit(f"{clone} is at {head[:10]}, not this repo's HEAD")
-    return head
+    try:
+        return clone_at_head(clone, fast_forward=True)
+    except CloneError as e:
+        raise SystemExit(str(e)) from e
 
 
 def _remote_cli(name, b, fwd="") -> str:
@@ -146,9 +139,10 @@ def _remote_cli(name, b, fwd="") -> str:
     box's config and queue dir (append the subcommand)."""
     # VQLAB_BOX names the box there (its reservation, its `teachers` override);
     # the override is forwarded too, since that box's own config may not carry it
-    ident = f"VQLAB_BOX={shlex.quote(name)} VQLAB_WHO={shlex.quote(resv.who())}" + (
+    ident = f"{_config.BOX_ENV}={shlex.quote(name)} VQLAB_WHO={shlex.quote(resv.who())}" + (
         f" VQLAB_TEACHERS_DIR={shlex.quote(b['teachers'])}" if b.get("teachers") else "")
-    return (f"cd {shlex.quote(b['repo'])} && {fwd} {ident} VQLAB_CONFIG={shlex.quote(b['config'])} "
+    return (f"cd {shlex.quote(b['repo'])} && {fwd} {ident} "
+            f"{_config.CONFIG_ENV}={shlex.quote(b['config'])} "
             f"VQLAB_QUEUE_DIR={shlex.quote(b['queue_dir'])} PYTHONPATH=src "
             f"{shlex.quote(b['python'])} -m vqlab.cli")
 
@@ -161,7 +155,7 @@ def _queue_box(box: str) -> tuple[str, dict]:
     b = _config.boxes().get(name or "")
     if not b:
         raise SystemExit(f"no [boxes.{box}] in {_config.config_file()}")
-    missing = [k for k in ("repo", "python", "config", "queue_dir") if not b.get(k)]
+    missing = _config.missing_keys(b, (*_config.RUN_KEYS, "queue_dir"))
     if missing:
         raise SystemExit(f"[boxes.{name}] cannot run queues: it names no {', '.join(missing)} "
                          "(a vqlab clone on that box, its python, config and a shared queue dir)")

@@ -115,11 +115,19 @@ def _default(key: str) -> pathlib.Path:
 
 
 KEYS = ("lab", "scratch", "models", "teachers", "fit_store", "roots", "gpu_lease", "records")
+# the environment that says which config file and which [boxes.NAME] a
+# process runs under (`queue run --on` and `fit distill launch` set both on
+# another box's process)
+CONFIG_ENV = "VQLAB_CONFIG"
+BOX_ENV = "VQLAB_BOX"
+# what running vqlab on another box needs of its [boxes.NAME] table: a clone
+# of this repo, the python that runs it and that box's own config file
+RUN_KEYS = ("repo", "python", "config")
 MULTI = ("fit_store", "roots")
 
 
 def config_file() -> pathlib.Path:
-    return pathlib.Path(os.environ.get("VQLAB_CONFIG")
+    return pathlib.Path(os.environ.get(CONFIG_ENV)
                         or pathlib.Path.home() / ".config" / "vqlab" / "config.toml")
 
 
@@ -200,6 +208,11 @@ def boxes() -> dict:
         rdma      = {other = "rdma_en2"}            # optional, `launch --backend jaccl`: the
                                                     # RDMA device to each other box, by NAME
 
+    `repo`, `python` and `config` (RUN_KEYS, `missing_keys`) are what
+    running vqlab there takes: `queue run --on NAME` (also `queue_dir`) and
+    `fit distill launch`, whose rank on that box imports vqlab from `repo`
+    (at this repo's commit) under that box's `config`, set as $VQLAB_CONFIG
+    with $VQLAB_BOX = NAME (CONFIG_ENV, BOX_ENV).
     `teachers` makes `teachers()` resolve to the box's local copy when
     running ON that box (see `this_box`), so minibase / fit-moe read local
     shards without hand-written paths (a local copy roughly halved a remote
@@ -207,6 +220,11 @@ def boxes() -> dict:
     by hard link with other tenants: never rewrite one in place.
     """
     return _file_table(str(config_file()), "boxes")
+
+
+def missing_keys(box: dict, keys: tuple[str, ...] = RUN_KEYS) -> list[str]:
+    """The `keys` a [boxes.NAME] table `box` leaves unset, in order."""
+    return [k for k in keys if not box.get(k)]
 
 
 def short_host() -> str:
@@ -225,7 +243,7 @@ def this_box() -> str | None:
     """The [boxes.NAME] this process runs on: $VQLAB_BOX (`queue run --on`
     sets it on the remote), else the box whose NAME or `hostname` is this
     machine's short hostname, else None (this is the home box)."""
-    return os.environ.get("VQLAB_BOX") or box_for_host(short_host())
+    return os.environ.get(BOX_ENV) or box_for_host(short_host())
 
 
 def _box_keys(name: str, b: dict) -> set[str]:
