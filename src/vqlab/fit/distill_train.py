@@ -1397,6 +1397,14 @@ MARGINED_SEEDS = frozenset({"resident", "disk"})
 # 6.02 B a head, ~1.5 copies (MLX's sdpa backward holds fewer than the
 # three of mem_estimate.ATTN_SCORE_COPIES)
 STREAMED_SCORE_COPIES = 1.505
+# ...and per query chunk under --attn-chunk (vq_train.bounded_chunks: one
+# chunk's scores alive, forward and backward). Measured on the GPU on a
+# 35B-shaped bf16 attention layer (16 heads, head_dim 256), 2026-11-01:
+# +2.0 GiB from chunk 512 to 1024 at 32768 tokens (2.0 copies), +0.42 GiB
+# at 8192 (1.7); the larger taken. Before bounded_chunks a per-chunk
+# mx.checkpoint held every chunk's scores at once and saved nothing (the M4:
+# 41.37 GiB chunked, 41.31 whole at 8192 on the VQ-3.4 35B resident)
+CHUNKED_SCORE_COPIES = 2.0
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)
 # a vq-latent weight's resident bytes, by part. Calibrated on Qwen3.5-2B
 # d4-K256 (0.92 G latent weights): fp32 + Adam in memory peaked at 24.2 GiB
@@ -1556,31 +1564,30 @@ SEED_FIT_SEQS = {"": (1024, 4096)}
 def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
     """The materialized attention scores (mem_estimate.attention_scores_bytes)
     the linear seeds miss at `seq`. Streamed, the seed is linear and this is
-    the measured T^2 term: one row's scores at STREAMED_SCORE_COPIES, with
-    or without `--attn-chunk` (it measured no saving). In memory, a quadratic
-    b x seq^2 over its chord through SEED_FIT_SEQS is b (seq - s1)(seq - s2),
-    counted past s2 only.
+    the measured T^2 term: one row's scores at STREAMED_SCORE_COPIES, or
+    under `--attn-chunk` one query chunk's (chunk x seq) at
+    CHUNKED_SCORE_COPIES. In memory, a quadratic b x seq^2 over its chord
+    through SEED_FIT_SEQS is b (seq - s1)(seq - s2), counted past s2 only.
     Live at once: one row streamed (one layer at a time), the batch in
     memory over one layer under gradient checkpointing, else every
     full-attention layer. At 18432 tokens on the 35B (16 heads, streamed)
-    that is ~51 GB a row the seeds alone would not see. Under `--attn-chunk`
-    one query chunk's scores are alive (chunk x seq, recomputed per chunk
-    in backward), so the term is that against the same chord: negative
-    once a chunk is under the fitted length, a correction to the slope."""
+    that is ~33 GB a row whole, ~3.6 GB at --attn-chunk 1024. In memory
+    under `--attn-chunk` one query chunk's scores are alive, so the term
+    is that against the same chord: negative once a chunk is under the
+    fitted length, a correction to the slope."""
     chunked = 0 < cfg.attn_chunk < seq
     if cfg.stream:
-        # --attn-chunk is priced at no saving: since every chunk attends over
-        # every key, the M4 measured none (41.37 GiB chunked, 41.31 whole at
-        # 8192 tokens of the VQ-3.4 35B resident)
+        if chunked:
+            return mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
+                                                       copies=CHUNKED_SCORE_COPIES,
+                                                       queries=cfg.attn_chunk)
         return mem_estimate.attention_scores_bytes(model_cfg, 1, seq,
                                                    copies=STREAMED_SCORE_COPIES)
     s1, s2 = SEED_FIT_SEQS[cfg.stream]
     if seq <= s2 and not chunked:
         return 0
-    rows = 1 if cfg.stream else cfg.batch_size
-    live = (1 if cfg.stream or cfg.grad_checkpoint
-            else mem_estimate.full_attention_layers(model_cfg))
-    b = mem_estimate.attention_scores_bytes(model_cfg, rows, 1, live)
+    live = 1 if cfg.grad_checkpoint else mem_estimate.full_attention_layers(model_cfg)
+    b = mem_estimate.attention_scores_bytes(model_cfg, cfg.batch_size, 1, live)
     real = b * seq * (cfg.attn_chunk if chunked else seq)
     return real - b * ((s1 + s2) * seq - s1 * s2)
 
@@ -1591,8 +1598,11 @@ def attention_excess_bytes(cfg: TrainConfig, model_cfg: dict, seq: int) -> int:
 # its weight); a bf16 latent's stochastic rounding draws a latent-sized noise
 # array. Not here: the lrs, temperature, seed, steps, the write cadence, the
 # canary and parity settings (the peak is reset after the gate and a canary,
-# and the canaries are priced apart), lora_alpha.
-MEMORY_FIELDS = ("groups", "stream", "batch_size", "loss", "grad_checkpoint", "prefix",
+# and the canaries are priced apart), lora_alpha, and batch_size: a step's
+# memory follows the rows it takes, which the step shape (row length, rows)
+# already compares, not the batch that set them (a batch of 16 over buckets
+# to 18432 and a batch of 8 both take one row at 18432 tokens).
+MEMORY_FIELDS = ("groups", "stream", "loss", "grad_checkpoint", "prefix",
                  "device", "cpu_stream_load", "latent_dtype", "latent_opt", "latent_layers",
                  "latent_rounding", "anchor", "lora_rank", "lora_rank_experts", "loss_chunk",
                  "attn_chunk", "scan_chunk", "mlp_chunk", "pipeline_cuts", "micro_rows")

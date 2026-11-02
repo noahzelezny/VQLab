@@ -976,8 +976,8 @@ def test_chunked_attention_prices_one_query_chunk_against_the_seed_chord():
     b = 3 * 16 * 4
     chunked = dataclasses.replace(res, attn_chunk=2048)
     # streamed: one chunk's scores at the measured copies
-    whole = int(1.505 * 16 * 4 * 18432 ** 2)
-    assert T.attention_excess_bytes(chunked, cfg35, 18432) == whole       # no saving priced
+    assert (T.attention_excess_bytes(chunked, cfg35, 18432)
+            == int(T.CHUNKED_SCORE_COPIES * 16 * 4 * 2048 * 18432))
     assert T.attention_excess_bytes(res, cfg35, 18432) == int(1.505 * 16 * 4 * 18432 ** 2)
     assert T.attention_excess_bytes(dataclasses.replace(res, attn_chunk=32768), cfg35,
                                     18432) == T.attention_excess_bytes(res, cfg35, 18432)
@@ -994,8 +994,8 @@ def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estima
     cfg35 = {"hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
              "full_attention_interval": 4, "linear_num_value_heads": 32,
              "linear_key_head_dim": 128, "linear_value_head_dim": 128}
-    # the GPU measured no saving: the guard prices none
-    assert mem_estimate.scan_bytes_per_token(cfg35) == 0
+    # the chained segments' GPU figure: ~864 KiB a token of the 35B's layer
+    assert mem_estimate.scan_bytes_per_token(cfg35) == 27 * 32 * 256 * 4
     # the plumbing, at the CPU's figure
     monkeypatch.setattr(mem_estimate, "SCAN_SAVED_COPIES", 10)
     per = mem_estimate.scan_bytes_per_token(cfg35)
@@ -1162,6 +1162,8 @@ def test_a_sibling_runs_measured_peak_prices_a_new_run_of_the_same_artifact(tmp_
                                         tmp_path / "other")
     assert T.sibling_peak(new, other_bytes, cfg, (16, 2)) is None
     assert T.memory_signature({"groups": ["scales"]})["mlp_chunk"] == 0
+    # the rows a step takes are its shape's; the batch that set them is not compared
+    assert T.sibling_peak(new, base, dataclasses.replace(cfg, batch_size=16), (16, 2)) == peak
     # the anchor counts as on or off; a bf16 latent's rounding draws noise of its size
     assert T.memory_signature({"anchor": 0.1}) == T.memory_signature({"anchor": 0.5})
     assert T.memory_signature({"anchor": 0.1}) != T.memory_signature({})

@@ -1195,8 +1195,9 @@ def test_a_second_run_says_it_was_priced_from_its_sibling(tmp_path, monkeypatch,
     said = got.out + got.err
     assert (f"memory: priced from --price-from {tmp_path / 'runs' / 'a'} (commit " in said
             and "16 tokens x 1 rows" in said)
-    # one that measured another step (here another batch) is refused before anything loads
-    with pytest.raises(SystemExit, match="memory signature"):
+    # one that measured another step (here another batch: two rows a step) is
+    # refused before anything loads
+    with pytest.raises(SystemExit, match="step shape"):
         distill.main(["train", "--artifact", str(base), "--targets", str(cache),
                       "--out", str(tmp_path / "elsewhere" / "d"), "--train", "lora-attn",
                       "--steps", "1", "--lora-rank", "2", "--device", "cpu", "--batch-size", "2",

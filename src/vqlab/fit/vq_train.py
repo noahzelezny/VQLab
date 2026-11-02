@@ -1275,23 +1275,72 @@ def vjp_primals(primals: mx.array | Sequence[mx.array]) -> list[mx.array]:
     return list(primals) if isinstance(primals, (tuple, list)) else [primals]
 
 
+def bounded_chunks(fn: Callable[[slice, mx.array, list[mx.array]], mx.array],
+                   x: mx.array, summed: list[mx.array], chunk: int, axis: int) -> mx.array:
+    """fn(cut, x[cut], summed) over chunks of `chunk` positions on `axis`
+    of x, as ONE custom function whose vjp recomputes each chunk, takes its
+    vjp, keeps its x gradient and adds its `summed` gradients into one fp32
+    running sum; each chunk's forward and recompute made to depend on the
+    previous chunk's results (mx.depends), so mlx runs them one at a time
+    and one chunk's intermediates are alive, forward and backward.
+    Per-chunk mx.checkpoint did not bound the backward: every recompute
+    depends only on the primals and its slice of one cotangent, so mlx
+    scheduled them together (one 35B-shaped attention layer at 8192 tokens
+    on the GPU: 4.45 GiB at chunk 512, 6.70 at 2048, 7.00 whole; chained,
+    1.63 / 2.05 at 512 / 1024). Evaluating each chunk inside the vjp
+    (`detached`) bounded it but evaluated the cotangent while the backward
+    was built, pinning what produced it to the end of the step (an
+    unchunked 131k-vocab head: 49.4 GiB against 32.2). Under a gradient
+    transform the chunks run on its traced inputs, as their recompute
+    does. The `summed` gradients sum over chunks in another order than the
+    whole call's, in fp32, cast to each primal's dtype once."""
+    n = x.shape[axis]
+    cuts = [slice(p, min(p + chunk, n)) for p in range(0, n, chunk)]
+    lead = (slice(None),) * axis
+
+    def part(cut: slice, xc: mx.array, *rest: mx.array) -> mx.array:
+        return fn(cut, xc, list(rest))
+
+    def chained(x: mx.array, *rest: mx.array) -> mx.array:
+        out: list[mx.array] = []
+        for c in cuts:
+            xc = x[(*lead, c)]
+            if out:
+                xc = mx.depends(xc, out[-1])
+            out.append(part(c, xc, *rest))
+        return mx.concatenate(out, axis=axis)
+    bounded = mx.custom_function(chained)
+
+    @bounded.vjp
+    def _backward(primals, cotangent, _output):
+        x, *rest = vjp_primals(primals)
+        dx: list[mx.array] = []
+        acc = [mx.zeros(v.shape, mx.float32) for v in rest]
+        for c in cuts:
+            xc = x[(*lead, c)]
+            if dx:
+                xc = mx.depends(xc, [dx[-1], *acc])
+            _, g = mx.vjp(lambda *v, c=c: part(c, *v), [xc, *rest], [cotangent[(*lead, c)]])
+            dx.append(g[0])
+            acc = [a + gi.astype(mx.float32) for a, gi in zip(acc, g[1:], strict=True)]
+        return (mx.concatenate(dx, axis=axis),
+                *(a.astype(v.dtype) for a, v in zip(acc, rest, strict=True)))
+
+    return bounded(x, *summed)
+
+
 def chunked_mlp(cls: type, chunk: int) -> Callable:
     """`cls.__call__` (a layer's MLP or MoE block on x [B, T, H]) over
-    position chunks of `chunk`, as ONE custom function over the row: its
-    forward runs the chunks one after another, each output evaluated and
-    cut (`detached`, as `eager_layer`), and its vjp recomputes each chunk,
-    takes that chunk's vjp and adds its parameter gradients into one
-    running sum, evaluated before the next chunk. So one chunk's
-    activations (the routed pairs' gathered inputs and expert outputs, the
-    shared expert's, the VQ switch backward's per-pair transients) are
-    alive at a time, and the parameters' gradient is held once, not once
-    per chunk (a vq-latent's whole-latent gradient included). Each chunk's
-    forward runs under the gradient transform (`traced_forward`), as the
-    whole row's does in a step. Routing is per position, so on the CPU each
-    position's output is the whole call's; on the GPU the matmuls pick
-    their kernels by row count and the forward moves (an instrument change,
-    fit/CONTEXT.md); the parameters' gradients sum over chunks in another
-    order."""
+    position chunks of `chunk` (`bounded_chunks`, the parameters the summed
+    primals): one chunk's activations (the routed pairs' gathered inputs
+    and expert outputs, the shared expert's, the VQ switch backward's
+    per-pair transients) are alive at a time, and the parameters' gradient
+    is held once, not once per chunk (a vq-latent's whole-latent gradient
+    included). Routing is per position, so on the CPU each position's
+    output is the whole call's; on the GPU the matmuls pick their kernels
+    by row count and the forward moves (an instrument change,
+    fit/CONTEXT.md: the traced chunk forward did not remove the M4's
+    +2.3e-3 step-1 drift)."""
     fn = cls.__call__
 
     def call(module, x, *args, **kwargs):
@@ -1299,40 +1348,13 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
             return fn(module, x, *args, **kwargs)
         flat = tree_flatten(module.trainable_parameters())
         names, values = [n for n, _ in flat], [v for _, v in flat]
-        cuts = [slice(p, p + chunk) for p in range(0, x.shape[1], chunk)]
 
-        def inner(xc, *params):
+        def inner(_cut: slice, xc: mx.array, params: list[mx.array]) -> mx.array:
             if names:
                 module.update(tree_unflatten(list(zip(names, params, strict=True))))
             return fn(module, xc, *args, **kwargs)
 
-        def traced_chunk(x: mx.array, params: list[mx.array]) -> mx.array:
-            # under the transform its vjp recomputes it in (traced_forward),
-            # as the whole row's MLP runs inside a step. It did not remove the
-            # M4's +2.3e-3 step-1 drift: most likely Metal's matmuls choosing
-            # their kernels by row count (fit/CONTEXT.md, --mlp-chunk)
-            return traced_forward(lambda v, _x: inner(*v), [x, *params], x)
-
-        bounded = mx.custom_function(lambda x, *params: mx.concatenate(
-            [detached(traced_chunk(x[:, c], list(params))) for c in cuts], axis=1))
-
-        @bounded.vjp
-        def _backward(primals, cotangent, _output):
-            x, *params = vjp_primals(primals)
-            # the running sum in fp32, cast to each parameter's dtype once;
-            # each partial sum cut from the graph (detached), or the
-            # transform would keep every chunk's gradient as its input
-            dx, acc = [], [mx.zeros(v.shape, mx.float32) for v in params]
-            for c in cuts:
-                _, g = mx.vjp(inner, [x[:, c], *params], [cotangent[:, c]])
-                dx.append(detached(g[0]))
-                acc = [detached(a + gi.astype(mx.float32))
-                       for a, gi in zip(acc, g[1:], strict=True)]
-                del g
-            return (mx.concatenate(dx, axis=1),
-                    *(detached(a.astype(v.dtype)) for a, v in zip(acc, params, strict=True)))
-
-        out = bounded(x, *values)
+        out = bounded_chunks(inner, x, values, chunk, axis=1)
         if names:
             module.update(tree_unflatten(flat))
         return out
@@ -1470,40 +1492,33 @@ def _chunk_mask(mask, p: int, c: int, keys: int):
 def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[..., mx.array]:
     """`sdpa` (mlx-lm's scaled_dot_product_attention: queries [B, H, L, D],
     keys / values [B, Hkv, T, D], cache, scale, mask, sinks) over query
-    chunks of `chunk` rows, each under mx.checkpoint so its backward
-    recomputes its own scores: one chunk's [B, H, chunk, T] scores alive,
-    not [B, H, L, T]. A query row's softmax is its own, so the forward is
-    the whole call's; the key/value gradients sum over chunks in another
-    order (within one 16-bit ulp on the tiny models; stream-check's
-    check_attention).
-    Every chunk sees every key, the causal mask made explicit (built inside
-    the checkpointed function from integers, so no chunk x T mask outlives
-    its chunk; an array mask is a slice of the caller's): so each softmax
-    reduces over the whole call's length, as the whole call does. Cutting a
-    chunk's keys at its last row shortened that reduction and changed its
-    rounding. Each chunk goes
-    through `sdpa` itself (with no cache), so the arch's own attention
-    entry still does the work. A quantized cache, attention sinks and a
-    call no longer than one chunk go to `sdpa` unchanged."""
+    chunks of `chunk` rows (`bounded_chunks`, the keys and values the summed
+    primals): one chunk's [B, H, chunk, T] scores alive, forward and
+    backward, not [B, H, L, T]. A query row's softmax is its own, so the
+    forward is the whole call's; the key/value gradients sum over chunks in
+    fp32 in another order (stream-check's check_attention).
+    Every chunk sees every key, the causal mask made explicit (built per
+    chunk from integers; an array mask is a slice of the caller's): so each
+    softmax reduces over the whole call's length, as the whole call does.
+    Cutting a chunk's keys at its last row shortened that reduction and
+    changed its rounding (a bf16 ulp on the CPU; 5e-3 of the 35B's loss at
+    8192). Each chunk goes through `sdpa` itself (with no cache), so the
+    arch's own attention entry still does the work. A quantized cache,
+    attention sinks and a call no longer than one chunk go to `sdpa`
+    unchanged."""
     def call(queries, keys, values, cache, scale, mask, sinks=None):
         n_q = queries.shape[2]
         if n_q <= chunk or sinks is not None or hasattr(cache, "bits"):
             return sdpa(queries, keys, values, cache, scale=scale, mask=mask, sinks=sinks)
         causal = isinstance(mask, str)
         prefix = keys.shape[2] - n_q        # a cached prefix's keys (none in training)
-        out = []
         t = keys.shape[2]
-        for p in range(0, n_q, chunk):
-            c = min(chunk, n_q - p)
 
-            def attend(q, k, v, p=p, c=c):
-                m = _chunk_mask(mask, prefix + p if causal else p, c, t)
-                return sdpa(q, k, v, None, scale=scale, mask=m)
-            # every key, the later ones masked: cutting a causal chunk's keys
-            # at its last row shortened the softmax's reduction and moved its
-            # rounding (a bf16 ulp on the CPU; 5e-3 of the 35B's loss at 8192)
-            out.append(mx.checkpoint(attend)(queries[:, :, p:p + c], keys, values))
-        return mx.concatenate(out, axis=2)
+        def attend(cut: slice, q: mx.array, kv: list[mx.array]) -> mx.array:
+            p, c = cut.start, cut.stop - cut.start
+            m = _chunk_mask(mask, prefix + p if causal else p, c, t)
+            return sdpa(q, *kv, None, scale=scale, mask=m)
+        return bounded_chunks(attend, queries, [keys, values], chunk, axis=2)
     return call
 
 
@@ -1543,28 +1558,58 @@ def segmented_scan(q: mx.array, k: mx.array, v: mx.array, lg: mx.array, beta: mx
                    state: mx.array, mask: mx.array | None, segment: int
                    ) -> tuple[mx.array, mx.array]:
     """The chunked recurrence over segments of `segment` positions (rounded
-    down to whole recurrence chunks, at least one), each under
-    mx.checkpoint: the state at each segment boundary is all a backward
-    keeps between segments, and each segment's chunk intermediates are
-    recomputed when its gradient is taken, so one segment's are alive, not
-    the sequence's. The recurrence runs chunk by chunk anyway and a
-    segment boundary is a chunk boundary, so the output and final state
-    are the unsegmented scan's bit for bit (the last segment alone is
-    padded, as before); the gradients are equal up to fp32 summation order
-    (~1e-7 relative: splitting the graph at a chunk boundary moves them,
-    with or without the checkpoint)."""
+    down to whole recurrence chunks, at least one), as ONE custom function:
+    its forward keeps the state at each segment boundary (all a backward
+    keeps between segments), and its vjp walks the segments backwards,
+    recomputing each from its boundary state and pulling back its output's
+    cotangent and the state's, each segment's recompute made to depend on
+    the later segment's gradients (mx.depends) so mlx runs them one at a
+    time: one segment's chunk intermediates alive, not the sequence's.
+    Per-segment mx.checkpoint did not bound it: every recompute depends
+    only on primals and saved states, so mlx scheduled them together (the
+    GPU, a 35B-shaped layer with its linear attention adapted, 16384 tokens:
+    14.3 GiB at segment 128 against 7.4 at 512). The recurrence runs chunk
+    by chunk anyway and a segment boundary is a chunk boundary, so the
+    output and final state are the unsegmented scan's bit for bit (the last
+    segment alone is padded, as before); the gradients are equal up to fp32
+    summation order (~1e-7 relative)."""
     seg = scan_segment(segment)
+    cuts = [slice(p, p + seg) for p in range(0, q.shape[1], seg)]
 
-    def part(q, k, v, lg, beta, state, m):
-        return gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, m)
-    ys = []
-    for p in range(0, q.shape[1], seg):
-        cut = slice(p, p + seg)
+    def part(cut: slice, q, k, v, lg, beta, state):
         m = None if mask is None else mask[:, cut]
-        y, state = mx.checkpoint(lambda *a, m=m: part(*a, m))(
-            q[:, cut], k[:, cut], v[:, cut], lg[:, cut], beta[:, cut], state)
-        ys.append(y)
-    return mx.concatenate(ys, axis=1), state
+        return gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, m)
+
+    def sliced(xs: Sequence[mx.array], cut: slice) -> list[mx.array]:
+        return [x[:, cut] for x in xs]
+
+    def forward(q, k, v, lg, beta, state):
+        ys, starts = [], []
+        for cut in cuts:
+            starts.append(state)
+            y, state = part(cut, *sliced((q, k, v, lg, beta), cut), state)
+            ys.append(y)
+        return mx.concatenate(ys, axis=1), state, mx.stack(starts)
+    scan = mx.custom_function(forward)
+
+    @scan.vjp
+    def _backward(primals, cotangents, outputs):
+        xs, dy, d_state = primals[:5], cotangents[0], cotangents[1]
+        starts = outputs[2]
+        grads: list[list[mx.array]] = []
+        for i in range(len(cuts) - 1, -1, -1):
+            ins = [*sliced(xs, cuts[i]), starts[i]]
+            if grads:
+                ins = mx.depends(ins, [*grads[-1], d_state])
+            _, g = mx.vjp(lambda *a, cut=cuts[i]: part(cut, *a), ins,
+                          [dy[:, cuts[i]], d_state])
+            grads.append(g[:5])
+            d_state = g[5]
+        return (*(mx.concatenate([g[j] for g in reversed(grads)], axis=1) for j in range(5)),
+                d_state)
+
+    y, final, _ = scan(q, k, v, lg, beta, state)
+    return y, final
 
 
 _OPEN: set[int] = set()     # models with a train_graph block open

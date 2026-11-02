@@ -1201,16 +1201,20 @@ def test_train_graph_chunks_every_mlp_class_and_leaves_short_rows_whole(monkeypa
     assert {c.__name__ for c in classes} == {"SparseMoeBlock"}
     before = [c.__call__ for c in classes]
     seen = []
-    real = vq_train.detached
-    monkeypatch.setattr(vq_train, "detached", lambda a: seen.append(1) or real(a))
+    real = vq_train.bounded_chunks
+
+    def spy(fn, x, summed, chunk, axis):
+        seen.append((x.shape[axis], chunk))
+        return real(fn, x, summed, chunk, axis)
+    monkeypatch.setattr(vq_train, "bounded_chunks", spy)
     x = mx.array(np.arange(20, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
     with vq_train.train_graph(model, checkpoint_layers=False, mlp_chunk=8):
         assert all(c.__call__ is not f for c, f in zip(classes, before, strict=True))
         mx.eval(model(x))
-    assert len(seen) == 2 * 3                 # two layers' MoE, 3 chunks of 20 positions
+    assert seen == [(20, 8)] * 2              # two layers' MoE, chunked
     with vq_train.train_graph(model, checkpoint_layers=False, mlp_chunk=64):
         mx.eval(model(x))
-    assert len(seen) == 6 and [c.__call__ for c in classes] == before
+    assert len(seen) == 2 and [c.__call__ for c in classes] == before
     assert vq_train._mlp_classes(nn.Linear(2, 2)) == []
 
 
@@ -1332,17 +1336,37 @@ def test_compare_logits_slices_positions_without_changing_the_numbers(monkeypatc
     assert abs(sliced["topk_kl_mnats"] - whole["topk_kl_mnats"]) < 1e-6
 
 
-def test_a_chunked_mlp_forward_runs_each_chunk_under_the_transform(monkeypatch):
-    """Each chunk's forward is a traced_forward, as the whole row's MLP is
-    inside a step (its vjp recomputes it there)."""
-    calls = []
-    real = vq_train.traced_forward
-    monkeypatch.setattr(vq_train, "traced_forward",
-                        lambda f, p, x: calls.append(x.shape[1]) or real(f, p, x))
-    m = _ToyMLP()
-    x = mx.random.normal((1, 11, 4))
-    mx.eval(mx.grad(lambda x: mx.sum(vq_train.chunked_mlp(_ToyMLP, 4)(m, x)))(x))
-    assert calls == [4, 4, 3]
+def _attention_backward_peak(chunk: int, n: int = 1024) -> int:
+    """The peak above what was resident of one backward through
+    chunked_attention (0: the whole call) over [1, 4, n, 16] fp32, on the
+    CPU (the GPU returns a buffer only when its command buffer completes, so
+    arrays this small do not show the bound)."""
+    import gc
+    with mx.stream(mx.cpu):
+        mx.random.seed(0)
+        q, k, v = (mx.random.normal((1, 4, n, 16)) for _ in range(3))
+        mx.eval(q, k, v)
+        f = vq_train.chunked_attention(_sdpa, chunk) if chunk else _sdpa
+        gc.collect()
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        base = mx.get_active_memory()
+        mx.eval(mx.grad(lambda q, k, v: mx.sum(f(q, k, v, None, 0.25, "causal")),
+                        argnums=(0, 1, 2))(q, k, v))
+        return mx.get_peak_memory() - base
+
+
+def test_chunked_attention_backward_holds_one_chunks_scores():
+    """The backward's peak follows the chunk, not the row: per-chunk
+    mx.checkpoint let mlx schedule every chunk's recompute at once and held
+    every chunk's scores (the GPU measured the peak independent of the
+    chunk); bounded_chunks chains them."""
+    scores = 4 * 1024 * 1024 * 4                   # one fp32 [H, n, n] copy
+    whole = _attention_backward_peak(0)
+    small, smaller = _attention_backward_peak(256), _attention_backward_peak(64)
+    assert whole > 3 * scores                       # 54.5 MiB measured
+    assert small < 0.7 * whole                      # 33.1 at chunk 256
+    assert smaller < scores                         # 10.0 at chunk 64
 
 
 def test_a_chunked_moe_forward_equals_the_whole_rows_across_the_pair_threshold():
