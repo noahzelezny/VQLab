@@ -257,6 +257,38 @@ def apply_tuned_spec(model, model_dir: Path, spec: str | None) -> dict | None:
     return apply_tuned(model, Path(model_dir), run, step)
 
 
+def check_tuned_spec(model_dir: Path, spec: str | None, endpoint: str | None = None
+                     ) -> dict | None:
+    """Refuse `--tuned RUN[:STEP]` before anything loads: with `endpoint`
+    (a served model cannot take params), or a run `check_tuned` refuses ->
+    the spec's identity for a record (the spec, the run resolved, its step,
+    the sha256 of its run record), or None without a spec. The one check
+    for every command that takes --tuned (score gen-evals, fit distill
+    generate)."""
+    if not spec:
+        return None
+    if endpoint:
+        raise DistillError("--tuned applies a run's params to a LOADED --model; a served "
+                           "model (--endpoint) cannot take them")
+    run, step = parse_tuned_spec(spec)
+    check_tuned(model_dir, run)
+    return {"spec": spec, "run": str(run.resolve()), "step": step,
+            "run_json_sha256": sha256_file(run / distill_train.RUN_JSON)}
+
+
+def applied_tuned(model, model_dir: Path, spec: str | None) -> dict | None:
+    """`apply_tuned_spec` on a loaded `model` -> the record of what was
+    measured: the spec, what was applied, and that it is the in-place model
+    (adapters unmerged), not the export a release re-runs on; None without
+    a spec."""
+    tuned = apply_tuned_spec(model, model_dir, spec)
+    if tuned is None:
+        return None
+    lora = {g.value for g in vq_train.LORA_GROUPS} & set(tuned.get("groups", []))
+    return {"spec": spec, **tuned, "path": "in-place",
+            **({"lora": "unmerged"} if lora else {})}
+
+
 LORA_SHAPE = ("lora_rank", "lora_alpha", "lora_rank_experts")   # what an adapter's values mean
 
 

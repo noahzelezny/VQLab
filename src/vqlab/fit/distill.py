@@ -132,13 +132,17 @@ def cmd_generate(a) -> int:
     --out and resumes by id; `--shard`/`--shards` take one box's share.
     `--continue-capped FILE`: FILE's answers that hit their cap continue
     from their own ids to a whole answer of --max-tokens (the rest are
-    carried over as they are; _continue_capped)."""
+    carried over as they are; _continue_capped). `--tuned RUN[:STEP]`: a
+    training snapshot's params applied in place to --model (no export),
+    refused before anything loads and named in --out's record, so a resume
+    under another --tuned (or none) is refused."""
     out = Path(a.out)
     config.require_storage(out.parent)
     how = selfgen.sampling_of(a, GENERATE_TEMP)
     record = selfgen.answer_record(how, Path(a.model), a.endpoint,
                                    a.served_name or Path(a.model).name,
                                    Path(a.prompts), a.shard, a.shards)
+    record["tuned"] = distill_export.check_tuned_spec(Path(a.model), a.tuned, a.endpoint)
     if a.continue_capped:
         if a.endpoint:
             raise DistillError("--continue-capped decodes here: it cannot use --endpoint")
@@ -212,7 +216,8 @@ def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
     the budget allows, staggered (selfgen.Admission). The guard's record,
     the budget and the run's peak live tokens and, after `answered` answers
     already on disk, the resume's facts (selfgen.resume_facts) join the
-    answer file's `runs`."""
+    answer file's `runs`. A --tuned snapshot's tensors join the estimate
+    (distill_export.tuned_bytes) and are applied after the load."""
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact
     art = Artifact.open(a.model)
@@ -221,6 +226,7 @@ def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
     budget = _kv_budget(a, art.size(), art.config, batch, longest)
     need = selfgen.memory_estimate(art.size(), art.config, batch, longest, a.max_tokens,
                                    budget)
+    need += distill_export.tuned_bytes(Path(a.model), a.tuned)
     _log(f"generation estimate {need / GIB:.1f} GiB against the GPU's working set of "
          f"{memory.gpu_working_set_bytes() / GIB:.1f} GiB")
     mem = memory.guard(need, "generation", a.force_memory, _log)
@@ -231,6 +237,9 @@ def _generate_here(a, todo: list[selfgen.Job], out: Path, how: selfgen.Sampling,
            **admission.record(), **selfgen.resume_facts(how, answered)}
     selfgen.note_answer_run(out, run)
     model, tok = load_artifact(a.model)
+    if tuned := distill_export.applied_tuned(model, Path(a.model), a.tuned):
+        _log(f"tuned params applied: {tuned}")
+        run["tuned"] = tuned
     try:
         selfgen.generate_local(model, tok, todo, out, how, a.batch_size, _log,
                                memory.step_watchdog("generation", a.force_memory, mem,
@@ -1099,6 +1108,11 @@ def _generate_args(g: argparse.ArgumentParser) -> None:
                         "file must be finished (no run still writing it): --out records its "
                         "sha256 and a resume against a changed file is refused. --prompts "
                         "must be the prompt file it answers")
+    g.add_argument("--tuned", default=None, metavar="RUN[:STEP]",
+                   help="generate with a fit distill run's params (STEP: a snapshot or "
+                        "retained checkpoint; default its final) applied in place to "
+                        "--model, the base the run trained on; no export is written. "
+                        "--out's record names it: a resume under another --tuned is refused")
     g.add_argument("--batch-size", type=int, default=32,
                    help="the most sequences decoded at once (refilled as each finishes)")
     g.add_argument("--kv-budget", type=float, default=None, metavar="GIB",

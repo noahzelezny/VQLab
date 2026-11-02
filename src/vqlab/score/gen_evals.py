@@ -514,37 +514,23 @@ def reproduction(a: argparse.Namespace, paths: dict[str, Path], model) -> dict:
 
 
 def check_tuned(a: argparse.Namespace) -> None:
-    """Refuse a --tuned run before anything loads: with --endpoint (a served
-    model cannot take params), or one distill_export.check_tuned refuses (a
-    run not applicable in place, or a --model without its base's bytes)."""
-    if not a.tuned:
-        return
-    if a.endpoint:
-        raise SystemExit("FAIL: --tuned applies a run's params to a LOADED --model; a "
-                         "served model (--endpoint) cannot take them")
+    """Refuse a --tuned run before anything loads (distill_export.check_tuned_spec)."""
     from vqlab.fit import distill_export
     from vqlab.fit.vq_train import DistillError
     try:
-        distill_export.check_tuned(Path(a.model), distill_export.parse_tuned_spec(a.tuned)[0])
+        distill_export.check_tuned_spec(Path(a.model), a.tuned, a.endpoint)
     except DistillError as e:
         raise SystemExit(f"FAIL: --tuned {a.tuned}: {e}") from e
 
 
 def apply_tuned(model, a: argparse.Namespace) -> dict | None:
-    """--tuned applied in place to the loaded `model` (distill_export's one
-    path) -> the results' record of it (the spec, the run's identity, and
-    that the in-place model was measured, adapters unmerged), or None
-    without one."""
+    """--tuned applied in place to the loaded `model` -> the results' record
+    of it (distill_export.applied_tuned), or None without one."""
     from vqlab.fit import distill_export
-    tuned = distill_export.apply_tuned_spec(model, Path(a.model), a.tuned)
-    if tuned is None:
-        return None
-    log.info("tuned params applied: %s", tuned)
-    from vqlab.fit.vq_train import LORA_GROUPS
-    lora = {g.value for g in LORA_GROUPS} & set(tuned.get("groups", []))
-    # the in-place model, not the export: a release re-runs on the export
-    return {"spec": a.tuned, **tuned, "path": "in-place",
-            **({"lora": "unmerged"} if lora else {})}
+    tuned = distill_export.applied_tuned(model, Path(a.model), a.tuned)
+    if tuned is not None:
+        log.info("tuned params applied: %s", tuned)
+    return tuned
 
 
 # ------------------------------------------------------------------ cli

@@ -469,7 +469,7 @@ def test_main_records_the_tuned_run_and_prices_it(data_dir, monkeypatch):
     monkeypatch.setattr("vqlab.family.model_loader.load_artifact", lambda p: ("model", None))
     monkeypatch.setattr("vqlab.family.version_stamp.build", lambda **kw: {})
     monkeypatch.setattr("vqlab.core.artifacts.artifact.Artifact.open", lambda p: Art())
-    monkeypatch.setattr(distill_export, "check_tuned", lambda d, r: {})
+    monkeypatch.setattr(distill_export, "check_tuned_spec", lambda d, spec, e: {})
     monkeypatch.setattr(distill_export, "apply_tuned",
                         lambda m, d, r, s: {"run": str(r), "step": s, "groups": ["scales"]})
     monkeypatch.setattr(distill_export, "tuned_bytes", lambda d, spec: 23 if spec else 0)

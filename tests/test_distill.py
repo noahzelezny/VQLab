@@ -126,7 +126,7 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
                            device="cpu", kv_budget=None,
-                           kv_reserve_tokens=None, isolate_tokens=None)
+                           kv_reserve_tokens=None, isolate_tokens=None, tuned=None)
     todo = selfgen.fresh_jobs(Tok, [{"id": "x", "messages": [{}] * 3},
                                     {"id": "y", "messages": [{}]}])
     with pytest.raises(memory.MemoryPressure):
@@ -142,6 +142,88 @@ def test_generate_pauses_before_loading_and_records_its_guard(tmp_path, monkeypa
     assert run["memory"]["forced"] is True and run["longest_prompt"] == 3
     # resumed after 5 answers, sampled: its text is not an unkilled run's
     assert (run["resumed_after"], run["same_text_as_unkilled"]) == (5, False)
+
+
+def test_generate_tuned_is_refused_before_loading_and_named_in_the_record(
+        tmp_path, monkeypatch):
+    """--tuned with --endpoint, or a run check_tuned refuses, stops before
+    any record or model; an accepted one is in --out's record, so a resume
+    under another --tuned (or none) is refused."""
+    from vqlab import config
+    from vqlab.fit import distill_export
+    monkeypatch.setattr(config, "require_storage", lambda _p: None)
+    prompts, out = tmp_path / "p.jsonl", tmp_path / "o.jsonl"
+    prompts.write_text(json.dumps({"id": "x", "messages": []}) + "\n")
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / distill.distill_train.RUN_JSON).write_text("{}")
+    base = ["generate", "--model", str(tmp_path), "--prompts", str(prompts), "--out",
+            str(out)]
+
+    def gen(*extra):
+        return distill.cmd_generate(distill.parser().parse_args([*base, *extra]))
+    with pytest.raises(DistillError, match="cannot take them"):
+        gen("--tuned", str(run), "--endpoint", "http://srv")
+
+    def refuse(_d, _r):
+        raise DistillError("does not hold the bytes")
+    monkeypatch.setattr(distill_export, "check_tuned", refuse)
+    with pytest.raises(DistillError, match="does not hold the bytes"):
+        gen("--tuned", str(run))
+    assert not selfgen.answer_record_path(out).exists()
+    monkeypatch.setattr(distill_export, "check_tuned", lambda _d, _r: {})
+    monkeypatch.setattr(distill, "_generate_here",
+                        lambda _a, jobs, o, *_r: selfgen.append_answers(o, [{"id": "x"}]))
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda _p: None)
+    monkeypatch.setattr(selfgen, "fresh_jobs", lambda _t, rows: rows)
+    assert gen("--tuned", f"{run}:4") == 0
+    rec = json.loads(selfgen.answer_record_path(out).read_text())
+    assert rec["tuned"]["spec"] == f"{run}:4" and rec["tuned"]["step"] == 4
+    assert rec["tuned"]["run"] == str(run.resolve()) and rec["tuned"]["run_json_sha256"]
+    for other in (("--tuned", f"{run}:8"), ()):
+        with pytest.raises(DistillError, match="different tuned"):
+            gen(*other)
+
+
+def test_generate_here_prices_and_applies_the_tuned_snapshot(tmp_path, monkeypatch):
+    """The guard adds the snapshot's bytes; the params go onto the loaded
+    model before it generates, and the run's note records what was applied."""
+    import argparse
+
+    import vqlab.family.model_loader as loader
+    from vqlab.core.artifacts import artifact
+    from vqlab.core.box import memory
+    from vqlab.fit import distill_export
+
+    class Art:
+        config: ClassVar[dict] = {}
+
+        @staticmethod
+        def size():
+            return 1000
+    order, seen = [], {}
+    monkeypatch.setattr(artifact.Artifact, "open", staticmethod(lambda _p: Art))
+    monkeypatch.setattr(distill, "_kv_budget", lambda *_a: None)
+    monkeypatch.setattr(selfgen, "memory_estimate", lambda *_a: 100)
+    monkeypatch.setattr(distill_export, "tuned_bytes", lambda _d, spec: 23 if spec else 0)
+    monkeypatch.setattr(memory, "guard", lambda need, *_a: seen.setdefault("need", need) and {})
+    monkeypatch.setattr(memory, "step_watchdog", lambda *_a: None)
+    monkeypatch.setattr(loader, "load_artifact", lambda _p: ("model", "tok"))
+    monkeypatch.setattr(distill_export, "apply_tuned_spec",
+                        lambda m, _d, spec: order.append(("apply", m)) or {"run": "r", "step": 4})
+    monkeypatch.setattr(selfgen, "generate_local", lambda m, *_a: order.append(("gen", m)))
+    out = tmp_path / "a.jsonl"
+    selfgen.answer_record_path(out).write_text("{}")
+    a = argparse.Namespace(model="m", batch_size=8, max_tokens=10, force_memory=False,
+                           kv_budget=None, kv_reserve_tokens=None, isolate_tokens=None,
+                           tuned="r:4")
+    todo = selfgen.fresh_jobs(type("T", (), {"apply_chat_template": staticmethod(
+        lambda m, add_generation_prompt, tokenize: [1])}), [{"id": "x", "messages": []}])
+    distill._generate_here(a, todo, out, selfgen.Sampling(10, 0.7, 1234), 0)
+    assert seen["need"] == 123
+    assert order == [("apply", "model"), ("gen", "model")]
+    run = json.loads(selfgen.answer_record_path(out).read_text())["runs"][-1]
+    assert run["tuned"] == {"spec": "r:4", "run": "r", "step": 4, "path": "in-place"}
 
 
 def test_a_greedy_resume_is_noted_as_the_same_text():
@@ -189,7 +271,7 @@ def test_generate_records_its_thermal_pauses_in_its_run(tmp_path, monkeypatch):
     selfgen.answer_record_path(out).write_text("{}")
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=True,
                            device="cpu", kv_budget=None,
-                           kv_reserve_tokens=None, isolate_tokens=None)
+                           kv_reserve_tokens=None, isolate_tokens=None, tuned=None)
     distill._generate_here(a, [selfgen.Job({"id": "x", "messages": [{}]}, [1])], out,
                            selfgen.Sampling(100, 0.0, 1234), 0)
     (run,) = json.loads(selfgen.answer_record_path(out).read_text())["runs"]
@@ -238,7 +320,7 @@ def test_generate_holds_its_caches_to_the_kv_budget_and_records_it(tmp_path, mon
     one = selfgen.cache_peak_bytes(Art.config, [3 + 100])
     a = argparse.Namespace(model="m", batch_size=8, max_tokens=100, force_memory=False,
                            device="cpu", kv_budget=2.5 * one / GIB,
-                           kv_reserve_tokens=None, isolate_tokens=None)
+                           kv_reserve_tokens=None, isolate_tokens=None, tuned=None)
     todo = [selfgen.Job({"id": f"p{i}", "messages": [{}] * 3}, [1] * 3) for i in range(4)]
     distill._generate_here(a, todo, out, selfgen.Sampling(100, 0.0, 1234), 0)
     budget = int(2.5 * one)
