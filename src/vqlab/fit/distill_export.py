@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import math
 import shutil
@@ -87,7 +88,6 @@ from vqlab.fit import distill_train, stream_train, targets, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.util.fs import read_json
-from vqlab.util.hashing import sha256_file
 
 log = logging.getLogger(__name__)
 
@@ -236,7 +236,7 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
     return {"run": str(run.resolve()), "step": step, "tensors": len(params),
             "groups": sorted(_groups(rec)),
-            "run_json_sha256": sha256_file(run / distill_train.RUN_JSON),
+            "run_identity": run_identity(rec),
             "artifact_fingerprint": rec["artifact_fingerprint"]}
 
 
@@ -261,8 +261,8 @@ def check_tuned_spec(model_dir: Path, spec: str | None, endpoint: str | None = N
                      ) -> dict | None:
     """Refuse `--tuned RUN[:STEP]` before anything loads: with `endpoint`
     (a served model cannot take params), or a run `check_tuned` refuses ->
-    the spec's identity for a record (the spec, the run resolved, its step,
-    the sha256 of its run record), or None without a spec. The one check
+    the run's identity for a record (the run resolved, its step and
+    run_identity; not the spec's spelling), or None without a spec. The one check
     for every command that takes --tuned (score gen-evals, fit distill
     generate)."""
     if not spec:
@@ -271,9 +271,17 @@ def check_tuned_spec(model_dir: Path, spec: str | None, endpoint: str | None = N
         raise DistillError("--tuned applies a run's params to a LOADED --model; a served "
                            "model (--endpoint) cannot take them")
     run, step = parse_tuned_spec(spec)
-    check_tuned(model_dir, run)
-    return {"spec": spec, "run": str(run.resolve()), "step": step,
-            "run_json_sha256": sha256_file(run / distill_train.RUN_JSON)}
+    rec = check_tuned(model_dir, run)
+    return {"run": str(run.resolve()), "step": step, "run_identity": run_identity(rec)}
+
+
+def run_identity(rec: dict) -> str:
+    """A run record's sha256 without what a resume restamps (the code and
+    versions that last ran it, and the `restamped` history;
+    distill_train.check_run_record), so a resumed run keeps its identity."""
+    kept = {k: v for k, v in rec.items()
+            if k not in (*distill_train.RESTAMPED, "restamped")}
+    return hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest()
 
 
 def applied_tuned(model, model_dir: Path, spec: str | None) -> dict | None:

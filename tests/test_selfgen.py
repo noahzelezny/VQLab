@@ -858,6 +858,25 @@ def test_a_greedy_source_continues_greedy_whatever_the_filters(tmp_path):
         selfgen.check_continuable(src, selfgen.Sampling(8, 0.7, 1))
 
 
+def test_a_continuation_is_refused_under_another_writer(tmp_path):
+    """The source's model and --tuned identity must be this run's; a source
+    without `tuned` was untuned, one without `model` predates the key."""
+    src = tmp_path / "a.jsonl"
+    snap = {"run": "/runs/r", "step": 4, "run_identity": "abc"}
+    selfgen.answer_record_path(src).write_text(json.dumps(
+        {"sampling": {"temp": 0.0}, "model": "/m", "tuned": snap}))
+    how = selfgen.Sampling(8, 0.0, 1)
+    selfgen.check_continuable(src, how, {"model": "/m", "tuned": snap})
+    for other in ({"model": "/m2", "tuned": snap}, {"model": "/m", "tuned": None},
+                  {"model": "/m", "tuned": {**snap, "step": 8}}):
+        with pytest.raises(DistillError, match="same writer"):
+            selfgen.check_continuable(src, how, other)
+    selfgen.answer_record_path(src).write_text(json.dumps({"sampling": {"temp": 0.0}}))
+    selfgen.check_continuable(src, how, {"model": "/m", "tuned": None})
+    with pytest.raises(DistillError, match="same writer"):
+        selfgen.check_continuable(src, how, {"model": "/m", "tuned": snap})
+
+
 def test_the_preset_name_is_recorded_but_not_compared(tmp_path):
     out = tmp_path / "a.jsonl"
     selfgen.check_answer_record(out, _record(tmp_path, preset="qwen-thinking"))

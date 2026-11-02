@@ -532,20 +532,33 @@ def recorded_sampling(record: dict) -> dict:
             if k != "preset"}
 
 
+# what names the writer of an answer file's text (answer_record, plus generate's --tuned)
+WRITER_KEYS = ("model", "tuned")
 # what decides a continued answer's distribution (max_tokens only caps it)
 DISTRIBUTION_KEYS = ("temp", "top_p", "top_k", "min_p", "effort")
 
 
-def check_continuable(src: Path, how: Sampling) -> None:
+def check_continuable(src: Path, how: Sampling, writer: dict | None = None) -> None:
     """Refuse continuing `src`'s answers under sampling other than they were
     drawn at: a continuation is a draw from the source's distribution only
     when every DISTRIBUTION_KEYS value matches (greedy both: the filters
-    cannot move an argmax, so only the temperature is compared)."""
+    cannot move an argmax, so only the temperature is compared), and by
+    the writer that drew them: `writer`'s WRITER_KEYS (this run's answer
+    record) against the source's (`tuned` absent: untuned; `model` absent:
+    a record from before it was kept, not compared)."""
     f = answer_record_path(src)
     if not f.exists():
         raise DistillError(f"{src} has no record ({f}): its sampling is unknown, so a "
                            "continuation cannot be a draw from it")
-    was, now = recorded_sampling(read_json(f)), dataclasses.asdict(how)
+    rec = read_json(f)
+    diff = [k for k in WRITER_KEYS if writer is not None and (k in rec or k == "tuned")
+            and rec.get(k) != writer.get(k)]
+    if diff:
+        raise DistillError(f"{src} was written with "
+                           f"{', '.join(f'{k}={rec.get(k)}' for k in diff)}; continue it "
+                           f"under the same writer (this run: "
+                           f"{', '.join(f'{k}={writer.get(k)}' for k in diff)})")
+    was, now = recorded_sampling(rec), dataclasses.asdict(how)
     keys = ("temp",) if was.get("temp") == 0 and how.temp == 0 else DISTRIBUTION_KEYS
     diff = [k for k in keys if was.get(k) != now[k]]
     if diff:

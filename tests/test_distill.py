@@ -156,7 +156,8 @@ def test_generate_tuned_is_refused_before_loading_and_named_in_the_record(
     prompts.write_text(json.dumps({"id": "x", "messages": []}) + "\n")
     run = tmp_path / "run"
     run.mkdir()
-    (run / distill.distill_train.RUN_JSON).write_text("{}")
+    run_json = run / distill.distill_train.RUN_JSON
+    run_json.write_text(json.dumps({"config": {"groups": ["scales"]}}))
     base = ["generate", "--model", str(tmp_path), "--prompts", str(prompts), "--out",
             str(out)]
 
@@ -171,15 +172,25 @@ def test_generate_tuned_is_refused_before_loading_and_named_in_the_record(
     with pytest.raises(DistillError, match="does not hold the bytes"):
         gen("--tuned", str(run))
     assert not selfgen.answer_record_path(out).exists()
-    monkeypatch.setattr(distill_export, "check_tuned", lambda _d, _r: {})
+    monkeypatch.setattr(distill_export, "check_tuned",
+                        lambda _d, r: json.loads((r / run_json.name).read_text()))
     monkeypatch.setattr(distill, "_generate_here",
                         lambda _a, jobs, o, *_r: selfgen.append_answers(o, [{"id": "x"}]))
     monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda _p: None)
     monkeypatch.setattr(selfgen, "fresh_jobs", lambda _t, rows: rows)
     assert gen("--tuned", f"{run}:4") == 0
     rec = json.loads(selfgen.answer_record_path(out).read_text())
-    assert rec["tuned"]["spec"] == f"{run}:4" and rec["tuned"]["step"] == 4
-    assert rec["tuned"]["run"] == str(run.resolve()) and rec["tuned"]["run_json_sha256"]
+    assert rec["tuned"]["step"] == 4 and "spec" not in rec["tuned"]
+    assert rec["tuned"]["run"] == str(run.resolve()) and rec["tuned"]["run_identity"]
+    # a resume restamps run.json (distill_train.check_run_record): the same run
+    run_json.write_text(json.dumps({"config": {"groups": ["scales"]}, "code": "new",
+                                    "restamped": [{"code": None}]}))
+    monkeypatch.chdir(tmp_path)
+    assert gen("--tuned", "./run:4") == 0       # another spelling of the same run
+    run_json.write_text(json.dumps({"config": {"groups": ["codebooks"]}}))
+    with pytest.raises(DistillError, match="different tuned"):
+        gen("--tuned", f"{run}:4")              # the run itself changed
+    run_json.write_text(json.dumps({"config": {"groups": ["scales"]}}))
     for other in (("--tuned", f"{run}:8"), ()):
         with pytest.raises(DistillError, match="different tuned"):
             gen(*other)
