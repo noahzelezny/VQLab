@@ -1515,6 +1515,8 @@ COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,
 
 
 def main(argv=None) -> int:
+    from vqlab.fit.pipeline_launch import apply_rank_env
+    apply_rank_env()        # a pipelined rank: its own box's config, before any is read
     a = parser().parse_args(argv)
     if a.cmd == "selftest":
         # the check is vqlab.selftest.distill_checks; the CLI routes

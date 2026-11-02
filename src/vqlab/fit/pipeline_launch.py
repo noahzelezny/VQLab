@@ -27,11 +27,22 @@ subprocess (it compares the host to "127.0.0.1" and ssh-es to anything
 else, "localhost" and this machine's own name included, which fails where
 that host key is not in known_hosts). Its `ips` and `rdma` are unchanged:
 the backends connect over those, never over `ssh`.
+
+mlx.launch gives every rank one working directory and one environment, so
+what differs per box rides in the hostfile instead: each host entry carries
+RANK_ENV_KEY, the environment its rank applies at start (`apply_rank_env`,
+found through HOSTFILE_ENV): VQLAB_BOX, and VQLAB_CONFIG where the box names
+its own config file (a queue box's `config`; this machine's, the file this
+process reads), so every rank resolves storage as its own box does. A
+remote box imports vqlab from its `repo` clone, which must be at the commit
+this launch runs (refused otherwise, `check_clones`); the shared --cwd does
+not exist there, which mlx.launch reports and runs on.
 """
 from __future__ import annotations
 
 import enum
 import json
+import os
 import shutil
 import sys
 from collections.abc import Mapping, Sequence
@@ -39,9 +50,12 @@ from pathlib import Path
 
 from vqlab import config
 from vqlab.fit.vq_train import DistillError
+from vqlab.queue.files import git
 
 HOSTFILE_DIR = "pipeline-launch"     # under the scratch root: the hostfiles written
 LOCAL_SSH = "127.0.0.1"              # the one host mlx.launch starts without ssh
+HOSTFILE_ENV = "VQLAB_PIPELINE_HOSTFILE"   # set on every rank: the hostfile it was started from
+RANK_ENV_KEY = "vqlab_env"           # a host entry's per-box environment (mlx.launch ignores it)
 
 
 class Backend(enum.StrEnum):
@@ -83,6 +97,46 @@ def hosts(names: Sequence[str], boxes: Mapping[str, dict],
     return out
 
 
+def rank_env(name: str, box: Mapping, local: str | None) -> dict[str, str]:
+    """The environment box `name`'s rank runs under: VQLAB_BOX, plus
+    VQLAB_CONFIG, the box's own `config` (this machine: the file this
+    process reads), where there is one."""
+    env = {"VQLAB_BOX": name}
+    own = box.get("config") or (str(config.config_file()) if name == local else None)
+    if own:
+        env["VQLAB_CONFIG"] = str(own)
+    return env
+
+
+def check_clones(names: Sequence[str], boxes: Mapping[str, dict], local: str | None,
+                 head: str) -> None:
+    """Refuse a remote box whose `repo` clone (the vqlab its rank imports)
+    is not at `head`, the commit this launch runs, that names none, or
+    whose clone this machine cannot read (it lives on shared storage, as
+    the queue's remote boxes do)."""
+    for name in names:
+        if name == local:
+            continue
+        clone = boxes[name].get("repo")
+        if not clone:
+            raise DistillError(f"[boxes.{name}] needs `repo`, the vqlab clone its rank runs")
+        if not Path(clone).is_dir():
+            raise DistillError(f"{name}'s clone {clone} is not reachable from this machine")
+        at = git("rev-parse", "HEAD", cwd=clone)
+        if at != head:
+            raise DistillError(f"{name}'s clone {clone} is at {at[:10]}, not {head[:10]}; "
+                               f"fast-forward it (`vqlab queue run --on {name}` does)")
+
+
+def apply_rank_env() -> None:
+    """In a rank mlx.launch started from a launch hostfile: apply its host
+    entry's environment (rank_env) before anything reads the config."""
+    hostfile = os.environ.get(HOSTFILE_ENV)
+    if hostfile:
+        hosts = json.loads(Path(hostfile).read_text())["hosts"]
+        os.environ.update(hosts[int(os.environ["MLX_RANK"])].get(RANK_ENV_KEY, {}))
+
+
 def interpreter(names: Sequence[str], boxes: Mapping[str, dict]) -> str:
     """The python every rank runs: the boxes' one `python`, else this
     process's (refused when the boxes name different ones)."""
@@ -113,9 +167,10 @@ def write_hostfile(names: Sequence[str], entries: list[dict], backend: Backend) 
 
 def launch_argv(hostfile: Path, backend: Backend, python: str, cwd: Path,
                 train_args: Sequence[str]) -> list[str]:
-    """The mlx.launch command starting `fit distill train` on every host."""
+    """The mlx.launch command starting `fit distill train` on every host,
+    each rank told its hostfile (apply_rank_env)."""
     return [mlx_launch(), "--backend", str(backend), "--hostfile", str(hostfile),
-            "--python", python, "--cwd", str(cwd), "--",
+            "--python", python, "--cwd", str(cwd), "--env", f"{HOSTFILE_ENV}={hostfile}", "--",
             "-m", "vqlab.fit.distill", "train", *train_args]
 
 
@@ -144,13 +199,16 @@ def command(names: Sequence[str], train_args: Sequence[str],
     -> the mlx.launch command that starts the run from this directory. The
     train args may start with `train` itself (the command adds it, so
     `-- train --out ...` and `-- --out ...` start the same run). Refuses
-    train args without --pipeline-cut or --out."""
+    train args without --pipeline-cut or --out, and a remote box's clone
+    at another commit."""
     if train_args[:1] == ["train"]:
         train_args = train_args[1:]
     if flag_value(train_args, "--pipeline-cut") is None:
         raise DistillError("give the train args --pipeline-cut N[,N...] or auto")
     out_dir(train_args)
-    boxes = config.boxes()
-    entries = hosts(names, boxes, backend, local=config.this_box())
+    boxes, local = config.boxes(), config.this_box()
+    check_clones(names, boxes, local, git("rev-parse", "HEAD"))
+    entries = [{**h, RANK_ENV_KEY: rank_env(n, boxes[n], local)}
+               for n, h in zip(names, hosts(names, boxes, backend, local=local), strict=True)]
     return launch_argv(write_hostfile(names, entries, backend), backend,
                        interpreter(names, boxes), Path.cwd(), train_args)
