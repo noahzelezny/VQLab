@@ -34,10 +34,12 @@ entry carries RANK_ENV_KEY, the environment its rank runs under (`rank_env`:
 config.BOX_ENV = NAME and config.CONFIG_ENV = that box's own config file;
 this machine's, the file this process reads), and RANK_SRC_KEY, the `src`
 directory its vqlab is imported from (this checkout here; a remote box's
-`repo` clone, which must be at the commit this launch runs, `check_clones`).
+`repo` clone, which must be at this checkout's HEAD, and this checkout must
+then have no uncommitted tracked changes, `check_clones`).
 Every rank runs BOOT (`python -c`), a stdlib-only bootstrap that finds its
 entry through HOSTFILE_ENV and MLX_RANK, applies the environment and the
-path, and only then imports and runs `vqlab.fit.distill`: so nothing reads
+path (exiting if that src holds no vqlab, rather than importing the box's
+installed one), and only then imports and runs `vqlab.fit.distill`: so nothing reads
 a config, and no vqlab is imported, before the rank is its own box's. A
 remote box needs `repo`, `python` and `config` (config.RUN_KEYS, as a queue
 box does). The shared --cwd need not exist there (mlx.launch reports it and
@@ -54,7 +56,7 @@ from pathlib import Path
 
 from vqlab import _layout, config
 from vqlab.fit.vq_train import DistillError
-from vqlab.queue.files import CloneError, clone_at_head
+from vqlab.queue.files import CloneError, clone_at_head, dirty
 
 HOSTFILE_DIR = "pipeline-launch"     # under the scratch root: the hostfiles written
 LOCAL_SSH = "127.0.0.1"              # the one host mlx.launch starts without ssh
@@ -65,7 +67,11 @@ RANK_SRC_KEY = "vqlab_src"           # ...and the src dir its rank imports vqlab
 # rank's environment and import path are its own box's before vqlab loads
 BOOT = ("import json, os, runpy, sys; "
         f"e = json.load(open(os.environ[{HOSTFILE_ENV!r}]))['hosts'][int(os.environ['MLX_RANK'])]; "
-        f"os.environ.update(e[{RANK_ENV_KEY!r}]); sys.path.insert(0, e[{RANK_SRC_KEY!r}]); "
+        f"os.environ.update(e[{RANK_ENV_KEY!r}]); s = e[{RANK_SRC_KEY!r}]; "
+        # a missing src would silently import the box's installed vqlab
+        "os.path.isdir(os.path.join(s, 'vqlab')) or "
+        "sys.exit(f\"rank {os.environ['MLX_RANK']}: no vqlab src at {s}\"); "
+        "sys.path.insert(0, s); "
         "runpy.run_module('vqlab.fit.distill', run_name='__main__', alter_sys=True)")
 
 
@@ -127,7 +133,8 @@ def check_clones(names: Sequence[str], boxes: Mapping[str, dict], local: str | N
     """Refuse a remote box that does not name what its rank runs from
     (config.RUN_KEYS: `repo`, `python`, `config`), or whose `repo` clone (on
     shared storage, as a queue box's) this machine cannot read or is not at
-    this repo's HEAD."""
+    this repo's HEAD; and, when any box is remote, uncommitted tracked changes
+    here (this rank would run them, the remote ranks run HEAD)."""
     for name in names:
         if name == local:
             continue
@@ -140,6 +147,9 @@ def check_clones(names: Sequence[str], boxes: Mapping[str, dict], local: str | N
         except CloneError as e:
             raise DistillError(f"{name}: {e}; fast-forward it (`vqlab queue run --on {name}` "
                                "does)") from e
+    if any(name != local for name in names) and dirty():
+        raise DistillError("this checkout has uncommitted changes; the remote ranks run HEAD: "
+                           "commit or stash first (or launch from a `vqlab pin` worktree)")
 
 
 def interpreter(names: Sequence[str], boxes: Mapping[str, dict]) -> str:
@@ -204,8 +214,8 @@ def command(names: Sequence[str], train_args: Sequence[str],
     -> the mlx.launch command that starts the run from this directory. The
     train args may start with `train` itself (the command adds it, so
     `-- train --out ...` and `-- --out ...` start the same run). Refuses
-    train args without --pipeline-cut or --out, and a remote box's clone
-    at another commit."""
+    train args without --pipeline-cut or --out, a remote box's clone at
+    another commit, and a dirty checkout when any box is remote."""
     if train_args[:1] == ["train"]:
         train_args = train_args[1:]
     if flag_value(train_args, "--pipeline-cut") is None:

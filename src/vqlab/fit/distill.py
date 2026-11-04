@@ -850,25 +850,38 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     return 0
 
 
+def _own_peak(prior: distill_train.State | None) -> int | None:
+    """The step peak a run (or stage sub-run) `prior` measured itself, or None."""
+    if prior and prior.memory.get("step_peak_bytes"):
+        return int(prior.memory["step_peak_bytes"])
+    return None
+
+
+def _named_peak(a, source: Path, cfg: distill_train.TrainConfig, shape: tuple[int, int],
+                where: str) -> int:
+    """The --price-from run `source`'s measured peak at step `shape`
+    (`named_peak`: refused unless it measured exactly this step), logged with
+    its run and commit; `where` prefixes the log line ("" or a stage's
+    "stage [lo,hi) ")."""
+    named = distill_train.named_peak(source, Path(a.artifact), cfg, shape)
+    _log(f"memory: {where}priced from --price-from {named.run} (commit {named.commit}), "
+         f"measured {named.peak / GIB:.2f} GiB x {distill_train.MEASURED_MARGIN} "
+         f"({shape[0]} tokens x {shape[1]} rows)")
+    return named.peak
+
+
 def _stage_peak(a, cfg: distill_train.TrainConfig, tg, sched, sub: Path, stage) -> int | None:
     """The measured step peak a pipeline stage's guard prices with: its own
     sub-run's (a resume), else the --price-from run's same stage (a
-    pipelined run at these cuts; `named_peak` at the dearest step shape,
-    refused unless that stage measured exactly this step), else None (the
+    pipelined run at these cuts, at the dearest step shape), else None (the
     apportioned seeds, `_stage_costs`)."""
     from vqlab.fit import pipeline_train
-    prior = distill_train.State.read(sub) if sub.exists() else None
-    if prior and prior.memory.get("step_peak_bytes"):
-        return int(prior.memory["step_peak_bytes"])
-    if not a.price_from:
-        return None
+    own = _own_peak(distill_train.State.read(sub) if sub.exists() else None)
+    if own is not None or not a.price_from:
+        return own
     shape = distill_train.dearest_shape(distill_train.step_shapes(tg, sched, cfg.batch_size))
-    named = distill_train.named_peak(pipeline_train.stage_dir(Path(a.price_from), stage),
-                                     Path(a.artifact), cfg, shape)
-    _log(f"memory: stage [{stage.lo},{stage.hi}) priced from --price-from {named.run} "
-         f"(commit {named.commit}), measured {named.peak / GIB:.2f} GiB "
-         f"x {distill_train.MEASURED_MARGIN}")
-    return named.peak
+    return _named_peak(a, pipeline_train.stage_dir(Path(a.price_from), stage), cfg, shape,
+                       f"stage [{stage.lo},{stage.hi}) ")
 
 
 def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State | None,
@@ -880,16 +893,13 @@ def _measured_peak(a, cfg: distill_train.TrainConfig, prior: distill_train.State
     measured exactly this step), else a sibling run's on the same artifact and shape
     (`sibling_peak`), else None (the seeds)."""
     margin = distill_train.MEASURED_MARGIN
-    if prior and prior.memory.get("step_peak_bytes"):
-        peak = int(prior.memory["step_peak_bytes"])
-        _log(f"memory: priced from this run's measured step peak, {peak / GIB:.2f} GiB "
+    own = _own_peak(prior)
+    if own is not None:
+        _log(f"memory: priced from this run's measured step peak, {own / GIB:.2f} GiB "
              f"x {margin}")
-        return peak
+        return own
     if a.price_from and dearest:
-        named = distill_train.named_peak(Path(a.price_from), Path(a.artifact), cfg, (seq, rows))
-        _log(f"memory: priced from --price-from {named.run} (commit {named.commit}), "
-             f"measured {named.peak / GIB:.2f} GiB x {margin} ({seq} tokens x {rows} rows)")
-        return named.peak
+        return _named_peak(a, Path(a.price_from), cfg, (seq, rows), "")
     real = config.preflight_real_out(a.out)   # a queue preflight: beside the real --out too
     sib = distill_train.sibling_peak(Path(a.out), Path(a.artifact), cfg, (seq, rows),
                                      (real,) if real else ())

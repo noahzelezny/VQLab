@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -118,11 +119,12 @@ def test_flag_values_read_both_spellings():
         L.out_dir(["--pipeline-cut", "1"])
 
 
-def test_each_rank_gets_its_own_box_config_and_clone():
+def test_each_rank_gets_its_own_box_config_and_clone(monkeypatch):
     """A box's own `config` wins; this machine falls back to the file this
     process reads (a remote box names one: check_clones). A remote rank
     imports its clone's src, this machine this checkout's."""
-    here = str(config.config_file())
+    monkeypatch.setattr(config, "config_file", lambda: Path("/fake/here.toml"))
+    here = "/fake/here.toml"
     assert L.rank_env("second", BOXES["second"], local="first") == {
         config.BOX_ENV: "second", config.CONFIG_ENV: "/shared/second.toml"}
     assert L.rank_env("first", BOXES["first"], local="first") == {
@@ -160,6 +162,11 @@ def test_boot_applies_the_ranks_entry_before_vqlab_is_imported(tmp_path):
     assert json.loads(out.stdout) == {
         "argv": ["train", "--out", "o"], "box": "second", "config": "/shared/second.toml",
         "name": "__main__", "vqlab": str(src / "vqlab" / "__init__.py")}
+    missing = subprocess.run([sys.executable, "-I", "-c", L.BOOT, "train"],
+                             env={**env, "MLX_RANK": "0"}, capture_output=True, text=True,
+                             check=False, cwd=tmp_path)
+    assert missing.returncode != 0                    # never the box's installed vqlab
+    assert "rank 0: no vqlab src at /nowhere" in missing.stderr
 
 
 def test_remote_clones_must_name_what_they_run_and_run_this_commit(monkeypatch):
@@ -170,6 +177,7 @@ def test_remote_clones_must_name_what_they_run_and_run_this_commit(monkeypatch):
         if str(clone) != "/shared/second-clone":
             raise CloneError(f"{clone} is at beef00")
     monkeypatch.setattr(L, "clone_at_head", at_head)
+    monkeypatch.setattr(L, "dirty", lambda: "")
     L.check_clones(["first", "second"], BOXES, "first")
     assert seen == ["/shared/second-clone"]                  # this machine is not checked
     moved = {**BOXES, "second": {**BOXES["second"], "repo": "/shared/old-clone"}}
@@ -181,3 +189,12 @@ def test_remote_clones_must_name_what_they_run_and_run_this_commit(monkeypatch):
             L.check_clones(["first", "second"], {**BOXES, "second": box}, "first")
     with pytest.raises(DistillError, match="names no repo, config"):
         L.check_clones(["first", "second"], BOXES, "second")
+
+
+def test_a_dirty_checkout_is_refused_only_when_a_rank_is_remote(monkeypatch):
+    """The remote ranks run HEAD; this rank would run the working tree."""
+    monkeypatch.setattr(L, "clone_at_head", lambda clone: "c0ffee")
+    monkeypatch.setattr(L, "dirty", lambda: " M src/vqlab/x.py")
+    L.check_clones(["first"], BOXES, "first")                # all local: nothing differs
+    with pytest.raises(DistillError, match="uncommitted changes; the remote ranks run HEAD"):
+        L.check_clones(["first", "second"], BOXES, "first")
