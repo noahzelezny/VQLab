@@ -71,7 +71,7 @@ def _run(root):
     cb = np.array(mx.array(cb).astype(mx.float16).astype(mx.float32))  # as stored
     mx.save_safetensors(os.path.join(tgt, "model.safetensors"),
                         {name + ".weight": mx.array(W)})
-    mx.save_safetensors(os.path.join(bank, "grams", R._fname(name)), {"gram": mx.array(G)})
+    mx.save_safetensors(str(R.bank_path(bank, name)), {"gram": mx.array(G)})
     write_json(os.path.join(bank, R.MANIFEST), {"schema": R.SCHEMA, "modules": [name], "seed": 1234, "tokens": 0,
                "model": "synthetic"})
     base_before = sha256_file(os.path.join(art, "model.safetensors"))
@@ -108,7 +108,7 @@ def _per_expert_apply(root, art, tgt, name, G, Wn, cb, E, nsub, bits):
     rows = np.array([R.MIN_ROWS * 4, R.MIN_ROWS // 2])
     bank = Path(root) / "bank_per_expert"
     (bank / "grams").mkdir(parents=True)
-    mx.save_safetensors(str(bank / "grams" / R._fname(name)), {
+    mx.save_safetensors(str(R.bank_path(bank, name)), {
         "expert_blocks": mx.array(np.stack([own, own])),
         "expert_rows": mx.array(rows), "blocks": mx.array(pooled)})
     write_json(bank / R.MANIFEST, {

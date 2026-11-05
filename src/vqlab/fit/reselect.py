@@ -84,11 +84,20 @@ Rows come from the runtime's own routing idiom (x broadcast to
 indices.shape, one row per (token, expert) pair; sorted or not). apply then
 re-picks expert e's codes under its own blocks; an expert with fewer than
 --min-rows routed rows falls back to the pooled blocks, and the report
-records per module how many did. Peak accumulation memory per module is its
-accumulator (E * IN * D * 4 bytes: 64 MiB at 512 x 4096 x d8) plus one
-scatter chunk of OUTER_ROWS outer products (OUTER_ROWS * IN * D * 4 bytes:
-64 MiB at the same shape); every module's accumulator stays resident for
-the whole capture (sum over modules of E * IN * D * 4).
+records per module how many did.
+
+Memory. A module's accumulator is E * IN * D * 4 bytes, against IN * IN * 4
+for the pooled full Gram: the SAME size when E * D == IN (512 experts x d8
+at IN 4096: 64 MiB both), half at d4, and LARGER when E * D > IN (the down
+projections, IN 1024: 4x at d8). It is not a smaller bank in general: the
+397B VQ-2.2 (180 modules, d8/d4 mixed) banks 7.81 GiB per expert against
+7.73 GiB pooled. Every module's accumulator stays RESIDENT in MLX memory
+for the whole capture, beside the model, plus up to 2 x 64 MiB transients
+(one OUTER_ROWS chunk of outer products, OUTER_ROWS * IN * D * 4 bytes at
+IN 4096 d8, and the scatter's copy of an accumulator). For that artifact:
+~95.0 GiB weights + 7.81 GiB bank + 0.125 GiB ~= 102.9 GiB before the
+forward's own activations. GPU scatter-add accumulates with fp32 atomics,
+so the bank is not bit-reproducible on GPU (recorded in the manifest).
 
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
 recipe of record covered. Dense VQLinear is not handled.
@@ -144,8 +153,14 @@ def _require_storage(p):
 
 
 
-def _fname(module):
+def _fname(module: str) -> str:
+    """A module's file name in a bank's grams/ dir and apply's parts dir."""
     return module.replace("/", "_") + ".safetensors"
+
+
+def bank_path(bank: str | Path, module: str) -> Path:
+    """Where a bank keeps one module's Gram tensors: <bank>/grams/<module>."""
+    return Path(bank) / "grams" / _fname(module)
 
 
 # ======================================================================= math
@@ -268,11 +283,12 @@ def bank_blocks(tensors: dict[str, np.ndarray], dim: int,
     """A module's banked tensors -> (blocks for reselect_codes, experts that
     fell back). Pooled bank: the full Gram's diagonal blocks, 0 fallbacks.
     Per-expert bank: [E, nsub, D, D], an expert below min_rows rows taking
-    the pooled blocks."""
+    the pooled blocks; an unrouted expert always does (its blocks are zero,
+    under which every code ties and argmin returns code 0)."""
     if "gram" in tensors:
         return gram_blocks(tensors["gram"], dim), 0
     eb = np.array(tensors["expert_blocks"], dtype=np.float32)
-    low = np.asarray(tensors["expert_rows"]) < min_rows
+    low = np.asarray(tensors["expert_rows"]) < max(min_rows, 1)
     eb[low] = np.asarray(tensors["blocks"], dtype=np.float32)
     return eb, int(low.sum())
 
@@ -307,7 +323,9 @@ def cmd_calibrate(a):
                                 "fp32, / that expert's routed rows; plus pooled "
                                 "blocks / all routed rows",
                         "rows": "one per routed (token, expert) pair (routed_rows)",
-                        "outer_rows": OUTER_ROWS}
+                        "outer_rows": OUTER_ROWS,
+                        "accumulation": "scatter-add, fp32 atomics; not "
+                                        "bit-reproducible on GPU"}
                        if a.per_expert else
                        {"gram": "full IN x IN, fp32, / rows seen",
                         "rows": "every row the module's __call__ receives "
@@ -350,8 +368,8 @@ def cmd_calibrate(a):
     np.save(out / "tokens.npy", np.array(ids, dtype=np.int64))
 
     grams, counts = _capture(model, mods, ids, per_expert=a.per_expert)
-    gdir = _write_bank(out, grams, counts, per_expert=a.per_expert)
-    plan.update(seeds_used=used, rows=counts, modules=sorted(grams),
+    gdir, rows = _write_bank(out, grams, counts, per_expert=a.per_expert)
+    plan.update(seeds_used=used, rows=rows, modules=sorted(grams),
                 tokens_sha256=sha256_file(out / "tokens.npy"),
                 created=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 code=provenance.code_state(__file__))
@@ -400,24 +418,24 @@ def _capture(model, mods: list, ids: list[int], *,
     return grams, counts
 
 
-def _write_bank(out: Path, grams: dict, counts: dict, *, per_expert: bool) -> Path:
-    """One safetensors per module under out/grams: pooled {"gram"}, or the
-    expert_bank tensors. counts becomes rows per module (ints) in place, for
-    the manifest. Returns the grams dir."""
+def _write_bank(out: Path, grams: dict, counts: dict, *,
+                per_expert: bool) -> tuple[Path, dict[str, int]]:
+    """One safetensors per module (bank_path): pooled {"gram"}, or the
+    expert_bank tensors. Returns the grams dir and rows per module."""
     import mlx.core as mx
-    gdir = out / "grams"
-    gdir.mkdir()
+    (out / "grams").mkdir()
+    rows = {}
     for n in sorted(grams):
         if per_expert:
             bank = expert_bank(np.array(grams[n]), np.array(counts[n]))
-            counts[n] = int(bank["expert_rows"].sum())
+            rows[n] = int(bank["expert_rows"].sum())
             tensors = {k: mx.array(v) for k, v in bank.items()}
         else:
+            rows[n] = int(counts[n])
             tensors = {"gram": grams[n] / counts[n]}
-        mx.save_safetensors(str(gdir / _fname(n)), tensors,
-                            metadata={"module": n, "rows": str(counts[n])})
-    return gdir
-    return 0
+        mx.save_safetensors(str(bank_path(out, n)), tensors,
+                            metadata={"module": n, "rows": str(rows[n])})
+    return out / "grams", rows
 
 
 # ==================================================================== apply
@@ -543,7 +561,7 @@ def cmd_apply(a):
         del W
         blocks, n_fallback = bank_blocks(
             {k: np.array(v) for k, v in
-             mx.load(os.path.join(a.grams, "grams", _fname(n))).items()},
+             mx.load(str(bank_path(a.grams, n))).items()},
             D, a.min_rows)
         assert blocks.shape[-3:] == (nsub, D, D) and blocks.ndim in (3, 4) \
             and (blocks.ndim == 3 or blocks.shape[0] == E), (n, blocks.shape, E, IN)
@@ -601,6 +619,15 @@ def cmd_apply(a):
 
 
 # ===================================================================== main
+def _min_rows(text: str) -> int:
+    """--min-rows parser: refuses < 1, since an unrouted expert's blocks are
+    zero and would re-pick code 0 everywhere."""
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1 (an unrouted expert's blocks are zero)")
+    return n
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vqlab reselect",
                                  description=__doc__.split("\n\n")[0])
@@ -624,11 +651,12 @@ def main(argv=None):
                    help="recompute = recipe of record; keep = shipped scales, codes-only")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     p.add_argument("--row-chunk", type=int, default=8, help="experts per argmin chunk")
-    p.add_argument("--min-rows", type=int, default=MIN_ROWS,
+    p.add_argument("--min-rows", type=_min_rows, default=MIN_ROWS,
                    help="per-expert bank only: an expert with fewer routed rows "
                         "uses the module's pooled blocks, since a D x D block "
                         "averaged over a handful of rows is noise and is "
-                        "rank-deficient below D rows (default %(default)s)")
+                        "rank-deficient below D rows; must be >= 1, as an "
+                        "unrouted expert's blocks are zero (default %(default)s)")
     p.add_argument("--modules", default=None, help="comma list: only these modules")
     p.add_argument("--allow-any-out", action="store_true", help=argparse.SUPPRESS)
     s = sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")

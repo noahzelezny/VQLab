@@ -42,6 +42,15 @@ def test_routed_rows_matches_the_runtime_broadcast():
     assert np.allclose(np.array(X)[1], x[0, 0, 0, 0])   # token repeated per expert
 
 
+def test_routed_rows_sorted_path():
+    """mlx-lm's SwitchGLU sorts once indices.size >= 64: x [N, 1, IN], indices [N]."""
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((12, 1, IN)).astype(np.float32)
+    ind = np.sort(rng.integers(0, E, 12))
+    X, idx = R.routed_rows(mx.array(x), mx.array(ind))
+    assert np.array_equal(np.array(X), x[:, 0]) and np.array_equal(np.array(idx), ind)
+
+
 def test_one_expert_blocks_equal_pooled_blocks():
     rng = np.random.default_rng(1)
     X = rng.standard_normal((2200, IN)).astype(np.float32)   # > OUTER_ROWS: chunked
@@ -77,6 +86,12 @@ def test_expert_below_min_rows_falls_back_to_pooled():
     got, n_fallback = R.bank_blocks(tensors, D, min_rows=64)
     assert n_fallback == 1
     assert np.array_equal(got[1], pooled) and np.array_equal(got[[0, 2]], eb[[0, 2]])
+    tensors["expert_rows"] = np.array([0, 100, 100])
+    got, n_fallback = R.bank_blocks(tensors, D, min_rows=0)
+    assert n_fallback == 1 and np.array_equal(got[0], pooled)
+    with pytest.raises(SystemExit):
+        R.main(["apply", "--artifact", "a", "--grams", "g", "--target", "t",
+                "--out", "o", "--min-rows", "0"])
     G = rng.standard_normal((IN, IN)).astype(np.float32)
     assert R.bank_blocks({"gram": G}, D, 64)[1] == 0
 
