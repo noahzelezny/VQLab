@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """vqlab reselect -- activation-aware (G-aware) code re-selection, as a tool.
 
-    vqlab reselect calibrate --model ART --out BANK [--tokens 8192] [--dry-run]
-    vqlab reselect apply --artifact ART --grams BANK --target TEACHER --out NEW
+    vqlab reselect calibrate --model ART --out BANK [--tokens 8192] [--per-expert] [--dry-run]
+    vqlab reselect apply --artifact ART --grams BANK --target TEACHER --out NEW [--min-rows 64]
     vqlab reselect selftest [--dir D]      CPU-only synthetic check, no model
 
 WHY THIS IS BEING RE-TESTED. F67-F75 measured that re-picking each
@@ -72,6 +72,24 @@ WHAT CHANGED vs the scratch scripts (each deliberate):
   * the argmin runs on the device you name (`--device cpu|gpu`), per-module
     checkpointed in <out>.parts/ so a GPU-timeout crash resumes (F77 ops).
 
+PER-EXPERT GRAMS (`calibrate --per-expert`; plan of record 2026-11-04,
+397B 2.2 reselect, arm A2). The pooled bank gives every expert of a module
+the same Gram, though each expert only ever sees the rows routed to it.
+--per-expert banks, per module, only what apply reads: the D x D diagonal
+blocks per expert, [E, IN/D, D, D] fp32, each the mean over the rows routed
+to that expert, plus the per-expert row count and the module's pooled
+blocks [IN/D, D, D] (the row-weighted mean of the expert blocks, i.e. every
+routed (token, expert) pair once). Full IN x IN is never banked per expert.
+Rows come from the runtime's own routing idiom (x broadcast to
+indices.shape, one row per (token, expert) pair; sorted or not). apply then
+re-picks expert e's codes under its own blocks; an expert with fewer than
+--min-rows routed rows falls back to the pooled blocks, and the report
+records per module how many did. Peak accumulation memory per module is its
+accumulator (E * IN * D * 4 bytes: 64 MiB at 512 x 4096 x d8) plus one
+scatter chunk of OUTER_ROWS outer products (OUTER_ROWS * IN * D * 4 bytes:
+64 MiB at the same shape); every module's accumulator stays resident for
+the whole capture (sum over modules of E * IN * D * 4).
+
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
 recipe of record covered. Dense VQLinear is not handled.
 Fits are NOT filed into the fit store: re-selected codes reuse the base's
@@ -86,6 +104,8 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -98,8 +118,16 @@ from vqlab.util.log import make_log
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
 
+if TYPE_CHECKING:
+    import mlx.core as mx
+
 SCHEMA = "vqlab.reselect.grams/1"
 MANIFEST = "manifest.json"
+GRAM_POOLED = "pooled"          # manifest gram_kind: one full IN x IN Gram per module
+GRAM_PER_EXPERT = "per_expert"  # manifest gram_kind: [E, IN/D, D, D] blocks + pooled blocks
+OUTER_ROWS = 512                # rows per scatter-add of x x^T blocks: 512 * IN * D * 4 B
+                                # = 64 MiB transient at IN 4096, d8
+MIN_ROWS = 64                   # default --min-rows (see its help)
 
 CAPTURE_CHUNK = 2048
 SCALE_EPS = 1e-8
@@ -129,53 +157,124 @@ def gram_blocks(G, dim):
     return G.reshape(n, dim, n, dim)[idx, :, idx, :]
 
 
+def _per_block(blocks: np.ndarray, R: int) -> tuple[np.ndarray, int]:
+    """[nsub, D, D] (one Gram for every row) or [E, nsub, D, D] (expert e owns
+    rows e*R/E .. (e+1)*R/E) -> ([nb, nsub, D, D], rows per block)."""
+    b4 = blocks[None] if blocks.ndim == 3 else blocks
+    assert R % b4.shape[0] == 0, (R, b4.shape)
+    return b4, R // b4.shape[0]
+
+
 def reselect_codes(Wn, codebook, blocks, *, rows_per_chunk=None, eval_every=4):
     """G-aware re-selection. Wn: [R, IN] NORMALIZED target rows; codebook
-    [K, D]; blocks [IN/D, D, D]. Returns int codes [R, IN/D].
+    [K, D]; blocks [IN/D, D, D] pooled, or [E, IN/D, D, D] per expert with
+    Wn's rows expert-major (normalize's layout). Returns int codes [R, IN/D].
 
-    code[r, j] = argmin_c (w - c)^T G_j (w - c), w = Wn[r, jD:(j+1)D]; the
-    old scripts' expression xGx - 2 xG c^T + cGc, computed in fp32 on the
-    current MLX default device (mx.set_default_device picks CPU/GPU)."""
+    code[r, j] = argmin_c (w - c)^T G_j (w - c), w = Wn[r, jD:(j+1)D], G the
+    block of r's expert; the old scripts' expression xGx - 2 xG c^T + cGc,
+    computed in fp32 on the current MLX default device (mx.set_default_device
+    picks CPU/GPU). Per expert, rows_per_chunk must be whole experts."""
     import mlx.core as mx
     R, IN = Wn.shape
     K, D = codebook.shape
     nsub = IN // D
-    assert nsub * D == IN and blocks.shape == (nsub, D, D), (Wn.shape, blocks.shape)
-    cb = mx.array(np.asarray(codebook, dtype=np.float32))
-    Gb = mx.array(np.asarray(blocks, dtype=np.float32))
+    b4, per = _per_block(np.asarray(blocks, dtype=np.float32), R)
+    assert nsub * D == IN and b4.shape[1:] == (nsub, D, D), (Wn.shape, blocks.shape)
+    pooled = b4.shape[0] == 1
     rows_per_chunk = rows_per_chunk or R
+    assert pooled or rows_per_chunk % per == 0, (rows_per_chunk, per)
+    cb = mx.array(np.asarray(codebook, dtype=np.float32))
+    Gb = mx.array(b4)
     out = np.empty((R, nsub), dtype=np.int64)
     for r0 in range(0, R, rows_per_chunk):
         Wc = mx.array(np.asarray(Wn[r0:r0 + rows_per_chunk], dtype=np.float32))
-        Wc = Wc.reshape(-1, nsub, D).transpose(1, 0, 2)          # [nsub, r, D]
+        nr = Wc.shape[0]
+        ne = 1 if pooled else nr // per
+        Gc = Gb if pooled else Gb[r0 // per:r0 // per + ne]       # [ne, nsub, D, D]
+        Wc = Wc.reshape(ne, -1, nsub, D).transpose(2, 0, 1, 3)    # [nsub, ne, r, D]
         mx.eval(Wc)
         cps = []
         for j in range(nsub):
-            Gj = Gb[j]
+            Gj = Gc[:, j]                                         # [ne, D, D]
             Xj = Wc[j]
             XG = Xj @ Gj
             CG = cb @ Gj
-            d = mx.sum(XG * Xj, 1, keepdims=True) - 2 * (XG @ cb.T) \
-                + mx.sum(CG * cb, 1)[None]
-            cps.append(mx.argmin(d, axis=1))
+            d = mx.sum(XG * Xj, -1, keepdims=True) - 2 * (XG @ cb.T) \
+                + mx.sum(CG * cb, -1)[:, None]
+            cps.append(mx.argmin(d, axis=-1).reshape(-1))
             if j % eval_every == 0:      # Metal watchdog: bound lazy argmins
                 mx.eval(cps[-1])
         cc = mx.stack(cps, axis=1)
         mx.eval(cc)
-        out[r0:r0 + rows_per_chunk] = np.array(cc)
+        out[r0:r0 + nr] = np.array(cc)
         del Wc, cps, cc
         mx.clear_cache()
     return out
 
 
 def blockdiag_error(Wn, codes, codebook, blocks):
-    """Per-row sum_j e_j^T G_j e_j, e = w - codebook[code] (normalized space).
-    Minimized exactly, subvector by subvector, by reselect_codes."""
+    """Per-row sum_j e_j^T G_j e_j, e = w - codebook[code] (normalized space),
+    blocks pooled or per expert as in reselect_codes, which minimizes it
+    exactly, subvector by subvector."""
     R, IN = Wn.shape
     K, D = codebook.shape
     nsub = IN // D
-    E = Wn.reshape(R, nsub, D) - codebook[codes]                  # [R,nsub,D]
-    return np.einsum("rjd,jde,rje->r", E, blocks, E)
+    b4, per = _per_block(np.asarray(blocks), R)
+    E = (Wn.reshape(R, nsub, D) - codebook[codes]).reshape(-1, per, nsub, D)
+    return np.einsum("brjd,bjde,brje->br", E, b4, E).reshape(R)
+
+
+def routed_rows(x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array]:
+    """One row per (token, expert) pair, as VQSwitchLinear.__call__ forms them
+    (x broadcast to indices.shape; gate/up unsorted repeat a token per expert,
+    sorted and down already carry one row per pair). -> ([N, IN] fp32, [N])."""
+    import mlx.core as mx
+    IN = x.shape[-1]
+    idx = indices.flatten()
+    X = mx.broadcast_to(x, (*indices.shape, 1, IN)).reshape(idx.size, IN)
+    return X.astype(mx.float32), idx
+
+
+def accumulate_expert_blocks(acc: mx.array, rows: mx.array, X: mx.array,
+                             idx: mx.array, dim: int) -> tuple[mx.array, mx.array]:
+    """acc [E, IN/dim, dim, dim] += each row's x_j x_j^T at its expert and
+    rows [E] += 1 per row, by scatter-add in OUTER_ROWS chunks, so no more
+    than OUTER_ROWS outer products (OUTER_ROWS * IN * dim * 4 bytes) exist at
+    once. Returns (acc, rows)."""
+    import mlx.core as mx
+    nsub = X.shape[1] // dim
+    for r0 in range(0, X.shape[0], OUTER_ROWS):
+        Xs = X[r0:r0 + OUTER_ROWS].reshape(-1, nsub, dim)
+        acc = acc.at[idx[r0:r0 + OUTER_ROWS]].add(Xs[..., :, None] * Xs[..., None, :])
+        mx.eval(acc)
+    rows = rows.at[idx].add(1)
+    mx.eval(rows)
+    return acc, rows
+
+
+def expert_bank(sums: np.ndarray, rows: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-expert block SUMS [E, nsub, D, D] and row counts [E] -> the banked
+    tensors: expert_blocks (each expert's mean; zeros where no row routed),
+    expert_rows, and blocks = the pooled mean over every routed row."""
+    sums = np.asarray(sums, dtype=np.float32)
+    rows = np.asarray(rows, dtype=np.int64)
+    eb = sums / np.maximum(rows, 1)[:, None, None, None]
+    return {"expert_blocks": eb, "expert_rows": rows,
+            "blocks": sums.sum(0) / max(int(rows.sum()), 1)}
+
+
+def bank_blocks(tensors: dict[str, np.ndarray], dim: int,
+                min_rows: int) -> tuple[np.ndarray, int]:
+    """A module's banked tensors -> (blocks for reselect_codes, experts that
+    fell back). Pooled bank: the full Gram's diagonal blocks, 0 fallbacks.
+    Per-expert bank: [E, nsub, D, D], an expert below min_rows rows taking
+    the pooled blocks."""
+    if "gram" in tensors:
+        return gram_blocks(tensors["gram"], dim), 0
+    eb = np.array(tensors["expert_blocks"], dtype=np.float32)
+    low = np.asarray(tensors["expert_rows"]) < min_rows
+    eb[low] = np.asarray(tensors["blocks"], dtype=np.float32)
+    return eb, int(low.sum())
 
 
 def normalize(W, group, scales=None):
@@ -202,22 +301,35 @@ def cmd_calibrate(a):
         "sampling": {"temp": selfgen.TEMP, "top_p": None, "top_k": None,
                      "max_tokens_per_seed": selfgen.MAX_PER_SEED,
                      "sampler": "mlx_lm.sample_utils.make_sampler(temp=1.0)"},
+        "gram_kind": GRAM_PER_EXPERT if a.per_expert else GRAM_POOLED,
         "capture": {"chunk": CAPTURE_CHUNK, "module_class": MODULE_CLASS,
-                    "gram": "full IN x IN, fp32, / rows seen",
-                    "rows": "every row the module's __call__ receives "
-                            "(gate/up: each token once; down: each routed "
-                            "(token, expert) pair, pooled across experts)"},
+                    **({"gram": "per expert: D x D diagonal blocks [E, IN/D, D, D], "
+                                "fp32, / that expert's routed rows; plus pooled "
+                                "blocks / all routed rows",
+                        "rows": "one per routed (token, expert) pair (routed_rows)",
+                        "outer_rows": OUTER_ROWS}
+                       if a.per_expert else
+                       {"gram": "full IN x IN, fp32, / rows seen",
+                        "rows": "every row the module's __call__ receives "
+                                "(gate/up: each token once; down: each routed "
+                                "(token, expert) pair, pooled across experts)"})},
         "vq_modules_in_config": len(vqm),
         "out": a.out,
     }
     if a.dry_run:
         print("DRY RUN -- nothing loaded, nothing written. Plan:")
         print(json.dumps(plan, indent=1))
-        est = sum(int(v["in"]) ** 2 * 4 for v in vqm.values())
-        print(f"bank size ~{est / GIB:.2f} GiB ({len(vqm)} Grams)")
+        if a.per_expert:    # also resident for the whole capture
+            est = sum(int(v["experts"]) * int(v["in"]) * int(v["dim"]) * 4
+                      for v in vqm.values())
+        else:
+            est = sum(int(v["in"]) ** 2 * 4 for v in vqm.values())
+        print(f"bank size ~{est / GIB:.2f} GiB ({len(vqm)} modules, "
+              f"{plan['gram_kind']})")
         return 0
     _require_storage(a.out)
-    os.makedirs(a.out, exist_ok=False)
+    out = Path(a.out)
+    out.mkdir()
 
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
@@ -235,23 +347,49 @@ def cmd_calibrate(a):
     gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
                                    selfgen.MAX_PER_SEED)
     ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
-    np.save(os.path.join(a.out, "tokens.npy"), np.array(ids, dtype=np.int64))
+    np.save(out / "tokens.npy", np.array(ids, dtype=np.int64))
 
+    grams, counts = _capture(model, mods, ids, per_expert=a.per_expert)
+    gdir = _write_bank(out, grams, counts, per_expert=a.per_expert)
+    plan.update(seeds_used=used, rows=counts, modules=sorted(grams),
+                tokens_sha256=sha256_file(out / "tokens.npy"),
+                created=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                code=provenance.code_state(__file__))
+    write_json(out / MANIFEST, plan, indent=1)
+    _log(f"CALIBRATE-DONE: {len(grams)} Grams -> {gdir}")
+    return 0
+
+
+def _capture(model, mods: list, ids: list[int], *,
+             per_expert: bool) -> tuple[dict, dict]:
+    """Re-forward the pool in CAPTURE_CHUNK chunks with every VQSwitchLinear
+    hooked. Pooled: full X^T X sums and row counts per module. Per expert:
+    [E, IN/D, D, D] block sums and [E] row counts per module, each routed
+    (token, expert) pair added at its expert."""
+    import mlx.core as mx
     _log("capturing per-module Grams")
     grams, counts = {}, {}
     cls = type(mods[0][1])
     orig_call = cls.__call__
     name_of = {id(m): n for n, m in mods}
 
-    def hook(self, xx, *args, **kw):
+    def hook(self, xx, indices, *args, **kw):
         nm = name_of.get(id(self))
-        if nm is not None:
+        if nm is not None and per_expert:
+            X, idx = routed_rows(xx, indices)
+            E, D = self["codes"].shape[0], self["codebook"].shape[1]
+            if nm not in grams:
+                grams[nm] = mx.zeros((E, X.shape[1] // D, D, D), dtype=mx.float32)
+                counts[nm] = mx.zeros((E,), dtype=mx.int32)
+            grams[nm], counts[nm] = accumulate_expert_blocks(
+                grams[nm], counts[nm], X, idx, D)
+        elif nm is not None:
             X = xx.reshape(-1, xx.shape[-1]).astype(mx.float32)
             g = X.T @ X
             grams[nm] = grams[nm] + g if nm in grams else g
             counts[nm] = counts.get(nm, 0) + X.shape[0]
             mx.eval(grams[nm])
-        return orig_call(self, xx, *args, **kw)
+        return orig_call(self, xx, indices, *args, **kw)
 
     cls.__call__ = hook
     try:
@@ -259,18 +397,26 @@ def cmd_calibrate(a):
             mx.eval(model(mx.array([ids[i:i + CAPTURE_CHUNK]])))
     finally:
         cls.__call__ = orig_call
-    gdir = os.path.join(a.out, "grams")
-    os.makedirs(gdir)
+    return grams, counts
+
+
+def _write_bank(out: Path, grams: dict, counts: dict, *, per_expert: bool) -> Path:
+    """One safetensors per module under out/grams: pooled {"gram"}, or the
+    expert_bank tensors. counts becomes rows per module (ints) in place, for
+    the manifest. Returns the grams dir."""
+    import mlx.core as mx
+    gdir = out / "grams"
+    gdir.mkdir()
     for n in sorted(grams):
-        mx.save_safetensors(os.path.join(gdir, _fname(n)),
-                            {"gram": grams[n] / counts[n]},
+        if per_expert:
+            bank = expert_bank(np.array(grams[n]), np.array(counts[n]))
+            counts[n] = int(bank["expert_rows"].sum())
+            tensors = {k: mx.array(v) for k, v in bank.items()}
+        else:
+            tensors = {"gram": grams[n] / counts[n]}
+        mx.save_safetensors(str(gdir / _fname(n)), tensors,
                             metadata={"module": n, "rows": str(counts[n])})
-    plan.update(seeds_used=used, rows=counts, modules=sorted(grams),
-                tokens_sha256=sha256_file(os.path.join(a.out, "tokens.npy")),
-                created=time.strftime("%Y-%m-%dT%H:%M:%S"),
-                code=provenance.code_state(__file__))
-    write_json(os.path.join(a.out, MANIFEST), plan, indent=1)
-    _log(f"CALIBRATE-DONE: {len(grams)} Grams -> {gdir}")
+    return gdir
     return 0
 
 
@@ -330,6 +476,9 @@ def _method(a, man_sha, man):
                       "BLOCK-DIAGONAL activation Gram (F74: full-Gram overfits); "
                       "no table retune (F67)",
             "gram": "self-generated calibration from the base artifact",
+            "gram_kind": man.get("gram_kind", GRAM_POOLED),
+            "min_rows": (a.min_rows if man.get("gram_kind") == GRAM_PER_EXPERT
+                         else None),
             "calibration_manifest_sha256": man_sha,
             "calibration_seed": man.get("seed"),
             "calibration_tokens": man.get("tokens"),
@@ -392,10 +541,12 @@ def cmd_apply(a):
         Wn, scl = normalize(W, group, None if a.scales == "recompute"
                             else np.array(base_scales.astype(mx.float32)))
         del W
-        G = np.array(mx.load(os.path.join(a.grams, "grams", _fname(n)))["gram"])
-        assert G.shape == (IN, IN), (n, G.shape, IN)
-        blocks = gram_blocks(G, D)
-        del G
+        blocks, n_fallback = bank_blocks(
+            {k: np.array(v) for k, v in
+             mx.load(os.path.join(a.grams, "grams", _fname(n))).items()},
+            D, a.min_rows)
+        assert blocks.shape[-3:] == (nsub, D, D) and blocks.ndim in (3, 4) \
+            and (blocks.ndim == 3 or blocks.shape[0] == E), (n, blocks.shape, E, IN)
         codes = reselect_codes(Wn, cb, blocks, rows_per_chunk=a.row_chunk * OUT)
         bc = np.array(base_codes)
         if base_codes.dtype == mx.uint32:
@@ -411,7 +562,9 @@ def cmd_apply(a):
         r = {"dim": int(D), "k": int(K), "origin": "reselect",
              "changed_frac": float((old != codes).mean()),
              "J_train_base_codes": j_old, "J_train_new": j_new,
-             "J_train_gain": (j_old - j_new) / j_old if j_old else 0.0}
+             "J_train_gain": (j_old - j_new) / j_old if j_old else 0.0,
+             "gram_kind": GRAM_PER_EXPERT if blocks.ndim == 4 else GRAM_POOLED,
+             "experts_fallback": n_fallback}
         mx.save_safetensors(part, {
             n + ".codes": mx.array(new_t),
             n + ".vq_scales": mx.array(scl).astype(base_scales.dtype)})
@@ -458,6 +611,9 @@ def main(argv=None):
     c.add_argument("--out", required=True, help="new Gram-bank dir (under the SSD scratch)")
     c.add_argument("--tokens", type=int, default=8192, help="calibration tokens (F69: saturates by 8k)")
     c.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
+    c.add_argument("--per-expert", action="store_true",
+                   help="bank each expert's D x D diagonal blocks over the rows "
+                        "routed to it (plus pooled blocks), not one pooled Gram")
     c.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
     p = sub.add_parser("apply", help="re-select codes into a NEW artifact dir")
     p.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
@@ -468,6 +624,11 @@ def main(argv=None):
                    help="recompute = recipe of record; keep = shipped scales, codes-only")
     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     p.add_argument("--row-chunk", type=int, default=8, help="experts per argmin chunk")
+    p.add_argument("--min-rows", type=int, default=MIN_ROWS,
+                   help="per-expert bank only: an expert with fewer routed rows "
+                        "uses the module's pooled blocks, since a D x D block "
+                        "averaged over a handful of rows is noise and is "
+                        "rank-deficient below D rows (default %(default)s)")
     p.add_argument("--modules", default=None, help="comma list: only these modules")
     p.add_argument("--allow-any-out", action="store_true", help=argparse.SUPPRESS)
     s = sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")

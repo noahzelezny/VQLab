@@ -10,6 +10,7 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -87,10 +88,43 @@ def _run(root):
     got = vq_pack.unpack(np.array(mx.load(os.path.join(out, "model.safetensors"))[name + ".codes"]),
                          nsub, bits).reshape(-1, nsub)
     assert np.array_equal(got, R.reselect_codes(Wn, cb, blocks)), "stored codes != re-selected"
+    fallback = _per_expert_apply(root, art, tgt, name, G, Wn, cb, E, nsub, bits)
     print(f"SELFTEST OK: J_train {e_km.sum():.3f} -> {e_new.sum():.3f} "
           f"({100 * (1 - e_new.sum() / e_km.sum()):.1f}% lower); apply gain "
-          f"{100 * r['J_train_gain']:.1f}%; new dir {out}")
+          f"{100 * r['J_train_gain']:.1f}%; per-expert bank: {fallback} of {E} "
+          f"experts fell back; new dir {out}")
     return out
+
+
+def _per_expert_apply(root, art, tgt, name, G, Wn, cb, E, nsub, bits):
+    """A per-expert bank (`calibrate --per-expert` format) where expert 0 has
+    its own planted Gram and expert 1 too few rows: apply must re-pick
+    expert 0 under its own blocks, expert 1 under the pooled ones, and say
+    one expert fell back. Returns that count."""
+    import mlx.core as mx
+    D = cb.shape[1]
+    pooled = R.gram_blocks(G, D)
+    own = R.gram_blocks(np.diag(np.linspace(0.1, 10.0, G.shape[0])), D)
+    rows = np.array([R.MIN_ROWS * 4, R.MIN_ROWS // 2])
+    bank = Path(root) / "bank_per_expert"
+    (bank / "grams").mkdir(parents=True)
+    mx.save_safetensors(str(bank / "grams" / R._fname(name)), {
+        "expert_blocks": mx.array(np.stack([own, own])),
+        "expert_rows": mx.array(rows), "blocks": mx.array(pooled)})
+    write_json(bank / R.MANIFEST, {
+        "schema": R.SCHEMA, "gram_kind": R.GRAM_PER_EXPERT, "modules": [name],
+        "seed": 1234, "tokens": 0, "model": "synthetic"})
+    out = Path(root) / "out_per_expert"
+    assert R.main(["apply", "--artifact", art, "--grams", str(bank), "--target", tgt,
+                   "--out", str(out), "--device", "cpu"]) == 0
+    r = provenance.load(str(out))["modules"][name]
+    assert r["gram_kind"] == R.GRAM_PER_EXPERT and r["experts_fallback"] == 1, r
+    codes = np.array(mx.load(str(out / "model.safetensors"))[name + ".codes"])
+    got = vq_pack.unpack(codes, nsub, bits).reshape(-1, nsub)
+    want = R.reselect_codes(Wn, cb, np.stack([own, pooled]),
+                            rows_per_chunk=Wn.shape[0] // E)
+    assert np.array_equal(got, want), "per-expert codes != own/pooled re-selection"
+    return r["experts_fallback"]
 
 
 def main(argv=None):
