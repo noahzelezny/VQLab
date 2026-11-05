@@ -142,7 +142,11 @@ activations + one layer's bank: ~6.5 GiB for the 397B VQ-2.2 against
 still runs on a resident load, which is freed before the streamed reload.
 
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
-recipe of record covered. Dense VQLinear is not handled.
+recipe of record covered. Dense VQLinear is not handled. A SKIP-ZERO module
+(sz-pack: sz_codes / sz_scales hold the live rows only, docs/SKIPZERO.md) is
+re-selected on its live rows alone; dead rows stay dead, sz_rowmask and
+sz_shape are not rewritten, and calibrate takes the expert count from the
+runtime module (num_experts), since its codes' first axis counts live rows.
 Fits are NOT filed into the fit store: re-selected codes reuse the base's
 codebook and are not a k-means fit of that recipe; filing them would let
 `geo-build --pool` reuse them as one.
@@ -157,9 +161,9 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -169,6 +173,7 @@ from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack
+from vqlab.skipzero import skipzero_load
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
@@ -533,7 +538,10 @@ def _hooked(model, *, per_expert: bool) -> Iterator[tuple[dict, dict]]:
         nm = name_of.get(id(self))
         if nm is not None and per_expert:
             X, idx = routed_rows(xx, indices)
-            E, D = self["codes"].shape[0], self["codebook"].shape[1]
+            # the runtime's own expert count: codes.shape[0] is the LIVE-row
+            # count on a skip-zero module (70095 on the 397B VQ-2.2, F218)
+            E, D = int(self.num_experts), self["codebook"].shape[1]
+            assert int(mx.max(idx)) < E, (nm, int(mx.max(idx)), E)
             # this call's rows into a fresh device accumulator, then onto the
             # HOST bank (F218: see the module docstring)
             acc, cnt = accumulate_expert_blocks(
@@ -675,6 +683,68 @@ def _target_weight(tix, tcfg, n):
     return np.array(w)
 
 
+class BaseRows(NamedTuple):
+    """A module's shipped codes and scales as ROWS. Plain: [E, OUT, *] with
+    every row live. Skip-zero (sz-pack, docs/SKIPZERO.md): the compact
+    [NLIVE, *] live rows, expert-major in sz_rowmask order, under the
+    sz_* names; dead rows are not stored and stay dead."""
+    codes: mx.array
+    scales: mx.array
+    live: np.ndarray            # bool [E, OUT]
+    codes_key: str
+    scales_key: str
+    shape: object               # sz_shape (skip-zero) or None
+    rowmask: object             # sz_rowmask (skip-zero) or None
+
+    @property
+    def skipzero(self) -> bool:
+        return self.rowmask is not None
+
+    def full_scales(self) -> mx.array:
+        """Scales as [E, OUT, G]; a dead row's are 1, not its stored 0, so
+        normalizing it divides by nothing (dead rows are dropped after)."""
+        import mlx.core as mx
+        if not self.skipzero:
+            return self.scales
+        full = skipzero_load.expand_np(np.array(self.shape), np.array(self.rowmask),
+                                       np.array(self.scales))
+        full[~self.live] = 1
+        return mx.array(full)
+
+
+def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:
+    """Module n's shipped codes/scales (BaseRows) for a target of [E, OUT, *]."""
+    if not aix.has(n + ".sz_rowmask"):
+        return BaseRows(aix.get(n + ".codes"), aix.get(n + ".vq_scales"),
+                        np.ones((E, OUT), dtype=bool), n + ".codes",
+                        n + ".vq_scales", None, None)
+    shape, rowmask = aix.get(n + ".sz_shape"), aix.get(n + ".sz_rowmask")
+    assert [int(v) for v in shape.tolist()[:2]] == [E, OUT], (n, shape.tolist(), E, OUT)
+    live = skipzero_load.live_mask_np(np.array(rowmask), E, OUT)
+    codes, scales = aix.get(n + ".sz_codes"), aix.get(n + ".sz_scales")
+    assert codes.shape[0] == scales.shape[0] == int(live.sum()), \
+        (n, codes.shape, scales.shape, int(live.sum()))
+    return BaseRows(codes, scales, live, n + ".sz_codes", n + ".sz_scales",
+                    shape, rowmask)
+
+
+def by_expert(live: np.ndarray, blocks: np.ndarray,
+              fn: Callable[[slice, np.ndarray], np.ndarray]) -> np.ndarray:
+    """fn(rows, blocks) over the live rows of `live` [E, OUT] (rows = a slice
+    of them in compact, expert-major order), concatenated. Pooled blocks, or
+    every row live: one call. Per-expert blocks over ragged live rows (a
+    skip-zero module): one call per expert with live rows, on its own
+    [IN/D, D, D] blocks, since reselect_codes' per-expert form needs the same
+    row count for every expert."""
+    if blocks.ndim == 3 or live.all():
+        return fn(slice(None), blocks)
+    ends = np.cumsum(live.sum(1))
+    starts = ends - live.sum(1)
+    return np.concatenate([fn(slice(s0, s1), blocks[e])
+                           for e, (s0, s1) in enumerate(zip(starts, ends, strict=True))
+                           if s1 > s0])
+
+
 def _method(a, man_sha, man):
     return {"recipe": "G-aware code re-selection (F67-F75): codebook fixed, "
                       "per-subvector argmin of (w-c)^T G_jj (w-c) under the "
@@ -695,6 +765,58 @@ def _method(a, man_sha, man):
             "argmin_device": a.device,
             "why": "re-test under the F118 KL gate; F78 rejected it on ppl, "
                    "which is now printed on the card with its sign, not gated"}
+
+
+def _reselect_module(a, aix: _Index, vqm: dict, n: str,
+                     W: np.ndarray) -> tuple[dict, dict]:
+    """Re-select module n's codes against target W [E, OUT, IN] (and, with
+    --scales recompute, its scales) -> (the tensors replacing its shipped
+    ones, its report row)."""
+    import mlx.core as mx
+    cb = np.array(aix.get(n + ".codebook").astype(mx.float32))
+    K, D = cb.shape
+    group = int(vqm[n].get("group", 64))
+    E, OUT, IN = W.shape
+    nsub = IN // D
+    base = base_rows(aix, n, E, OUT)
+    Wn, scl = normalize(W, group, None if a.scales == "recompute"
+                        else np.array(base.full_scales().astype(mx.float32)))
+    del W
+    live_flat = base.live.reshape(-1)
+    if not live_flat.all():          # skip-zero: only the live rows are coded
+        Wn, scl = Wn[live_flat], scl.reshape(E * OUT, -1)[live_flat]
+    blocks, n_fallback = bank_blocks(
+        {k: np.array(v) for k, v in
+         mx.load(str(bank_path(a.grams, n))).items()},
+        D, a.min_rows)
+    assert blocks.shape[-3:] == (nsub, D, D) and blocks.ndim in (3, 4) \
+        and (blocks.ndim == 3 or blocks.shape[0] == E), (n, blocks.shape, E, IN)
+    codes = by_expert(base.live, blocks, lambda s, b: reselect_codes(
+        Wn[s], cb, b, rows_per_chunk=a.row_chunk * OUT))
+    bc = np.array(base.codes)
+    R = codes.shape[0]               # E * OUT, or the live rows
+    if base.codes.dtype == mx.uint32:
+        bits = vq_pack.bits_for_k(K)
+        old = vq_pack.unpack(bc.reshape(R, 1, -1), nsub, bits).reshape(R, nsub)
+        new_t = vq_pack.pack(codes.reshape(R, 1, nsub), bits).reshape(bc.shape)
+    else:
+        old = bc.reshape(R, nsub)
+        new_t = codes.reshape(bc.shape).astype(bc.dtype)
+    old = old.astype(np.int64)
+    j_old = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(
+        Wn[s], old[s], cb, b)).sum())
+    j_new = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(
+        Wn[s], codes[s], cb, b)).sum())
+    r = {"dim": int(D), "k": int(K), "origin": "reselect",
+         "skipzero": base.skipzero, "rows": int(R),
+         "changed_frac": float((old != codes).mean()),
+         "J_train_base_codes": j_old, "J_train_new": j_new,
+         "J_train_gain": (j_old - j_new) / j_old if j_old else 0.0,
+         "gram_kind": GRAM_PER_EXPERT if blocks.ndim == 4 else GRAM_POOLED,
+         "experts_fallback": n_fallback}
+    return {base.codes_key: mx.array(new_t),
+            base.scales_key: mx.array(scl.reshape(base.scales.shape))
+            .astype(base.scales.dtype)}, r
 
 
 def cmd_apply(a):
@@ -721,7 +843,8 @@ def cmd_apply(a):
         mods = [m for m in mods if m in want]
     if not mods:
         sys.exit("REFUSED: no banked module selected (see --modules); nothing to apply")
-    missing = [m for m in mods if m not in vqm or not aix.has(m + ".codes")]
+    missing = [m for m in mods if m not in vqm or not
+               (aix.has(m + ".codes") or aix.has(m + ".sz_codes"))]
     if missing:
         sys.exit(f"{len(missing)} banked modules absent from the artifact, e.g. {missing[:3]}")
 
@@ -735,47 +858,10 @@ def cmd_apply(a):
         if os.path.exists(part) and os.path.exists(rep):
             report[n] = read_json(rep)
             continue
-        cb = np.array(aix.get(n + ".codebook").astype(mx.float32))
-        K, D = cb.shape
-        group = int(vqm[n].get("group", 64))
-        base_codes = aix.get(n + ".codes")
-        base_scales = aix.get(n + ".vq_scales")
-        W = _target_weight(tix, tcfg, n)
-        E, OUT, IN = W.shape
-        nsub = IN // D
-        Wn, scl = normalize(W, group, None if a.scales == "recompute"
-                            else np.array(base_scales.astype(mx.float32)))
-        del W
-        blocks, n_fallback = bank_blocks(
-            {k: np.array(v) for k, v in
-             mx.load(str(bank_path(a.grams, n))).items()},
-            D, a.min_rows)
-        assert blocks.shape[-3:] == (nsub, D, D) and blocks.ndim in (3, 4) \
-            and (blocks.ndim == 3 or blocks.shape[0] == E), (n, blocks.shape, E, IN)
-        codes = reselect_codes(Wn, cb, blocks, rows_per_chunk=a.row_chunk * OUT)
-        bc = np.array(base_codes)
-        if base_codes.dtype == mx.uint32:
-            bits = vq_pack.bits_for_k(K)
-            old = vq_pack.unpack(bc, nsub, bits).reshape(E * OUT, nsub)
-            new_t = vq_pack.pack(codes.reshape(E, OUT, nsub), bits)
-        else:
-            old = bc.reshape(E * OUT, nsub)
-            new_t = codes.reshape(E, OUT, nsub).astype(bc.dtype)
-        assert new_t.shape == bc.shape, (n, new_t.shape, bc.shape)
-        j_old = float(blockdiag_error(Wn, old.astype(np.int64), cb, blocks).sum())
-        j_new = float(blockdiag_error(Wn, codes, cb, blocks).sum())
-        r = {"dim": int(D), "k": int(K), "origin": "reselect",
-             "changed_frac": float((old != codes).mean()),
-             "J_train_base_codes": j_old, "J_train_new": j_new,
-             "J_train_gain": (j_old - j_new) / j_old if j_old else 0.0,
-             "gram_kind": GRAM_PER_EXPERT if blocks.ndim == 4 else GRAM_POOLED,
-             "experts_fallback": n_fallback}
-        mx.save_safetensors(part, {
-            n + ".codes": mx.array(new_t),
-            n + ".vq_scales": mx.array(scl).astype(base_scales.dtype)})
+        tensors, r = _reselect_module(a, aix, vqm, n, _target_weight(tix, tcfg, n))
+        mx.save_safetensors(part, tensors)
         write_json(rep, r)
         report[n] = r
-        del Wn, blocks, codes
         mx.clear_cache()
         _log(f"[{i + 1}/{len(mods)}] {n}: {100 * r['changed_frac']:.1f}% codes changed, "
              f"J_train {100 * r['J_train_gain']:+.2f}% [{time.time() - t0:.0f}s]")

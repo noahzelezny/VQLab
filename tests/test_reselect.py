@@ -11,13 +11,18 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from mlx import nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
 from vqlab import config  # noqa: E402
+from vqlab.core.artifacts.artifact import write_index  # noqa: E402
 from vqlab.core.box.device import default_device  # noqa: E402
 from vqlab.family import model_loader  # noqa: E402
 from vqlab.fit import reselect as R  # noqa: E402
+from vqlab.runtime import vq_pack  # noqa: E402
+from vqlab.runtime import vq_switch as VS  # noqa: E402
 from vqlab.selftest.synthetic_model import tiny_vq_hybrid_moe  # noqa: E402
+from vqlab.skipzero import skipzero_load, sz_pack  # noqa: E402
 from vqlab.util.fs import read_json, write_json  # noqa: E402
 
 E, IN, D, K, OUT = 3, 16, 4, 8, 5
@@ -308,3 +313,163 @@ def test_calibrate_without_vq_modules_writes_nothing(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="no vq_modules"):
         R.main(["calibrate", "--model", str(art), "--out", str(tmp_path / "o")])
     assert not (tmp_path / "o").exists()
+
+
+# ------------------------------------------------------------- skip-zero
+SZ = "model.layers.0.mlp.switch_mlp.gate_proj"
+SZ_E, SZ_OUT, SZ_IN, SZ_GROUP, SZ_K = 3, 8, 64, 32, 16
+SZ_BITS = vq_pack.bits_for_k(SZ_K)
+
+
+def _stub_switch(module):
+    """`module` re-classed as a VQSwitchLinear whose call returns zeros: the
+    hook's own work is under test, and the row-table kernels need a GPU."""
+    class Stub(VS.VQSwitchLinear):
+        def __call__(self, x, indices, sorted_indices=False):
+            return mx.zeros((1,))
+    Stub.__name__ = R.MODULE_CLASS
+    module.__class__ = Stub
+    return module
+
+
+def _sz_plain_pair(tmp_path):
+    """(plain artifact, its sz-pack copy, teacher dir, live mask): a packed d4
+    expert stack whose teacher has whole dead rows (expert 1 wholly dead),
+    stored as the build stores them (scale 0 on a dead row, so sz-pack drops
+    it), packed to skip-zero by the runtime's own packer."""
+    rng = np.random.default_rng(7)
+    W = rng.standard_normal((SZ_E, SZ_OUT, SZ_IN)).astype(np.float32)
+    live = rng.random((SZ_E, SZ_OUT)) > 0.4
+    live[1], live[2, 0] = False, True
+    W[~live] = 0
+    Wn, scl = R.normalize(W, SZ_GROUP)
+    scl[~live] = 0
+    cb = rng.standard_normal((SZ_K, D)).astype(np.float32)
+    nsub = SZ_IN // D
+    km = np.argmin(((Wn.reshape(-1, nsub, 1, D) - cb) ** 2).sum(-1), -1)
+    km[~live.reshape(-1)] = 0
+    plain, tgt = tmp_path / "plain", tmp_path / "teacher"
+    plain.mkdir()
+    tgt.mkdir()
+    write_json(plain / "config.json", {"model_type": "synthetic", "vq_modules": {SZ: {
+        "experts": SZ_E, "out": SZ_OUT, "in": SZ_IN, "k": SZ_K, "dim": D,
+        "group": SZ_GROUP, "pack_bits": SZ_BITS}}})
+    (plain / "model.py").write_text("# synthetic\n")
+    tensors = {SZ + ".codes": mx.array(vq_pack.pack(km.reshape(SZ_E, SZ_OUT, nsub), SZ_BITS)),
+               SZ + ".codebook": mx.array(cb).astype(mx.float16),
+               SZ + ".vq_scales": mx.array(scl).astype(mx.float16)}
+    mx.save_safetensors(str(plain / "model.safetensors"), tensors)
+    write_index(plain, dict.fromkeys(tensors, "model.safetensors"))
+    write_json(tgt / "config.json", {"model_type": "synthetic"})
+    mx.save_safetensors(str(tgt / "model.safetensors"), {SZ + ".weight": mx.array(W)})
+    sz = tmp_path / "sz"
+    assert sz_pack.main([str(plain), "--out", str(sz), "--allow-any-out"]) == 0
+    return plain, sz, tgt, live
+
+
+def _sz_bank(tmp_path, per_expert):
+    rng = np.random.default_rng(8)
+    A = rng.standard_normal((SZ_IN, SZ_IN)).astype(np.float32)
+    A[:, ::D] *= 8.0
+    G = A.T @ A / SZ_IN
+    bank = tmp_path / ("bank_e" if per_expert else "bank_p")
+    (bank / R.GRAMS_DIR).mkdir(parents=True)
+    if per_expert:      # a distinct Gram per expert, every one above min_rows
+        own = np.stack([R.gram_blocks(G * (1 + e) + np.diag(np.arange(SZ_IN) * e), D)
+                        for e in range(SZ_E)]).astype(np.float32)
+        tensors = {"expert_blocks": own, "expert_rows": np.full(SZ_E, 10 * R.MIN_ROWS),
+                   "blocks": R.gram_blocks(G, D)}
+    else:
+        tensors = {"gram": G}
+    mx.save_safetensors(str(R.bank_path(bank, SZ)), {k: mx.array(v) for k, v in tensors.items()})
+    write_json(bank / R.MANIFEST, {"schema": R.SCHEMA, "modules": [SZ], "seed": 1234,
+                                   "tokens": 0, "model": "synthetic"})
+    return bank
+
+
+def _tensors(d: Path) -> dict:
+    return {k: v for f in sorted(d.glob("*.safetensors")) for k, v in mx.load(str(f)).items()}
+
+
+def _unpack_rows(codes) -> np.ndarray:
+    c = np.array(codes).reshape(-1, 1, np.array(codes).shape[-1])
+    return vq_pack.unpack(c, SZ_IN // D, SZ_BITS).reshape(c.shape[0], -1)
+
+
+@pytest.mark.parametrize("per_expert", [False, True])
+@pytest.mark.parametrize("scales", ["recompute", "keep"])
+def test_apply_on_skipzero_equals_plain_on_live_rows(tmp_path, per_expert, scales):
+    plain, sz, tgt, live = _sz_plain_pair(tmp_path)
+    bank = _sz_bank(tmp_path, per_expert)
+    outs = {}
+    for tag, art in (("plain", plain), ("sz", sz)):
+        outs[tag] = tmp_path / f"out_{tag}"
+        assert R.main(["apply", "--artifact", str(art), "--grams", str(bank),
+                       "--target", str(tgt), "--out", str(outs[tag]), "--device", "cpu",
+                       "--scales", scales, "--allow-any-out"]) == 0
+    p, s, s0 = _tensors(outs["plain"]), _tensors(outs["sz"]), _tensors(sz)
+    lf = live.reshape(-1)
+    sc = _unpack_rows(s[SZ + ".sz_codes"])
+    assert sc.shape[0] == lf.sum()
+    assert np.array_equal(sc, _unpack_rows(p[SZ + ".codes"])[lf])
+    ps = np.array(p[SZ + ".vq_scales"]).reshape(-1, SZ_IN // SZ_GROUP)
+    assert np.array_equal(np.array(s[SZ + ".sz_scales"]), ps[lf])
+    for leaf in ("sz_rowmask", "sz_shape", "codebook"):
+        assert np.array(s[SZ + "." + leaf]).tobytes() == np.array(s0[SZ + "." + leaf]).tobytes()
+    assert SZ + ".codes" not in s and SZ + ".vq_scales" not in s
+    if scales == "keep":
+        assert np.array_equal(np.array(s[SZ + ".sz_scales"]), np.array(s0[SZ + ".sz_scales"]))
+    rep = read_json(outs["sz"] / "reselect_report.json")[SZ]
+    assert rep["skipzero"] and rep["rows"] == lf.sum()
+
+    # it loads through the runtime: the row-table form names the true
+    # geometry and its dead rows; the stage-1 expansion runs a forward equal
+    # to the plain result's with its dead rows zeroed, dead expert silent
+    cfg_sz = read_json(outs["sz"] / "config.json")["vq_skipzero"]["modules"]
+    rt = VS.skipzero_weights(dict(s), cfg_sz)
+    m = VS.VQSwitchLinear(rt[SZ + ".codes"], rt[SZ + ".codebook"], rt[SZ + ".vq_scales"],
+                          group_size=SZ_GROUP, pack_bits=SZ_BITS, in_features=SZ_IN,
+                          row_table=rt[SZ + ".row_table"])
+    assert (m.num_experts, m.output_dims, m.input_dims) == (SZ_E, SZ_OUT, SZ_IN)
+    assert np.array_equal(np.array(m.row_table) < 0, ~live)
+    ex = skipzero_load.expand_weights(dict(s))
+    pz_codes, pz_scales = np.array(p[SZ + ".codes"]), np.array(p[SZ + ".vq_scales"])
+    pz_codes[~live], pz_scales[~live] = 0, 0
+    x = mx.array(np.random.default_rng(9).standard_normal((4, 1, 1, SZ_IN)).astype(np.float16))
+    idx = mx.array(np.array([[0, 2], [1, 2], [2, 0], [1, 0]], dtype=np.uint32))
+    ys = [np.array(VS.VQSwitchLinear(mx.array(c), s[SZ + ".codebook"], mx.array(v),
+                                     group_size=SZ_GROUP, pack_bits=SZ_BITS,
+                                     in_features=SZ_IN)(x, idx))
+          for c, v in ((ex[SZ + ".codes"], ex[SZ + ".vq_scales"]), (pz_codes, pz_scales))]
+    assert np.array_equal(ys[0], ys[1]) and ys[0].any()
+    assert not ys[0].reshape(4, 2, -1)[1, 0].any()     # token 1's slot on dead expert 1
+
+
+@pytest.mark.parametrize("skipzero", [False, True])
+def test_per_expert_hook_takes_the_runtime_expert_count(skipzero):
+    """F218: codes.shape[0] is the live-row count on a skip-zero module, so the
+    per-expert bank is sized by the runtime's num_experts, packed or skip-zero."""
+    nE, nO, nI = 4, 32, 64
+    nsub = nI // D
+    codes = vq_pack.pack(np.zeros((nE, nO, nsub), np.uint32), SZ_BITS)
+    scales = np.ones((nE, nO, nI // 32), np.float16)
+    kw = {"group_size": 32, "pack_bits": SZ_BITS, "in_features": nI}
+    if skipzero:
+        live = np.zeros((nE, nO), bool)
+        live[:, :3] = True                          # 12 live rows over 4 experts
+        tbl = np.full((nE, nO), -1, np.int32)
+        tbl[live] = np.arange(live.sum())
+        mod = VS.VQSwitchLinear(mx.array(codes[live]), mx.zeros((SZ_K, D)),
+                                mx.array(scales[live]), row_table=mx.array(tbl), **kw)
+        assert mod.codes.shape[0] == 12
+    else:
+        mod = VS.VQSwitchLinear(mx.array(codes), mx.zeros((SZ_K, D)), mx.array(scales), **kw)
+    holder = nn.Module()
+    holder.sw = _stub_switch(mod)
+    x = mx.ones((5, 1, 1, nI))
+    with R._hooked(holder, per_expert=True) as (grams, counts):
+        holder.sw(x, mx.array(np.array([[0, 3]] * 5, dtype=np.uint32)))
+        assert grams["sw"].shape == (nE, nsub, D, D)
+        assert counts["sw"].tolist() == [5, 0, 0, 5]
+        with pytest.raises(AssertionError):
+            holder.sw(x, mx.array(np.full((5, 2), nE, np.uint32)))
