@@ -516,3 +516,35 @@ def test_a_wholly_dead_skipzero_module_is_left_as_shipped():
     assert out[SZ + ".sz_codes"] is tensors[SZ + ".sz_codes"]
     assert out[SZ + ".sz_scales"] is tensors[SZ + ".sz_scales"]
     assert r["rows"] == 0 and r["J_train_gain"] == 0.0 and r["changed_frac"] == 0.0
+
+
+def test_a_fused_hf_teacher_reads_as_mlx_lm_sanitizes_it():
+    """The fallback for a Hugging Face teacher equals mlx-lm's own
+    qwen3_5_moe sanitize on the same tensors (the path a teacher loaded
+    through mlx-lm takes)."""
+    import types
+
+    import mlx.core as mx
+    from mlx_lm.models import qwen3_5_moe
+
+    E, inter, H = 3, 4, 5
+    gu = mx.array(np.arange(E * 2 * inter * H, dtype=np.float32).reshape(E, 2 * inter, H))
+    dn = mx.array(np.arange(E * H * inter, dtype=np.float32).reshape(E, H, inter) + 1000)
+    raw = {"model.language_model.layers.0.mlp.experts.gate_up_proj": gu,
+           "model.language_model.layers.0.mlp.experts.down_proj": dn}
+
+    class Ix:
+        def has(self, k):
+            return k in raw
+
+        def get(self, k):
+            return raw[k]
+    stub = types.SimpleNamespace(language_model=types.SimpleNamespace(
+        args=types.SimpleNamespace(num_hidden_layers=1), sanitize=lambda w: w))
+    want = qwen3_5_moe.Model.sanitize(stub, dict(raw))
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        n = f"language_model.model.layers.0.mlp.switch_mlp.{proj}"
+        got = R._fused_expert_weight(Ix(), n)
+        assert mx.array_equal(got, want[n + ".weight"]).item(), proj
+    absent = "language_model.model.layers.1.mlp.switch_mlp.up_proj"
+    assert R._fused_expert_weight(Ix(), absent) is None

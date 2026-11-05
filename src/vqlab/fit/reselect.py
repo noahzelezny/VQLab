@@ -664,13 +664,40 @@ class _Index:
         return v
 
 
+# switch_mlp projection -> (Hugging Face fused tensor, which half of its
+# second-to-last axis): mlx-lm's qwen3_5_moe sanitize, which a teacher loaded
+# through mlx-lm gets (gate = gate_up_proj[..., :mid, :], up = [..., mid:, :])
+FUSED_EXPERTS = {"gate_proj": ("gate_up_proj", 0), "up_proj": ("gate_up_proj", 1),
+                 "down_proj": ("down_proj", None)}
+
+
+def _fused_expert_weight(tix, n: str):
+    """A Hugging Face teacher's expert weight for the mlx module `n`
+    (language_model.model.layers.L.mlp.switch_mlp.P), read the way mlx-lm's
+    qwen3_5_moe sanitize builds it from model.language_model.layers.L.mlp.
+    experts.{gate_up_proj,down_proj}; None when the target has no such tensor."""
+    head, _, proj = n.rpartition(".switch_mlp.")
+    if proj not in FUSED_EXPERTS or not head.startswith("language_model.model."):
+        return None
+    tensor, half = FUSED_EXPERTS[proj]
+    key = f"model.language_model.{head[len('language_model.model.'):]}.experts.{tensor}"
+    if not tix.has(key):
+        return None
+    w = tix.get(key)
+    if half is None:
+        return w
+    mid = w.shape[-2] // 2
+    return w[..., :mid, :] if half == 0 else w[..., mid:, :]
+
+
 def _target_weight(tix, tcfg, n):
     import mlx.core as mx
     k = n + ".weight"
-    if not tix.has(k):
-        sys.exit(f"target has no {k} (mlx-format teacher expected, e.g. the "
-                 f"mlx-community snapshot)")
-    w = tix.get(k)
+    if tix.has(k):
+        w = tix.get(k)
+    elif (w := _fused_expert_weight(tix, n)) is None:
+        sys.exit(f"target has no {k} (an mlx-format teacher, e.g. the mlx-community "
+                 f"snapshot, or a Hugging Face one with fused experts.gate_up_proj)")
     if tix.has(n + ".scales"):
         q = (tcfg.get("quantization") or {})
         q = q.get(n, q)
