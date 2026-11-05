@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """vqlab reselect -- activation-aware (G-aware) code re-selection, as a tool.
 
-    vqlab reselect calibrate --model ART --out BANK [--tokens 8192] [--per-expert] [--dry-run]
+    vqlab reselect calibrate --model ART --out BANK [--tokens 8192] [--per-expert]
+                             [--stream] [--dry-run]
     vqlab reselect apply --artifact ART --grams BANK --target TEACHER --out NEW [--min-rows 64]
     vqlab reselect selftest [--dir D]      CPU-only synthetic check, no model
 
@@ -98,10 +99,45 @@ bank and freed, so Metal holds the weights plus one module's accumulator,
 its scatter copy and one OUTER_ROWS chunk of outer products (~0.2 GiB), plus
 the forward's own activations (~1 GiB at a 2048-token chunk). Kept on Metal,
 the 397B's 7.8 GiB bank beside ~95 GiB of weights and the default 8 GiB
-buffer cache crossed the 128 GB box's working set and paged (F218); the
-capture also caps the cache at CAPTURE_CACHE_BYTES. GPU scatter-add
-accumulates with fp32 atomics, so the bank is not bit-reproducible on GPU
-(recorded in the manifest).
+buffer cache crossed the 128 GB box's working set (F218); the capture also
+caps the cache at CAPTURE_CACHE_BYTES. GPU scatter-add accumulates with fp32
+atomics, so the bank is not bit-reproducible on GPU (recorded in the
+manifest).
+
+WHY THE RESIDENT CAPTURE STILL PAGED (F218, measured 2026-11-04 on small
+models, nothing large loaded). On unified memory the host bank and Metal are
+the SAME DRAM: moving the bank to numpy turned a Metal OOM into swap, it did
+not shrink the job. The resident capture holds the whole model's weights AND
+the whole bank at once, and the bank is whole after the FIRST chunk (every
+module sees rows in every chunk), which is why a smaller --capture-chunk did
+not help and the box paged within one chunk's time. Ruled out, each measured
+with mx.get_peak_memory: the mid-forward evals keeping earlier layers'
+activations (Metal peak over weights flat across 2, 4 and 8 layers), the VQ
+prefill path materializing expert weights (a 397B-shaped K16384 d8 expert
+block peaks 0.85 GiB at 2048 tokens hooked or not), routed_rows' broadcast
+and the device->host copies (the hook adds ~0.1 GiB), and growth across
+chunks (active and process RSS flat over 8 chunks). The one multiplier
+found is stock mlx-lm's ops-path gated delta, which keeps every token's
+recurrent state alive (S x Hv x Dv x Dk x 4 B: 9.1 GiB per linear-attention
+layer at 2048 tokens of the 397B's shape, 2.8 at 512); it only runs on a
+model left in training mode or off the GPU, and Knurlogic's arch evaluates
+it every 64 tokens, so it is not what paged. The fix is to not hold the
+model and the bank together:
+
+`calibrate --stream` (qwen3_5 / qwen3_5_moe) captures layer by layer: the
+artifact loads lazily, the pool is embedded once and its hidden states
+([tokens, hidden] bf16, 256 MiB for 32k tokens of the 397B) are kept; then
+for each decoder layer its weights alone are materialized, the pool runs
+through it in --capture-chunk pieces with its VQSwitchLinear modules
+hooked, the hidden states become its output, the layer is freed
+(mem_budget.stream_layers, the streamed scorers' walk) and its modules'
+Grams are written to the bank and dropped. Each piece runs with no cache,
+exactly as the resident model(ids) call does (zero recurrent state and
+position 0 per piece; mem_budget.qwen3_5_chunks), so the Grams are the
+resident capture's. Peak ~ the top-level weights + the largest layer + the
+hidden states twice + one piece's activations + one layer's bank: ~6 GiB
+for the 397B VQ-2.2 against ~100 GiB resident. Generation (no --tokens-from)
+still runs on a resident load, which is freed before the streamed reload.
 
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
 recipe of record covered. Dense VQLinear is not handled.
@@ -112,24 +148,28 @@ codebook and are not a k-means fit of that recipe; filing them would let
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gc
 import glob
 import json
 import os
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vqlab import config
+from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
+from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen
-from vqlab.runtime import vq_pack
 from vqlab.records import provenance
+from vqlab.runtime import vq_pack
+from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
-from vqlab.util.fs import GIB, read_json, write_json
-from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -146,6 +186,13 @@ OUTER_ROWS = 512                # rows per scatter-add of x x^T blocks: 512 * IN
 MIN_ROWS = 64                   # default --min-rows (see its help)
 
 CAPTURE_CHUNK = 2048
+# the families whose decoder stack --stream walks (mem_budget.qwen3_5_chunks:
+# layers take (x, mask=, cache=), mask by is_linear; the streamed scorer's
+# walk, stream_score.score_qwen3_5_moe). Any other model_type is refused.
+STREAM_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe")
+# per-block eager-eval budget for --stream (eval_params_budgeted): far above
+# any reselect target's layer (the 397B VQ-2.2's largest is 2.07 GiB)
+STREAM_LAZY_OVER_GB = 8.0
 # 1 GiB: the 397B capture holds ~95 GiB of weights of a ~112 GiB working set
 CAPTURE_CACHE_BYTES = 1 << 30
 SCALE_EPS = 1e-8
@@ -328,6 +375,7 @@ def cmd_calibrate(a):
                      "sampler": "mlx_lm.sample_utils.make_sampler(temp=1.0)"},
         "gram_kind": GRAM_PER_EXPERT if a.per_expert else GRAM_POOLED,
         "capture": {"chunk": a.capture_chunk,
+                    "stream": a.stream,
                     "tokens_from": a.tokens_from and os.path.realpath(a.tokens_from),
                     "module_class": MODULE_CLASS,
                     **({"gram": "per expert: D x D diagonal blocks [E, IN/D, D, D], "
@@ -356,6 +404,9 @@ def cmd_calibrate(a):
         print(f"bank size ~{est / GIB:.2f} GiB ({len(vqm)} modules, "
               f"{plan['gram_kind']})")
         return 0
+    if a.stream and model_type_of(a.model) not in STREAM_MODEL_TYPES:
+        sys.exit(f"--stream walks {', '.join(STREAM_MODEL_TYPES)} decoder stacks; "
+                 f"{a.model} is {model_type_of(a.model)!r}")
     _require_storage(a.out)
     out = Path(a.out)
     out.mkdir()
@@ -370,14 +421,8 @@ def cmd_calibrate(a):
     memory.cap_cache(CAPTURE_CACHE_BYTES)
     if a.seed >= 0:
         mx.random.seed(a.seed)
-    from vqlab.family.model_loader import load_artifact
-    model, tok = load_artifact(a.model)
-    mods = [(n, m) for n, m in model.named_modules()
-            if type(m).__name__ == MODULE_CLASS]
-    _log(f"{len(mods)} {MODULE_CLASS} modules")
-    if not mods:
-        sys.exit("no VQ expert modules found -- wrong artifact?")
-
+    from vqlab.family import model_loader
+    model = None
     if a.tokens_from:   # a pool this artifact already generated: capture only
         ids, src = load_pool(Path(a.tokens_from), a.tokens, a.model)
         seed, used = src["seed"], src["seeds_used"]
@@ -385,23 +430,47 @@ def cmd_calibrate(a):
         plan["pool"] = src      # the whole record, a "reconstructed" note included
         _log(f"reusing {len(ids)} calibration tokens from {a.tokens_from}")
     else:
+        model, tok = model_loader.load_artifact(a.model)
         _log(f"self-generating {a.tokens} calibration tokens")
-        gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
-                                       selfgen.MAX_PER_SEED)
-        ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
+        ids, used = selfgen.generate_pool(
+            selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
+                                     selfgen.MAX_PER_SEED),
+            selfgen.SEEDS, a.tokens)
         seed = plan["seed"]
     write_pool(out, ids, a.model, seed, used)
 
-    grams, counts = _capture(model, mods, ids, per_expert=a.per_expert,
-                             chunk=a.capture_chunk)
-    gdir, rows = _write_bank(out, grams, counts, per_expert=a.per_expert)
-    plan.update(seeds_used=used, rows=rows, modules=sorted(grams),
+    if a.stream:
+        model = None    # the generator's resident weights go before the lazy reload
+    rows = _bank(a, model, ids, out)
+    if not rows:
+        sys.exit("no VQ expert modules found -- wrong artifact?")
+    gdir = out / GRAMS_DIR
+    plan.update(seeds_used=used, rows=rows, modules=sorted(rows),
                 tokens_sha256=sha256_file(out / "tokens.npy"),
                 created=time.strftime("%Y-%m-%dT%H:%M:%S"),
                 code=provenance.code_state(__file__))
     write_json(out / MANIFEST, plan, indent=1)
-    _log(f"CALIBRATE-DONE: {len(grams)} Grams -> {gdir}")
+    _log(f"CALIBRATE-DONE: {len(rows)} Grams -> {gdir}")
     return 0
+
+
+def _bank(a, model, ids: list[int], out: Path) -> dict[str, int]:
+    """Capture the pool into <out>/grams/ -> rows per module: streamed from
+    a lazy load (the caller has dropped any resident one), or resident on
+    `model` (loaded here when --tokens-from skipped generation)."""
+    import mlx.core as mx
+
+    from vqlab.family import model_loader
+    if a.stream:
+        gc.collect()
+        mx.clear_cache()
+        model, _ = model_loader.load_artifact(a.model, lazy=True)
+        return stream_capture(model, ids, out, per_expert=a.per_expert,
+                              chunk=a.capture_chunk)
+    if model is None:
+        model, _ = model_loader.load_artifact(a.model)
+    grams, counts = _capture(model, ids, per_expert=a.per_expert, chunk=a.capture_chunk)
+    return _write_bank(out, grams, counts, per_expert=a.per_expert)
 
 
 def write_pool(out: Path, ids: list[int], model: str, seed, used) -> dict:
@@ -435,18 +504,27 @@ def load_pool(path: Path, n: int, model: str) -> tuple[list[int], dict]:
     return ids[:n], rec
 
 
-def _capture(model, mods: list, ids: list[int], *,
-             per_expert: bool, chunk: int = CAPTURE_CHUNK) -> tuple[dict, dict]:
-    """Re-forward the pool in `chunk`-token pieces with every VQSwitchLinear
-    hooked. Pooled: full X^T X sums and row counts per module. Per expert:
-    [E, IN/D, D, D] block sums and [E] row counts per module, each routed
-    (token, expert) pair added at its expert."""
+@contextlib.contextmanager
+def _hooked(model, *, per_expert: bool) -> Iterator[tuple[dict, dict]]:
+    """Every VQSwitchLinear of `model` hooked (the class the artifact's own
+    runtime defines, found on the model): yields the host (grams, counts)
+    dicts each call adds into, empty when there is none. Pooled: full
+    X^T X sums and row counts per module. Per expert: [E, IN/D, D, D] block
+    sums and [E] row counts, each routed (token, expert) pair added at its
+    expert. Modules are known by id, never held: a held module would keep a
+    streamed layer's weights alive after the walk drops the layer."""
     import mlx.core as mx
-    _log("capturing per-module Grams")
-    grams, counts = {}, {}
-    cls = type(mods[0][1])
+    grams: dict = {}
+    counts: dict = {}
+    found = [(n, m) for n, m in model.named_modules()
+             if type(m).__name__ == MODULE_CLASS]
+    if not found:
+        yield grams, counts
+        return
+    cls = type(found[0][1])
+    name_of = {id(m): n for n, m in found}
+    del found
     orig_call = cls.__call__
-    name_of = {id(m): n for n, m in mods}
 
     def hook(self, xx, indices, *args, **kw):
         nm = name_of.get(id(self))
@@ -454,8 +532,7 @@ def _capture(model, mods: list, ids: list[int], *,
             X, idx = routed_rows(xx, indices)
             E, D = self["codes"].shape[0], self["codebook"].shape[1]
             # this call's rows into a fresh device accumulator, then onto the
-            # HOST bank: the whole [E, IN/D, D, D] bank (7.8 GiB on the 397B)
-            # would otherwise sit on Metal beside the weights (F218 OOM)
+            # HOST bank (F218: see the module docstring)
             acc, cnt = accumulate_expert_blocks(
                 mx.zeros((E, X.shape[1] // D, D, D), dtype=mx.float32),
                 mx.zeros((E,), dtype=mx.int32), X, idx, D)
@@ -473,32 +550,76 @@ def _capture(model, mods: list, ids: list[int], *,
 
     cls.__call__ = hook
     try:
+        yield grams, counts
+    finally:
+        cls.__call__ = orig_call
+
+
+def _capture(model, ids: list[int], *, per_expert: bool,
+             chunk: int = CAPTURE_CHUNK) -> tuple[dict, dict]:
+    """The resident capture: re-forward the pool through the whole model in
+    `chunk`-token pieces (no cache across pieces) with every VQSwitchLinear
+    hooked (_hooked) -> (grams, counts)."""
+    import mlx.core as mx
+    _log("capturing per-module Grams")
+    with _hooked(model, per_expert=per_expert) as (grams, counts):
         for i in range(0, len(ids), chunk):
             mx.eval(model(mx.array([ids[i:i + chunk]])))
             mx.clear_cache()
-    finally:
-        cls.__call__ = orig_call
     return grams, counts
 
 
-def _write_bank(out: Path, grams: dict, counts: dict, *,
-                per_expert: bool) -> tuple[Path, dict[str, int]]:
-    """One safetensors per module (bank_path): pooled {"gram"}, or the
-    expert_bank tensors. Returns the grams dir and rows per module."""
+def stream_capture(model, ids: list[int], out: Path, *, per_expert: bool,
+                   chunk: int = CAPTURE_CHUNK) -> dict[str, int]:
+    """The layer-streamed capture (`--stream`, module docstring) of a lazily
+    loaded qwen3_5-family `model`: the same Grams as _capture, written to
+    <out>/grams/ one layer at a time -> rows per module. Consumes the model
+    (stream_layers drops each layer it has run, and the embedding)."""
     import mlx.core as mx
+
+    from vqlab.core.source.mem_budget import qwen3_5_chunks, stream_layers
+    _log("streaming the capture, one layer at a time")
+    core = getattr(model, "language_model", model).model
+    rows: dict[str, int] = {}
     (out / GRAMS_DIR).mkdir()
-    rows = {}
-    for n in sorted(grams):
-        if per_expert:
-            bank = expert_bank(grams[n], counts[n])
-            rows[n] = int(bank["expert_rows"].sum())
-            tensors = {k: mx.array(v) for k, v in bank.items()}
-        else:
-            rows[n] = int(counts[n])
-            tensors = {"gram": mx.array(grams[n] / counts[n])}
-        mx.save_safetensors(str(bank_path(out, n)), tensors,
-                            metadata={"module": n, "rows": str(rows[n])})
-    return out / GRAMS_DIR, rows
+    with _hooked(model, per_expert=per_expert) as (grams, counts):
+        with mx.stream(mx.cpu):
+            mx.eval(core.embed_tokens.parameters())
+        h = core.embed_tokens(mx.array([ids]))
+        mx.eval(h)
+        core.embed_tokens = None       # the capture never reads the table again
+        def write_layer():
+            for n in list(grams):
+                rows[n] = _write_module(out, n, grams.pop(n), counts.pop(n),
+                                        per_expert=per_expert)
+        stream_layers(core, [None] * len(core.layers), h, STREAM_LAZY_OVER_GB,
+                      lambda blk, c, x: qwen3_5_chunks(blk, c, x, chunk), write_layer)
+    return rows
+
+
+def _write_module(out: Path, n: str, gram: np.ndarray, count, *,
+                  per_expert: bool) -> int:
+    """One module's safetensors (bank_path): pooled {"gram"}, or the
+    expert_bank tensors -> its row count."""
+    import mlx.core as mx
+    if per_expert:
+        bank = expert_bank(gram, count)
+        rows = int(bank["expert_rows"].sum())
+        tensors = {k: mx.array(v) for k, v in bank.items()}
+    else:
+        rows = int(count)
+        tensors = {"gram": mx.array(gram / count)}
+    mx.save_safetensors(str(bank_path(out, n)), tensors,
+                        metadata={"module": n, "rows": str(rows)})
+    return rows
+
+
+def _write_bank(out: Path, grams: dict, counts: dict, *,
+                per_expert: bool) -> dict[str, int]:
+    """Every captured module into <out>/grams/ -> rows per module."""
+    (out / GRAMS_DIR).mkdir()
+    return {n: _write_module(out, n, grams[n], counts[n], per_expert=per_expert)
+            for n in sorted(grams)}
 
 
 # ==================================================================== apply
@@ -705,11 +826,16 @@ def main(argv=None):
                    help="bank each expert's D x D diagonal blocks over the rows "
                         "routed to it (plus pooled blocks), not one pooled Gram")
     c.add_argument("--capture-chunk", type=int, default=CAPTURE_CHUNK,
-                   help="tokens per capture forward (smaller = lower peak: a 397B "
-                        "per-expert capture needs 512 on a 128 GB box)")
+                   help="tokens per capture forward. Bounds the activations "
+                        "only: a resident capture also holds every weight and the "
+                        "whole bank (F218), which --stream does not")
     c.add_argument("--tokens-from", default=None, metavar="TOKENS.npy",
                    help="capture from a pool this artifact already generated "
                         "(an earlier bank's tokens.npy) instead of generating anew")
+    c.add_argument("--stream", action="store_true",
+                   help="capture layer by layer from a lazy load (qwen3_5 families): "
+                        "peak is one layer + the pool's hidden states, not the "
+                        "whole model + the whole bank; the same Grams")
     c.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
     p = sub.add_parser("apply", help="re-select codes into a NEW artifact dir")
     p.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")

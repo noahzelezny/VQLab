@@ -10,8 +10,8 @@ import pathlib
 import mlx.core as mx
 import numpy as np
 
-from vqlab.util.fs import read_json, write_json
 from vqlab.core.artifacts.artifact import Artifact
+from vqlab.util.fs import read_json, write_json
 
 # tiny geometry: IN divisible by group(64) and dim; OUT small.
 LAYERS, OUT_D, IN_D, G = 2, 64, 128, 64
@@ -281,11 +281,12 @@ def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
     return student, entries
 
 
-def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2):
+def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True):
     """A tiny mlx-lm qwen3_5_moe (the 35B's shape: linear-attention and
     full-attention layers alternating, every second one full, 6 routed
     experts top-2 and a gated shared expert, a VLM-style `language_model.`
-    prefix) that runs on the CPU."""
+    prefix) that runs on the CPU. materialize=False leaves its random init
+    lazy: a skeleton for load_weights to fill, which allocates nothing."""
     from mlx_lm.models import qwen3_5_moe
     text = {"model_type": "qwen3_5_moe_text", "hidden_size": 32, "num_hidden_layers": layers,
             "layer_types": ["linear_attention", "full_attention"] * (layers // 2)
@@ -303,8 +304,34 @@ def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2):
     mx.random.seed(seed)
     model = qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(
         {"model_type": "qwen3_5_moe", "text_config": text}))
-    mx.eval(model.parameters())
+    if materialize:
+        mx.eval(model.parameters())
     return model
+
+
+def tiny_vq_hybrid_moe(layers: int = 2, k: int = 16, dim: int = 2,
+                       materialize: bool = True):
+    """tiny_hybrid_moe_lm with every expert stack a random VQSwitchLinear
+    (tiny_vq_switch; group = min(32, IN), the down projections being 12
+    wide), in eval mode as a loaded model is -> (model, vq_modules
+    entries). materialize=False: nothing evaluated, the skeleton for a lazy
+    load_weights."""
+    model = tiny_hybrid_moe_lm(layers=layers, materialize=materialize)
+    entries = {}
+    for li, layer in enumerate(model.language_model.model.layers):
+        sw = layer.mlp.switch_mlp
+        for pi, proj in enumerate(PROJS):
+            e, out_d, in_d = getattr(sw, proj).weight.shape
+            group = min(32, in_d)
+            setattr(sw, proj, tiny_vq_switch(seed=10 * li + pi, n_exp=e, out_d=out_d,
+                                             in_d=in_d, k=k, dim=dim, group=group)[0])
+            entries[f"language_model.model.layers.{li}.mlp.switch_mlp.{proj}"] = {
+                "experts": e, "out": out_d, "in": in_d, "k": k, "dim": dim,
+                "group": group}
+    model.eval()
+    if materialize:
+        mx.eval(model.parameters())
+    return model, entries
 
 
 def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Path:

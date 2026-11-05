@@ -57,9 +57,10 @@ def stream_layers(core, caches, h, lazy_over_gb, forward, check=None):
     For each layer i: budgeted eval of its weights under the CPU stream,
     `parts = forward(blk, caches[i], h)` (the family's chunk loop, one output
     per chunk), concatenate, eval, then drop the block and its cache so its
-    memory is returned before the next one loads. `check` (a
-    core.box.memory.step_watchdog), when given, runs after each layer so a
-    machine at critical pressure stops the pass instead of swapping.
+    memory is returned before the next one loads. `check`, when given, runs
+    after each layer: a core.box.memory.step_watchdog, so a machine at
+    critical pressure stops the pass instead of swapping, or a caller's
+    per-layer step (reselect's streamed capture writes the layer's Grams).
     Returns the final h.
     """
     n = len(core.layers)
@@ -86,3 +87,21 @@ def stream_layers(core, caches, h, lazy_over_gb, forward, check=None):
         if check is not None:
             check()
     return h
+
+
+def qwen3_5_chunks(blk, cache, h, chunk: int) -> list:
+    """One qwen3_5-family decoder layer over h [1, S, H] in `chunk`-token
+    pieces -> one output per piece: the mask chosen by the layer's own
+    `is_linear` (create_ssm_mask / create_attention_mask), built from
+    `cache` as the model's __call__ builds it, then (x, mask=, cache=).
+    cache=None is the model called without a cache: every piece starts at
+    position 0 with zero recurrent state, as a fresh model(ids) call does."""
+    from mlx_lm.models.qwen3_5 import create_attention_mask, create_ssm_mask
+    S = h.shape[1]
+    parts = []
+    for s0 in range(0, S, chunk):
+        hc = h[:, s0:min(s0 + chunk, S)]
+        mask = (create_ssm_mask(hc, cache) if blk.is_linear
+                else create_attention_mask(hc, cache))
+        parts.append(blk(hc, mask=mask, cache=cache))
+    return parts

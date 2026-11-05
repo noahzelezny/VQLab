@@ -37,7 +37,7 @@ import mlx.core as mx
 from vqlab.core.artifacts.artifact import text_layer_bytes
 from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate
-from vqlab.core.source.mem_budget import stream_layers
+from vqlab.core.source.mem_budget import qwen3_5_chunks, stream_layers
 from vqlab.family import model_loader as runtime_load
 from vqlab.fit import distill_export
 from vqlab.score import routing
@@ -344,8 +344,6 @@ def score_qwen3_5_moe(model, ids_list, args):
     linear-attention cache (ArraysCache, no make_mask) out of
     create_attention_mask, which is what the qwen4_exp scorer does too.
     """
-    from mlx_lm.models.qwen3_5 import create_attention_mask, create_ssm_mask
-
     lm = getattr(model, "language_model", model)
     core = lm.model
     ids = mx.array([ids_list[:-1]])
@@ -362,17 +360,9 @@ def score_qwen3_5_moe(model, ids_list, args):
 
     # pipeline_layers is a property over core.layers, so stream_layers'
     # dropping the entry drops the only persistent reference to the block.
-    def forward(blk, c, h):
-        parts = []
-        for s0 in range(0, S, C):
-            hc_ = h[:, s0:min(s0 + C, S)]
-            mask = (create_ssm_mask(hc_, c) if blk.is_linear
-                    else create_attention_mask(hc_, c))
-            parts.append(blk(hc_, mask=mask, cache=c))
-        return parts
-
     h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward, getattr(args, "memory_check", None))
+                      lambda blk, c, h: qwen3_5_chunks(blk, c, h, C),
+                      getattr(args, "memory_check", None))
 
     head = None if lm.args.tie_word_embeddings else lm.lm_head
     with mx.stream(mx.cpu):
