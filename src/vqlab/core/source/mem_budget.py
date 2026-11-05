@@ -94,7 +94,8 @@ def qwen3_5_chunks(blk, cache, h, chunk: int) -> list:
     pieces -> one output per piece: the mask chosen by the layer's own
     `is_linear` (create_ssm_mask / create_attention_mask), built from
     `cache` as the model's __call__ builds it, then (x, mask=, cache=).
-    cache=None is the model called without a cache: every piece starts at
+    With a real cache (the streamed scorer) the pieces carry state from one
+    to the next; with cache=None (reselect's capture) every piece starts at
     position 0 with zero recurrent state, as a fresh model(ids) call does."""
     from mlx_lm.models.qwen3_5 import create_attention_mask, create_ssm_mask
     S = h.shape[1]

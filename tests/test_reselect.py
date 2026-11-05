@@ -2,6 +2,7 @@
 use in apply. CPU only, synthetic tensors, no model."""
 from __future__ import annotations
 
+import contextlib
 import gc
 from pathlib import Path
 
@@ -234,6 +235,31 @@ def test_streamed_peak_does_not_grow_with_the_layer_count(tmp_path):
     assert p8 - p2 < layer, (p2, p8, layer)
 
 
+def test_the_streamed_host_bank_holds_one_layer(tmp_path, monkeypatch):
+    """The host bank is written and emptied layer by layer: at every write
+    it holds only the current layer's modules (3), and nothing at the end."""
+    model, _ = tiny_vq_hybrid_moe(layers=4)
+    lazy = _lazy_copy(model, tmp_path / "art", 4)
+    hooked, write = R._hooked, R._write_module
+    banks, held = [], []
+
+    @contextlib.contextmanager
+    def watched(m, *, per_expert):
+        with hooked(m, per_expert=per_expert) as (grams, counts):
+            banks.append(grams)
+            yield grams, counts
+
+    def counted(*args, **kw):
+        held.append(len(banks[0]) + 1)      # the module being written was popped
+        return write(*args, **kw)
+
+    monkeypatch.setattr(R, "_hooked", watched)
+    monkeypatch.setattr(R, "_write_module", counted)
+    rows = R.stream_capture(lazy, POOL, tmp_path, per_expert=True, chunk=CHUNK)
+    assert len(rows) == 12 and banks[0] == {}
+    assert max(held) <= 3, held
+
+
 def test_calibrate_stream_from_a_saved_pool(tmp_path, monkeypatch):
     model, entries = tiny_vq_hybrid_moe(layers=2)
     art = tmp_path / "artifact"
@@ -268,6 +294,17 @@ def test_calibrate_stream_refuses_another_family(tmp_path):
     art = tmp_path / "artifact"
     art.mkdir()
     write_json(art / "config.json", {"model_type": "qwen4_exp", "vq_modules": {}})
-    with pytest.raises(SystemExit, match="--stream walks"):
-        R.main(["calibrate", "--model", str(art), "--out", str(tmp_path / "o"),
-                "--stream"])
+    for dry in ([], ["--dry-run"]):         # a dry run refuses what the run would
+        with pytest.raises(SystemExit, match="--stream walks"):
+            R.main(["calibrate", "--model", str(art), "--out", str(tmp_path / "o"),
+                    "--stream", *dry])
+
+
+def test_calibrate_without_vq_modules_writes_nothing(tmp_path, monkeypatch):
+    art = tmp_path / "artifact"
+    art.mkdir()
+    write_json(art / "config.json", {"model_type": "qwen3_5_moe", "vq_modules": {}})
+    monkeypatch.setattr(config, "require_storage", lambda _p: None)
+    with pytest.raises(SystemExit, match="no vq_modules"):
+        R.main(["calibrate", "--model", str(art), "--out", str(tmp_path / "o")])
+    assert not (tmp_path / "o").exists()

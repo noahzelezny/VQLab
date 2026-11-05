@@ -135,8 +135,10 @@ Grams are written to the bank and dropped. Each piece runs with no cache,
 exactly as the resident model(ids) call does (zero recurrent state and
 position 0 per piece; mem_budget.qwen3_5_chunks), so the Grams are the
 resident capture's. Peak ~ the top-level weights + the largest layer + the
-hidden states twice + one piece's activations + one layer's bank: ~6 GiB
-for the 397B VQ-2.2 against ~100 GiB resident. Generation (no --tokens-from)
+hidden states three times (briefly, at a layer's concat: its input, the
+pieces and the joined output; 0.75 GiB at 32k tokens) + one piece's
+activations + one layer's bank: ~6.5 GiB for the 397B VQ-2.2 against
+~100 GiB resident. Generation (no --tokens-from)
 still runs on a resident load, which is freed before the streamed reload.
 
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
@@ -393,6 +395,9 @@ def cmd_calibrate(a):
         "vq_modules_in_config": len(vqm),
         "out": a.out,
     }
+    if a.stream and model_type_of(a.model) not in STREAM_MODEL_TYPES:
+        sys.exit(f"--stream walks {', '.join(STREAM_MODEL_TYPES)} decoder stacks; "
+                 f"{a.model} is {model_type_of(a.model)!r}")
     if a.dry_run:
         print("DRY RUN -- nothing loaded, nothing written. Plan:")
         print(json.dumps(plan, indent=1))
@@ -404,9 +409,8 @@ def cmd_calibrate(a):
         print(f"bank size ~{est / GIB:.2f} GiB ({len(vqm)} modules, "
               f"{plan['gram_kind']})")
         return 0
-    if a.stream and model_type_of(a.model) not in STREAM_MODEL_TYPES:
-        sys.exit(f"--stream walks {', '.join(STREAM_MODEL_TYPES)} decoder stacks; "
-                 f"{a.model} is {model_type_of(a.model)!r}")
+    if not vqm:     # before anything is written: no half-made bank dir
+        sys.exit(f"{a.model} lists no vq_modules -- wrong artifact?")
     _require_storage(a.out)
     out = Path(a.out)
     out.mkdir()
@@ -442,8 +446,7 @@ def cmd_calibrate(a):
     if a.stream:
         model = None    # the generator's resident weights go before the lazy reload
     rows = _bank(a, model, ids, out)
-    if not rows:
-        sys.exit("no VQ expert modules found -- wrong artifact?")
+    assert rows, f"{a.model}: config lists vq_modules but no {MODULE_CLASS} was hooked"
     gdir = out / GRAMS_DIR
     plan.update(seeds_used=used, rows=rows, modules=sorted(rows),
                 tokens_sha256=sha256_file(out / "tokens.npy"),
