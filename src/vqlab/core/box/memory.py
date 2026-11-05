@@ -258,12 +258,13 @@ def gpu_working_set_bytes() -> int:
     return int(info.get("max_recommended_working_set_size") or ram_bytes())
 
 
-def cap_cache() -> None:
-    """Hold MLX's freed-buffer cache at CACHE_LIMIT_BYTES: past it, freed
-    memory goes back to the system on the next allocation instead of
-    staying resident beside the job's active peak."""
+def cap_cache(limit: int = CACHE_LIMIT_BYTES) -> None:
+    """Hold MLX's freed-buffer cache at `limit` bytes (default
+    CACHE_LIMIT_BYTES): past it, freed memory goes back to the system on the
+    next allocation instead of staying resident beside the job's active
+    peak. A job already near the working set passes less."""
     import mlx.core as mx
-    mx.set_cache_limit(CACHE_LIMIT_BYTES)
+    mx.set_cache_limit(int(limit))
 
 
 def apply_limit(limit: int) -> None:

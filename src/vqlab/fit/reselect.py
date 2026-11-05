@@ -91,13 +91,17 @@ for the pooled full Gram: the SAME size when E * D == IN (512 experts x d8
 at IN 4096: 64 MiB both), half at d4, and LARGER when E * D > IN (the down
 projections, IN 1024: 4x at d8). It is not a smaller bank in general: the
 397B VQ-2.2 (180 modules, d8/d4 mixed) banks 7.81 GiB per expert against
-7.73 GiB pooled. Every module's accumulator stays RESIDENT in MLX memory
-for the whole capture, beside the model, plus up to 2 x 64 MiB transients
-(one OUTER_ROWS chunk of outer products, OUTER_ROWS * IN * D * 4 bytes at
-IN 4096 d8, and the scatter's copy of an accumulator). For that artifact:
-~95.0 GiB weights + 7.81 GiB bank + 0.125 GiB ~= 102.9 GiB before the
-forward's own activations. GPU scatter-add accumulates with fp32 atomics,
-so the bank is not bit-reproducible on GPU (recorded in the manifest).
+7.73 GiB pooled. The per-expert bank is kept in HOST memory (numpy): each
+hooked call scatter-adds its rows into a fresh device accumulator (one
+module's [E, IN/D, D, D], 64 MiB at IN 4096 d8) that is added onto the host
+bank and freed, so Metal holds the weights plus one module's accumulator,
+its scatter copy and one OUTER_ROWS chunk of outer products (~0.2 GiB), plus
+the forward's own activations (~1 GiB at a 2048-token chunk). Kept on Metal,
+the 397B's 7.8 GiB bank beside ~95 GiB of weights and the default 8 GiB
+buffer cache crossed the 128 GB box's working set and paged (F218); the
+capture also caps the cache at CAPTURE_CACHE_BYTES. GPU scatter-add
+accumulates with fp32 atomics, so the bank is not bit-reproducible on GPU
+(recorded in the manifest).
 
 Scope: MoE expert modules (VQSwitchLinear, [E, OUT, *] codes) -- what the
 recipe of record covered. Dense VQLinear is not handled.
@@ -132,6 +136,8 @@ if TYPE_CHECKING:
 
 SCHEMA = "vqlab.reselect.grams/1"
 MANIFEST = "manifest.json"
+# written beside tokens.npy before the capture: who generated the pool
+POOL_RECORD = "pool.json"
 GRAMS_DIR = "grams"          # the bank subdirectory holding one file per module
 GRAM_POOLED = "pooled"          # manifest gram_kind: one full IN x IN Gram per module
 GRAM_PER_EXPERT = "per_expert"  # manifest gram_kind: [E, IN/D, D, D] blocks + pooled blocks
@@ -140,6 +146,8 @@ OUTER_ROWS = 512                # rows per scatter-add of x x^T blocks: 512 * IN
 MIN_ROWS = 64                   # default --min-rows (see its help)
 
 CAPTURE_CHUNK = 2048
+# 1 GiB: the 397B capture holds ~95 GiB of weights of a ~112 GiB working set
+CAPTURE_CACHE_BYTES = 1 << 30
 SCALE_EPS = 1e-8
 MODULE_CLASS = "VQSwitchLinear"
 _AP = None
@@ -319,7 +327,8 @@ def cmd_calibrate(a):
                      "max_tokens_per_seed": selfgen.MAX_PER_SEED,
                      "sampler": "mlx_lm.sample_utils.make_sampler(temp=1.0)"},
         "gram_kind": GRAM_PER_EXPERT if a.per_expert else GRAM_POOLED,
-        "capture": {"chunk": a.capture_chunk, "tokens_from": a.tokens_from,
+        "capture": {"chunk": a.capture_chunk,
+                    "tokens_from": a.tokens_from and os.path.realpath(a.tokens_from),
                     "module_class": MODULE_CLASS,
                     **({"gram": "per expert: D x D diagonal blocks [E, IN/D, D, D], "
                                 "fp32, / that expert's routed rows; plus pooled "
@@ -358,7 +367,7 @@ def cmd_calibrate(a):
     # freed buffers would otherwise stay cached beside a ~95 GiB student and a
     # resident bank: the 397B per-expert capture ran out of GPU memory and paged
     # ~55 GB/min within a minute without the cap (F218, 2026-11-04)
-    memory.cap_cache()
+    memory.cap_cache(CAPTURE_CACHE_BYTES)
     if a.seed >= 0:
         mx.random.seed(a.seed)
     from vqlab.family.model_loader import load_artifact
@@ -370,14 +379,17 @@ def cmd_calibrate(a):
         sys.exit("no VQ expert modules found -- wrong artifact?")
 
     if a.tokens_from:   # a pool this artifact already generated: capture only
-        ids, used = load_pool(Path(a.tokens_from), a.tokens), None
+        ids, src = load_pool(Path(a.tokens_from), a.tokens, a.model)
+        seed, used = src["seed"], src["seeds_used"]
+        plan["seed"] = seed     # the pool's, not this run's: nothing is sampled here
         _log(f"reusing {len(ids)} calibration tokens from {a.tokens_from}")
     else:
         _log(f"self-generating {a.tokens} calibration tokens")
         gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
                                        selfgen.MAX_PER_SEED)
         ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
-    np.save(out / "tokens.npy", np.array(ids, dtype=np.int64))
+        seed = plan["seed"]
+    write_pool(out, ids, a.model, seed, used)
 
     grams, counts = _capture(model, mods, ids, per_expert=a.per_expert,
                              chunk=a.capture_chunk)
@@ -391,14 +403,33 @@ def cmd_calibrate(a):
     return 0
 
 
-def load_pool(path: Path, n: int) -> list[int]:
-    """The first `n` ids of a pool an earlier calibrate saved (tokens.npy),
-    refused when it holds fewer: a capture on a shorter pool is a different
-    calibration than the one asked for."""
+def write_pool(out: Path, ids: list[int], model: str, seed, used) -> dict:
+    """tokens.npy plus its POOL_RECORD, written before the capture so a pool
+    survives a capture that dies (F218) and can be reused by --tokens-from."""
+    np.save(out / "tokens.npy", np.array(ids, dtype=np.int64))
+    rec = {"model": os.path.realpath(model), "seed": seed, "seeds_used": used,
+           "tokens": len(ids), "tokens_sha256": sha256_file(out / "tokens.npy")}
+    write_json(out / POOL_RECORD, rec, indent=1)
+    return rec
+
+
+def load_pool(path: Path, n: int, model: str) -> tuple[list[int], dict]:
+    """The first `n` ids of a pool an earlier calibrate saved (tokens.npy)
+    and its POOL_RECORD. Refused without the record, when another model
+    generated it (the recipe captures the artifact's OWN generations, F68),
+    or when it holds fewer than `n` (a shorter pool is another calibration)."""
+    rec_path = path.parent / POOL_RECORD
+    if not rec_path.is_file():
+        sys.exit(f"{path}: no {POOL_RECORD} beside it, so who generated "
+                 f"the pool is unknown")
+    rec = read_json(str(rec_path))
+    if rec["model"] != os.path.realpath(model):
+        sys.exit(f"{path} was generated by {rec['model']}, "
+                 f"not {os.path.realpath(model)}")
     ids = [int(t) for t in np.load(path)]
     if len(ids) < n:
         sys.exit(f"{path} holds {len(ids)} tokens, fewer than --tokens {n}")
-    return ids[:n]
+    return ids[:n], rec
 
 
 def _capture(model, mods: list, ids: list[int], *,
@@ -419,11 +450,17 @@ def _capture(model, mods: list, ids: list[int], *,
         if nm is not None and per_expert:
             X, idx = routed_rows(xx, indices)
             E, D = self["codes"].shape[0], self["codebook"].shape[1]
+            # this call's rows into a fresh device accumulator, then onto the
+            # HOST bank: the whole [E, IN/D, D, D] bank (7.8 GiB on the 397B)
+            # would otherwise sit on Metal beside the weights (F218 OOM)
+            acc, cnt = accumulate_expert_blocks(
+                mx.zeros((E, X.shape[1] // D, D, D), dtype=mx.float32),
+                mx.zeros((E,), dtype=mx.int32), X, idx, D)
             if nm not in grams:
-                grams[nm] = mx.zeros((E, X.shape[1] // D, D, D), dtype=mx.float32)
-                counts[nm] = mx.zeros((E,), dtype=mx.int32)
-            grams[nm], counts[nm] = accumulate_expert_blocks(
-                grams[nm], counts[nm], X, idx, D)
+                grams[nm] = np.zeros(acc.shape, dtype=np.float32)
+                counts[nm] = np.zeros(cnt.shape, dtype=np.int64)
+            grams[nm] += np.array(acc)
+            counts[nm] += np.array(cnt)
         elif nm is not None:
             X = xx.reshape(-1, xx.shape[-1]).astype(mx.float32)
             g = X.T @ X
@@ -451,7 +488,7 @@ def _write_bank(out: Path, grams: dict, counts: dict, *,
     rows = {}
     for n in sorted(grams):
         if per_expert:
-            bank = expert_bank(np.array(grams[n]), np.array(counts[n]))
+            bank = expert_bank(grams[n], counts[n])
             rows[n] = int(bank["expert_rows"].sum())
             tensors = {k: mx.array(v) for k, v in bank.items()}
         else:
