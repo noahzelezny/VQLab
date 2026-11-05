@@ -123,3 +123,12 @@ def test_per_expert_reselect_equals_brute_force():
     err = R.blockdiag_error(Wn, want, cb, blocks)
     assert err.shape == (E * OUT,)
     assert np.all(err <= R.blockdiag_error(Wn, pooled, cb, blocks) + 1e-4)
+
+
+def test_a_saved_pool_is_reused_and_a_short_one_refused(tmp_path):
+    f = tmp_path / "tokens.npy"
+    np.save(f, np.arange(10, dtype=np.int64))
+    assert R.load_pool(f, 4) == [0, 1, 2, 3]
+    assert R.load_pool(f, 10) == list(range(10))
+    with pytest.raises(SystemExit, match="fewer than --tokens 11"):
+        R.load_pool(f, 11)

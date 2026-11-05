@@ -319,7 +319,8 @@ def cmd_calibrate(a):
                      "max_tokens_per_seed": selfgen.MAX_PER_SEED,
                      "sampler": "mlx_lm.sample_utils.make_sampler(temp=1.0)"},
         "gram_kind": GRAM_PER_EXPERT if a.per_expert else GRAM_POOLED,
-        "capture": {"chunk": CAPTURE_CHUNK, "module_class": MODULE_CLASS,
+        "capture": {"chunk": a.capture_chunk, "tokens_from": a.tokens_from,
+                    "module_class": MODULE_CLASS,
                     **({"gram": "per expert: D x D diagonal blocks [E, IN/D, D, D], "
                                 "fp32, / that expert's routed rows; plus pooled "
                                 "blocks / all routed rows",
@@ -352,6 +353,12 @@ def cmd_calibrate(a):
 
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
+
+    from vqlab.core.box import memory
+    # freed buffers would otherwise stay cached beside a ~95 GiB student and a
+    # resident bank: the 397B per-expert capture ran out of GPU memory and paged
+    # ~55 GB/min within a minute without the cap (F218, 2026-11-04)
+    memory.cap_cache()
     if a.seed >= 0:
         mx.random.seed(a.seed)
     from vqlab.family.model_loader import load_artifact
@@ -362,13 +369,18 @@ def cmd_calibrate(a):
     if not mods:
         sys.exit("no VQ expert modules found -- wrong artifact?")
 
-    _log(f"self-generating {a.tokens} calibration tokens")
-    gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
-                                   selfgen.MAX_PER_SEED)
-    ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
+    if a.tokens_from:   # a pool this artifact already generated: capture only
+        ids, used = load_pool(Path(a.tokens_from), a.tokens), None
+        _log(f"reusing {len(ids)} calibration tokens from {a.tokens_from}")
+    else:
+        _log(f"self-generating {a.tokens} calibration tokens")
+        gen = selfgen.stream_generator(model, tok, make_sampler(temp=selfgen.TEMP),
+                                       selfgen.MAX_PER_SEED)
+        ids, used = selfgen.generate_pool(gen, selfgen.SEEDS, a.tokens)
     np.save(out / "tokens.npy", np.array(ids, dtype=np.int64))
 
-    grams, counts = _capture(model, mods, ids, per_expert=a.per_expert)
+    grams, counts = _capture(model, mods, ids, per_expert=a.per_expert,
+                             chunk=a.capture_chunk)
     gdir, rows = _write_bank(out, grams, counts, per_expert=a.per_expert)
     plan.update(seeds_used=used, rows=rows, modules=sorted(grams),
                 tokens_sha256=sha256_file(out / "tokens.npy"),
@@ -379,9 +391,19 @@ def cmd_calibrate(a):
     return 0
 
 
+def load_pool(path: Path, n: int) -> list[int]:
+    """The first `n` ids of a pool an earlier calibrate saved (tokens.npy),
+    refused when it holds fewer: a capture on a shorter pool is a different
+    calibration than the one asked for."""
+    ids = [int(t) for t in np.load(path)]
+    if len(ids) < n:
+        sys.exit(f"{path} holds {len(ids)} tokens, fewer than --tokens {n}")
+    return ids[:n]
+
+
 def _capture(model, mods: list, ids: list[int], *,
-             per_expert: bool) -> tuple[dict, dict]:
-    """Re-forward the pool in CAPTURE_CHUNK chunks with every VQSwitchLinear
+             per_expert: bool, chunk: int = CAPTURE_CHUNK) -> tuple[dict, dict]:
+    """Re-forward the pool in `chunk`-token pieces with every VQSwitchLinear
     hooked. Pooled: full X^T X sums and row counts per module. Per expert:
     [E, IN/D, D, D] block sums and [E] row counts per module, each routed
     (token, expert) pair added at its expert."""
@@ -412,8 +434,9 @@ def _capture(model, mods: list, ids: list[int], *,
 
     cls.__call__ = hook
     try:
-        for i in range(0, len(ids), CAPTURE_CHUNK):
-            mx.eval(model(mx.array([ids[i:i + CAPTURE_CHUNK]])))
+        for i in range(0, len(ids), chunk):
+            mx.eval(model(mx.array([ids[i:i + chunk]])))
+            mx.clear_cache()
     finally:
         cls.__call__ = orig_call
     return grams, counts
@@ -642,6 +665,12 @@ def main(argv=None):
     c.add_argument("--per-expert", action="store_true",
                    help="bank each expert's D x D diagonal blocks over the rows "
                         "routed to it (plus pooled blocks), not one pooled Gram")
+    c.add_argument("--capture-chunk", type=int, default=CAPTURE_CHUNK,
+                   help="tokens per capture forward (smaller = lower peak: a 397B "
+                        "per-expert capture needs 512 on a 128 GB box)")
+    c.add_argument("--tokens-from", default=None, metavar="TOKENS.npy",
+                   help="capture from a pool this artifact already generated "
+                        "(an earlier bank's tokens.npy) instead of generating anew")
     c.add_argument("--dry-run", action="store_true", help="print the plan, load nothing")
     p = sub.add_parser("apply", help="re-select codes into a NEW artifact dir")
     p.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
