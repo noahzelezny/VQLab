@@ -2,8 +2,10 @@
 use in apply. CPU only, synthetic tensors, no model."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import gc
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -392,21 +394,28 @@ def _tensors(d: Path) -> dict:
 
 
 def _unpack_rows(codes) -> np.ndarray:
-    c = np.array(codes).reshape(-1, 1, np.array(codes).shape[-1])
-    return vq_pack.unpack(c, SZ_IN // D, SZ_BITS).reshape(c.shape[0], -1)
+    return R.unpack_rows(np.array(codes), SZ_IN // D, SZ_BITS)
 
 
 @pytest.mark.parametrize("per_expert", [False, True])
 @pytest.mark.parametrize("scales", ["recompute", "keep"])
 def test_apply_on_skipzero_equals_plain_on_live_rows(tmp_path, per_expert, scales):
+    """The skip-zero result maps onto the plain result row for row: its live
+    rows' codes and scales are the plain ones, read both through the stored
+    compact order and through the shipped loader's row table."""
     plain, sz, tgt, live = _sz_plain_pair(tmp_path)
     bank = _sz_bank(tmp_path, per_expert)
     outs = {}
     for tag, art in (("plain", plain), ("sz", sz)):
         outs[tag] = tmp_path / f"out_{tag}"
-        assert R.main(["apply", "--artifact", str(art), "--grams", str(bank),
-                       "--target", str(tgt), "--out", str(outs[tag]), "--device", "cpu",
-                       "--scales", scales, "--allow-any-out"]) == 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")      # no 0/0 on a dead row's shipped scale
+            assert R.main(["apply", "--artifact", str(art), "--grams", str(bank),
+                           "--target", str(tgt), "--out", str(outs[tag]), "--device", "cpu",
+                           "--scales", scales, "--allow-any-out"]) == 0
+        r = read_json(outs[tag] / "reselect_report.json")[SZ]
+        assert all(np.isfinite(r[k]) for k in
+                   ("J_train_base_codes", "J_train_new", "J_train_gain", "changed_frac")), r
     p, s, s0 = _tensors(outs["plain"]), _tensors(outs["sz"]), _tensors(sz)
     lf = live.reshape(-1)
     sc = _unpack_rows(s[SZ + ".sz_codes"])
@@ -422,16 +431,21 @@ def test_apply_on_skipzero_equals_plain_on_live_rows(tmp_path, per_expert, scale
     rep = read_json(outs["sz"] / "reselect_report.json")[SZ]
     assert rep["skipzero"] and rep["rows"] == lf.sum()
 
-    # it loads through the runtime: the row-table form names the true
-    # geometry and its dead rows; the stage-1 expansion runs a forward equal
-    # to the plain result's with its dead rows zeroed, dead expert silent
+    # the shipped loader (skipzero_weights -> skipzero_row_table, what the
+    # bundle's model.py runs) maps every live (expert, row) to the plain
+    # result's codes and names the true geometry and the dead rows. The
+    # forward below goes through the stage-1 expansion shim (the row-table
+    # kernels need a GPU), so it checks the same mapping, not those kernels.
     cfg_sz = read_json(outs["sz"] / "config.json")["vq_skipzero"]["modules"]
     rt = VS.skipzero_weights(dict(s), cfg_sz)
     m = VS.VQSwitchLinear(rt[SZ + ".codes"], rt[SZ + ".codebook"], rt[SZ + ".vq_scales"],
                           group_size=SZ_GROUP, pack_bits=SZ_BITS, in_features=SZ_IN,
                           row_table=rt[SZ + ".row_table"])
     assert (m.num_experts, m.output_dims, m.input_dims) == (SZ_E, SZ_OUT, SZ_IN)
-    assert np.array_equal(np.array(m.row_table) < 0, ~live)
+    tbl = np.array(m.row_table)
+    assert np.array_equal(tbl < 0, ~live)
+    assert np.array_equal(_unpack_rows(np.array(rt[SZ + ".codes"])[tbl[live]]),
+                          _unpack_rows(p[SZ + ".codes"])[lf])
     ex = skipzero_load.expand_weights(dict(s))
     pz_codes, pz_scales = np.array(p[SZ + ".codes"]), np.array(p[SZ + ".vq_scales"])
     pz_codes[~live], pz_scales[~live] = 0, 0
@@ -473,3 +487,32 @@ def test_per_expert_hook_takes_the_runtime_expert_count(skipzero):
         assert counts["sw"].tolist() == [5, 0, 0, 5]
         with pytest.raises(AssertionError):
             holder.sw(x, mx.array(np.full((5, 2), nE, np.uint32)))
+
+
+class _DictIndex:
+    """_Index's has/get over an in-memory dict."""
+
+    def __init__(self, d):
+        self.d = d
+
+    def has(self, k):
+        return k in self.d
+
+    def get(self, k):
+        return self.d[k]
+
+
+def test_a_wholly_dead_skipzero_module_is_left_as_shipped():
+    wpr = SZ_IN // D * SZ_BITS // 32
+    tensors = {SZ + ".codebook": mx.zeros((SZ_K, D), dtype=mx.float16),
+               SZ + ".sz_shape": mx.array(np.array([SZ_E, SZ_OUT, wpr, SZ_IN // SZ_GROUP],
+                                                   np.int32)),
+               SZ + ".sz_rowmask": mx.zeros((SZ_E, SZ_OUT // 8), dtype=mx.uint8),
+               SZ + ".sz_codes": mx.zeros((0, wpr), dtype=mx.uint32),
+               SZ + ".sz_scales": mx.zeros((0, SZ_IN // SZ_GROUP), dtype=mx.float16)}
+    args = argparse.Namespace(scales="recompute", grams="unused", min_rows=1, row_chunk=1)
+    W = np.zeros((SZ_E, SZ_OUT, SZ_IN), np.float32)
+    out, r = R._reselect_module(args, _DictIndex(tensors), {SZ: {"group": SZ_GROUP}}, SZ, W)
+    assert out[SZ + ".sz_codes"] is tensors[SZ + ".sz_codes"]
+    assert out[SZ + ".sz_scales"] is tensors[SZ + ".sz_scales"]
+    assert r["rows"] == 0 and r["J_train_gain"] == 0.0 and r["changed_frac"] == 0.0

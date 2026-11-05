@@ -172,7 +172,7 @@ from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
 from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen
 from vqlab.records import provenance
-from vqlab.runtime import vq_pack
+from vqlab.runtime import vq_pack, vq_switch
 from vqlab.skipzero import skipzero_load
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.util.hashing import sha256_file
@@ -358,12 +358,14 @@ def bank_blocks(tensors: dict[str, np.ndarray], dim: int,
 
 def normalize(W, group, scales=None):
     """W [E, OUT, IN] fp32 -> (Wn [E*OUT, IN], scales [E, OUT, IN/group]).
-    scales=None: recompute max|W| per group + 1e-8 (recipe of record)."""
+    scales=None: recompute max|W| per group + 1e-8 (recipe of record). A
+    shipped scale of 0 (a dead row, kept by --scales keep) divides by 1: its
+    weights are zero either way, and 0/0 would poison J_train with NaN."""
     E, OUT, IN = W.shape
     Wg = W.reshape(E, OUT, IN // group, group)
     if scales is None:
         scales = np.abs(Wg).max(-1) + SCALE_EPS
-    Wn = (Wg / scales[..., None]).reshape(E * OUT, IN)
+    Wn = (Wg / np.where(scales == 0, 1.0, scales)[..., None]).reshape(E * OUT, IN)
     return Wn.astype(np.float32), scales.astype(np.float32)
 
 
@@ -693,23 +695,20 @@ class BaseRows(NamedTuple):
     live: np.ndarray            # bool [E, OUT]
     codes_key: str
     scales_key: str
-    shape: object               # sz_shape (skip-zero) or None
-    rowmask: object             # sz_rowmask (skip-zero) or None
+    shape: mx.array | None      # sz_shape (skip-zero)
+    rowmask: mx.array | None    # sz_rowmask (skip-zero)
 
     @property
     def skipzero(self) -> bool:
         return self.rowmask is not None
 
     def full_scales(self) -> mx.array:
-        """Scales as [E, OUT, G]; a dead row's are 1, not its stored 0, so
-        normalizing it divides by nothing (dead rows are dropped after)."""
+        """Scales as [E, OUT, G], a dead row's 0 (normalize divides it by 1)."""
         import mlx.core as mx
         if not self.skipzero:
             return self.scales
-        full = skipzero_load.expand_np(np.array(self.shape), np.array(self.rowmask),
-                                       np.array(self.scales))
-        full[~self.live] = 1
-        return mx.array(full)
+        return mx.array(skipzero_load.expand_np(
+            np.array(self.shape), np.array(self.rowmask), np.array(self.scales)))
 
 
 def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:
@@ -720,12 +719,19 @@ def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:
                         n + ".vq_scales", None, None)
     shape, rowmask = aix.get(n + ".sz_shape"), aix.get(n + ".sz_rowmask")
     assert [int(v) for v in shape.tolist()[:2]] == [E, OUT], (n, shape.tolist(), E, OUT)
-    live = skipzero_load.live_mask_np(np.array(rowmask), E, OUT)
+    live = vq_switch.skipzero_live(np.array(rowmask), E, OUT)   # what the loader reads
     codes, scales = aix.get(n + ".sz_codes"), aix.get(n + ".sz_scales")
     assert codes.shape[0] == scales.shape[0] == int(live.sum()), \
         (n, codes.shape, scales.shape, int(live.sum()))
     return BaseRows(codes, scales, live, n + ".sz_codes", n + ".sz_scales",
                     shape, rowmask)
+
+
+def unpack_rows(packed: np.ndarray, nsub: int, bits: int) -> np.ndarray:
+    """Packed code rows [R, WPR] (any leading shape, flattened) -> [R, nsub]."""
+    p = np.asarray(packed)
+    p = p.reshape(-1, 1, p.shape[-1])
+    return vq_pack.unpack(p, nsub, bits).reshape(p.shape[0], nsub)
 
 
 def by_expert(live: np.ndarray, blocks: np.ndarray,
@@ -779,6 +785,12 @@ def _reselect_module(a, aix: _Index, vqm: dict, n: str,
     E, OUT, IN = W.shape
     nsub = IN // D
     base = base_rows(aix, n, E, OUT)
+    if not base.live.any():          # a wholly dead skip-zero module: nothing to code
+        return {base.codes_key: base.codes, base.scales_key: base.scales}, {
+            "dim": int(D), "k": int(K), "origin": "reselect", "skipzero": base.skipzero,
+            "rows": 0, "changed_frac": 0.0, "J_train_base_codes": 0.0,
+            "J_train_new": 0.0, "J_train_gain": 0.0, "gram_kind": None,
+            "experts_fallback": 0}
     Wn, scl = normalize(W, group, None if a.scales == "recompute"
                         else np.array(base.full_scales().astype(mx.float32)))
     del W
@@ -797,7 +809,7 @@ def _reselect_module(a, aix: _Index, vqm: dict, n: str,
     R = codes.shape[0]               # E * OUT, or the live rows
     if base.codes.dtype == mx.uint32:
         bits = vq_pack.bits_for_k(K)
-        old = vq_pack.unpack(bc.reshape(R, 1, -1), nsub, bits).reshape(R, nsub)
+        old = unpack_rows(bc, nsub, bits)
         new_t = vq_pack.pack(codes.reshape(R, 1, nsub), bits).reshape(bc.shape)
     else:
         old = bc.reshape(R, nsub)
