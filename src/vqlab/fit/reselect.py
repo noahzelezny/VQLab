@@ -132,6 +132,7 @@ if TYPE_CHECKING:
 
 SCHEMA = "vqlab.reselect.grams/1"
 MANIFEST = "manifest.json"
+GRAMS_DIR = "grams"          # the bank subdirectory holding one file per module
 GRAM_POOLED = "pooled"          # manifest gram_kind: one full IN x IN Gram per module
 GRAM_PER_EXPERT = "per_expert"  # manifest gram_kind: [E, IN/D, D, D] blocks + pooled blocks
 OUTER_ROWS = 512                # rows per scatter-add of x x^T blocks: 512 * IN * D * 4 B
@@ -160,7 +161,7 @@ def _fname(module: str) -> str:
 
 def bank_path(bank: str | Path, module: str) -> Path:
     """Where a bank keeps one module's Gram tensors: <bank>/grams/<module>."""
-    return Path(bank) / "grams" / _fname(module)
+    return Path(bank) / GRAMS_DIR / _fname(module)
 
 
 # ======================================================================= math
@@ -423,7 +424,7 @@ def _write_bank(out: Path, grams: dict, counts: dict, *,
     """One safetensors per module (bank_path): pooled {"gram"}, or the
     expert_bank tensors. Returns the grams dir and rows per module."""
     import mlx.core as mx
-    (out / "grams").mkdir()
+    (out / GRAMS_DIR).mkdir()
     rows = {}
     for n in sorted(grams):
         if per_expert:
@@ -435,7 +436,7 @@ def _write_bank(out: Path, grams: dict, counts: dict, *,
             tensors = {"gram": grams[n] / counts[n]}
         mx.save_safetensors(str(bank_path(out, n)), tensors,
                             metadata={"module": n, "rows": str(rows[n])})
-    return out / "grams", rows
+    return out / GRAMS_DIR, rows
 
 
 # ==================================================================== apply

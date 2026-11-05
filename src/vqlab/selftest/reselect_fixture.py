@@ -57,7 +57,7 @@ def _run(root):
     assert e_new.sum() < 0.99 * e_km.sum(), (e_new.sum(), e_km.sum())
 
     art, tgt, bank = (os.path.join(root, x) for x in ("base", "teacher", "bank"))
-    for d in (art, tgt, os.path.join(bank, "grams")):
+    for d in (art, tgt, os.path.join(bank, R.GRAMS_DIR)):
         os.makedirs(d)
     bits = vq_pack.bits_for_k(K)
     vqm = {name: {"experts": E, "out": OUT, "in": IN, "k": K, "dim": D,
@@ -107,7 +107,7 @@ def _per_expert_apply(root, art, tgt, name, G, Wn, cb, E, nsub, bits):
     own = R.gram_blocks(np.diag(np.linspace(0.1, 10.0, G.shape[0])), D)
     rows = np.array([R.MIN_ROWS * 4, R.MIN_ROWS // 2])
     bank = Path(root) / "bank_per_expert"
-    (bank / "grams").mkdir(parents=True)
+    (bank / R.GRAMS_DIR).mkdir(parents=True)
     mx.save_safetensors(str(R.bank_path(bank, name)), {
         "expert_blocks": mx.array(np.stack([own, own])),
         "expert_rows": mx.array(rows), "blocks": mx.array(pooled)})
