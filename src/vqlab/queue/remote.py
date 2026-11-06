@@ -13,7 +13,7 @@ import subprocess
 from vqlab import config as _config
 from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
-from vqlab.queue.files import CloneError, clone_at_head
+from vqlab.util.vcs import CloneError, clone_at_head
 
 # Runs ON the remote with that box's python: for each path, does it exist,
 # list, and READ? An SMB mount can list directories while every read returns

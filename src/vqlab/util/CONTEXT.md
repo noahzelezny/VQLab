@@ -4,7 +4,7 @@
 Paths, bytes, strings. Nothing model-shaped.
 
 ## Process
-`hashing.py` (`sha256_file` with head/algo/missing_ok, `sha256_bytes`, `git_blob_sha1`, `fingerprint(dir)`: an input directory's cheap identity), `clock.py` (`now()` aware UTC datetime, `now_iso()`, `slug()`), `log.py` (`log()`, `make_log(prefix, stamp)`: flushed progress lines), `fs.py` (`dir_bytes()`: regular-file bytes, symlinks excluded; `GIB`; `atomic_path` / `write_text_atomic` / `write_json_atomic` / `copy_atomic`: whole-file writes with a unique temp beside the target; `read_jsonl`), `errors.py` (`UserError`: a refused request, the GUI's 400), `geo.py` (`geo_key(d, k)`: dD-KK), `ranges.py` (`parse_ranges("0-3,7")`: integer sets as ranges).
+`hashing.py` (`sha256_file` with head/algo/missing_ok, `sha256_bytes`, `git_blob_sha1`, `fingerprint(dir)`: an input directory's cheap identity), `clock.py` (`now()` aware UTC datetime, `now_iso()`, `slug()`), `log.py` (`log()`, `make_log(prefix, stamp)`: flushed progress lines), `fs.py` (`dir_bytes()`: regular-file bytes, symlinks excluded; `GIB`; `atomic_path` / `write_text_atomic` / `write_json_atomic` / `copy_atomic`: whole-file writes with a unique temp beside the target; `read_jsonl`), `errors.py` (`UserError`: a refused request, the GUI's 400), `geo.py` (`geo_key(d, k)`: dD-KK), `ranges.py` (`parse_ranges("0-3,7")`: integer sets as ranges), `vcs.py` (`REPO`, `git()` in a checkout, `dirty()`: its tracked uncommitted changes, `clone_at_head` / `CloneError`: a box's clone at this repo's HEAD).
 
 ## Outputs
 Imported as `from vqlab.util.<module> import <name>`.
@@ -21,3 +21,4 @@ Imported as `from vqlab.util.<module> import <name>`.
 - `ranges.py`: `parse_ranges`, integer sets written as ranges
 - `hashing.py`: content hashes: files, bytes, git blobs, `fingerprint`
 - `log.py`: progress lines for long-running tools, flushed
+- `vcs.py`: this repo's git checkout and its clones on other boxes

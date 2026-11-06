@@ -56,7 +56,7 @@ from pathlib import Path
 
 from vqlab import _layout, config
 from vqlab.fit.vq_train import DistillError
-from vqlab.queue.files import CloneError, clone_at_head, dirty
+from vqlab.util.vcs import CloneError, clone_at_head, dirty
 
 HOSTFILE_DIR = "pipeline-launch"     # under the scratch root: the hostfiles written
 LOCAL_SSH = "127.0.0.1"              # the one host mlx.launch starts without ssh

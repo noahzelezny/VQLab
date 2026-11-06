@@ -44,6 +44,7 @@ from vqlab.queue import files as qf
 from vqlab.queue import report as qreport
 from vqlab.queue import runner as qrunner
 from vqlab.queue import steps as qsteps
+from vqlab.util import vcs
 from vqlab.util.fs import GIB
 
 RESUMABLE = ("stopped", "failed", "deferred", "running")   # running: only once its runner is dead
@@ -168,7 +169,7 @@ def _rows(q: dict, preflight: bool) -> tuple[list[dict], float | None, int]:
         med = queue_eta.median_past(past, st)
         eta = None if med is None else round(med)
         args = [config.expand(str(a)) for a in st.get("args", [])]
-        w = qsteps.preflight_writes(st, args, qf.REPO, preflight)
+        w = qsteps.preflight_writes(st, args, vcs.REPO, preflight)
         rows.append({"name": st.get("name"), "cmd": st.get("cmd") or st.get("script"),
                      "gpu": qsteps.needs_gpu(st), "eta_s": eta, "writes": w})
         total = None if total is None or eta is None else total + eta

@@ -13,7 +13,7 @@ import pytest
 from vqlab import _layout, config
 from vqlab.fit import pipeline_launch as L
 from vqlab.fit.vq_train import DistillError
-from vqlab.queue.files import CloneError
+from vqlab.util.vcs import CloneError
 
 BOXES = {"first": {"ssh": "user@192.0.2.10", "python": "/env/bin/python",
                    "rdma": {"second": "rdma_en2", "third": "rdma_en3"}},

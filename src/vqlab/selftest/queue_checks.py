@@ -13,6 +13,7 @@ from vqlab.queue import files as QF
 from vqlab.queue import runner as QR
 from vqlab.queue import steps as QS
 from vqlab.selftest import check
+from vqlab.util import vcs
 from vqlab.util.fs import read_json
 
 _ENV = ("VQLAB_QUEUE_DIR", "VQLAB_GPU_LEASE", "VQLAB_PREFLIGHT_DIR", "KNURLOGIC_MODELS")
@@ -58,7 +59,7 @@ def _check_run_and_pin(tmp, qdirs):
               and qs["commit"].endswith(":" + QF.package_hash()))
     else:
         check("queue: steps run from a worktree pinned at the queue's commit",
-              QF.git("rev-parse", "HEAD", cwd=qd / "tree") == qs["commit"]
+              vcs.git("rev-parse", "HEAD", cwd=qd / "tree") == qs["commit"]
               and str(qd / "tree") in (qd / "steps" / "00-ok" / "cmd").read_text() + qs["tree"])
     check("queue: a missing input path FAILS the step and stops the queue",
           qrc == 4 and [r["status"] for r in qs["steps"]] == ["pass", "fail", "pending"]

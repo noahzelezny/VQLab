@@ -548,3 +548,27 @@ def test_a_fused_hf_teacher_reads_as_mlx_lm_sanitizes_it():
         assert mx.array_equal(got, want[n + ".weight"]).item(), proj
     absent = "language_model.model.layers.1.mlp.switch_mlp.up_proj"
     assert R._fused_expert_weight(Ix(), absent) is None
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("live_frac", [0.0, 0.6, 1.0])
+def test_full_scales_equals_the_skipzero_shim_expansion(dtype, live_frac):
+    """BaseRows.full_scales over a random rowmask (padding bits set past
+    OUT; no row live, some, all) equals skipzero_load.expand_np byte for
+    byte, dead rows zero."""
+    E, OUT, G = 3, 13, 4                               # OUT % 8 != 0: padding bits
+    rng = np.random.default_rng(1234)
+    live = rng.random((E, OUT)) < live_frac
+    padded = np.ones((E, -(-OUT // 8) * 8), bool)      # padding bits set
+    padded[:, :OUT] = live
+    rowmask = np.packbits(padded, axis=-1, bitorder="little")
+    nlive = int(live.sum())
+    scales = rng.standard_normal((nlive, G)).astype(dtype)
+    shape = np.array([E, OUT, 1, G], np.int32)
+    base = R.BaseRows(mx.zeros((nlive, 1), dtype=mx.uint32), mx.array(scales),
+                      VS.skipzero_live(rowmask, E, OUT), "c", "s",
+                      mx.array(shape), mx.array(rowmask))
+    got = np.array(base.full_scales())
+    want = skipzero_load.expand_np(shape, rowmask, scales)
+    assert got.dtype == want.dtype and got.tobytes() == want.tobytes()
+    assert not got[~live].any()

@@ -103,11 +103,12 @@ from vqlab.gate import knurlogic_link
 from vqlab.queue import report
 from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
-from vqlab.queue.files import (REPO, cli_launch, create, git, load_queue, load_state,
-                               package_hash, save_state)
+from vqlab.queue.files import (cli_launch, create, load_queue, load_state, package_hash,
+                               save_state)
 from vqlab.queue.remote import resume_on, run_on, stop_on
 from vqlab.records import step_verdict as sv
 from vqlab.util.clock import now_iso, slug
+from vqlab.util.vcs import REPO, git
 
 _stop = {"flag": False, "proc": None}
 

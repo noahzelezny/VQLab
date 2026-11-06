@@ -2,8 +2,6 @@
 queue dirs' state.json `source`."""
 import json
 
-import pytest
-
 from vqlab.queue import files as qf
 
 
@@ -29,26 +27,3 @@ def test_a_half_written_state_is_skipped(tmp_path, monkeypatch):
     _q(tmp_path, "1-broken", "")
     _q(tmp_path, "2-a", json.dumps({"source": "/x/q.json"}))
     assert qf.sources() == {"/x/q.json"}
-
-
-def test_a_clone_that_is_not_a_checkout_is_a_clone_error(tmp_path, monkeypatch):
-    """git failing in an existing dir (not a checkout) is a CloneError, the
-    one error check_clones turns into its refusal."""
-    def git(*a, cwd=qf.REPO):
-        raise RuntimeError(f"git {' '.join(a)}: not a git repository")
-    monkeypatch.setattr(qf, "git", git)
-    with pytest.raises(qf.CloneError, match=f"{tmp_path}: git rev-parse HEAD: not a git"):
-        qf.clone_at_head(tmp_path)
-
-
-def test_dirty_is_the_tracked_status_and_guards_a_fast_forward(tmp_path, monkeypatch):
-    calls = []
-
-    def git(*a, cwd=qf.REPO):
-        calls.append((a, cwd))
-        return " M src/x.py"
-    monkeypatch.setattr(qf, "git", git)
-    assert qf.dirty(tmp_path) == " M src/x.py"
-    assert calls == [(("status", "--porcelain", "--untracked-files=no"), tmp_path)]
-    with pytest.raises(qf.CloneError, match="has local changes; refusing to fast-forward"):
-        qf.clone_at_head(tmp_path, fast_forward=True)

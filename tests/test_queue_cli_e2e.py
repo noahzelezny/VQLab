@@ -9,6 +9,7 @@ import subprocess
 import pytest
 
 from vqlab.queue import files as qf
+from vqlab.util import vcs
 
 pytestmark = pytest.mark.skipif(qf.installed(), reason="pins a git worktree of the checkout")
 
@@ -54,5 +55,5 @@ def test_queue_run_preflight_status_wait_resume_full(lab_dirs, tmp_path):
     finally:
         for t in trees:
             if pathlib.Path(t).exists():
-                subprocess.run(["git", "worktree", "remove", "--force", t], cwd=qf.REPO,
+                subprocess.run(["git", "worktree", "remove", "--force", t], cwd=vcs.REPO,
                                capture_output=True)

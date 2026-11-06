@@ -173,7 +173,6 @@ from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack, vq_switch
-from vqlab.skipzero import skipzero_load
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
@@ -734,8 +733,10 @@ class BaseRows(NamedTuple):
         import mlx.core as mx
         if not self.skipzero:
             return self.scales
-        return mx.array(skipzero_load.expand_np(
-            np.array(self.shape), np.array(self.rowmask), np.array(self.scales)))
+        compact = np.array(self.scales)
+        full = np.zeros(self.live.shape + compact.shape[1:], compact.dtype)
+        full[self.live] = compact          # live rows in expert-major order
+        return mx.array(full)
 
 
 def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:

@@ -53,13 +53,14 @@ import re
 import subprocess
 import sys
 
-from vqlab import _layout, config
+from vqlab import config
 from vqlab.core.artifacts.hub import (
     is_backup,  # local backups (.bak, .pre-*) are not outputs
 )
 from vqlab.util.fs import GIB, read_jsonl, write_text_atomic
 from vqlab.util.geo import geo_key
 from vqlab.util.hashing import HEAD, RECORD, fingerprint, sha256_file
+from vqlab.util.vcs import REPO, git
 
 # Records this one REPLACED, oldest first: an in-place tool (bundle,
 # rebundle, graft, patch) amends the artifact, and the chain of what it was
@@ -75,9 +76,6 @@ SCHEMA = "vqlab.provenance/1"
 # artifact_manifest.py already uses). Overridable because a 400 GiB teacher
 # is not worth the wall time, but a 5 GiB rewritten shard is.
 FULL_MAX = int(os.environ.get("VQLAB_PROV_FULL_HASH_MAX", str(8 << 30)))
-# The checkout this package runs from (the folder holding src/vqlab); a
-# wheel install has none, and git is then never asked.
-REPO = _layout.SRC.parent
 
 
 # ---------------------------------------------------------------- hashing
@@ -102,15 +100,18 @@ def _in_checkout() -> bool:
     return (REPO / ".git").exists() and (REPO / "src" / "vqlab").is_dir()
 
 
-def _git(*a):
-    """git's stdout in the checkout, or "" (a wheel install: no checkout, no
-    subprocess)."""
+GIT_TIMEOUT_S = 10.0   # a record is written whether or not git answers
+
+
+def _git(*a: str) -> str:
+    """git's stdout in the checkout REPO (the folder holding src/vqlab), or ""
+    when there is none (a wheel install: no subprocess) or git fails or
+    hangs: a provenance record never fails over its code state."""
     if not _in_checkout():
         return ""
     try:
-        return subprocess.run(["git", "-C", str(REPO), *a], capture_output=True,
-                              text=True, timeout=10).stdout.strip("\n")
-    except Exception:
+        return git(*a, timeout_s=GIT_TIMEOUT_S)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
         return ""
 
 
