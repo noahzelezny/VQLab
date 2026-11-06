@@ -24,22 +24,44 @@ wrong answer waiting to happen, so unknown model_type is a hard error.
 
     vqlab stream-score --model <dir> --corpus <txt> [--tokens N]
         [--save-topk K --out <dir>]
+    vqlab stream-score --model <dir> --rows-from <generate.jsonl>
+        --save-topk K --out <dir> [--student-template <dir>] [--buckets ...]
+
+SEVERAL ROWS PER PASS (qwen3_5 / qwen3_5_moe only, "multi_row" in
+SCORERS; the other families refuse more than one row a pass). The scorer
+takes a list of rows and yields each row's logits; mem_budget.stream_rows
+passes every row through a layer before the next one loads, so
+`--rows-from` reads the weights once per --rows-per-pass rows (a 751 GB
+teacher at ~9 min a read) and each row's numbers are its one-row pass's,
+bit for bit. Each pass's top-k is written to <out>.passes/ as it finishes,
+every row under its row_key (teacher, numerics, chunk, top-k, the applied
+--tuned record and its ids), and a rerun scores only the rows no pass file
+holds; parts already in the cache are not scored at all.
 """
 import argparse
 import gc
+import hashlib
 import json
 import math
 import pathlib
+import shutil
 import time
+from collections.abc import Iterator, Sequence
 
 import mlx.core as mx
+import numpy as np
 
-from vqlab.core.artifacts.artifact import text_layer_bytes
+from vqlab.core.artifacts.artifact import read_header, text_layer_bytes
 from vqlab.core.box import memory
-from vqlab.core.source import mem_estimate
-from vqlab.core.source.mem_budget import qwen3_5_chunks, stream_layers
+from vqlab.core.source import mem_estimate, topk_cache
+from vqlab.core.source.mem_budget import (
+    qwen3_5_chunks,
+    row_logits,
+    stream_layers,
+    stream_rows,
+)
 from vqlab.family import model_loader as runtime_load
-from vqlab.fit import distill_export
+from vqlab.fit import distill, distill_export
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
 
@@ -47,14 +69,27 @@ STREAM_LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_
 FULL_CACHE = "teacher_full.safetensors"
 
 
-def memory_need(model_dir, tokens: int, kl_cache=None, save_full: bool = False,
-                tuned: str | None = None, stream_ple: bool = False) -> int:
+TOPK_ROW_BYTES = 4 + 2      # a stored top-k entry: int32 index, fp16 logprob
+
+
+def memory_need(model_dir, tokens: int | Sequence[int], kl_cache=None, save_full: bool = False,
+                tuned: str | None = None, stream_ple: bool = False, top_k: int = 0) -> int:
     """Bytes one streamed score peaks at: the top-level weights plus the
-    LARGEST layer whole, the KV cache and recurrent state of `tokens`
-    positions (mem_estimate.cache_bytes), the whole sequence's fp32 logits
+    LARGEST layer whole, the KV cache and recurrent state of the longest
+    row's positions (mem_estimate.cache_bytes), that row's fp32 logits
     STREAM_LOGIT_COPIES times (a third with --save-full), a full-vocabulary
     --kl-cache's teacher array (it loads whole) and a --tuned snapshot's
     tensors (distill_export.tuned_bytes).
+
+    `tokens` is one row's positions or every row's (one pass over the
+    weights, `--rows-from`). The rows go through each layer one at a time
+    and each row's layer cache is dropped once it has passed, so the cache
+    and logits terms are the longest row's; what more rows add is the
+    activations every OTHER row holds between layers
+    (mem_estimate.hidden_bytes_per_token over all positions but the
+    longest row's, which the one-row price already carried) and, with
+    `top_k`, every row's stored top-k (TOPK_ROW_BYTES an entry), held
+    until the cache is written. One row prices exactly as it always has.
 
     The layer is priced whole, not at the --lazy-over-gb eager budget: a
     tensor left lazy is still materialised by the forward that reads it, so
@@ -67,16 +102,41 @@ def memory_need(model_dir, tokens: int, kl_cache=None, save_full: bool = False,
     row by row from disk (core.source.ple_stream), so they leave the layer
     term; the gathered rows are about a megabyte and are not priced. Without
     it every touched shard is materialised and the layer stays priced whole."""
+    fixed, cfg = fixed_need(model_dir, kl_cache, tuned, stream_ple)
+    return fixed + rows_need(cfg, [tokens] if isinstance(tokens, int) else list(tokens),
+                             save_full, top_k)
+
+
+def fixed_need(model_dir, kl_cache=None, tuned: str | None = None,
+               stream_ple: bool = False) -> tuple[int, dict]:
+    """memory_need's row-independent part (the top-level weights, the
+    largest layer, a full-vocabulary --kl-cache, a --tuned snapshot) and the
+    config rows_need prices from: read once, however many groupings of the
+    rows are priced."""
     from vqlab.core.source import ple_stream
     layers = text_layer_bytes(model_dir, ple_stream.is_streamed_table if stream_ple else None)
     layer = max((n for li, n in layers.items() if li >= 0), default=0)
     cfg = read_json(pathlib.Path(model_dir) / "config.json")
-    vocab = runtime_load.vocab_size(cfg)
     full = pathlib.Path(kl_cache) / FULL_CACHE if kl_cache else None
-    return (layers.get(-1, 0) + layer + mem_estimate.cache_bytes(cfg, 1, tokens)
-            + mem_estimate.logits_bytes(tokens, vocab, copies=STREAM_LOGIT_COPIES + save_full)
+    return (layers.get(-1, 0) + layer
             + (full.stat().st_size if full is not None and full.exists() else 0)
-            + distill_export.tuned_bytes(model_dir, tuned))
+            + distill_export.tuned_bytes(model_dir, tuned)), cfg
+
+
+def rows_need(cfg: dict, lengths: Sequence[int], save_full: bool = False,
+              top_k: int = 0) -> int:
+    """memory_need's part for one pass over rows of `lengths` positions:
+    the longest row's cache and logits, the other rows' activations and
+    every row's stored top-k."""
+    if not lengths:
+        raise ValueError("rows_need: no rows to price")
+    longest = max(lengths)
+    vocab = runtime_load.vocab_size(cfg)
+    held = ((sum(lengths) - longest) * mem_estimate.hidden_bytes_per_token(cfg)
+            + sum(lengths) * top_k * TOPK_ROW_BYTES)
+    return (mem_estimate.cache_bytes(cfg, 1, longest)
+            + mem_estimate.logits_bytes(longest, vocab, copies=STREAM_LOGIT_COPIES + save_full)
+            + held)
 
 
 def _chunk(args) -> int:
@@ -296,7 +356,7 @@ def score_glm5_next(model, ids_list, args):
     return logits
 
 
-def score_qwen3_5_moe(model, ids_list, args):
+def score_qwen3_5_moe(model, rows, args):
     """Streamed qwen3_5_moe scorer (Qwen3.5-397B-A17B, Qwen3.6-35B-A3B).
 
     VALIDATED 2026-09-17 (rule 5), on a REAL shipped artifact rather than a
@@ -346,43 +406,42 @@ def score_qwen3_5_moe(model, ids_list, args):
     """
     lm = getattr(model, "language_model", model)
     core = lm.model
-    ids = mx.array([ids_list[:-1]])
-    S = ids.shape[1]
     C = _chunk(args)
     with mx.stream(mx.cpu):
         mx.eval(core.embed_tokens.parameters())
-    h = core.embed_tokens(ids)
-    mx.eval(h)
+    hs = []
+    for r in rows:
+        h = core.embed_tokens(mx.array([r[:-1]]))
+        mx.eval(h)
+        hs.append(h)
 
     # Built BEFORE any layer is dropped: make_cache walks lm.layers, which is
     # a property over core.layers.
-    caches = lm.make_cache()
+    caches = [lm.make_cache() for _ in rows]
 
     # pipeline_layers is a property over core.layers, so stream_layers'
     # dropping the entry drops the only persistent reference to the block.
-    h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      lambda blk, c, h: qwen3_5_chunks(blk, c, h, C),
-                      getattr(args, "memory_check", None))
+    hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
+                     lambda blk, c, h: qwen3_5_chunks(blk, c, h, C),
+                     getattr(args, "memory_check", None))
 
     head = None if lm.args.tie_word_embeddings else lm.lm_head
     with mx.stream(mx.cpu):
         mx.eval(core.norm.parameters(),
                 head.parameters() if head is not None
                 else core.embed_tokens.parameters())
-    # Norm + head in CHUNKS: a whole-sequence fp32 projection over this
-    # family's vocab is the largest length-scaling allocation in the pass,
-    # and the resident scorer never builds one.
-    lg = []
-    for s0 in range(0, S, C):
-        o = core.norm(h[:, s0:min(s0 + C, S)])
-        lg.append((head(o) if head is not None
-                   else core.embed_tokens.as_linear(o)).astype(mx.float32)[0])
-        mx.eval(lg[-1])
-    logits = mx.concatenate(lg, axis=0) if len(lg) > 1 else lg[0]
-    return logits
+    # Norm + head in CHUNKS (mem_budget.row_logits): a whole-sequence fp32
+    # projection over this family's vocab is the largest length-scaling
+    # allocation in the pass, and the resident scorer never builds one.
+    proj = head if head is not None else core.embed_tokens.as_linear
+    yield from row_logits(hs, C, lambda h: proj(core.norm(h)))
 
 
-# family -> scorer entry. `runtime` names the loader (runtime_load), and
+# family -> scorer entry. `fn(model, ids, args)` scores one token row (its
+# last id the final target) -> fp32 [len - 1, V] logits; with
+# "multi_row": True it takes a list of rows instead and yields each row's
+# logits after ONE streamed walk over all of them (row_logits_of). `runtime`
+# names the loader (runtime_load), and
 # `validated` is house rule 5: a scorer is validated only once its streamed
 # pass has reproduced a direct forward to all printed decimals. Unvalidated
 # scorers refuse without --allow-unvalidated and stamp their output record.
@@ -400,7 +459,7 @@ SCORERS = {
     # inside a GPU command buffer without tripping the watchdog. Neutral on
     # this family's numbers (35B-3.4 @12288 reads 5.414175 either way).
     "qwen3_5_moe": {"fn": score_qwen3_5_moe, "family": "qwen3_5",
-                    "validated": True, "cpu_stream_load": True},
+                    "validated": True, "cpu_stream_load": True, "multi_row": True},
     # The DENSE variant (Qwen3.8-27B) is the SAME mlx_lm module: qwen3_5's
     # DecoderLayer picks SparseMoeBlock or MLP on `num_experts > 0`, and that
     # choice lives inside `.mlp`, which this scorer never touches -- it walks
@@ -413,7 +472,7 @@ SCORERS = {
     # 14.5 GB so it fits resident) vs a direct full-model forward, chunk 512:
     # 5.227517/5.227517 at 2048 and 5.829932/5.829932 at 12288, exact.
     "qwen3_5": {"fn": score_qwen3_5_moe, "family": "qwen3_5",
-                "validated": True, "cpu_stream_load": True},
+                "validated": True, "cpu_stream_load": True, "multi_row": True},
 }
 
 
@@ -421,6 +480,21 @@ SCORERS = {
 from vqlab.family import scorers as _plugin_scorers
 
 SCORERS.update(_plugin_scorers())
+
+MULTI_ROW_ONLY = ("FAIL: multi-row passes are validated on qwen3_5/qwen3_5_moe only; "
+                  "pass --rows-per-pass 1 for this family")
+
+
+def row_logits_of(entry: dict, model, rows: list[list[int]], args) -> Iterator[mx.array]:
+    """Each row's fp32 logits from one streamed walk over `rows`: a
+    multi-row scorer's own, or a one-row scorer's single row (more rows
+    refused: its walk has only been validated one row at a time)."""
+    if entry.get("multi_row"):
+        yield from entry["fn"](model, rows, args)
+        return
+    if len(rows) != 1:
+        raise SystemExit(MULTI_ROW_ONLY)
+    yield entry["fn"](model, rows[0], args)
 
 
 def main():
@@ -430,15 +504,27 @@ def main():
         score()
 
 
-def score():
-    # A 335 GiB teacher streamed through a 96 GB box sits at the edge: MLX's
-    # buffer cache holding freed allocations is enough to push it into swap,
-    # where the GPU command buffer then times out waiting on paging. Cap the
-    # cache so freed layer weights go back to the OS promptly.
-    mx.set_cache_limit(2 << 30)
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--corpus", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--corpus")
+    src.add_argument("--rows-from", metavar="JSONL",
+                     help="score a `fit distill generate` file's conversations instead "
+                          "of a corpus, all of them in ONE pass over the weights (each "
+                          "row through each layer in turn, exactly its one-row "
+                          "arithmetic), into a `fit distill targets --text "
+                          "--student-template` cache under --out (num_samples = the "
+                          "rows; training rows, then valid/). Needs --save-topk")
+    ap.add_argument("--seq-len", type=int, default=None,
+                    help="with --rows-from: the cache's row length (answers truncated "
+                         "to it; default fit distill's), or --buckets")
+    distill.add_cross_args(ap)
+    ap.add_argument("--rows-per-pass", type=int, default=0,
+                    help="with --rows-from: rows per read of the weights (0: the most "
+                         "memory_need admits on this machine, printed); each pass's "
+                         "top-k is written as it finishes and a rerun keeps the passes "
+                         "already written")
     ap.add_argument("--tokens", type=int, default=2048)
     ap.add_argument("--chunk", type=int, default=512,
                     help="prefill chunk. qwen4_exp carries recurrent state, so "
@@ -500,9 +586,304 @@ def score():
     ap.add_argument("--force-memory", action="store_true",
                     help="skip the memory preflight, the MLX limit and the per-layer "
                          "pressure watchdog (recorded)")
-    a = ap.parse_args()
+    return ap
+
+
+def row_topk(logits: mx.array, lse: mx.array, k: int, chunk: int, full: bool = False
+             ) -> tuple[mx.array, mx.array, mx.array, list[mx.array]]:
+    """One row's [S, V] logits (and their logsumexp) -> its top-k indices
+    (int32 [S, k]), logprobs (fp16 [S, k]), each position's captured mass
+    (fp32 [S]: the share of the probability the stored top-k holds; KL over
+    top-k omits the rest, so this says how much the truncation matters) and,
+    with `full`, the fp32 [S, V] logprobs as their position chunks (joined
+    by the caller once it has let the logits go, so the two never coexist
+    with a third whole copy).
+
+    Every quantity is per position, so it is computed `chunk` positions at a
+    time: done whole, the log-probs, the top-k partition and the float32
+    full copy were each a [positions x vocab] array at once (12288 x 248320
+    on the 397B, 6-12 GB apiece) and ran a 96 GB box out of memory after the
+    forward (2026-10-13). Row-wise, so exact."""
+    idx_c, top_c, cap_c, full_c = [], [], [], []
+    for s0 in range(0, logits.shape[0], chunk):
+        lp = logits[s0:s0 + chunk] - lse[s0:s0 + chunk, None]
+        i = mx.argpartition(-lp, kth=k - 1, axis=-1)[:, :k]
+        t = mx.take_along_axis(lp, i, axis=-1)
+        c = mx.exp(t.astype(mx.float32)).sum(-1)
+        parts = [i.astype(mx.int32), t.astype(mx.float16), c]
+        if full:
+            parts.append(logits[s0:s0 + chunk].astype(mx.float32) - lse[s0:s0 + chunk, None])
+        mx.eval(*parts)
+        idx_c.append(parts[0])
+        top_c.append(parts[1])
+        cap_c.append(parts[2])
+        if full:
+            full_c.append(parts[3])
+        del lp, i, t, c, parts
+    idx, top, cap = (mx.concatenate(x, axis=0) for x in (idx_c, top_c, cap_c))
+    return idx, top, cap, full_c
+
+
+def _guard(a, need: int) -> dict:
+    """The cell's memory preflight (refused or paused before any load) and
+    the per-layer pressure watchdog the streamed walk runs (a.memory_check)."""
+    mem = memory.guard(need, "this streamed score", a.force_memory,
+                       lambda m: print(m, flush=True))
+    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory, mem,
+                                          lambda m: print(m, flush=True))
+    return mem
+
+
+def _load(a, mp: pathlib.Path, entry: dict):
+    """The model, lazily, through the family's declared runtime, with a
+    --tuned snapshot applied and --stream-ple installed -> (model, the
+    tuned record or None).
+
+    runtime_load: mlx_lm families behave exactly as before, incl. the
+    in-checkpoint model.py bundle (both runtimes honour model_file).
+    III.13: print what resolved. cpu_stream_load: only families whose
+    blocks are too big for the read to finish inside a GPU command buffer
+    (see runtime_load). It is NOT arithmetic-neutral, so it stays off for
+    families whose published numbers were measured without it."""
+    model, _ = runtime_load.load_for_family(
+        entry["family"], mp, lazy=True,
+        cpu_stream=entry.get("cpu_stream_load", False))
+    print(runtime_load.resolved_runtime_note(model), flush=True)
+    tuned = distill_export.apply_tuned_spec(model, mp, a.tuned)
+    if tuned:
+        print(f"tuned params applied: {tuned}", flush=True)
+    if a.stream_ple:
+        from vqlab.core.source import ple_stream
+        if not ple_stream.install_ple_stream(model, str(mp)):
+            print("[ple_stream] no sharded n-gram tables found", flush=True)
+    return model, tuned
+
+
+def _score_rows(a, mp: pathlib.Path, mt: str, entry: dict) -> None:
+    """--rows-from: a `generate` file's conversations through the teacher in
+    streamed passes of --rows-per-pass rows each and into the cache `fit
+    distill targets --text --student-template` writes (distill.cross_plan /
+    write_cross: the same rows, masks, dropped ids, buckets and valid/
+    split). A teacher larger than RAM reads its weights once per pass
+    instead of once per row. Each row is scored without its padding (its
+    length is its own) through each layer in turn, so its top-k is exactly
+    the one a pass over that row alone writes; the cache pads it to its row
+    length with loss weight 0, as every targets cache does. Every row
+    computes alone, so the identity's teacher batch is 1 (F87), and the
+    identity carries `streamed` (targets.MERGE_KEYS: never merged with a
+    resident split).
+
+    RESUME. A part (a split, or a bucket of one) an earlier run finished
+    under this identity is not scored again (CrossPlan.done). Every scored
+    row is kept under <out>.passes/ by its row_key, so a rerun after a
+    kill, with another --rows-per-pass or with rows
+    reordered or appended scores only the rows no pass file holds, as long
+    as the teacher and any --tuned run are at the same paths (row_key)."""
+    from mlx_lm.utils import load_tokenizer
+
+    from vqlab.family import version_stamp as numerics
+    from vqlab.fit import targets
+    buckets = targets.parse_buckets(a.buckets) if a.buckets else ()
+    if buckets and a.seq_len:
+        raise SystemExit("FAIL: --buckets gives the row lengths: drop --seq-len")
+    a.seq_len = a.seq_len or distill.DEFAULT_SEQ_LEN
+    a.student_template = a.student_template or str(mp)
+    a.top_k, a.batch_size, a.seed = a.save_topk, 1, None
+    plan = distill.cross_plan(a, load_tokenizer(mp), load_tokenizer(pathlib.Path(
+        a.student_template)), pathlib.Path(a.rows_from), pathlib.Path(a.out), None,
+        {"teacher": str(mp), "seed": None, "chat_wrapped": True, "streamed": True,
+         "score_chunk": _chunk(a)}, buckets)
+    lengths = [len(r) - 1 for _, r in plan.teacher_rows()]
+    if not lengths:
+        raise SystemExit(f"FAIL: {a.rows_from} has no conversation to score")
+    fixed, cfg = fixed_need(mp, tuned=a.tuned, stream_ple=a.stream_ple)
+    n = rows_per_pass(a, entry, lengths, fixed, cfg)
+    mem = _guard(a, fixed + rows_need(cfg, sorted(lengths)[-n:], top_k=a.save_topk))
+    model, tuned = _load(a, mp, entry)          # the numerics build and --tuned record
+    variant = entry["variant"]() if callable(entry.get("variant")) else None
+    plan.source.update(numerics=numerics.build(mt, family=entry["family"], model=model,
+                                               variant=variant), scorer_variant=variant)
+    del model
+    if tuned:
+        plan.source["tuned"] = tuned
+    if not entry["validated"]:
+        plan.source["unvalidated"] = True           # rule 5: never a training target
+    rows = plan.teacher_rows(plan.done(a.top_k))
+    stamp = {"teacher": str(mp), "numerics": plan.source["numerics"],
+             "score_chunk": _chunk(a), "top_k": a.save_topk, "tuned": tuned}
+    keys = [row_key(stamp, r) for _, r in rows]
+    work = pathlib.Path(a.out).with_name(pathlib.Path(a.out).name + PASSES_SUFFIX)
+    held = scored_rows(work)
+    # one forward per distinct row: duplicate conversations share a key
+    first = {k: i for i, k in reversed(list(enumerate(keys)))}
+    todo = sorted(i for k, i in first.items() if k not in held)
+    print(f"{len(rows)} rows to cache, {len(rows) - len(todo)} already scored, "
+          f"{len(todo)} to score in passes of up to {n} rows", flush=True)
+    _score_passes(a, mp, entry, [rows[i][1] for i in todo], [keys[i] for i in todo], n, work)
+    store = RowStore(scored_rows(work))
+    by_row = {padded.tobytes(): k for (padded, _), k in zip(rows, keys, strict=True)}
+
+    def topk(_start: int, batch: np.ndarray, _k: int):
+        """A teacher batch of one padded row -> its scored top-k, padded
+        to the row (the transform keeps only its answer span)."""
+        idx, top, mass, npos = store.get(by_row[batch[0].tobytes()])
+        pad = [(0, batch.shape[1] - idx.shape[0]), (0, 0)]
+        return mx.pad(idx, pad)[None], mx.pad(top, pad)[None], mass, npos
+
+    distill.write_cross(a, None, plan, mem, topk)
+    if work.exists():
+        shutil.rmtree(work)                # every row is in the cache now
+    from vqlab.records import provenance
+    print(json.dumps({"model": str(mp), "rows_from": a.rows_from, "rows": len(rows),
+                      "rows_per_pass": n, "out": a.out, "memory": mem,
+                      **provenance.scorer_record(mp, plan.source["numerics"])}), flush=True)
+
+
+def rows_per_pass(a, entry: dict, lengths: list[int], fixed: int, cfg: dict) -> int:
+    """--rows-per-pass, or by default: 1 for a one-row scorer, else the
+    most rows whose dearest pass (the N longest rows together) memory_need
+    prices within this machine (its RAM less the guard's headroom, capped
+    at the GPU's working set), printed. Pricing the N longest bounds every
+    pass of N rows, whichever rows a resume leaves, and grows with N, so a
+    binary search finds it. 1 when even one row is over (the guard then
+    refuses it, naming the price). More than one row for a one-row scorer
+    is refused. `fixed`, `cfg`: fixed_need's, read once by the caller."""
+    if a.rows_per_pass:
+        if a.rows_per_pass > 1 and not entry.get("multi_row"):
+            raise SystemExit(MULTI_ROW_ONLY)
+        return a.rows_per_pass
+    if not entry.get("multi_row") or not lengths:
+        return 1
+    room = min(memory.ram_bytes() - memory.HEADROOM_BYTES, memory.gpu_working_set_bytes())
+    desc = sorted(lengths, reverse=True)
+    lo, hi = 1, len(desc)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        fits = fixed + rows_need(cfg, desc[:mid], top_k=a.save_topk) <= room
+        lo, hi = (mid, hi) if fits else (lo, mid - 1)
+    print(f"--rows-per-pass {lo}: the most memory_need admits on this machine", flush=True)
+    return lo
+
+
+PASSES_SUFFIX = ".passes"   # <out>.passes/: scored rows' top-k until the cache is whole
+PASS_GLOB = "pass_*.safetensors"
+
+
+def row_key(stamp: dict, ids: list[int]) -> str:
+    """What one row's stored top-k was computed from (sha256): the teacher
+    PATH, its numerics build, the chunk, the top-k, the applied --tuned
+    record (what was loaded, with the run's path, not the spec that named
+    it) and the row's ids. Paths, not content hashes: a row is kept by a
+    rerun on the same paths (another machine mounting them identically
+    included), and a teacher or run moved elsewhere scores again.
+    --stream-ple is left out: it changes when PLE buffers are freed, not
+    the arithmetic (its help), so a row scored either way is the same row."""
+    h = hashlib.sha256(json.dumps(stamp, sort_keys=True, default=str).encode())
+    h.update(np.asarray(ids, np.int64).tobytes())
+    return h.hexdigest()
+
+
+def scored_rows(work: pathlib.Path) -> dict[str, pathlib.Path]:
+    """Every row key a finished pass file under `work` holds -> that file
+    (a partial file, a killed save, is not read)."""
+    held = {}
+    for f in sorted(work.glob(PASS_GLOB)) if work.exists() else ():
+        if not f.name.endswith(".partial.safetensors"):
+            for k in json.loads(read_header(f, metadata=True)["__metadata__"]["rows"]):
+                held[k] = f
+    return held
+
+
+def _score_passes(a, mp: pathlib.Path, entry: dict, ids: list[list[int]],
+                  keys: list[str], n: int, work: pathlib.Path) -> None:
+    """`ids` through streamed passes of `n` rows, each pass's top-k written
+    to its own file under `work` as it finishes (write_pass), so a kill
+    loses at most the pass in flight. Every pass loads the model itself (a
+    pass drops every layer it walks); nothing else holds it."""
+    work.mkdir(parents=True, exist_ok=True)
+    passes = range(0, len(ids), n)
+    for p, g in enumerate(passes):
+        model = _load(a, mp, entry)[0]
+        print(f"pass {p + 1}/{len(passes)}: {len(ids[g:g + n])} rows", flush=True)
+        write_pass(work, keys[g:g + n], row_logits_of(entry, model, ids[g:g + n], a),
+                   a.save_topk, _chunk(a), n)
+        del model
+        gc.collect()
+
+
+def write_pass(work: pathlib.Path, keys: list[str], logits: Iterator[mx.array],
+               top_k: int, chunk: int, n: int) -> None:
+    """One pass's rows' top-k (row_topk) saved whole as one file named for
+    its rows (topk_cache.save_safetensors_atomic): each row's indices and
+    logprobs under its own key (no concatenated copy), the row keys, each
+    row's captured-mass sum and positions and the pass's --rows-per-pass in
+    the metadata."""
+    arrays, mass, pos = {}, {}, {}
+    for k, lg in zip(keys, logits, strict=True):
+        i, t, cap, _ = row_topk(lg, mx.logsumexp(lg, axis=-1), top_k, chunk)
+        arrays[f"indices.{k}"], arrays[f"logprobs.{k}"] = i, t
+        mass[k], pos[k] = float(cap.sum().item()), cap.size
+        del lg, cap
+    name = hashlib.sha256("".join(keys).encode()).hexdigest()[:24]
+    topk_cache.save_safetensors_atomic(
+        work / f"pass_{name}.safetensors", arrays,
+        {"rows": json.dumps(keys), "mass": json.dumps(mass), "positions": json.dumps(pos),
+         "rows_per_pass": str(n)})
+
+
+class RowStore:
+    """Scored rows read back one pass file at a time: `get(key)` opens the
+    file holding the row (closing the one before), so the whole dataset's
+    top-k is never held; write_cross asks in plan order, which is pass
+    order for the rows one run scored."""
+
+    def __init__(self, where: dict[str, pathlib.Path]) -> None:
+        self.where = where
+        self.path: pathlib.Path | None = None
+        self.tensors: dict[str, mx.array] = {}
+        self.meta: dict = {}
+
+    def get(self, key: str) -> tuple[mx.array, mx.array, float, int]:
+        """(indices, logprobs, captured-mass sum, positions) of one row:
+        what a topk_cache.BatchTopK returns for it."""
+        f = self.where[key]
+        if f != self.path:
+            self.tensors = {}
+            self.path, self.tensors = f, mx.load(str(f))
+            md = read_header(f, metadata=True)["__metadata__"]
+            self.meta = {"mass": json.loads(md["mass"]), "positions": json.loads(md["positions"])}
+        return (self.tensors[f"indices.{key}"], self.tensors[f"logprobs.{key}"],
+                self.meta["mass"][key], self.meta["positions"][key])
+
+
+# flags a --rows-from pass refuses: each reads or writes ONE corpus row
+ROWS_REFUSE = ("kl_cache", "save_full", "kl_per_position", "route_record", "route_replay")
+
+
+def score():
+    # A 335 GiB teacher streamed through a 96 GB box sits at the edge: MLX's
+    # buffer cache holding freed allocations is enough to push it into swap,
+    # where the GPU command buffer then times out waiting on paging. Cap the
+    # cache so freed layer weights go back to the OS promptly.
+    mx.set_cache_limit(2 << 30)
+    a = _parser().parse_args()
     if a.route_record and a.route_replay:
         raise SystemExit("FAIL: --route-record and --route-replay are one each per run")
+    if a.rows_from:
+        bad = [f"--{f.replace('_', '-')}" for f in ROWS_REFUSE if getattr(a, f)]
+        if bad:
+            raise SystemExit("FAIL: --rows-from writes a targets cache; "
+                             + ", ".join(bad) + " read or write one corpus row")
+        if not a.save_topk or not a.out:
+            raise SystemExit("FAIL: --rows-from writes a targets cache: give --save-topk "
+                             "and --out")
+    elif (a.student_template or a.buckets or a.seq_len or a.include_capped or a.drop_ids
+          or a.rows_per_pass):
+        raise SystemExit("FAIL: --seq-len, --buckets, --student-template, --include-capped, "
+                         "--drop-ids and --rows-per-pass shape --rows-from's rows; give "
+                         "--rows-from")
+    if a.rows_per_pass < 0:
+        raise SystemExit("FAIL: --rows-per-pass: give 0 (the most that fits) or a row count")
 
     from mlx_lm.utils import load_tokenizer
     mp = pathlib.Path(a.model)
@@ -519,29 +900,16 @@ def score():
                          "it has never reproduced a direct forward). Pass "
                          "--allow-unvalidated to run it anyway; the record "
                          "will be stamped.")
-    # Load via the family's declared runtime (runtime_load; mlx_lm families
-    # behave exactly as before, incl. the in-checkpoint model.py bundle —
-    # both runtimes honour model_file). III.13: print what resolved.
-    # cpu_stream_load: only families whose blocks are too big for the read to
-    # finish inside a GPU command buffer (see runtime_load). It is NOT
-    # arithmetic-neutral, so it stays off for families whose published
-    # numbers were measured without it.
-    mem = memory.guard(memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
-                                   a.stream_ple),
-                       "this streamed score", a.force_memory, lambda m: print(m, flush=True))
-    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory, mem,
-                                          lambda m: print(m, flush=True))
-    model, config = runtime_load.load_for_family(
-        entry["family"], mp, lazy=True,
-        cpu_stream=entry.get("cpu_stream_load", False))
-    print(runtime_load.resolved_runtime_note(model), flush=True)
-    tuned = distill_export.apply_tuned_spec(model, mp, a.tuned)
-    if tuned:
-        print(f"tuned params applied: {tuned}", flush=True)
-    if a.stream_ple:
-        from vqlab.core.source import ple_stream
-        if not ple_stream.install_ple_stream(model, str(mp)):
-            print("[ple_stream] no sharded n-gram tables found", flush=True)
+    if a.rows_from:
+        from vqlab.fit.vq_train import DistillError
+        try:
+            _score_rows(a, mp, mt, entry)
+        except DistillError as e:
+            raise SystemExit(f"FAIL: {e}") from e
+        return
+    mem = _guard(a, memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
+                                a.stream_ple))
+    model, tuned = _load(a, mp, entry)
     probe = None
     if a.route_record or a.route_replay:
         probe = routing.Probe(
@@ -570,7 +938,7 @@ def score():
             json.loads(cmeta.read_text()) if cmeta.exists() else {}, build,
             allow=a.allow_build_mismatch)
 
-    logits = entry["fn"](model, ids, a)
+    logits = next(row_logits_of(entry, model, [ids], a))
     if probe is not None and a.route_replay:
         probe.check_consumed()
     if probe is not None and a.route_record:
@@ -721,32 +1089,7 @@ def score():
         C_ = _chunk(a)
         outd = pathlib.Path(a.out or (mp.name + "_topk"))
         outd.mkdir(parents=True, exist_ok=True)
-        # Every quantity below is per position, so it is computed C_ positions
-        # at a time: done whole, the log-probs, the top-k partition and the
-        # float32 full copy were each a [positions x vocab] array at once
-        # (12288 x 248320 on the 397B, 6-12 GB apiece) and ran a 96 GB box out
-        # of memory after the forward (2026-10-13). Row-wise, so exact.
-        idx_c, top_c, cap_c, full_c = [], [], [], []
-        for s0 in range(0, logits.shape[0], C_):
-            lp = logits[s0:s0 + C_] - lse[s0:s0 + C_, None]
-            i = mx.argpartition(-lp, kth=a.save_topk - 1, axis=-1)[:, : a.save_topk]
-            t = mx.take_along_axis(lp, i, axis=-1)
-            # Captured mass = the share of the teacher's probability the stored
-            # top-k holds. KL over top-k omits the rest, so this is the number
-            # that says how much the truncation matters. kl_damage.py records it
-            # on every cache; this streamed path did not, and on 2026-09-23 it
-            # had to be reconstructed from the stored logprobs for the paper.
-            c = mx.exp(t.astype(mx.float32)).sum(-1)
-            parts = [i.astype(mx.int32), t.astype(mx.float16), c]
-            if a.save_full:
-                parts.append(logits[s0:s0 + C_].astype(mx.float32) - lse[s0:s0 + C_, None])
-            mx.eval(*parts)
-            idx_c.append(parts[0]); top_c.append(parts[1]); cap_c.append(parts[2])
-            if a.save_full:
-                full_c.append(parts[3])
-            del lp, i, t, c, parts
-        idx, top, cap = (mx.concatenate(x, axis=0) for x in (idx_c, top_c, cap_c))
-        del idx_c, top_c, cap_c
+        idx, top, cap, full_c = row_topk(logits, lse, a.save_topk, C_, a.save_full)
         captured = float(cap.mean())
         mx.save_safetensors(str(outd / "teacher_topk.safetensors"),
                             {"indices": idx[None], "logprobs": top[None]})

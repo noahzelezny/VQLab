@@ -83,7 +83,7 @@ from vqlab import config
 from vqlab.core.artifacts.artifact import moe_layout, text_config
 from vqlab.core.box import memory
 from vqlab.core.box.device import default_device
-from vqlab.core.source import mem_estimate
+from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.fit import (
     cross_template,
     distill_export,
@@ -396,18 +396,71 @@ def _score_text(a, model, text: Path, out: Path, n_train: int | None,
 
 
 def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
-                 common: dict, mem: dict, buckets: tuple[int, ...] = ()) -> None:
+                 common: dict, mem: dict, buckets: tuple[int, ...] = (),
+                 topk: topk_cache.BatchTopK | None = None) -> None:
     """targets --text --student-template: each conversation scored by the
     teacher under its own template and cached on the student's rows
     (fit/cross_template.py), one conversation per row, prompt and framing
     masked out, the teacher's extra ids dropped; training rows, then the
     held-out ones as valid/. With `buckets` each split is length-bucketed
     (targets.py: one cache per bucket, every conversation whole or
-    dropped, then the split's buckets.json)."""
+    dropped, then the split's buckets.json). `topk` replaces the teacher
+    forward of each batch (topk_cache.BatchTopK)."""
     from mlx_lm.utils import load_tokenizer
+    stok = load_tokenizer(Path(a.student_template))
+    write_cross(a, model, cross_plan(a, tok, stok, text, out, n_train, common, buckets),
+                mem, topk)
+
+
+@dataclasses.dataclass
+class CrossSplit:
+    """One split of a cross-template targets pass: its dir, its rows (one
+    length, or bucketed) and the (dir, row length, rows, teacher batch)
+    parts its caches are scored from."""
+    d: Path
+    split: str
+    what: str
+    rows: cross_template.Rows | cross_template.BucketedRows
+    parts: list[tuple[Path, int, cross_template.Rows, int]]   # dir, row length, rows, batch
+    note: str
+
+
+@dataclasses.dataclass
+class CrossPlan:
+    """A cross-template targets pass before any teacher forward: the source
+    identity, the dropped teacher ids, the splits and their buckets."""
+    source: dict
+    drop: np.ndarray
+    splits: list[CrossSplit]
+    buckets: tuple[int, ...]
+
+    def done(self, top_k: int) -> set[Path]:
+        """The parts an earlier run finished under this plan's identity
+        (targets.split_done, which refuses any other content in their
+        place): their rows need no teacher forward."""
+        return {part for sp in self.splits for part, seq, r, batch in sp.parts
+                if r.spans and targets.split_done(part, targets.split_identity(
+                    self.source, sp.split, seq, top_k, batch), len(r.spans))}
+
+    def teacher_rows(self, skip: frozenset[Path] | set[Path] = frozenset()
+                     ) -> list[tuple[np.ndarray, list[int]]]:
+        """Every part's teacher rows in the order write_cross scores them,
+        each as (the padded row a teacher batch holds, its ids without the
+        padding): a row is its prompt and the answer tokens its span keeps
+        (t0 + 1 + n ids), so a forward over the second computes no padded
+        position. The parts in `skip` are left out."""
+        return [(r.teacher[i], r.teacher[i, :t0 + n + 1].tolist())
+                for sp in self.splits for part, _, r, _ in sp.parts if part not in skip
+                for i, (t0, _, n) in enumerate(r.spans)]
+
+
+def cross_plan(a, tok, stok, text: Path, out: Path, n_train: int | None, common: dict,
+               buckets: tuple[int, ...] = ()) -> CrossPlan:
+    """The rows of `_score_cross` and the identity their caches carry,
+    built from the tokenizers alone (nothing loaded): the training split,
+    then the held-out one (none when the file holds none)."""
     selfgen.warn_unanswered(text, _log)
     student_dir = Path(a.student_template)
-    stok = load_tokenizer(student_dir)
     drop = cross_template.drop_ids(tok, stok, parse_ranges(a.drop_ids or ""))
     _log(f"{len(drop)} teacher ids are dropped from the top-k: {drop.tolist()[:10]}")
     source = {**common, "source": targets.SCORED_TEXT, "text_sha256": sha256_file(text),
@@ -426,6 +479,7 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
         recs, capped = selfgen.finished_answers(text)
     if capped:      # in the identity only when some were left out: older caches still match
         source["capped_answers_skipped"] = len(capped)
+    splits = []
     for d, holdout in ((out, False), (out / targets.VALID, True)):
         what = f"{d.name} ({'held-out' if holdout else 'training'})"
         split = targets.VALID if holdout else "train"
@@ -460,17 +514,29 @@ def _score_cross(a, model, tok, text: Path, out: Path, n_train: int | None,
                        f"{'' if a.include_capped else '; --include-capped keeps them'}")
         if buckets:      # the split's, once, not each bucket's
             _log(f"{d}: {capped_note}")
-        _write_cross_parts(a, model, parts, source, split, what, drop, mem,
-                           "" if buckets else f" ({capped_note})")
-        if buckets:
-            targets.write_manifest(d, source, buckets,
-                                   {b: len(r.spans) for b, r in rows.rows.items()},
-                                   rows.too_long, rows.longest_dropped, rows.refused)
-            _log(f"{d}: {targets.BUCKETS} written")
+        splits.append(CrossSplit(d, split, what, rows, parts,
+                                 "" if buckets else f" ({capped_note})"))
+    return CrossPlan(source, drop, splits, buckets)
+
+
+def write_cross(a, model, plan: CrossPlan, mem: dict,
+                topk: topk_cache.BatchTopK | None = None) -> None:
+    """Every split of `plan` scored into its caches, a bucketed split's
+    manifest written after its buckets."""
+    for sp in plan.splits:
+        _write_cross_parts(a, model, sp.parts, plan.source, sp.split, sp.what, plan.drop,
+                           mem, sp.note, topk)
+        if plan.buckets:
+            r = sp.rows
+            targets.write_manifest(sp.d, plan.source, plan.buckets,
+                                   {b: len(x.spans) for b, x in r.rows.items()},
+                                   r.too_long, r.longest_dropped, r.refused)
+            _log(f"{sp.d}: {targets.BUCKETS} written")
 
 
 def _write_cross_parts(a, model, parts: list, source: dict, split: str, what: str,
-                       drop, mem: dict, note: str) -> None:
+                       drop, mem: dict, note: str,
+                       topk: topk_cache.BatchTopK | None = None) -> None:
     """Each (dir, row length, rows, teacher batch) of a cross-template
     split scored into its cache: one part, or one per length bucket (an
     empty bucket has none); `note` joins each part's log line."""
@@ -487,7 +553,7 @@ def _write_cross_parts(a, model, parts: list, source: dict, split: str, what: st
                 m["batch_sums"], w))
         _report(part, targets.write_split(model, part, identity, len(r.spans),
                                           lambda r=r: r.teacher, _forward_progress,
-                                          *_split_watch(a, mem), student))
+                                          *_split_watch(a, mem), student, topk))
 
 
 def _score_selfgen(a, model, tok, out: Path, n_train: int, n_valid: int,
@@ -1231,18 +1297,26 @@ def _targets_args(t: argparse.ArgumentParser) -> None:
                    help="score this `generate` file instead of self-generating "
                         "(training rows from its conversations, valid/ from its "
                         "held-out ones)")
-    t.add_argument("--buckets", default=None, metavar="S1,S2,...",
-                   help="with --student-template: length-bucketed caches, one per row "
-                        "length (replaces --seq-len); each conversation whole in the "
-                        "smallest that holds it, longer than the largest dropped and "
-                        "counted, never clipped; --batch-size is the teacher's rows at "
-                        "the shortest, max(1, batch x shortest // size) at the others")
     t.add_argument("--score-chunk", type=int, default=0, metavar="N",
                    help="score each row as a prefill of N-token pieces through the "
                         "teacher's own KV cache (memory: weights + the cache + one "
                         "piece's forward, not the whole row's); 0 = one pass. Part of the "
                         "cache's identity (a rerun into --out at another chunk is refused); "
                         "the same forward in pieces, so targets-merge joins any chunks")
+    add_cross_args(t, "; --batch-size is the teacher's rows at the shortest, max(1, "
+                      "batch x shortest // size) at the others")
+
+
+def add_cross_args(t: argparse.ArgumentParser, batching: str = "") -> None:
+    """The cross-template flags of `targets --text` (fit/cross_template.py),
+    shared with `score stream-score --rows-from`, which writes the same
+    caches from streamed teacher passes; `batching` ends --buckets' help
+    with how the command batches the teacher per bucket."""
+    t.add_argument("--buckets", default=None, metavar="S1,S2,...",
+                   help="with --student-template: length-bucketed caches, one per row "
+                        "length (replaces --seq-len); each conversation whole in the "
+                        "smallest that holds it, longer than the largest dropped and "
+                        "counted, never clipped" + batching)
     t.add_argument("--student-template",
                    help="with --text: a student model dir whose chat template the "
                         "cache's rows use (the teacher scores under its own; one "

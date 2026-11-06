@@ -55,6 +55,10 @@ Progress = Callable[[int, int], None]
 # a teacher batch's top-k rewritten before it is saved: (first row, indices,
 # logprobs) -> (indices, logprobs, per-batch sums the cache meta totals)
 Transform = Callable[[int, mx.array, mx.array], tuple[mx.array, mx.array, dict[str, float]]]
+# a teacher batch's top-k computed by something other than one resident
+# forward (stream-score scores its rows in streamed passes first): (first
+# row, the batch's rows, k) -> what _batch_topk returns
+BatchTopK = Callable[[int, np.ndarray, int], tuple[mx.array, mx.array, float, int]]
 
 
 @dataclass(frozen=True)
@@ -185,6 +189,23 @@ def mapped(path: Path, key: str) -> np.ndarray:
                      shape=tuple(t["shape"]))
 
 
+def save_safetensors_atomic(path: Path, tensors: dict[str, mx.array],
+                            metadata: dict[str, str] | None = None) -> None:
+    """`tensors` saved to `path` whole or not at all: written beside it as
+    <stem>.partial.safetensors and renamed in, the partial removed if the
+    save fails. Not util.fs.atomic_path: its temp name ends in .tmp, and
+    mx.save_safetensors appends .safetensors to any other suffix, so the
+    file it writes is not the one atomic_path renames."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.stem}.partial.safetensors")
+    try:
+        mx.save_safetensors(str(tmp), tensors, metadata=metadata or {})
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _batch_file(work: Path, start: int) -> Path:
     return work / BATCH_DIR / f"rows_{start:08d}.safetensors"
 
@@ -192,12 +213,14 @@ def _batch_file(work: Path, start: int) -> Path:
 def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Path,
                   progress: Progress | None = None,
                   check: Callable[[], None] | None = None,
-                  transform: Transform | None = None, chunk: int = 0
+                  transform: Transform | None = None, chunk: int = 0,
+                  topk: BatchTopK | None = None
                   ) -> tuple[list[Path], float, dict[str, float]]:
     """The teacher pass of `write_sharded`: each batch's top-k (rewritten by
     `transform` when given) saved whole under `work`/batches, a batch
     already there kept (a killed pass resumes); `check()` runs before each
-    batch computed (a memory watchdog); `chunk` is `_batch_topk`'s ->
+    batch computed (a memory watchdog); `chunk` is `_batch_topk`'s; `topk`,
+    when given, computes each batch's top-k instead of the model ->
     (the batch files in row order, captured mass, the transform's sums over every batch)."""
     (Path(work) / BATCH_DIR).mkdir(parents=True, exist_ok=True)
     files, mass, n_pos, sums = [], 0.0, 0, {}
@@ -206,14 +229,13 @@ def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Pa
         if not f.exists():
             if check is not None:
                 check()
-            idx, lp, m, n = _batch_topk(model, rows[s:s + batch_size], top_k, chunk)
+            idx, lp, m, n = (topk(s, rows[s:s + batch_size], top_k) if topk is not None
+                             else _batch_topk(model, rows[s:s + batch_size], top_k, chunk))
             got = transform(s, idx, lp) if transform is not None else (idx, lp, {})
             idx, lp = got[0], got[1]
             md = {"mass": repr(m), "positions": str(n),
                   **{f"sum.{k}": repr(v) for k, v in got[2].items()}}
-            tmp = f.with_name(f"{f.stem}.partial.safetensors")   # mlx keeps this suffix
-            mx.save_safetensors(str(tmp), {"indices": idx, "logprobs": lp}, metadata=md)
-            tmp.replace(f)
+            save_safetensors_atomic(f, {"indices": idx, "logprobs": lp}, md)
             del idx, lp
         md = read_header(f, metadata=True)["__metadata__"]
         mass, n_pos = mass + float(md["mass"]), n_pos + int(md["positions"])
@@ -229,7 +251,8 @@ def score_batches(model, rows: np.ndarray, top_k: int, batch_size: int, work: Pa
 def write_sharded(model, rows: np.ndarray, top_k: int, batch_size: int, out: Path,
                   meta: dict, progress: Progress | None = None,
                   check: Callable[[], None] | None = None,
-                  transform: Transform | None = None, chunk: int = 0) -> dict:
+                  transform: Transform | None = None, chunk: int = 0,
+                  topk: BatchTopK | None = None) -> dict:
     """`teacher_topk` + `write`, one batch at a time (`score_batches`), the
     cache file then assembled from the batch files by copying bytes and
     the batches removed. `transform` rewrites each batch's top-k before it
@@ -237,10 +260,10 @@ def write_sharded(model, rows: np.ndarray, top_k: int, batch_size: int, out: Pat
     file is `rows` either way, so a transform that moves positions onto
     other rows is paired with a caller that rewrites TOKENS after. Returns
     the meta written. `chunk` > 0 scores each batch as a prefill
-    (`_batch_topk`)."""
+    (`_batch_topk`); `topk` is `score_batches`'."""
     out = Path(out)
     files, mass, sums = score_batches(model, rows, top_k, batch_size, out, progress, check,
-                                      transform, chunk)
+                                      transform, chunk, topk)
     _concat_safetensors(out / TOPK, files, ("indices", "logprobs"))
     for f in files:
         f.unlink()

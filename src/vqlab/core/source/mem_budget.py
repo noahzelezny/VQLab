@@ -17,6 +17,7 @@ budget has to be per BLOCK.
 """
 import gc
 import time
+from collections.abc import Callable, Iterable, Iterator
 
 import mlx.core as mx
 import mlx.utils
@@ -106,3 +107,65 @@ def qwen3_5_chunks(blk, cache, h, chunk: int) -> list:
                 else create_attention_mask(hc, cache))
         parts.append(blk(hc, mask=mask, cache=cache))
     return parts
+
+
+def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: float,
+                forward: Callable[[object, object, mx.array], list[mx.array]],
+                check: Callable[[], None] | None = None) -> list[mx.array]:
+    """`stream_layers` over several rows at once: every row passes a layer
+    before the next layer loads, so N rows cost one read of the weights.
+
+    `hs` holds each row's activations and `caches[r]` row r's per-layer
+    caches (one make_cache() each, built before any layer is dropped).
+    Both lists are emptied here, so the walk holds the only references. At
+    layer i, row r runs `forward(blk, its layer-i cache, its activations)`
+    (the family's chunk loop over that row), is concatenated and evaluated,
+    and then its INPUT activations and its layer cache are dropped before
+    the next row starts: between layers the pass holds one activation array
+    per row plus the one row in flight, which is what
+    stream_score.memory_need prices. Rows never meet in one array, so each
+    row's computation is exactly its one-row walk's and N rows change no
+    rounding. Returns the final activations, one per row."""
+    per_layer = [[c[i] for c in caches] for i in range(len(core.layers))]
+    caches.clear()
+    rows = list(hs)
+    hs.clear()
+
+    def rows_through(blk, layer_caches: list, ins: list) -> list[list[mx.array]]:
+        out = []
+        for r in range(len(ins)):
+            parts = forward(blk, layer_caches[r], ins[r])
+            out.append(mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0])
+            mx.eval(out[-1])
+            ins[r] = None                    # this row's input: no longer needed
+            layer_caches[r] = None
+            del parts
+        return [out]
+    return stream_layers(core, per_layer, rows, lazy_over_gb, rows_through, check)
+
+
+def row_logits(hs: Iterable[mx.array], chunk: int,
+               project: Callable[[mx.array], mx.array]) -> Iterator[mx.array]:
+    """Each row's fp32 logits [S_r, V] after the stack, yielded in row
+    order and computed only when asked for: `project(h)` (the family's
+    final norm and head) runs `chunk` positions at a time, the size the
+    model is normally run at, since a whole-sequence projection is the
+    largest length-scaling op of the pass. A row's activations are released
+    as its logits are made (a list passed in is emptied), so at most one
+    row's logits exist unless the caller keeps them."""
+    rows = list(hs)
+    if isinstance(hs, list):
+        hs.clear()                           # the walk holds the only references
+    for r in range(len(rows)):
+        h, rows[r] = rows[r], None
+        S = h.shape[1]
+        lg = []
+        for s0 in range(0, S, chunk):
+            lg.append(project(h[:, s0:min(s0 + chunk, S)]).astype(mx.float32)[0])
+            mx.eval(lg[-1])
+        out = mx.concatenate(lg, axis=0) if len(lg) > 1 else lg[0]
+        # nothing but the row's logits may stay in the suspended frame: the
+        # chunk list beside them would be a second whole [S, V] fp32 copy
+        del h, lg
+        yield out
+        del out

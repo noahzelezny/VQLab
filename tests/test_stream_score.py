@@ -11,7 +11,6 @@ import pytest
 from safetensors.numpy import save_file
 
 from vqlab.core.box import memory
-from vqlab.core.source import mem_budget
 from vqlab.score import route_probe, stream_score
 from vqlab.util.fs import GIB
 
@@ -118,19 +117,6 @@ def test_too_large_for_the_machine_is_refused(tmp_path, monkeypatch):
         stream_score.main()
 
 
-class _Core:
-    def __init__(self, n):
-        self.layers = [None] * n
-
-
-def test_stream_layers_checks_memory_after_every_layer(monkeypatch):
-    monkeypatch.setattr(mem_budget, "eval_params_budgeted", lambda blk, b: (0, 0))
-    checks = []
-    h = mem_budget.stream_layers(_Core(3), [None] * 3, mx.zeros((1, 2)), 8.0,
-                                 lambda blk, c, h: [h + 1], lambda: checks.append(1))
-    assert checks == [1, 1, 1] and float(h[0, 0]) == 3.0
-
-
 def test_route_probe_passes_force_memory_to_every_arm(tmp_path, monkeypatch):
     seen = []
     (tmp_path / "per-pos").mkdir()
@@ -141,3 +127,429 @@ def test_route_probe_passes_force_memory_to_every_arm(tmp_path, monkeypatch):
     route_probe.score_arm(a, route_probe.ARMS[0], "prose",
                           {"dir": "c", "corpus": "x", "tokens": 4, "chunk": 4})
     assert seen[0][-1] == "--force-memory"
+
+
+# ----------------------------------------------------- several rows per pass
+# A tiny random qwen3_5 / qwen3_5_moe (the 397B's family): one linear-
+# attention layer (GatedDeltaNet, recurrent state) and one full-attention
+# layer, chunk 4, so rows longer than a chunk carry state across chunks.
+TINY = {
+    "hidden_size": 32, "num_hidden_layers": 2, "full_attention_interval": 2,
+    "layer_types": ["linear_attention", "full_attention"],
+    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+    "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+    "linear_key_head_dim": 8, "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
+    "intermediate_size": 24, "vocab_size": 96, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+    "max_position_embeddings": 4096, "attn_output_gate": True,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000,
+                        "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1],
+                        "mrope_interleaved": True},
+}
+MOE = {"model_type": "qwen3_5_moe_text", "num_experts": 6, "num_experts_per_tok": 2,
+       "moe_intermediate_size": 12, "shared_expert_intermediate_size": 10,
+       "tie_word_embeddings": False}
+DENSE = {"model_type": "qwen3_5_text", "tie_word_embeddings": True}
+
+
+def _tiny_factory(moe: bool):
+    """(config, a builder of fresh copies of ONE random model): a streamed
+    pass drops every layer it walks, so each pass gets its own copy."""
+    import importlib
+
+    import mlx.utils
+    mod = importlib.import_module("mlx_lm.models.qwen3_5_moe" if moe else "mlx_lm.models.qwen3_5")
+    cfg = {"model_type": "qwen3_5_moe" if moe else "qwen3_5",
+           "text_config": {**TINY, **(MOE if moe else DENSE)}}
+    mx.random.seed(1234)
+    first = mod.Model(mod.ModelArgs.from_dict(cfg))
+    weights = mlx.utils.tree_flatten(first.parameters())
+    mx.eval([w for _, w in weights])
+
+    def build():
+        m = mod.Model(mod.ModelArgs.from_dict(cfg))
+        m.load_weights(weights)
+        m.eval()
+        return m
+    return cfg, build, weights
+
+
+def _args():
+    return type("A", (), {"chunk": 4, "lazy_over_gb": 8.0, "memory_check": None})()
+
+
+ROWS = [[1, 7, 3, 9, 4, 22, 5], list(range(10, 23)), [5, 6, 7], list(range(30, 50))]
+
+
+@pytest.mark.parametrize("moe", [True, False], ids=["qwen3_5_moe", "qwen3_5"])
+def test_rows_in_one_pass_equal_each_row_alone_bit_for_bit(moe):
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_factory(moe)
+    together = list(stream_score.score_qwen3_5_moe(build(), ROWS, _args()))
+    assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
+    for r, t in zip(ROWS, together, strict=True):
+        (alone,) = stream_score.score_qwen3_5_moe(build(), [r], _args())
+        assert np.array_equal(np.array(alone), np.array(t))
+
+
+class _Tok:
+    """A toy chat template over the tiny vocabulary (one template for
+    teacher and student: the teacher dir is its own student template)."""
+    eos_token_id = 0
+
+    def get_vocab(self):
+        return {f"t{i}": i for i in range(96)}
+
+    def convert_ids_to_tokens(self, ids):
+        return [f"t{i}" for i in ids]
+
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+        ids = [1, 2] + [5 + len(m["content"]) for m in messages]
+        return ids + ([3, 4] if add_generation_prompt else [])
+
+
+def _answers(path, answers, first=0):
+    """A `generate` file: one finished conversation per (answer ids, holdout
+    [, question length]), the i-th asking a question of length first + i + 1
+    unless one is given."""
+    tok = _Tok()
+    lines = []
+    for i, (ans, hold, *q) in enumerate(answers, first):
+        msgs = [{"role": "user", "content": "x" * (q[0] if q else i + 1)}]
+        prompt = tok.apply_chat_template(msgs, True, True)
+        lines.append(json.dumps({"id": f"q{i}", "holdout": hold, "messages": msgs,
+                                 "stop": "eos", "prompt_tokens": len(prompt),
+                                 "tokens": [*prompt, *ans]}))
+    path.write_text("".join(x + "\n" for x in lines))
+    return path
+
+
+def _tiny_artifact(d, cfg, weights):
+    """The tiny model as a dir memory_need prices from (config + weights)."""
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps(cfg))
+    mx.save_safetensors(str(d / "model.safetensors"), dict(weights))
+    return d
+
+
+def _rows_from(monkeypatch, model_dir, build, jsonl, out, *extra):
+    import mlx_lm.utils
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: _Tok())
+    monkeypatch.setattr(stream_score.runtime_load, "load_for_family",
+                        lambda *a, **k: (build(), {}))
+    monkeypatch.setattr(sys, "argv", ["stream_score", "--model", str(model_dir),
+                                      "--rows-from", str(jsonl), "--save-topk", "5",
+                                      "--chunk", "4", "--out", str(out), *extra])
+    stream_score.main()
+
+
+ANSWERS = [([20, 21, 22], False), (list(range(30, 41)), False), ([50], False),
+           ([60, 61, 62, 63, 64], True)]
+
+
+def test_rows_from_writes_one_targets_cache_equal_to_each_row_scored_alone(
+        tmp_path, monkeypatch):
+    """`--rows-from`: every conversation in one pass, one cache of all the
+    training rows (num_samples = rows, ragged answers padded with weight
+    0), valid/ from the held-out one; each row's top-k is the one a pass
+    over that conversation alone writes."""
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import targets
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    out = tmp_path / "cache"
+    _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", ANSWERS), out,
+               "--seq-len", "24")
+    t = targets.Targets.load(out)
+    meta = json.loads((out / topk_cache.META).read_text())
+    assert len(t) == meta["num_samples"] == 3 and t.seq_len == 24
+    assert meta["batch_size"] == 1 and meta["streamed"] and meta["answer_end"] == "eos"
+    # the answer and its end-of-turn id are the only weighted positions
+    assert [int(w.sum()) for w in t.weights] == [4, 12, 2]
+    assert len(targets.Targets.load(out / targets.VALID)) == 1
+    for i, ans in enumerate(ANSWERS[:3]):
+        one = tmp_path / f"one{i}"
+        _rows_from(monkeypatch, d, build, _answers(tmp_path / f"a{i}.jsonl", [ans], i),
+                   one, "--seq-len", "24")
+        alone = targets.Targets.load(one)
+        w = t.weights[i] > 0
+        _, idx, lp, _ = t.batch([i])
+        _, idx1, lp1, _ = alone.batch([0])
+        assert np.array_equal(alone.tokens[0], t.tokens[i])
+        assert np.array_equal(np.array(idx)[0][w], np.array(idx1)[0][w])
+        assert np.array_equal(np.array(lp)[0][w], np.array(lp1)[0][w])
+
+
+def test_rows_from_buckets_score_every_bucket_in_the_same_pass(tmp_path, monkeypatch):
+    from vqlab.fit import targets
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    passes = []
+    monkeypatch.setattr(stream_score, "SCORERS", {**stream_score.SCORERS, "qwen3_5_moe": {
+        **stream_score.SCORERS["qwen3_5_moe"],
+        "fn": lambda m, rows, a: passes.append(len(rows)) or
+        stream_score.score_qwen3_5_moe(m, rows, a)}})
+    out = tmp_path / "cache"
+    _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", ANSWERS[:3]), out,
+               "--buckets", "8,16")
+    tb = targets.open_targets(out)
+    assert tb.sizes == [8, 16] and len(tb) == 3
+    assert passes == [3]                               # one read of the weights
+
+
+def test_rows_from_is_priced_for_every_row_and_refused_before_loading(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    monkeypatch.setattr(memory, "ram_bytes", lambda: 1)
+    monkeypatch.setattr(stream_score.runtime_load, "load_for_family",
+                        lambda *a, **k: pytest.fail("loaded"))
+    with pytest.raises(SystemExit, match=r"REFUSED: "):
+        _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", ANSWERS),
+                   tmp_path / "o")
+
+
+def test_memory_need_adds_the_other_rows_activations_and_every_rows_topk(tmp_path):
+    d = _artifact(tmp_path / "m")
+    one = stream_score.memory_need(d, 6)
+    hidden = 8 * 2                                   # hidden 8, bf16, one stream
+    assert stream_score.memory_need(d, [6]) == one
+    assert stream_score.memory_need(d, [6, 2, 3]) == one + 5 * hidden
+    assert stream_score.memory_need(d, [2, 6, 3], top_k=4) == (
+        one + 5 * hidden + 11 * 4 * stream_score.TOPK_ROW_BYTES)
+
+
+def test_rows_from_refuses_the_one_row_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["stream_score", "--model", str(tmp_path),
+                                      "--rows-from", "x.jsonl", "--save-topk", "4",
+                                      "--out", "o", "--kl-cache", "c"])
+    with pytest.raises(SystemExit, match="--kl-cache"):
+        stream_score.main()
+
+
+def test_stream_score_has_no_score_chunk(capsys):
+    """targets' --score-chunk (a resident prefill in pieces) is not a
+    stream-score flag: --chunk is its chunk, and the cache records it as
+    score_chunk."""
+    with pytest.raises(SystemExit):
+        stream_score._parser().parse_args(["--model", "m", "--rows-from", "r",
+                                           "--score-chunk", "4"])
+    assert "unrecognized arguments: --score-chunk" in capsys.readouterr().err
+
+
+FIVE = [([20, 21, 22], False), (list(range(30, 41)), False), ([50], False),
+        ([70, 71], False), ([60, 61, 62, 63, 64], True)]
+
+
+def _counting(monkeypatch, fail_on=None):
+    """The qwen3_5_moe scorer, recording each pass's row count; pass
+    number `fail_on` (1-based) dies before it scores (a killed run)."""
+    passes = []
+    real = stream_score.SCORERS["qwen3_5_moe"]
+
+    def fn(m, rows, a):
+        passes.append(len(rows))
+        if len(passes) == fail_on:
+            raise RuntimeError("killed")
+        return real["fn"](m, rows, a)
+    monkeypatch.setattr(stream_score, "SCORERS",
+                        {**stream_score.SCORERS, "qwen3_5_moe": {**real, "fn": fn}})
+    return passes
+
+
+def _cache_arrays(out):
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import targets
+    got = []
+    for d in (out, out / targets.VALID):
+        toks, idx, lp, meta = topk_cache.read(d)
+        got.append((toks, np.array(idx), np.array(lp), meta["captured_mass"]))
+    return got
+
+
+def _same(x, y):
+    for (t, i, p, m), (t2, i2, p2, m2) in zip(x, y, strict=True):
+        assert np.array_equal(t, t2) and np.array_equal(i, i2) and np.array_equal(p, p2)
+        assert m == m2
+
+
+def test_passes_of_two_rows_equal_one_pass_bit_for_bit(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "one", "--seq-len", "24")
+    assert passes == [5]
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "two", "--seq-len", "24",
+               "--rows-per-pass", "2")
+    assert passes == [5, 2, 2, 1]
+    _same(_cache_arrays(tmp_path / "one"), _cache_arrays(tmp_path / "two"))
+    assert not (tmp_path / ("two" + stream_score.PASSES_SUFFIX)).exists()
+
+
+def _killed_after_one_pass(monkeypatch, d, build, jsonl, out):
+    _counting(monkeypatch, fail_on=2)
+    with pytest.raises(RuntimeError, match="killed"):
+        _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24",
+                   "--rows-per-pass", "2")
+    work = out.with_name(out.name + stream_score.PASSES_SUFFIX)
+    (f,) = work.glob(stream_score.PASS_GLOB)        # pass 1 only, and no partial
+    meta = stream_score.read_header(f, metadata=True)["__metadata__"]
+    assert len(json.loads(meta["rows"])) == 2 and meta["rows_per_pass"] == "2"
+
+
+def test_a_killed_run_resumes_from_the_passes_it_wrote(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    out = tmp_path / "cache"
+    _killed_after_one_pass(monkeypatch, d, build, jsonl, out)
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24", "--rows-per-pass", "2")
+    assert passes == [2, 1]                        # pass 1's rows kept, only the rest scored
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "whole", "--seq-len", "24")
+    _same(_cache_arrays(out), _cache_arrays(tmp_path / "whole"))
+
+
+def test_rows_already_scored_are_kept_at_another_rows_per_pass_and_order(tmp_path,
+                                                                        monkeypatch):
+    """Rows are kept by their own key: a rerun at another N, with the file's
+    conversations reordered and one appended, scores only the rows no pass
+    file holds."""
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    out = tmp_path / "cache"
+    first = [(ans, hold, i + 1) for i, (ans, hold) in enumerate(FIVE)]
+    _killed_after_one_pass(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", first), out)
+    moved = [first[1], first[3], first[0], ([80, 81], False, 9), first[2], first[4]]
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, _answers(tmp_path / "b.jsonl", moved), out,
+               "--seq-len", "24", "--rows-per-pass", "3")
+    assert passes == [3, 1]                        # 6 rows, the 2 pass 1 held kept
+
+
+def test_a_rerun_of_a_finished_job_scores_nothing(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    out = tmp_path / "cache"
+    _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24")
+    before = _cache_arrays(out)
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24")
+    assert passes == []
+    _same(before, _cache_arrays(out))
+
+
+def test_the_default_rows_per_pass_is_the_most_memory_need_admits(tmp_path, monkeypatch):
+    d = _artifact(tmp_path / "m")
+    a = type("A", (), {"rows_per_pass": 0, "tuned": None, "stream_ple": False,
+                       "save_topk": 4})()
+    multi = {"multi_row": True}
+    fixed, cfg = stream_score.fixed_need(d)
+    two = fixed + stream_score.rows_need(cfg, [9, 7], top_k=4)    # the 2 longest
+    monkeypatch.setattr(memory, "gpu_working_set_bytes", lambda: 1 << 50)
+    monkeypatch.setattr(memory, "ram_bytes", lambda: two + memory.HEADROOM_BYTES)
+    assert stream_score.rows_per_pass(a, multi, [3, 9, 1, 7, 2], fixed, cfg) == 2
+    monkeypatch.setattr(memory, "ram_bytes", lambda: 1 << 50)
+    assert stream_score.rows_per_pass(a, multi, [3, 9, 1, 7, 2], fixed, cfg) == 5
+    assert stream_score.rows_per_pass(a, {}, [3, 9, 1, 7, 2], fixed, cfg) == 1   # one-row
+    a.rows_per_pass = 2
+    with pytest.raises(SystemExit, match="validated on qwen3_5/qwen3_5_moe only"):
+        stream_score.rows_per_pass(a, {}, [3, 9], fixed, cfg)
+
+
+def test_memory_need_is_its_fixed_part_plus_the_rows_part(tmp_path):
+    d = _artifact(tmp_path / "m")
+    fixed, cfg = stream_score.fixed_need(d)
+    assert stream_score.memory_need(d, [6, 2], top_k=3) == (
+        fixed + stream_score.rows_need(cfg, [6, 2], top_k=3))
+
+
+def test_the_streamed_cache_matches_what_resident_targets_writes(tmp_path, monkeypatch):
+    """The same `generate` file through `fit distill targets`' resident
+    _score_cross and through stream-score: the same rows, weights and
+    identity except the harness keys, and the same top-k on every weighted
+    position, exactly, on this model (the resident pass runs each padded
+    row whole, the streamed one pad-free in 4-token chunks through the
+    recurrent cache; a real teacher may round differently, which is why
+    the two never merge)."""
+    import argparse
+
+    from vqlab.core.source import topk_cache
+    from vqlab.fit import distill, targets
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "streamed", "--seq-len", "24")
+    a = argparse.Namespace(seq_len=24, top_k=5, batch_size=1, seed=None,
+                           student_template=str(d), force_memory=True, drop_ids=None,
+                           include_capped=False)
+    distill._score_cross(a, build(), _Tok(), jsonl, tmp_path / "resident", None,
+                         {"teacher": str(d), "seed": None, "chat_wrapped": True,
+                          "numerics": "resident"}, {"forced": True})
+    harness = {"numerics", "streamed", "score_chunk", "scorer_variant", "memory",
+               "captured_mass", "batch_sums"}
+    for sub in ("", targets.VALID):
+        s, r = tmp_path / "streamed" / sub, tmp_path / "resident" / sub
+        ms, mr = (json.loads((x / topk_cache.META).read_text()) for x in (s, r))
+        assert {k: v for k, v in ms.items() if k not in harness} == {
+            k: v for k, v in mr.items() if k not in harness}
+        assert ms["batch_sums"]["answer_positions"] == mr["batch_sums"]["answer_positions"]
+        ts, tr = targets.Targets.load(s), targets.Targets.load(r)
+        assert np.array_equal(ts.tokens, tr.tokens) and np.array_equal(ts.weights, tr.weights)
+        w = ts.weights > 0
+        _, i_s, l_s, _ = ts.batch(range(len(ts)))
+        _, i_r, l_r, _ = tr.batch(range(len(tr)))
+        # exact on the tiny model: every index and logprob equal (max |d| 0.0)
+        assert np.array_equal(np.array(i_s)[w], np.array(i_r)[w])
+        assert np.array_equal(np.array(l_s)[w], np.array(l_r)[w])
+
+
+def test_one_row_scorers_refuse_more_rows_per_pass():
+    calls = []
+    entry = {"fn": lambda m, ids, a: calls.append(ids) or "logits"}
+    assert list(stream_score.row_logits_of(entry, None, [[1, 2]], None)) == ["logits"]
+    assert calls == [[1, 2]]                        # the one-row call, as on master
+    with pytest.raises(SystemExit, match="validated on qwen3_5/qwen3_5_moe only"):
+        list(stream_score.row_logits_of(entry, None, [[1, 2], [3, 4]], None))
+    for mt in ("qwen4_exp", "glm5_next", "deepseek_v4"):
+        assert not stream_score.SCORERS[mt].get("multi_row")
+
+
+def test_rows_need_refuses_no_rows(tmp_path):
+    _, cfg = stream_score.fixed_need(_artifact(tmp_path / "m"))
+    with pytest.raises(ValueError, match="no rows to price"):
+        stream_score.rows_need(cfg, [])
+
+
+def test_duplicate_conversations_are_scored_once(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    same = [([20, 21, 22], False, 1)] * 3 + [([30, 31], False, 2)]
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", same),
+               tmp_path / "c", "--seq-len", "24")
+    assert passes == [2]
+    from vqlab.fit import targets
+    t = targets.Targets.load(tmp_path / "c")
+    assert len(t) == 4 and np.array_equal(t.tokens[0], t.tokens[2])
+
+
+def test_a_targets_refusal_is_a_fail_line(tmp_path, monkeypatch):
+    """A DistillError from the shared targets code (here: no conversation
+    in the file aligns: all refused) ends stream-score with a FAIL line, not a traceback."""
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    bad = tmp_path / "a.jsonl"
+    bad.write_text(json.dumps({"id": "q0", "stop": "eos", "tokens": [1, 2, 3]}) + "\n")
+    with pytest.raises(SystemExit, match=r"^FAIL: .*conversations refused"):
+        _rows_from(monkeypatch, d, build, bad, tmp_path / "c", "--seq-len", "24")

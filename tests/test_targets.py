@@ -445,3 +445,30 @@ def test_write_split_scores_in_the_identitys_chunk(tmp_path):
     one = topk_cache.teacher_topk(teacher, rows, 5, 1)
     _, idx, _, _ = topk_cache.read(tmp_path / "c")
     assert np.array_equal(np.sort(np.array(idx), -1), np.sort(np.array(one.indices), -1))
+
+
+def test_a_streamed_split_never_merges_with_a_resident_one(tmp_path):
+    """stream-score's caches carry `streamed` (a MERGE_KEYS key): one
+    harness per split, so a streamed split is refused by a resident one."""
+    main, add = _merge_pair(tmp_path, {"teacher": "t", "source": T.SCORED_TEXT,
+                                       "streamed": True})
+    assert "streamed" in T.MERGE_KEYS
+    assert T._merge_refusals(main, add) == ["streamed"]
+    with pytest.raises(DistillError, match="streamed"):
+        T.merge_split(main, add, "more")
+
+
+def test_streamed_splits_merge_only_at_one_chunk(tmp_path):
+    """A streamed hybrid's numbers depend on the chunk (F111/F112), so two
+    streamed splits at different chunks are refused; at one chunk they join."""
+    ident = {"teacher": "t", "source": T.SCORED_TEXT, "streamed": True, "score_chunk": 512}
+    main, add = _merge_pair(tmp_path / "a", {**ident, "score_chunk": 256})
+    m = json.loads((main / T.BUCKETS).read_text())
+    m["identity"] = ident
+    (main / T.BUCKETS).write_text(json.dumps(m))
+    assert T._merge_refusals(main, add) == ["score_chunk"]
+    main2, add2 = _merge_pair(tmp_path / "b", ident)
+    m = json.loads((main2 / T.BUCKETS).read_text())
+    m["identity"] = ident
+    (main2 / T.BUCKETS).write_text(json.dumps(m))
+    assert T._merge_refusals(main2, add2) == []

@@ -79,8 +79,11 @@ BUCKETS = "buckets.json"     # a bucketed split's manifest
 # score_chunk: a prefill in pieces is the same causal forward (bit-identical
 # on the tiny models), so a split scored chunked joins a one-pass one; each
 # source's own chunk stays readable under the manifest's `sources`
+# streamed: stream-score's layer-streamed teacher (one row at a time through
+# each layer, pad-free) is a different harness from targets' resident
+# batched forward, so the two never join one split (one harness per number)
 MERGE_KEYS = ("teacher", "numerics", "source", "chat_wrapped", "student_template_sha256",
-              "loss_weights", "drop_ids", "answer_end")
+              "loss_weights", "drop_ids", "answer_end", "streamed")
 BUCKET_RULE = ("each conversation whole in the smallest bucket whose row holds its "
                "prompt + answer under both templates; longer than the largest: dropped "
                "and counted, never clipped")
@@ -358,6 +361,12 @@ def _merge_refusals(main: Path, added: Path) -> list[str]:
     identity key, or the cache metas' top-k, that differs."""
     mi, ai = read_json(main / BUCKETS)["identity"], read_json(added / BUCKETS)["identity"]
     why = [k for k in MERGE_KEYS if mi.get(k) != ai.get(k)]
+    # a streamed hybrid's metric is chunk-dependent (its recurrent state
+    # carries across chunks, F111/F112), so streamed splits join only at
+    # one chunk
+    if (mi.get("streamed") or ai.get("streamed")) and \
+            mi.get("score_chunk") != ai.get("score_chunk"):
+        why.append("score_chunk")
     ks = {read_json(c / topk_cache.META)["top_k"] for c in cache_dirs(main) + cache_dirs(added)}
     return why + (["top_k"] if len(ks) > 1 else [])
 
@@ -506,7 +515,8 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
                 rows: Callable[[], np.ndarray], progress=None,
                 check: Callable[[], None] | None = None,
                 record: dict | None = None,
-                student: StudentRows | None = None) -> dict | None:
+                student: StudentRows | None = None,
+                topk: topk_cache.BatchTopK | None = None) -> dict | None:
     """Score one split into `d` unless `split_done` keeps it (-> None):
     `rows()` (called only when the partial does not hold them yet) through
     the teacher, batch by batch, into `d`.partial, renamed to `d` when
@@ -514,7 +524,8 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
     or a pause there keeps the batches done); `record` joins the meta
     without being identity (e.g. the memory preflight). With `student`,
     each batch's top-k is moved onto the student's rows as it is scored,
-    and the cache holds the student's tokens and loss weights."""
+    and the cache holds the student's tokens and loss weights. `topk`
+    replaces the teacher forward of each batch (topk_cache.BatchTopK)."""
     if split_done(d, identity, n_rows):
         return None
     part = d.with_name(d.name + PARTIAL)
@@ -539,7 +550,8 @@ def write_split(model, d: Path, identity: dict, n_rows: int,
         **(record or {}), **identity, "num_samples": len(toks),
         "diversity": {"distinct_2": round(distinct_ngrams(flat, 2), 4),
                       "distinct_3": round(distinct_ngrams(flat, 3), 4)}}, progress, check,
-        None if student is None else student.transform, identity.get("score_chunk", 0))
+        None if student is None else student.transform, identity.get("score_chunk", 0),
+        topk)
     if student is not None:
         mx.save_safetensors(str(part / topk_cache.TOKENS), {"tokens": mx.array(student.tokens)})
         topk_cache.write_weights(part, student.weights)

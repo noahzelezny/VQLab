@@ -158,6 +158,16 @@ def mlp_width(cfg: dict) -> int:
     return width
 
 
+def hidden_bytes_per_token(cfg: dict) -> int:
+    """Bytes one position of the residual stream holds between layers: the
+    hidden size times the hyper-connection streams (qwen4_exp `hc_count`
+    tiles it, glm5_next / deepseek_v4 `hc_mult` broadcast it; 1 without),
+    in the activations' dtype."""
+    t = text_config(cfg)
+    streams = t.get("hc_count") or t.get("hc_mult") or 1
+    return t["hidden_size"] * streams * KV_DTYPE_BYTES
+
+
 def full_attention_layers(cfg: dict) -> int:
     """Decoder layers holding a KV cache that grows with the sequence: all of
     them, except a hybrid's linear-attention layers (`layer_types`, or every
