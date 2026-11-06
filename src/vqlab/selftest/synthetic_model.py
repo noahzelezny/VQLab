@@ -2,7 +2,8 @@
 MoE teacher + VQ base (geo-build), an affine MoE base (fit-moe), an
 unknown-family teacher (family-profile / onboard), a decoder that turns any
 VQ artifact back into dense weights, a 2-layer llama teacher with its VQ
-student (fit distill), and a tiny qwen3_5_moe in the 35B's shape (LoRA)."""
+student (fit distill), and a tiny qwen3_5_moe in the 35B's shape (LoRA; as a
+skip-zero VQ base, `tiny_dead_row_moe` packed by sz-pack)."""
 from __future__ import annotations
 
 import pathlib
@@ -310,33 +311,99 @@ def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True)
 
 
 def tiny_vq_hybrid_moe(layers: int = 2, k: int = 16, dim: int = 2,
-                       materialize: bool = True):
-    """tiny_hybrid_moe_lm with every expert stack a random VQSwitchLinear
-    (tiny_vq_switch; group = min(32, IN), the down projections being 12
-    wide), in eval mode as a loaded model is -> (model, vq_modules
-    entries). materialize=False: nothing evaluated, the skeleton for a lazy
-    load_weights."""
-    model = tiny_hybrid_moe_lm(layers=layers, materialize=materialize)
+                       materialize: bool = True, seed: int = 0, group: int = 0):
+    """tiny_hybrid_moe_lm (`seed`) with every expert stack a random
+    VQSwitchLinear (tiny_vq_switch; `group`, default min(32, IN), the down
+    projections being 12 wide), in eval mode as a loaded model is ->
+    (model, vq_modules entries). materialize=False: nothing evaluated, the
+    skeleton for a lazy load_weights."""
+    model = tiny_hybrid_moe_lm(seed, layers, materialize=materialize)
     entries = {}
     for li, layer in enumerate(model.language_model.model.layers):
         sw = layer.mlp.switch_mlp
         for pi, proj in enumerate(PROJS):
             e, out_d, in_d = getattr(sw, proj).weight.shape
-            group = min(32, in_d)
-            setattr(sw, proj, tiny_vq_switch(seed=10 * li + pi, n_exp=e, out_d=out_d,
-                                             in_d=in_d, k=k, dim=dim, group=group)[0])
+            g = group or min(32, in_d)
+            setattr(sw, proj, tiny_vq_switch(seed=100 * seed + 10 * li + pi, n_exp=e,
+                                             out_d=out_d, in_d=in_d, k=k, dim=dim,
+                                             group=g)[0])
             entries[f"language_model.model.layers.{li}.mlp.switch_mlp.{proj}"] = {
                 "experts": e, "out": out_d, "in": in_d, "k": k, "dim": dim,
-                "group": group}
+                "group": g}
     model.eval()
     if materialize:
         mx.eval(model.parameters())
     return model, entries
 
 
-def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Path:
+SZ_AFFINE = {"group_size": 32, "bits": 4, "mode": "affine"}
+
+
+def tiny_dead_row_moe(seed: int = 0, layers: int = 2, dead_frac: float = 0.4,
+                      k: int = 16, dim: int = 4, group: int = 4):
+    """`tiny_vq_hybrid_moe` as a VQ base with dead expert rows, the plain
+    form `sz-pack` packs: its linears of input width 32 affine 4-bit
+    (`SZ_AFFINE`), every routed expert stack's dead output rows (a share
+    `dead_frac`, expert 0 dead whole) code 0 and scale +0 -> (model, its
+    config's vq_modules entries)."""
+    from mlx import nn
+    model, entries = tiny_vq_hybrid_moe(layers, k, dim, seed=seed, group=group)
+    nn.quantize(model, SZ_AFFINE["group_size"], SZ_AFFINE["bits"],
+                class_predicate=lambda _p, m: isinstance(m, nn.Linear)
+                and m.weight.shape[-1] % SZ_AFFINE["group_size"] == 0)
+    rng = np.random.default_rng(seed + 1)
+    modules = dict(model.named_modules())
+    for name in sorted(entries):
+        m = modules[name]
+        live = rng.random(tuple(m.vq_scales.shape[:2])) >= dead_frac
+        live[0] = False
+        keep = mx.array(live)[..., None]
+        m.codes = mx.where(keep, m.codes, mx.zeros((1,), m.codes.dtype))
+        m.vq_scales = mx.where(keep, m.vq_scales, mx.zeros((1,), m.vq_scales.dtype))
+    mx.eval(model.parameters())
+    return model, entries
+
+
+def save_tiny_skipzero_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Path:
+    """A `tiny_dead_row_moe` model as a skip-zero artifact at `d`: written
+    plain beside it (`<d>.plain`), then packed by `sz-pack` itself."""
+    from vqlab.skipzero import sz_pack
+    plain = save_tiny_moe_artifact(model, entries, d.with_name(f"{d.name}.plain"),
+                                   {"model_type": "qwen3_5_moe", "quantization": SZ_AFFINE})
+    (plain / "model.py").write_text("")
+    if sz_pack.main([str(plain), "--out", str(d), "--allow-any-out"]) != 0:
+        raise RuntimeError(f"sz-pack failed on {plain}")
+    return d
+
+
+def load_tiny_skipzero(d: pathlib.Path, seed: int = 0, layers: int = 2):
+    """The skip-zero artifact at `d` (`save_tiny_skipzero_artifact`) as the
+    runtime serves it: each packed expert stack a row-table VQSwitchLinear
+    built from `vq_switch.skipzero_weights` of the shard (the runtime's own
+    load-time conversion), the rest loaded as stored."""
+    from vqlab.runtime.vq_switch import VQSwitchLinear, skipzero_weights
+    cfg = read_json(d / "config.json")
+    sz = cfg["vq_skipzero"]["modules"]
+    model, _ = tiny_dead_row_moe(seed, layers)
+    weights = skipzero_weights(
+        {k: v for f in sorted(d.glob("*.safetensors")) for k, v in mx.load(str(f)).items()},
+        sz)
+    modules = dict(model.named_modules())
+    for name in sz:
+        parent, attr = name.rsplit(".", 1)
+        setattr(modules[parent], attr, VQSwitchLinear(
+            weights[f"{name}.codes"], weights[f"{name}.codebook"],
+            weights[f"{name}.vq_scales"], group_size=cfg["vq_modules"][name]["group"],
+            row_table=weights[f"{name}.row_table"]))
+    model.load_weights(list(weights.items()))
+    mx.eval(model.parameters())
+    return model
+
+
+def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path,
+                           config: dict | None = None) -> pathlib.Path:
     """`model`'s parameters as a one-shard indexed MoE artifact whose config
-    lists its VQ expert stacks (`entries`)."""
+    lists its VQ expert stacks (`entries`), `config`'s keys over the defaults."""
     from mlx.utils import tree_flatten
 
     from vqlab.core.artifacts.artifact import write_index
@@ -345,6 +412,6 @@ def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path) -> pathlib.Pat
     mx.save_safetensors(str(d / "model.safetensors"), tensors)
     write_index(d, dict.fromkeys(tensors, "model.safetensors"))
     write_json(d / "config.json", {"model_type": "qwen3_moe", "vocab_size": DISTILL_VOCAB,
-                                   "vq_modules": entries})
+                                   "vq_modules": entries, **(config or {})})
     (d / "tokenizer.json").write_text("{}")
     return d

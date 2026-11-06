@@ -78,7 +78,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.core.artifacts.artifact import Artifact, text_config
+from vqlab.core.artifacts.artifact import Artifact, layer_of, text_config
 from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
@@ -86,6 +86,7 @@ from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file, rows_for
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
+from vqlab.runtime import vq_pack
 from vqlab.util.fs import GIB, read_json, write_json_atomic, write_text_atomic
 from vqlab.util.hashing import sha256_file
 
@@ -1500,7 +1501,44 @@ def extra_bytes(cfg: TrainConfig, model_cfg: dict, seq: int, vocab: int,
     out -= scan_saving_bytes(cfg, model_cfg, seq) + mlp_saving_bytes(cfg, model_cfg, seq)
     if cfg.stream:      # the streamed seeds' body slope bills neither (ESTIMATE_COEFFS)
         out += head_logit_bytes(seq, vocab) + boundary_bytes(model_cfg, cfg.batch_size, seq)
-    return out
+    return out + skipzero_expansion_bytes(model_cfg)
+
+
+# bytes of one stored VQ scale (fp16 or bf16)
+VQ_SCALE_BYTES = 2
+
+
+def vq_row_bytes(entry: dict) -> int:
+    """One output row of a vq_modules entry as stored: its codes (packed
+    uint32 words at pack_bits, else one uint8 / uint16 per subvector) and
+    its scales."""
+    nsub = entry["in"] // entry["dim"]
+    bits = entry.get("pack_bits") or 0
+    codes = (vq_pack.words_per_row(nsub, bits) * 4 if bits
+             else nsub * (1 if entry["k"] <= 256 else 2))
+    return codes + entry["in"] // entry["group"] * VQ_SCALE_BYTES
+
+
+def skipzero_expansion_bytes(model_cfg: dict) -> int:
+    """What a skip-zero base's train forward expands that its compact
+    weights (art.size(), the fixed coefficient's input) do not hold: every
+    expert's rows of every skip-zero stack in the dearest decoder layer, in
+    the plain layout (vq_train.skipzero_rows; all experts routed, as a long
+    row routes them). Each stack's expansion lives only inside its own
+    forward or backward chunk, so this is an over-price by the layer's other
+    stacks. 0 for a base without `vq_skipzero`, so no plain base's guard
+    moves. The fp16 weight `_switch_forward` decodes from those rows is NOT
+    priced here: it is the same on a plain base, inside the seeded slope
+    fitted on the 35B (activation_scale), and re-pricing it by experts x out
+    x in would move every measured plain base's guard."""
+    sz = (model_cfg.get("vq_skipzero") or {}).get("modules") or {}
+    entries = model_cfg.get("vq_modules") or {}
+    per_layer: dict[int, int] = {}
+    for name, m in sz.items():
+        layer = layer_of(name)
+        per_layer[layer] = per_layer.get(layer, 0) + \
+            m["experts"] * m["out"] * vq_row_bytes(entries[name])
+    return max(per_layer.values(), default=0)
 
 
 def head_logit_bytes(seq: int, vocab: int) -> int:

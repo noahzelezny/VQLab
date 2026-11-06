@@ -36,6 +36,12 @@ the same rule (`runtime/gated_delta_chunked.py`, WY/UT, T/C sequential
 steps, pure mx ops and so differentiable; equal to the ops to float32
 rounding, forward and gradient). Only this block reroutes; serving keeps
 its kernels.
+A SKIP-ZERO expert stack (row table, docs/SKIPZERO.md) is always frozen:
+train mode expands its routed experts' rows to the plain layout (dead row
+= code 0, scale +0, what the row-table kernels are byte-equal to) and the
+backward forms dX only, so the skeleton around it trains; every group that
+would train it (codebooks, scales, vq-offsets, codebooks-per-expert,
+vq-latent, lora-experts) is refused by name (`refuse_skipzero`).
 
 TRAINABLE GROUPS (`--train`, Group):
   codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
@@ -134,10 +140,11 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import functools
 import importlib
 import re
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -355,6 +362,18 @@ def key_group(path: str) -> Group:
     return _KEY_GROUPS[key]
 
 
+def refuse_skipzero(name: str, module: nn.Module, groups: Iterable[Group]) -> None:
+    """DistillError when `groups` would train the skip-zero (row-table)
+    expert stack `module` at path `name`: its compact rows have no train
+    form, so a skip-zero base trains its skeleton around frozen experts."""
+    named = sorted({g.value for g in groups})
+    if named and getattr(module, "skipzero", False):
+        raise DistillError(f"--train {','.join(named)} would train the skip-zero expert "
+                           f"stack {name}; skip-zero experts stay frozen (train the "
+                           f"skeleton: affine, norms, lora-attn, lora-linear-attn, "
+                           f"lora-shared, ...)")
+
+
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     """Freeze `model`, then unfreeze exactly the selected groups (giving
     each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected, and
@@ -365,11 +384,12 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     paths = []
     for name, m in model.named_modules():
         keys = module_keys(name, m, groups)
+        refuse_skipzero(name, m, (key_group(f"{name}.{k}") for k in keys))
         if OFFSETS in keys and OFFSETS not in m:
             setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
         if EXPERT_CODEBOOKS in keys and EXPERT_CODEBOOKS not in m:
             setattr(m, EXPERT_CODEBOOKS,
-                    mx.repeat(m.codebook[None], int(m.codes.shape[0]), axis=0))
+                    mx.repeat(m.codebook[None], int(m.num_experts), axis=0))
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
@@ -422,7 +442,7 @@ def linear_dims(m: nn.Module) -> tuple[int, int, int]:
     dense one): what an adapter on it is shaped by."""
     cls = type(m).__name__
     if cls.startswith("VQ"):
-        experts = int(m.codes.shape[0]) if cls == "VQSwitchLinear" else 0
+        experts = int(m.num_experts) if cls == "VQSwitchLinear" else 0
         return experts, int(m.output_dims), int(m.input_dims)
     w = m["weight"]
     if cls.startswith("Quantized"):
@@ -520,6 +540,8 @@ def add_lora(model: nn.Module, groups: frozenset[Group], rank: int, alpha: float
                            f"{expert_rank or rank})")
     modules = dict(model.named_modules())
     targets = sorted(n for n, m in modules.items() if _adaptable(n, m, selected))
+    for name in targets:
+        refuse_skipzero(name, modules[name], {linear_group(name)} & selected)
     empty = sorted(g.value for g in selected
                    if not any(linear_group(n) is g for n in targets))
     if empty:
@@ -791,14 +813,28 @@ def _compute_dtype() -> mx.Dtype:
     return mx.float16 if mx.default_device() == mx.gpu else mx.float32
 
 
+# experts -> their (codes, scales) rows [n, out, *]: a skip-zero module's
+# expansion through its row table (`skipzero_rows`); None gathers the stored
+# [E, out, *] stacks
+ExpertRows = Callable[[mx.array], tuple[mx.array, mx.array]]
+
+
+def _expert_stacks(codes: mx.array, scales: mx.array, experts: mx.array,
+                   rows: ExpertRows | None) -> tuple[mx.array, mx.array]:
+    """The (codes, scales) rows of `experts`, through `rows` when given."""
+    return rows(experts) if rows is not None else (codes[experts], scales[experts])
+
+
 def _switch_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.array,
                     sel: mx.array, rhs: mx.array, spec: VQSpec,
-                    sorted_indices: bool, offsets: mx.array | None = None) -> mx.array:
+                    sorted_indices: bool, offsets: mx.array | None = None,
+                    rows: ExpertRows | None = None) -> mx.array:
     """VQSwitchLinear's routed arm: decode the experts `sel` names, then
     gather_mm with `rhs` (each pair's position in `sel`), the runtime's fp16
     compute and output cast. `codebook` is shared [K, d] or per expert
-    [E, K, d]."""
-    w = decode_weight(codes[sel], codebook, scales[sel], spec,
+    [E, K, d]; `rows` reads the experts' rows (`ExpertRows`)."""
+    c, sc = _expert_stacks(codes, scales, sel, rows)
+    w = decode_weight(c, codebook, sc, spec,
                       None if offsets is None else offsets[sel], sel)
     ct = _compute_dtype()
     y = mx.gather_mm(x.astype(ct), w.swapaxes(-1, -2).astype(ct), rhs_indices=rhs,
@@ -815,7 +851,8 @@ def _sum_to(a: mx.array, shape: tuple[int, ...]) -> mx.array:
 
 
 def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
-                     pairs: np.ndarray, spec: VQSpec, want_dw: bool = False
+                     pairs: np.ndarray, spec: VQSpec, want_dw: bool = False,
+                     frozen: bool = False, rows: ExpertRows | None = None
                      ) -> tuple[mx.array, ...]:
     """dX, d codebook, d scales of `_switch_forward`, a chunk of routed
     experts at a time: (token, expert) pairs are sorted by expert, so a
@@ -827,15 +864,18 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     seventh primal is the vq-offsets, whose gradient is returned last.
     `want_dw` (the vq-latent straight-through) also returns each routed
     expert's dW, float32 [n_used, out, in] in `sel`'s order, after
-    everything else."""
+    everything else. `frozen` (a module no group trains) forms dX only: no
+    dW, its parameters' gradients exactly zero; `rows` reads a chunk's
+    expert rows as the forward did."""
     x, codebook, scales, codes, sel, rhs, *offsets = primals
     off = offsets[0] if offsets else None
     m = x.shape[-2]
     n_pairs, n_used = pairs.size, int(sel.shape[0])
     order = np.argsort(pairs.reshape(-1), kind="stable")
     bounds = np.concatenate([[0], np.cumsum(np.bincount(pairs.reshape(-1), minlength=n_used))])
-    xs = mx.broadcast_to(x, (*pairs.shape, m, spec.in_d)).reshape(n_pairs, m, spec.in_d)
-    xs = xs[mx.array(order)].astype(mx.float32)
+    if not frozen:
+        xs = mx.broadcast_to(x, (*pairs.shape, m, spec.in_d)).reshape(n_pairs, m, spec.in_d)
+        xs = xs[mx.array(order)].astype(mx.float32)
     dys = cotangent.reshape(n_pairs, m, spec.out_d)[mx.array(order)].astype(mx.float32)
     d_cb = mx.zeros((int(np.prod(codebook.shape[:-1])), spec.dim), mx.float32)
     d_s, d_b, d_xs, d_w = [], [], [], []
@@ -843,19 +883,21 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
     for e0 in range(0, n_used, step):
         e1 = min(e0 + step, n_used)
         lo, hi = int(bounds[e0]), int(bounds[e1])
-        rows = (e1 - e0) * spec.out_d
-        c, cb = _expert_rows(_codes_rows(codes[sel[e0:e1]].reshape(rows, -1), spec),
-                             codebook, sel[e0:e1])
-        sc = scales[sel[e0:e1]].reshape(rows, -1)
-        ob = None if off is None else off[sel[e0:e1]].reshape(rows, -1)
+        n_rows = (e1 - e0) * spec.out_d
+        c_e, sc_e = _expert_stacks(codes, scales, sel[e0:e1], rows)
+        c, cb = _expert_rows(_codes_rows(c_e.reshape(n_rows, -1), spec), codebook, sel[e0:e1])
+        sc = sc_e.reshape(n_rows, -1)
+        ob = None if off is None else off[sel[e0:e1]].reshape(n_rows, -1)
         w = _decode_rows(c, cb, sc, spec, ob).reshape(e1 - e0, spec.out_d, spec.in_d)
         local = mx.array((pairs.reshape(-1)[order[lo:hi]] - e0).astype(np.uint32))
         d_xs.append(detached(mx.gather_mm(dys[lo:hi], w.astype(mx.float32),
                                            rhs_indices=local, sorted_indices=True)))
+        if frozen:
+            continue
         seg = mx.array(np.stack([bounds[e0:e1] - lo, bounds[e0 + 1:e1 + 1] - lo], -1) * m)
         dw = mx.segmented_mm(dys[lo:hi].reshape(-1, spec.out_d).T,
                              xs[lo:hi].reshape(-1, spec.in_d), seg.astype(mx.uint32))
-        ds_t, db_t, d_cb = _row_grads(dw.reshape(rows, spec.in_d), c, cb, sc, spec,
+        ds_t, db_t, d_cb = _row_grads(dw.reshape(n_rows, spec.in_d), c, cb, sc, spec,
                                       d_cb)
         ds_t, db_t, d_cb = map(detached, (ds_t, db_t, d_cb))
         d_s.append(ds_t)
@@ -867,6 +909,8 @@ def _switch_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
 
     def routed(parts: list[mx.array], like: mx.array) -> mx.array:
         """Per routed expert rows -> the whole [E, out, groups] gradient."""
+        if not parts:
+            return mx.zeros_like(like)
         return mx.zeros(like.shape, mx.float32).at[sel].add(
             mx.concatenate(parts).reshape(n_used, *like.shape[1:])).astype(like.dtype)
     grads = (d_x.astype(x.dtype), d_cb.reshape(codebook.shape).astype(codebook.dtype),
@@ -882,15 +926,16 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     """VQSwitchLinear in train mode: `_switch_forward` over the experts the
     batch routes to (an unrouted one is absent from the graph) with the
     chunked backward; through its private `expert_codebooks` when it has them."""
-    if self.skipzero:
-        raise NotImplementedError("train mode does not cover skip-zero (row_table) modules")
     spec = module_spec(self)
     idx = np.array(indices)
     used = np.unique(idx)
-    remap = np.zeros(int(self.codes.shape[0]), dtype=np.uint32)
+    remap = np.zeros(int(self.num_experts), dtype=np.uint32)
     remap[used] = np.arange(len(used), dtype=np.uint32)
     pairs = remap[idx]
     sel = mx.array(used.astype(np.uint32))
+    if self.skipzero:
+        return _skipzero_call(self, x, sel, pairs, spec, sorted_indices
+                              ).reshape(*indices.shape, 1, spec.out_d)
     if LATENT in self:
         y = _switch_latent_call(self, x, sel, mx.array(pairs), pairs, spec, sorted_indices)
         return y.reshape(*indices.shape, 1, spec.out_d)
@@ -900,6 +945,45 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     codebook = self.get(EXPERT_CODEBOOKS, self.codebook)
     y = fn(x, codebook, self.vq_scales, self.codes, sel, mx.array(pairs), *_offsets(self))
     return y.reshape(*indices.shape, 1, spec.out_d)
+
+
+def skipzero_expand(table: mx.array, compact: mx.array) -> mx.array:
+    """Row-table rows int32 [..., OUT] (`vq_switch.skipzero_row_table`,
+    -1 = dead) and compact live rows [NLIVE, W] -> the plain [..., OUT, W]
+    layout: a dead row all zero (code 0, scale +0, the stage-1 form the
+    row-table kernels are byte-equal to, docs/SKIPZERO.md); no live row at
+    all -> zeros. The row-table form of the stage-1 shim's
+    `skipzero_load.expand_mx` (which takes the bit mask). It lives here, not
+    beside skipzero_row_table: runtime/ ships verbatim in bundles and its
+    bytes are frozen (tests/test_runtime_frozen.py), and the shim, copied
+    into bundles alone, cannot import either."""
+    shape = (*table.shape, *compact.shape[1:])
+    if compact.shape[0] == 0:
+        return mx.zeros(shape, dtype=compact.dtype)
+    rows = mx.take(compact, mx.maximum(table, 0).reshape(-1), axis=0).reshape(shape)
+    return mx.where((table >= 0)[..., None], rows, mx.zeros((1,), dtype=compact.dtype))
+
+
+def skipzero_rows(self, experts: mx.array) -> tuple[mx.array, mx.array]:
+    """A skip-zero VQSwitchLinear's codes and scales for `experts`, expanded
+    through its row table to the plain [n, out, *] layout (`skipzero_expand`)."""
+    table = self.row_table[experts]
+    return skipzero_expand(table, self.codes), skipzero_expand(table, self.vq_scales)
+
+
+def _skipzero_call(self, x: mx.array, sel: mx.array, pairs: np.ndarray, spec: VQSpec,
+                   sorted_indices: bool) -> mx.array:
+    """A skip-zero VQSwitchLinear in train mode, always frozen (`unfreeze`
+    refuses to train one): `_switch_forward` with the routed experts' rows
+    expanded inside it (`skipzero_rows`; the compact tensors are the
+    primals, so no expansion outlives the forward), the chunked backward
+    re-expanding a chunk at a time and forming dX only."""
+    rows = functools.partial(skipzero_rows, self)
+    fn = mx.custom_function(lambda *a: detached(
+        _switch_forward(*a, spec, sorted_indices, rows=rows)))
+    fn.vjp(lambda primals, cot, _out: _switch_backward(primals, cot, pairs, spec,
+                                                       frozen=True, rows=rows))
+    return fn(x, self.codebook, self.vq_scales, self.codes, sel, mx.array(pairs))
 
 
 def _switch_latent_call(self, x: mx.array, sel: mx.array, rhs: mx.array, pairs: np.ndarray,
@@ -1086,7 +1170,7 @@ def latent_source(model: nn.Module, init: LatentInit, teacher: Path | None = Non
         switch = type(m).__name__ == "VQSwitchLinear"
         if init is LatentInit.TEACHER:
             w = teacher_weight(teacher, index, name, spec,
-                               int(m.codes.shape[0]) if switch else None)
+                               int(m.num_experts) if switch else None)
         else:
             w = reconstruction(unpacked_codes(m.codes, spec), m.codebook, m.vq_scales, spec)
         w = w.astype(dtype)
@@ -1138,6 +1222,7 @@ def init_latents(model: nn.Module, init: LatentInit, teacher: Path | None = None
             continue
         if layers is not None and layer_index(path, f"{name}.") not in layers:
             continue
+        refuse_skipzero(name, m, {Group.VQ_LATENT})
         if defer:
             setattr(m, LATENT, mx.zeros(DEFERRED, dtype))
             bind_codes(m, None)

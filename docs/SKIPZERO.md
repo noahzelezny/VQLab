@@ -95,6 +95,19 @@ The 397B full-model gate needs a machine that holds it resident (128 GB).
 4. A non-leader Knurlogic rank exposes no status endpoint, so per-rank memory
    on the M3 rank was not read.
 
+## Distilling a skip-zero base (2026-11-05)
+
+`vqlab fit distill train` trains the SKELETON of a skip-zero artifact
+(`--train affine`, `norms`, `lora-attn,lora-linear-attn,lora-shared`, ...)
+with its experts frozen, in memory and under `--stream resident|disk` (disk
+mode pages the sz_ shards through `vq_switch.skipzero_weights`, so the
+bit-equality check passes). Groups that would train the experts are refused.
+An export rewrites only skeleton tensors: sz_ tensors keep the base's bytes
+and the `vq_skipzero` block is carried, and `--tuned` scores a snapshot in
+place. Tested on a tiny qwen3_5_moe: forward equal to the expansion bit for
+bit, skeleton gradients equal to the expansion's exactly
+(tests/test_vq_train.py, tests/test_stream_train.py).
+
 ## Tensor-parallel split (2026-10-01)
 
 A tensor split cuts gate_proj/up_proj on output rows and down_proj on its

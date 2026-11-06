@@ -781,3 +781,76 @@ def test_a_chunked_mlp_equals_the_whole_row_up_to_summation_order(tmp_path):
 def test_a_streamed_layer_steps_through_the_scheduled_optimizer_step():
     """One home for the lr schedule: each paged layer's update is distill_train's."""
     assert S.optimizer_step is T.optimizer_step
+
+
+# ------------------------------------------------- skip-zero (row-table) bases
+SZ_GROUPS = {"affine": frozenset({vq_train.Group.AFFINE}),
+             "lora": frozenset({vq_train.Group.LORA_ATTN, vq_train.Group.LORA_LINEAR_ATTN,
+                                vq_train.Group.LORA_SHARED})}
+
+
+def _sz_setup(root, kind):
+    """A saved tiny qwen3_5_moe skip-zero base (row-table experts, affine
+    skeleton), its teacher's targets, and a fresh-copy factory loading the
+    shard through the runtime's conversion, the skeleton trainable."""
+    teacher = sm.tiny_hybrid_moe_lm(seed=3, layers=3)
+    model, entries = sm.tiny_dead_row_moe(layers=3)
+    base = sm.save_tiny_skipzero_artifact(model, entries, root / "base")
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (4, 16)).astype(np.int32)
+    cache = sm.tiny_targets(teacher, rows, root / "targets")
+    groups = SZ_GROUPS[kind]
+
+    def fresh(wrap=True):
+        m = sm.load_tiny_skipzero(base, layers=3)
+        if wrap:
+            vq_train.add_lora(m, groups, 4, 8.0, seed=1234)
+            vq_train.unfreeze(m, groups)
+        return m
+    return fresh, base, Targets.load(cache), groups
+
+
+@pytest.mark.parametrize("kind", ["affine", "lora"])
+def test_skipzero_skeleton_trains_streams_and_exports_skipzero(tmp_path, monkeypatch, kind):
+    """`--train affine` / skeleton LoRA on a skip-zero base: disk mode pages
+    the sz_ shards through the runtime's conversion (and passes the
+    bit-equality check), resident and disk equal the in-memory loop, the
+    experts stay frozen, the export is a skip-zero artifact whose sz_
+    tensors are the base's bytes, and a snapshot scores in place."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg, groups = _sz_setup(tmp_path, kind)
+    S.DiskPages(fresh(), base, tmp_path / "verify").verify()
+    runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
+    for m, run in runs.items():
+        cfg = T.TrainConfig(groups=groups, steps=2, lr=1e-2, lora_rank=4, lora_alpha=8.0,
+                            lora_lr=1e-2, grad_checkpoint=False, stream=m)
+        run.mkdir()
+        model = fresh()
+        T.train(model, tg, run, cfg, [], lambda *_: None,
+                S.streamed(model, cfg, run, base) if m else None)
+    ref = _final(runs[""])
+    assert ref and not any("switch_mlp" in k for k in ref)
+    assert _equal(_final(runs["resident"]), ref) and _equal(_final(runs["disk"]), ref)
+
+    run = runs[""]
+    cfg = T.TrainConfig(groups=groups, lora_rank=4, lora_alpha=8.0)
+    rec = T.run_record(base, tmp_path / "targets", [], cfg, T.masters(fresh())[1])
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+    out = tmp_path / "export"
+    assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    exported = {k: v for f in sorted(out.glob("model*.safetensors"))
+                for k, v in mx.load(str(f)).items()}
+    stored = dict(mx.load(str(base / "model.safetensors")))
+    sz = [k for k in stored if ".sz_" in k]
+    assert sz and all(mx.array_equal(exported[k], stored[k]).item()
+                      and exported[k].dtype == stored[k].dtype for k in sz)
+    assert json.loads((out / "config.json").read_text())["vq_skipzero"] == \
+        json.loads((base / "config.json").read_text())["vq_skipzero"]
+    changed = [k for k in exported if k not in stored
+               or not mx.array_equal(exported[k], stored[k]).item()]
+    assert changed and not any("switch_mlp" in k for k in changed)
+
+    scored = fresh(wrap=False)
+    assert distill_export.apply_tuned(scored, base, run, 0)["tensors"] == len(ref)
+    x = mx.array(np.arange(16, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    with vq_train.train_graph(scored):
+        assert not mx.array_equal(scored(x), fresh(wrap=False)(x)).item()

@@ -128,6 +128,7 @@ from vqlab.fit.vq_train import (
     traced_forward,
     train_graph,
 )
+from vqlab.runtime import vq_switch
 from vqlab.util.fs import read_json
 
 STREAM_MODES = ("resident", "disk")
@@ -208,31 +209,40 @@ class DiskPages:
         self.layers = decoder_stack(model).layers
         art = Artifact.open(artifact)
         path = decoder_path(model)
-        # per layer: relative key -> (shard path, artifact key)
-        self.tensors: list[dict[str, tuple[Path, str]]] = [{} for _ in self.layers]
+        # per layer: artifact key -> shard path
+        self.tensors: list[dict[str, Path]] = [{} for _ in self.layers]
         # the model's own name of each stored tensor (a LoRA wrapper moves
         # its base under `.lora_base`: vq_train.artifact_key)
-        names = [{vq_train.artifact_key(k): k for k, _ in tree_flatten(layer.parameters())}
-                 for layer in self.layers]
+        self.names = [{vq_train.artifact_key(k): k
+                       for k, _ in tree_flatten(layer.parameters())}
+                      for layer in self.layers]
         for key, shard in art.index.items():
             i = layer_index(path, key)
             if i is not None and i < len(self.layers):
-                rel = key.split(f".layers.{i}.", 1)[1]
-                self.tensors[i][names[i].get(rel, rel)] = (art.dir / shard, key)
+                self.tensors[i][key] = art.dir / shard
+        # a skip-zero base's row-table modules (docs/SKIPZERO.md): the
+        # runtime's own conversion turns their sz_ tensors into what it loads
+        self.skipzero = (art.config.get("vq_skipzero") or {}).get("modules", {})
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _reads(self, i: int) -> dict[str, mx.array]:
-        """Lazy reads of layer i's tensors (by the LINK path: a hub
-        snapshot's realpath is an extension-less blob mx.load cannot infer)."""
-        by_shard: dict[Path, list[tuple[str, str]]] = {}
-        for rel, (shard, key) in self.tensors[i].items():
-            by_shard.setdefault(shard, []).append((rel, key))
-        out = {}
+        """Lazy reads of layer i's tensors by the model's names (by the LINK
+        path: a hub snapshot's realpath is an extension-less blob mx.load
+        cannot infer); a skip-zero module's sz_ tensors as the runtime loads
+        them (`vq_switch.skipzero_weights`: its codes and scales are the
+        shard's bytes, its row table derived from the row mask)."""
+        by_shard: dict[Path, list[str]] = {}
+        for key, shard in self.tensors[i].items():
+            by_shard.setdefault(shard, []).append(key)
+        out: dict[str, mx.array] = {}
         with _load_stream(self.cpu_stream):
             for shard, keys in by_shard.items():
                 loaded = mx.load(str(shard))
-                out.update({rel: loaded[key] for rel, key in keys})
-        return out
+                out.update({key: loaded[key] for key in keys})
+            out = vq_switch.skipzero_weights(out, self.skipzero)
+        names, cut = self.names[i], f".layers.{i}."
+        rels = {key: key.split(cut, 1)[1] for key in out}
+        return {names.get(rels[key], rels[key]): v for key, v in out.items()}
 
     def verify(self) -> None:
         """Every layer's shard tensors equal what the loader gave the model,

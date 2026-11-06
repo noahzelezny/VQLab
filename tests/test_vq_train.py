@@ -1462,3 +1462,130 @@ def test_train_graph_swaps_the_routed_sort_and_restores_it():
     with vq_train.train_graph(model):
         assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
     assert switch_layers._gather_sort is real
+
+
+# ------------------------------------------------- skip-zero (row-table) bases
+SZ_SKELETON = (frozenset({G.AFFINE}), frozenset({G.LORA_ATTN, G.LORA_LINEAR_ATTN,
+                                                 G.LORA_SHARED}))
+
+
+def _sz_switch(seed=0, n_exp=4, out_d=12, in_d=128, k=64, dim=4, group=64, dead=0.4):
+    """(row-table VQSwitchLinear, the same weights expanded): skewed dead
+    rows (a share `dead`; 1.0 leaves no live row), expert 1 dead whole,
+    unpacked uint8 d4 (a runtime-served geometry)."""
+    rng = np.random.default_rng(seed)
+    codes = rng.integers(0, k, (n_exp, out_d, in_d // dim)).astype(np.uint8)
+    cb = (rng.standard_normal((k, dim)) * 0.05).astype(np.float16)
+    sc = (rng.standard_normal((n_exp, out_d, in_d // group)) * 0.1 + 1).astype(np.float16)
+    live = rng.random((n_exp, out_d)) >= dead
+    live[1] = False
+    codes[~live], sc[~live] = 0, 0
+    table = vq_switch.skipzero_row_table(
+        mx.array(np.packbits(live, axis=-1, bitorder="little")), n_exp, out_d)
+    sz = vq_switch.VQSwitchLinear(mx.array(codes[live]), mx.array(cb), mx.array(sc[live]),
+                                  group_size=group, row_table=table)
+    return sz, vq_switch.VQSwitchLinear(mx.array(codes), mx.array(cb), mx.array(sc),
+                                        group_size=group)
+
+
+def _sz_inputs():
+    """(x, idx, rng) for the row-table module tests."""
+    rng = np.random.default_rng(3)
+    x = mx.array(rng.standard_normal((6, 1, 1, 128)).astype(np.float16))
+    idx = mx.array(np.array([[0, 1]] * 3 + [[2, 3]] * 3, dtype=np.uint32))
+    return x, idx, rng
+
+
+def test_skipzero_train_forward_is_the_expansions():
+    """A frozen row-table module in train mode: its forward and dX are the
+    expanded module's bit for bit."""
+    sz, plain = _sz_switch()
+    x, idx, rng = _sz_inputs()
+    got = vq_train.switch_graph_call(sz, x, idx)
+    assert mx.array_equal(got, vq_train.switch_graph_call(plain, x, idx)).item()
+    r = mx.array(rng.standard_normal(got.shape).astype(np.float16))
+
+    def dx(m):
+        return mx.grad(lambda v: mx.sum(vq_train.switch_graph_call(m, v, idx) * r))(x)
+    assert mx.array_equal(dx(sz), dx(plain)).item()
+
+
+@pytest.mark.gpu
+def test_skipzero_train_forward_is_the_runtimes():
+    """The train forward of a row-table module equals the runtime loader's own
+    row-table kernels to fp16 rounding (the train graph is the
+    decode-then-GEMM arm, not the fused walk, for any VQ module). The kernels
+    have no CPU path, so only the served forward runs on the GPU."""
+    sz, _ = _sz_switch()
+    x, idx, _ = _sz_inputs()
+    with mx.stream(mx.gpu):
+        served = sz(x, idx)
+        mx.eval(served)
+    got = vq_train.switch_graph_call(sz, x, idx)
+    assert got.shape == served.shape
+    err = float(mx.abs(got.astype(mx.float32) - served.astype(mx.float32)).max())
+    assert err <= 2e-3 * float(mx.abs(served.astype(mx.float32)).max())
+
+
+def test_skipzero_without_a_live_row_is_zero():
+    """A row-table module whose rows are all dead decodes to zeros (no
+    gather from an empty compact tensor), forward and dX."""
+    sz, plain = _sz_switch(dead=1.0)
+    assert sz.codes.shape[0] == 0
+    x = mx.ones((2, 1, 1, 128))
+    idx = mx.array(np.array([[0, 2], [1, 3]], dtype=np.uint32))
+    got = vq_train.switch_graph_call(sz, x, idx)
+    assert not mx.any(got).item() and mx.array_equal(got, vq_train.switch_graph_call(
+        plain, x, idx)).item()
+    dx = mx.grad(lambda v: mx.sum(vq_train.switch_graph_call(sz, v, idx)))(x)
+    assert not mx.any(dx).item()
+
+
+def _sz_pair(tmp_path, layers=2):
+    """(the packed skip-zero base as the runtime loads it, its plain form)."""
+    plain, entries = sm.tiny_dead_row_moe(layers=layers)
+    base = sm.save_tiny_skipzero_artifact(plain, entries, tmp_path / "sz")
+    return sm.load_tiny_skipzero(base, layers=layers), plain
+
+
+def _skeleton_grads(model, groups, x):
+    if groups & vq_train.LORA_GROUPS:
+        vq_train.add_lora(model, groups, 4, 8.0, seed=5)
+        for _, m in model.named_modules():
+            if type(m).__name__ in vq_train.LORA_CLASSES:
+                m.lora_b = mx.ones(m.lora_b.shape) * 0.05
+    return _lora_grads(model, groups, x)
+
+
+@pytest.mark.parametrize("groups", SZ_SKELETON, ids=["affine", "lora"])
+def test_skipzero_skeleton_gradients_equal_the_plain_expansions(tmp_path, groups):
+    """The skeleton of a skip-zero base (qwen3_5_moe-shaped, packed by
+    sz-pack, experts frozen) takes the gradients its plain form takes,
+    exactly: the backward runs through the experts to the activations and
+    gives them none."""
+    sz, plain = _sz_pair(tmp_path)
+    assert all(m.skipzero for _, m in sz.named_modules()
+               if type(m).__name__ == "VQSwitchLinear")
+    x = mx.array(np.arange(24, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
+    got, want = _skeleton_grads(sz, groups, x), _skeleton_grads(plain, groups, x)
+    assert got and set(got) == set(want)
+    assert not any("switch_mlp" in k for k in got)
+    assert all(mx.array_equal(got[k], want[k]).item() for k in got)
+    assert all(float(mx.abs(v).sum()) > 0 for v in got.values())
+
+
+@pytest.mark.parametrize("spec", ["scales", "codebooks", "vq-offsets",
+                                  "codebooks-per-expert"])
+def test_skipzero_experts_refuse_every_group_that_trains_them(tmp_path, spec):
+    sz, _ = _sz_pair(tmp_path)
+    with pytest.raises(vq_train.DistillError, match=rf"--train {spec} would train the "
+                                                    r"skip-zero expert stack"):
+        vq_train.unfreeze(sz, vq_train.parse_groups(spec))
+
+
+def test_skipzero_experts_refuse_latents_and_expert_adapters(tmp_path):
+    sz, _ = _sz_pair(tmp_path)
+    with pytest.raises(vq_train.DistillError, match="--train vq-latent would train"):
+        vq_train.init_latents(sz, vq_train.LatentInit.RECON, defer=True)
+    with pytest.raises(vq_train.DistillError, match="--train lora-experts would train"):
+        vq_train.add_lora(sz, frozenset({G.LORA_EXPERTS, G.LORA_ATTN}), 4, 8.0, seed=0)

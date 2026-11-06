@@ -627,6 +627,29 @@ def test_extra_bytes_bill_the_rest_loss_and_the_kept_boundary_hiddens():
     assert T.memory_estimate(GIB, 1024, extra=7) - T.memory_estimate(GIB, 1024) == 7
 
 
+def test_skipzero_expansion_prices_the_dearest_layers_plain_rows():
+    """A skip-zero base's extra is its dearest layer's sz stacks expanded to
+    every expert's rows (codes as stored, packed or not, plus fp16 scales);
+    the same config without `vq_skipzero` adds nothing."""
+    gu = {"experts": 8, "out": 16, "in": 256, "k": 16384, "dim": 8, "group": 64,
+          "pack_bits": 14}
+    down = {"experts": 8, "out": 256, "in": 16, "k": 256, "dim": 4, "group": 4,
+            "pack_bits": 0}
+    mods = {f"m.layers.{i}.mlp.switch_mlp.{p}": e for i in (0, 1)
+            for p, e in (("gate_proj", gu), ("up_proj", gu), ("down_proj", down))}
+    sz = {k: {"experts": v["experts"], "out": v["out"]} for k, v in mods.items()
+          if ".layers.0." in k or k.endswith("gate_proj")}
+    model = {"text_config": {"hidden_size": 64, "num_hidden_layers": 2,
+                             "num_attention_heads": 2}, "vq_modules": mods}
+    gu_row, down_row = 32 // 32 * 14 * 4 + 4 * 2, 4 + 4 * 2
+    want = 8 * 16 * gu_row * 2 + 8 * 256 * down_row                # layer 0, all three
+    assert T.skipzero_expansion_bytes({**model, "vq_skipzero": {"modules": sz}}) == want
+    cfg = T.TrainConfig(groups=frozenset(), batch_size=1)
+    assert T.extra_bytes(cfg, {**model, "vq_skipzero": {"modules": sz}}, 10, 100) \
+        == T.extra_bytes(cfg, model, 10, 100) + want
+    assert T.skipzero_expansion_bytes(model) == 0 == T.extra_bytes(cfg, model, 10, 100)
+
+
 # the 35B's vq-latent at 2-bit d4-K256: ~32.2 G expert weights, 40 layers
 Q35 = T.RunSizes(params=4 * 10**8, latent_weights=32_200_000_000,
                  code_bytes=32_200_000_000 // 4, code_count=32_200_000_000 // 4)
