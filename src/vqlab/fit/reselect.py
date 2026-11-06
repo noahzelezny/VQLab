@@ -173,7 +173,7 @@ from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack, vq_switch
-from vqlab.util.fs import GIB, read_json, write_json
+from vqlab.util.fs import GIB, building, read_json, write_json
 from vqlab.util.hashing import sha256_file
 from vqlab.util.log import make_log
 
@@ -859,6 +859,27 @@ def _reselect_module(a, aix: _Index, vqm: dict, n: str,
             .astype(base.scales.dtype)}, r
 
 
+def _assemble(a, mods, parts, report, man_path, man_sha, man):
+    """Write the NEW dir `a.out` from the module parts: rewritten shards new,
+    everything else linked, then the report and the build record. Built in
+    <out>.partial and renamed once its record is written: a queue stop's
+    SIGTERM leaves only a partial, which the rerun replaces from .parts."""
+    import mlx.core as mx
+    new = {}
+    for n in mods:
+        new.update(mx.load(os.path.join(parts, _fname(n))))
+    with building(a.out, _log, what="apply") as d:
+        write_with_tensors(Artifact(a.artifact), d, new)
+        write_json(d / "reselect_report.json", report, indent=1)
+        provenance.write_build_record(
+            d, tool="reselect", script=__file__, ap=_AP, args=a,
+            method=_method(a, man_sha, man),
+            inputs=[("base", a.artifact), ("teacher", a.target),
+                    ("calibration", man_path)],
+            modules=report,
+            full_hash={p.name for p in d.iterdir() if not p.is_symlink()})
+
+
 def cmd_apply(a):
     import mlx.core as mx
     mx.set_default_device(mx.cpu if a.device == "cpu" else mx.gpu)
@@ -912,20 +933,7 @@ def cmd_apply(a):
         sys.exit("REFUSED: re-selection changed no code in any module (--scales keep); "
                  "nothing to write")
 
-    # ---- assemble a NEW dir: rewritten shards new, everything else linked
-    new = {}
-    for n in mods:
-        new.update(mx.load(os.path.join(parts, _fname(n))))
-    write_with_tensors(Artifact(a.artifact), a.out, new)
-    write_json(os.path.join(a.out, "reselect_report.json"), report, indent=1)
-    provenance.write_build_record(
-        a.out, tool="reselect", script=__file__, ap=_AP, args=a,
-        method=_method(a, man_sha, man),
-        inputs=[("base", a.artifact), ("teacher", a.target),
-                ("calibration", man_path)],
-        modules=report,
-        full_hash={os.path.basename(p) for p in glob.glob(os.path.join(a.out, "*"))
-                   if not os.path.islink(p)})
+    _assemble(a, mods, parts, report, man_path, man_sha, man)
     gains = [r["J_train_gain"] for r in report.values()]
     _log(f"APPLY-DONE: {len(report)} modules, median J_train gain "
          f"{100 * float(np.median(gains)):+.2f}% -> {a.out}")

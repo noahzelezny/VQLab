@@ -25,7 +25,7 @@ from vqlab.runtime import vq_pack  # noqa: E402
 from vqlab.runtime import vq_switch as VS  # noqa: E402
 from vqlab.selftest.synthetic_model import tiny_vq_hybrid_moe  # noqa: E402
 from vqlab.skipzero import skipzero_load, sz_pack  # noqa: E402
-from vqlab.util.fs import read_json, write_json  # noqa: E402
+from vqlab.util.fs import PARTIAL, read_json, write_json  # noqa: E402
 
 E, IN, D, K, OUT = 3, 16, 4, 8, 5
 NSUB = IN // D
@@ -572,3 +572,24 @@ def test_full_scales_equals_the_skipzero_shim_expansion(dtype, live_frac):
     want = skipzero_load.expand_np(shape, rowmask, scales)
     assert got.dtype == want.dtype and got.tobytes() == want.tobytes()
     assert not got[~live].any()
+
+
+def test_apply_reruns_over_a_stale_partial_from_its_parts(tmp_path, monkeypatch):
+    """A queue stop's SIGTERM leaves <out>.partial and the .parts cache; the
+    rerun replaces the partial and assembles from the cache, re-selecting
+    nothing."""
+    plain, _, tgt, _ = _sz_plain_pair(tmp_path)
+    bank = _sz_bank(tmp_path, per_expert=False)
+    out = tmp_path / "out"
+    argv = ["apply", "--artifact", str(plain), "--grams", str(bank), "--target", str(tgt),
+            "--out", str(out), "--device", "cpu", "--allow-any-out"]
+    assert R.main(argv) == 0
+    want = {k: np.array(v) for k, v in _tensors(out).items()}   # read before the tear
+    stale = out.rename(tmp_path / ("out" + PARTIAL))
+    (stale / "model.safetensors").write_bytes(b"torn")
+    monkeypatch.setattr(R, "reselect_codes", lambda *a, **k: pytest.fail("re-selected"))
+    assert R.main(argv) == 0
+    assert not stale.exists() and (out / "vqlab_provenance.json").exists()
+    got = _tensors(out)
+    assert got.keys() == want.keys()
+    assert all(np.array_equal(np.array(got[k]), want[k]) for k in want)

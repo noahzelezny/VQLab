@@ -64,7 +64,6 @@ import hashlib
 import json
 import logging
 import math
-import shutil
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -87,11 +86,10 @@ from vqlab.core.artifacts.artifact import (
 from vqlab.fit import distill_train, stream_train, targets, vq_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
-from vqlab.util.fs import read_json
+from vqlab.util.fs import building, read_json
 
 log = logging.getLogger(__name__)
 
-PARTIAL = ".partial"
 # a VQ module's stored tensors, which a materialized artifact drops
 VQ_TENSORS = ("codes", "codebook", "vq_scales")
 # what a materialized artifact keeps its decoded weights in, one file per
@@ -712,28 +710,20 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
             f"{sum(switched.values()) / len(switched):.4%} of codes switched on average")
         for m, f in switched.items():
             modules.setdefault(f"{m}.codes", {})["changed_vs_base"] = f
-    part = out.with_name(out.name + PARTIAL)
-    if part.exists():
-        log(f"removing a stale {part.name} (an earlier export was interrupted)")
-        shutil.rmtree(part)
     merged, n_new = None, len(new)   # write_with_tensors consumes new
-    if plain:
-        materialize(Artifact.open(base), part, new, _model_dtype(Artifact.open(base)), log)
-    elif lora_modules(new):
-        merged = merge_lora(Artifact.open(base), part, new, lora_scale(rec),
-                            _model_dtype(Artifact.open(base)), log)
-    else:
-        write_with_tensors(Artifact.open(base), part, new)
-    try:
+    with building(out, log, what="export") as part:
+        if plain:
+            materialize(Artifact.open(base), part, new, _model_dtype(Artifact.open(base)), log)
+        elif lora_modules(new):
+            merged = merge_lora(Artifact.open(base), part, new, lora_scale(rec),
+                                _model_dtype(Artifact.open(base)), log)
+        else:
+            write_with_tensors(Artifact.open(base), part, new)
         provenance.write_build_record(
             part, tool="distill", script=__file__, ap=ap, args=args,
             method=_method(rec, state, step, unchanged, at_init, plain, merged),
             inputs=[("base", base), ("targets", Path(rec["targets"])), ("run", run)],
             modules=modules)
-    except BaseException:
-        shutil.rmtree(part, ignore_errors=True)
-        raise
-    part.rename(out)
     worst = max(drift, key=drift.get, default=None)
     log(f"EXPORT-DONE: {n_new} tensors ({len(unchanged)} unchanged after rounding)"
         + (f", max rel delta {drift[worst]:.2e} ({worst})" if worst else "") + f" -> {out}")

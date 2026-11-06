@@ -8,6 +8,7 @@ import os
 import pathlib
 import secrets
 import shutil
+from collections.abc import Callable, Iterator
 
 GIB = 2**30
 
@@ -54,6 +55,40 @@ def atomic_path(path):
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
+
+
+PARTIAL = ".partial"     # a dir being built: <dir>.partial, renamed when whole
+
+
+@contextlib.contextmanager
+def building(out: str | os.PathLike[str], log: Callable[[str], None] = print,
+             what: str = "write") -> Iterator[pathlib.Path]:
+    """atomic_path for a directory: yield `<out>.partial` to write into,
+    rename it to `out` only when the block completes, remove it if the block
+    raises. A stale partial is what a killed writer leaves (a queue stop's
+    SIGTERM ends the process without raising), so it is removed first rather
+    than blocking the rerun; only a finished `out` refuses. `what` names the
+    writer in the log lines."""
+    out = pathlib.Path(out)
+    if out.exists():
+        raise FileExistsError(f"{out} exists; a build always writes a NEW dir")
+    part = out.with_name(out.name + PARTIAL)
+    if part.exists():
+        log(f"removing a stale {part.name} (an earlier {what} was interrupted)")
+        shutil.rmtree(part)
+    part.mkdir(parents=True)
+    try:
+        yield part
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    try:
+        part.rename(out)
+    except OSError as e:
+        log(f"the {what} completed but could not be renamed into place ({e}): "
+            f"the whole build is at {part}; rename it by hand, or the next run "
+            f"removes it as stale")
         raise
 
 

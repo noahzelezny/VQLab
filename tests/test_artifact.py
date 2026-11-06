@@ -143,7 +143,7 @@ def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):
     assert not (out / RECORDS[0]).exists()
     with pytest.raises(ValueError, match="would replace"):
         write_with_tensors(Artifact(src), tmp_path / "o2", {"x.codebook": mx.zeros((4, 2))})
-    assert not (tmp_path / "o2").exists()                  # a failed write leaves nothing
+    assert not (tmp_path / "o2").exists()                  # a refused write leaves nothing
     with pytest.raises(ValueError, match="not in"):
         write_with_tensors(Artifact(src), tmp_path / "o3", {"z": mx.zeros((1,))})
 

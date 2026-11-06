@@ -57,13 +57,12 @@ import numpy as np
 from vqlab.core.source import topk_cache
 from vqlab.fit import selfgen
 from vqlab.fit.vq_train import DistillError
-from vqlab.util.fs import read_json, write_json_atomic
+from vqlab.util.fs import PARTIAL, read_json, write_json_atomic
 from vqlab.util.hashing import sha256_file
 
 VALID = "valid"          # the held-out split's subdirectory (the canary)
 SELFGEN = "teacher_selfgen"
 SCORED_TEXT = "teacher_scored_text"
-PARTIAL = ".partial"     # a split being written: <split>.partial, renamed when whole
 PARTIAL_IDENTITY = "identity.json"
 # a partial's resume source, the teacher's rows under their own name: a
 # cross-template split rewrites TOKENS with the student's rows before it is

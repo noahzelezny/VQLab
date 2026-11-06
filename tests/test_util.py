@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 
+import pytest
+
 from vqlab.util import clock, fs, hashing, log
 
 
@@ -72,3 +74,36 @@ def test_dir_bytes(tmp_path):
     assert fs.dir_bytes(tmp_path / "missing", recursive=False) == 0
 
 
+def test_building_renames_its_partial_only_when_the_block_completes(tmp_path):
+    out = tmp_path / "out"
+    part = tmp_path / ("out" + fs.PARTIAL)
+    part.mkdir()
+    (part / "torn.safetensors").write_bytes(b"torn")       # what a SIGTERM leaves
+    said = []
+    with fs.building(out, said.append) as d:
+        assert d == part and not any(d.iterdir())          # the stale partial is gone
+        assert not out.exists()
+        (d / "config.json").write_text("{}")
+    assert (out / "config.json").exists() and not part.exists()
+    assert said and "stale" in said[0]
+    with pytest.raises(FileExistsError), fs.building(out):
+        pass                                               # a finished out refuses
+
+
+def test_building_removes_its_partial_when_the_block_raises(tmp_path):
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError), fs.building(out) as d:
+        (d / "config.json").write_text("{}")
+        raise RuntimeError("killed mid-write")
+    assert not out.exists() and not (tmp_path / ("out" + fs.PARTIAL)).exists()
+
+
+def test_building_says_where_a_build_it_could_not_rename_is(tmp_path, monkeypatch):
+    def refuse(self, target):
+        raise OSError("cross-device link")
+    monkeypatch.setattr(fs.pathlib.Path, "rename", refuse)
+    said = []
+    with pytest.raises(OSError), fs.building(tmp_path / "out", said.append, what="export") as d:
+        (d / "config.json").write_text("{}")
+    assert (d / "config.json").exists()                    # the whole build is kept
+    assert "export completed" in said[-1] and str(d) in said[-1]

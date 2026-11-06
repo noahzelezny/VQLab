@@ -23,7 +23,10 @@ import struct
 import subprocess
 from collections.abc import Callable, Iterable
 from functools import cached_property
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 INDEX = "model.safetensors.index.json"
 SINGLE = "model.safetensors"
@@ -42,6 +45,20 @@ def layer_of(key: str) -> int:
     """Layer number of a tensor or module name, -1 for top-level tensors."""
     m = _LAYER.search(key)
     return int(m.group(1)) if m else -1
+
+
+# a safetensors header's dtype -> the mx dtype's name. THE map: other
+# readers keep private numpy or byte-size tables for their own formats
+SAFETENSORS_DTYPES = {"BOOL": "bool_", "U8": "uint8", "I8": "int8", "U16": "uint16",
+                      "I16": "int16", "U32": "uint32", "I32": "int32", "U64": "uint64",
+                      "I64": "int64", "F16": "float16", "BF16": "bfloat16", "F32": "float32",
+                      "F64": "float64"}
+
+
+def mx_dtype(name: str) -> mx.Dtype:
+    """The mx dtype a safetensors header names (`SAFETENSORS_DTYPES`)."""
+    import mlx.core as mx
+    return getattr(mx, SAFETENSORS_DTYPES[name])
 
 
 def read_header(path, *, with_base: bool = False, metadata: bool = False):
@@ -256,25 +273,28 @@ def write_with_tensors(src: Artifact, out, new: dict) -> set[str]:
     `new` is consumed: each tensor leaves it once its shard is written, so
     the writer holds one shard's replacements, not every one it has
     written (F218: the 397B's 180 re-selected expert stacks, ~85 GB, stayed
-    resident through the assembly and paged the box at 11 GB/min). After a
-    refusal midway `new` is partly consumed and must not be reused."""
+    resident through the assembly and paged the box at 11 GB/min). Every
+    shape and dtype is checked against the shard headers first, so a
+    refusal writes nothing and consumes nothing."""
     missing = sorted(set(new) - set(src.index))
     if missing:
         raise ValueError(f"{len(missing)} tensors not in {src.dir}, e.g. {missing[:3]}")
     touched = {src.index[k] for k in new}
+    headers = {s: src.header(s) for s in touched}
+    for k, v in new.items():               # refuse before a byte is written
+        h = headers[src.index[k]][k]
+        if list(v.shape) != list(h["shape"]) or v.dtype != mx_dtype(h["dtype"]):
+            raise ValueError(f"{k}: {v.shape}/{v.dtype} would replace {h['shape']}/{h['dtype']}")
 
     def replace(tens: dict) -> dict:
         for k in set(tens) & set(new):
-            if new[k].shape != tens[k].shape or new[k].dtype != tens[k].dtype:
-                raise ValueError(f"{k}: {new[k].shape}/{new[k].dtype} would replace "
-                                 f"{tens[k].shape}/{tens[k].dtype}")
             tens[k] = new.pop(k)
         return tens
     write_rewritten(src, out, touched, replace)
     return touched
 
 
-def write_rewritten(src: Artifact, out, touched: set[str],
+def write_rewritten(src: Artifact, out: str | os.PathLike[str], touched: set[str],
                     rewrite: Callable[[dict], dict]) -> None:
     """Write a NEW artifact dir `out` from `src`: each shard named in
     `touched` is rewritten as `rewrite(its tensors)`; every other
@@ -283,29 +303,26 @@ def write_rewritten(src: Artifact, out, touched: set[str],
     kept; other files (config, index, model.py, tokenizer, processor
     configs) are real copies, for the caller to amend when the tensors it
     wrote need it. Build records are not carried: the caller writes its
-    own. On any failure `out` is removed, so a retry starts clean."""
+    own. It writes into whatever dir it is given and cleans nothing up:
+    a caller writing an artifact holds that dir in `building`."""
     import mlx.core as mx
     out = pathlib.Path(out)
-    out.mkdir(parents=True)
-    try:
-        for f in sorted(src.dir.iterdir()):
-            dst = out / f.name
-            if f.name == "__pycache__" or f.name in RECORDS:
-                continue
-            if f.is_dir():
-                shutil.copytree(f, dst, symlinks=True)
-            elif f.name in touched:
-                tens = rewrite(mx.load(str(f)))       # the link path keeps the extension
-                mx.save_safetensors(str(dst), tens, metadata={"format": "mlx"})
-                del tens
-                mx.clear_cache()
-            elif f.name.endswith(".safetensors"):
-                place(os.path.realpath(f), dst)
-            else:
-                shutil.copy(os.path.realpath(f), dst)
-    except BaseException:
-        shutil.rmtree(out, ignore_errors=True)
-        raise
+    out.mkdir(parents=True, exist_ok=True)
+    for f in sorted(src.dir.iterdir()):
+        dst = out / f.name
+        if f.name == "__pycache__" or f.name in RECORDS:
+            continue
+        if f.is_dir():
+            shutil.copytree(f, dst, symlinks=True)
+        elif f.name in touched:
+            tens = rewrite(mx.load(str(f)))       # the link path keeps the extension
+            mx.save_safetensors(str(dst), tens, metadata={"format": "mlx"})
+            del tens
+            mx.clear_cache()
+        elif f.name.endswith(".safetensors"):
+            place(os.path.realpath(f), dst)
+        else:
+            shutil.copy(os.path.realpath(f), dst)
 
 
 # ------------------------------------------------------------------- sizes
