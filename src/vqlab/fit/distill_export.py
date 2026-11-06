@@ -716,7 +716,7 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
     if part.exists():
         log(f"removing a stale {part.name} (an earlier export was interrupted)")
         shutil.rmtree(part)
-    merged = None
+    merged, n_new = None, len(new)   # write_with_tensors consumes new
     if plain:
         materialize(Artifact.open(base), part, new, _model_dtype(Artifact.open(base)), log)
     elif lora_modules(new):
@@ -735,6 +735,6 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
         raise
     part.rename(out)
     worst = max(drift, key=drift.get, default=None)
-    log(f"EXPORT-DONE: {len(new)} tensors ({len(unchanged)} unchanged after rounding)"
+    log(f"EXPORT-DONE: {n_new} tensors ({len(unchanged)} unchanged after rounding)"
         + (f", max rel delta {drift[worst]:.2e} ({worst})" if worst else "") + f" -> {out}")
     return out

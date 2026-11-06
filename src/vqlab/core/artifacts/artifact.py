@@ -252,7 +252,12 @@ def copy_other_files(src: Artifact, out) -> None:
 def write_with_tensors(src: Artifact, out, new: dict) -> set[str]:
     """Write a NEW artifact dir `out` that is `src` with the tensors in `new`
     ({name: mx.array}) replaced, each the same shape and dtype as the one it
-    replaces (`write_rewritten`). Returns the names of the shards rewritten."""
+    replaces (`write_rewritten`). Returns the names of the shards rewritten.
+    `new` is consumed: each tensor leaves it once its shard is written, so
+    the writer holds one shard's replacements, not every one it has
+    written (F218: the 397B's 180 re-selected expert stacks, ~85 GB, stayed
+    resident through the assembly and paged the box at 11 GB/min). After a
+    refusal midway `new` is partly consumed and must not be reused."""
     missing = sorted(set(new) - set(src.index))
     if missing:
         raise ValueError(f"{len(missing)} tensors not in {src.dir}, e.g. {missing[:3]}")
@@ -263,7 +268,7 @@ def write_with_tensors(src: Artifact, out, new: dict) -> set[str]:
             if new[k].shape != tens[k].shape or new[k].dtype != tens[k].dtype:
                 raise ValueError(f"{k}: {new[k].shape}/{new[k].dtype} would replace "
                                  f"{tens[k].shape}/{tens[k].dtype}")
-            tens[k] = new[k]
+            tens[k] = new.pop(k)
         return tens
     write_rewritten(src, out, touched, replace)
     return touched

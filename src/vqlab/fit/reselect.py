@@ -900,6 +900,7 @@ def cmd_apply(a):
             continue
         tensors, r = _reselect_module(a, aix, vqm, n, _target_weight(tix, tcfg, n))
         mx.save_safetensors(part, tensors)
+        del tensors                   # nothing of a module outlives its part file
         write_json(rep, r)
         report[n] = r
         mx.clear_cache()

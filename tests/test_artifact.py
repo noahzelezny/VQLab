@@ -130,10 +130,12 @@ def test_write_with_tensors_rewrites_only_the_touched_shard(tmp_path):
     (src / "config.json").write_text("{}")
     (src / RECORDS[0]).write_text("{}")
     (src / "sub" / "processor.json").write_text("{}")
-    new = {"x.codebook": mx.full((4, 2), 2.0, mx.float16)}
+    want = mx.full((4, 2), 2.0, mx.float16)
+    new = {"x.codebook": want}
     out = tmp_path / "out"
     assert write_with_tensors(Artifact(src), out, new) == {"a.safetensors"}
-    assert mx.array_equal(mx.load(str(out / "a.safetensors"))["x.codebook"], new["x.codebook"])
+    assert new == {}                         # consumed shard by shard
+    assert mx.array_equal(mx.load(str(out / "a.safetensors"))["x.codebook"], want)
     assert not (out / "a.safetensors").is_symlink()
     assert os.path.realpath(out / "b.safetensors") == os.path.realpath(src / "b.safetensors")
     assert (out / "mtp-head.safetensors").is_symlink()

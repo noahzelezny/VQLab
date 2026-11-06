@@ -6,6 +6,7 @@ in-memory loop, survives a crash between a page write and its commit,
 resumes exactly and exports in every mode, LoRA runs (merged on export)
 included."""
 import json
+import re
 
 import mlx.core as mx
 import numpy as np
@@ -529,7 +530,7 @@ def test_moe_latent_killed_after_a_commit_keeps_its_code_log(tmp_path, stream):
 
 
 @pytest.mark.parametrize("stream", ["", "disk"])
-def test_moe_latent_export_round_trips(tmp_path, monkeypatch, stream):
+def test_moe_latent_export_round_trips(tmp_path, monkeypatch, capfd, stream):
     """Export of a switch vq-latent run writes per-expert codes packed as the
     base packs them (same shape and dtype), which load back through the
     runtime's VQSwitchLinear; in-memory and disk exports are byte-equal."""
@@ -545,6 +546,8 @@ def test_moe_latent_export_round_trips(tmp_path, monkeypatch, stream):
     write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
     out = tmp_path / f"export{stream}"
     assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    # the count is taken before write_with_tensors consumes the tensors
+    assert re.search(r"EXPORT-DONE: [1-9]\d* tensors", capfd.readouterr().out)
     got, was = Artifact.open(out), Artifact.open(base)
     mod = "model.layers.1.mlp.switch_mlp.up_proj"
     new = mx.load(str(got.dir / got.index[f"{mod}.codes"]))[f"{mod}.codes"]
