@@ -25,20 +25,20 @@ def test_stream_layers_checks_memory_after_every_layer(monkeypatch):
 
 def test_stream_rows_passes_every_row_through_a_layer_before_the_next(monkeypatch):
     """Rows meet only in the layer loop: each row's forward sees its own
-    activations and its own layer cache, row by row, one layer at a time,
+    activations, its own layer cache and its row index, row by row, one layer at a time,
     and the walk holds the only references to the caches and inputs."""
     _no_eval(monkeypatch)
     seen = []
     caches = [["c00", "c01"], ["c10", "c11"]]
     hs = [mx.ones((1, 1)), mx.ones((1, 3))]
 
-    def forward(_blk, c, h):
-        seen.append((c, h.shape[1]))
+    def forward(_blk, c, h, r):
+        seen.append((c, h.shape[1], r))
         return [h * 2 + 1]
     checks = []
     out = mem_budget.stream_rows(_Core(2), caches, hs, 8.0, forward,
                                  lambda: checks.append(1))
-    assert seen == [("c00", 1), ("c10", 3), ("c01", 1), ("c11", 3)]
+    assert seen == [("c00", 1, 0), ("c10", 3, 1), ("c01", 1, 0), ("c11", 3, 1)]
     assert caches == [] and hs == [] and checks == [1, 1]
     assert [h.shape for h in out] == [(1, 1), (1, 3)]
     assert float(out[0][0, 0]) == float(out[1][0, 2]) == 7.0
@@ -57,7 +57,7 @@ def test_stream_rows_releases_each_rows_input_once_it_has_passed(monkeypatch):
             return forward(blk, c, ins)
         return real(core, caches, h, lazy, watched, check)
 
-    def probe(_blk, _c, h):
+    def probe(_blk, _c, h, _r):
         live.append(sum(x is not None for x in probe.ins))
         return [h + 1]
     monkeypatch.setattr(mem_budget, "stream_layers", spy)

@@ -460,7 +460,7 @@ def test_the_default_rows_per_pass_is_the_most_memory_need_admits(tmp_path, monk
     assert stream_score.rows_per_pass(a, multi, [3, 9, 1, 7, 2], fixed, cfg) == 5
     assert stream_score.rows_per_pass(a, {}, [3, 9, 1, 7, 2], fixed, cfg) == 1   # one-row
     a.rows_per_pass = 2
-    with pytest.raises(SystemExit, match="validated on qwen3_5/qwen3_5_moe only"):
+    with pytest.raises(SystemExit, match="multi-row passes are validated on"):
         stream_score.rows_per_pass(a, {}, [3, 9], fixed, cfg)
 
 
@@ -517,9 +517,9 @@ def test_one_row_scorers_refuse_more_rows_per_pass():
     entry = {"fn": lambda m, ids, a: calls.append(ids) or "logits"}
     assert list(stream_score.row_logits_of(entry, None, [[1, 2]], None)) == ["logits"]
     assert calls == [[1, 2]]                        # the one-row call, as on master
-    with pytest.raises(SystemExit, match="validated on qwen3_5/qwen3_5_moe only"):
+    with pytest.raises(SystemExit, match="multi-row passes are validated on"):
         list(stream_score.row_logits_of(entry, None, [[1, 2], [3, 4]], None))
-    for mt in ("qwen4_exp", "glm5_next", "deepseek_v4"):
+    for mt in ("glm5_next", "deepseek_v4"):
         assert not stream_score.SCORERS[mt].get("multi_row")
 
 
@@ -553,3 +553,195 @@ def test_a_targets_refusal_is_a_fail_line(tmp_path, monkeypatch):
     bad.write_text(json.dumps({"id": "q0", "stop": "eos", "tokens": [1, 2, 3]}) + "\n")
     with pytest.raises(SystemExit, match=r"^FAIL: .*conversations refused"):
         _rows_from(monkeypatch, d, build, bad, tmp_path / "c", "--seq-len", "24")
+
+
+# ------------------------------------------------- qwen4_exp, several rows
+# A tiny random qwen4_exp (Qwen3.8-Flash-Next's family): two gated-delta
+# layers that are also PLE layers (n-gram lookup, the PLE conv window) and
+# two QSA attention layers whose indexer budget (4) is below the row
+# lengths, hyper-connections tiled x2, chunk 4.
+QWEN4 = {
+    "hidden_size": 32, "num_hidden_layers": 4,
+    "layer_types": ["linear_attention", "full_attention"] * 2,
+    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 96,
+    "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 12,
+    "shared_expert_intermediate_size": 10,
+    "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+    "linear_key_head_dim": 8, "linear_value_head_dim": 8,
+    "hc_count": 2, "hc_lowrank": 8,
+    "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 8,
+    "indexer_budget": 4, "indexer_compress_ratio": 2,
+    "ngram_size": 3, "heads_per_ngram": 2, "ngram_vocab_size_base": 500,
+    "make_ngram_vocab_size_divisible_by": 8, "split_ngram_parts": 2,
+    "ple_embed_dim": 16, "ple_layer_ids": [1, 3], "eos_token_id": 0,
+    "rope_parameters": {"rope_theta": 10000, "partial_rotary_factor": 0.5,
+                        "mrope_section": [2, 1, 1]},
+}
+
+
+def _tiny_qwen4_factory():
+    """_tiny_factory for qwen4_exp, through the vendored architecture
+    (the one stream-score loads it with)."""
+    import mlx.utils
+
+    from vqlab.family import model_loader
+    if not model_loader.install_vendored_arch():
+        pytest.skip("knurlogic (the qwen4_exp architecture) is not installed")
+    from mlx_lm.models import qwen4_exp
+    cfg = {"model_type": "qwen4_exp", "text_config": QWEN4}
+    mx.random.seed(1234)
+    first = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(cfg))
+    weights = mlx.utils.tree_flatten(first.parameters())
+    mx.eval([w for _, w in weights])
+
+    def build():
+        m = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(cfg))
+        m.load_weights(weights)
+        m.eval()
+        return m
+    return cfg, build, weights
+
+
+def test_qwen4_exp_rows_in_one_pass_equal_each_row_alone_bit_for_bit():
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_qwen4_factory()
+    together = list(stream_score.score_qwen4_exp(build(), ROWS, _args()))
+    assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
+    for r, t in zip(ROWS, together, strict=True):
+        (alone,) = stream_score.score_qwen4_exp(build(), [r], _args())
+        assert np.array_equal(np.array(alone), np.array(t))
+
+
+def test_qwen4_exp_one_row_is_the_resident_chunked_forward():
+    """The streamed walk of one row against the model's own __call__ over
+    the same 4-token chunks with one cache list (rule 5 on the tiny model):
+    the PLE history, masks and indexer reach every layer as they do there."""
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_qwen4_factory()
+    row = ROWS[3]
+    (streamed,) = stream_score.score_qwen4_exp(build(), [row], _args())
+    m = build()
+    cache = m.make_cache()
+    ids = mx.array([row[:-1]])
+    direct = mx.concatenate([m(ids[:, s:s + 4], cache)[0].astype(mx.float32)
+                             for s in range(0, ids.shape[1], 4)], axis=0)
+    assert np.array_equal(np.array(streamed), np.array(direct))
+
+
+def test_qwen4_exp_rows_from_with_check_rows_equals_one_row_passes(tmp_path, monkeypatch):
+    """--check-rows on qwen4_exp: the check passes, stamps the identity,
+    keeps its one-pass rows (only the rest are scored after it), and the
+    cache equals one written a row per pass."""
+    from vqlab.core.source import topk_cache
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_qwen4_factory()
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    passes = []
+    real = stream_score.SCORERS["qwen4_exp"]
+    monkeypatch.setattr(stream_score, "SCORERS", {**stream_score.SCORERS, "qwen4_exp": {
+        **real, "fn": lambda m, rows, a: passes.append(len(rows)) or real["fn"](m, rows, a)}})
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "checked", "--seq-len", "24",
+               "--check-rows", "3")
+    assert passes == [3, 1, 1, 1, 2]             # the check's pass, its 3 alone, the rest
+    meta = json.loads((tmp_path / "checked" / topk_cache.META).read_text())
+    assert meta["rows_check"] == stream_score.ROWS_CHECKED
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "single", "--seq-len", "24",
+               "--rows-per-pass", "1")
+    _same(_cache_arrays(tmp_path / "checked"), _cache_arrays(tmp_path / "single"))
+    passes.clear()
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "checked", "--seq-len", "24",
+               "--check-rows", "3")
+    assert passes == []                          # a checked, finished cache resumes whole
+
+
+def test_a_failed_check_rows_refuses_the_run_and_keeps_no_pass(tmp_path, monkeypatch):
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    real = stream_score.SCORERS["qwen3_5_moe"]
+
+    def drifts(m, rows, a):
+        """Rows in a shared pass come out shifted: not their one-row walk."""
+        for lg in real["fn"](m, rows, a):
+            yield lg + (0.5 * mx.arange(lg.shape[-1]) if len(rows) > 1 else 0)
+    monkeypatch.setattr(stream_score, "SCORERS", {**stream_score.SCORERS, "qwen3_5_moe": {
+        **real, "fn": drifts}})
+    out = tmp_path / "c"
+    with pytest.raises(SystemExit, match=r"row 0 .* differs from its own pass"):
+        _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", FIVE), out,
+                   "--seq-len", "24", "--check-rows", "2")
+    work = out.with_name(out.name + stream_score.PASSES_SUFFIX)
+    assert not list(work.glob(stream_score.PASS_GLOB)) and not out.exists()
+
+
+def test_check_rows_refuses_one_row(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="at least 2 rows"):
+        _rows_from(monkeypatch, tmp_path, None, tmp_path / "a.jsonl", tmp_path / "c",
+                   "--check-rows", "1")
+
+
+def test_check_rows_checks_at_most_a_pass(tmp_path, monkeypatch):
+    """K above the pass size checks a pass's worth, not a refusal."""
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", FIVE), tmp_path / "c",
+               "--seq-len", "24", "--check-rows", "3", "--rows-per-pass", "2")
+    assert passes == [2, 1, 1, 2, 1]
+    meta = json.loads((tmp_path / "c" / "meta.json").read_text())
+    assert meta["rows_check"] == stream_score.ROWS_CHECKED
+
+
+def _meta(out):
+    return json.loads((out / "meta.json").read_text())
+
+
+def test_a_check_killed_before_it_passed_stamps_nothing(tmp_path, monkeypatch):
+    """Killed during the one-row verification: the shared pass stays
+    pending, so a rerun neither reads it nor stamps the cache from it."""
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    out = tmp_path / "c"
+    _counting(monkeypatch, fail_on=2)                # the first one-row read dies
+    with pytest.raises(RuntimeError, match="killed"):
+        _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24", "--check-rows", "2")
+    work = out.with_name(out.name + stream_score.PASSES_SUFFIX)
+    assert stream_score.scored_rows(work) == {} and not stream_score.checked_passes(work)
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24")
+    assert passes == [5] and "rows_check" not in _meta(out)
+
+
+def test_a_resume_with_no_rows_to_check_does_not_claim_the_check(tmp_path, monkeypatch):
+    """Passes from a run without --check-rows and one row left: no check
+    can run and none is on disk, so the cache carries no rows_check."""
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_factory(True)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    out = tmp_path / "c"
+    _counting(monkeypatch, fail_on=3)                # passes 1 and 2 (4 rows) written
+    with pytest.raises(RuntimeError, match="killed"):
+        _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24",
+                   "--rows-per-pass", "2")
+    passes = _counting(monkeypatch)
+    _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24", "--rows-per-pass", "2",
+               "--check-rows", "2")
+    assert passes == [1] and "rows_check" not in _meta(out)
+
+
+def test_rows_need_prices_a_ple_familys_ids_for_every_row():
+    from vqlab.core.source import mem_estimate
+    cfg = {"model_type": "qwen4_exp", "text_config": QWEN4}
+    plain = {"model_type": "qwen4_exp",
+             "text_config": {k: v for k, v in QWEN4.items() if k != "ple_layer_ids"}}
+    per = mem_estimate.row_ids_bytes_per_token(cfg)
+    assert (stream_score.rows_need(cfg, [6, 2, 3]) - stream_score.rows_need(plain, [6, 2, 3])
+            == 11 * per)
+    # the other rows' activations carry the hc_count streams (hidden 32, bf16)
+    assert (stream_score.rows_need(plain, [6, 2, 3]) - stream_score.rows_need(plain, [6])
+            == 5 * 32 * 2 * 2)

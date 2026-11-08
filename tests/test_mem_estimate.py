@@ -27,6 +27,15 @@ def test_the_27b_targets_pass_at_32768_prices_at_or_over_its_measured_peak():
     assert got >= 71.6 * GIB
 
 
+def test_row_ids_are_priced_only_for_a_ple_family():
+    """qwen4_exp's PLE layers read a row's ids and n-gram history all walk
+    long; a family without PLE layers holds none."""
+    ple = {"model_type": "qwen4_exp", "text_config": {"hidden_size": 8, "ple_layer_ids": [1]}}
+    assert mem_estimate.row_ids_bytes_per_token(ple) == 2 * 4
+    assert mem_estimate.row_ids_bytes_per_token({"hidden_size": 8}) == 0
+    assert mem_estimate.row_ids_bytes_per_token({"hidden_size": 8, "ple_layer_ids": []}) == 0
+
+
 def test_logits_bytes_counts_copies_of_the_vocabulary():
     assert mem_estimate.logits_bytes(6, 10) == 240
     assert mem_estimate.logits_bytes(6, 10, mem_estimate.BF16_BYTES, copies=3) == 360

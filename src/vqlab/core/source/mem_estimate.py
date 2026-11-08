@@ -18,6 +18,8 @@ FP32_BYTES = 4
 BF16_BYTES = 2
 KV_DTYPE_BYTES = BF16_BYTES          # KV cache and conv state in the bf16 activations' dtype
 RECURRENT_STATE_BYTES = FP32_BYTES   # mlx-lm keeps the gated-delta state in fp32
+TOKEN_ID_BYTES = 4                   # an mx.array of python ints is int32
+PLE_ID_COPIES = 2                    # qwen4_exp: a row's ids and its EOS-padded n-gram history
 KV_STEP = 256                        # tokens: mlx-lm's KV caches grow in steps of this many
 # a top-k forward's fp32 position-slice work (topk_cache._batch_topk), all
 # alive at the slice's eval beside the batch's bf16 logits: the fp32 cast,
@@ -166,6 +168,14 @@ def hidden_bytes_per_token(cfg: dict) -> int:
     t = text_config(cfg)
     streams = t.get("hc_count") or t.get("hc_mult") or 1
     return t["hidden_size"] * streams * KV_DTYPE_BYTES
+
+
+def row_ids_bytes_per_token(cfg: dict) -> int:
+    """Bytes a streamed row's token ids hold per position through the
+    whole layer walk: qwen4_exp's PLE layers read each row's ids and its
+    n-gram history at every PLE layer (PLE_ID_COPIES int32 arrays); a
+    family without PLE layers embeds its ids once and holds none."""
+    return PLE_ID_COPIES * TOKEN_ID_BYTES if text_config(cfg).get("ple_layer_ids") else 0
 
 
 def full_attention_layers(cfg: dict) -> int:

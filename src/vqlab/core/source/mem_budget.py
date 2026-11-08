@@ -110,7 +110,7 @@ def qwen3_5_chunks(blk, cache, h, chunk: int) -> list:
 
 
 def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: float,
-                forward: Callable[[object, object, mx.array], list[mx.array]],
+                forward: Callable[[object, object, mx.array, int], list[mx.array]],
                 check: Callable[[], None] | None = None) -> list[mx.array]:
     """`stream_layers` over several rows at once: every row passes a layer
     before the next layer loads, so N rows cost one read of the weights.
@@ -118,12 +118,13 @@ def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: floa
     `hs` holds each row's activations and `caches[r]` row r's per-layer
     caches (one make_cache() each, built before any layer is dropped).
     Both lists are emptied here, so the walk holds the only references. At
-    layer i, row r runs `forward(blk, its layer-i cache, its activations)`
-    (the family's chunk loop over that row), is concatenated and evaluated,
-    and then its INPUT activations and its layer cache are dropped before
-    the next row starts: between layers the pass holds one activation array
-    per row plus the one row in flight, which is what
-    stream_score.memory_need prices. Rows never meet in one array, so each
+    layer i, row r runs `forward(blk, its layer-i cache, its activations, r)`
+    (the family's chunk loop over that row; `r` indexes whatever else the
+    family keeps per row, such as qwen4_exp's ids for its PLE lookup), is
+    concatenated and evaluated, and then its INPUT activations and its layer
+    cache are dropped before the next row starts: between layers the pass
+    holds one activation array per row plus the one row in flight, which is
+    what stream_score.memory_need prices. Rows never meet in one array, so each
     row's computation is exactly its one-row walk's and N rows change no
     rounding. Returns the final activations, one per row."""
     per_layer = [[c[i] for c in caches] for i in range(len(core.layers))]
@@ -134,7 +135,7 @@ def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: floa
     def rows_through(blk, layer_caches: list, ins: list) -> list[list[mx.array]]:
         out = []
         for r in range(len(ins)):
-            parts = forward(blk, layer_caches[r], ins[r])
+            parts = forward(blk, layer_caches[r], ins[r], r)
             out.append(mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0])
             mx.eval(out[-1])
             ins[r] = None                    # this row's input: no longer needed

@@ -27,7 +27,7 @@ wrong answer waiting to happen, so unknown model_type is a hard error.
     vqlab stream-score --model <dir> --rows-from <generate.jsonl>
         --save-topk K --out <dir> [--student-template <dir>] [--buckets ...]
 
-SEVERAL ROWS PER PASS (qwen3_5 / qwen3_5_moe only, "multi_row" in
+SEVERAL ROWS PER PASS (qwen3_5 / qwen3_5_moe / qwen4_exp, "multi_row" in
 SCORERS; the other families refuse more than one row a pass). The scorer
 takes a list of rows and yields each row's logits; mem_budget.stream_rows
 passes every row through a layer before the next one loads, so
@@ -37,6 +37,9 @@ bit for bit. Each pass's top-k is written to <out>.passes/ as it finishes,
 every row under its row_key (teacher, numerics, chunk, top-k, the applied
 --tuned record and its ids), and a rerun scores only the rows no pass file
 holds; parts already in the cache are not scored at all.
+`--check-rows K` proves the bit-identity on the real teacher before the
+run: its first K rows in one pass, then each alone, refused unless every
+row's top-k indices and logprobs match exactly (check_rows).
 """
 import argparse
 import gc
@@ -57,7 +60,6 @@ from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.core.source.mem_budget import (
     qwen3_5_chunks,
     row_logits,
-    stream_layers,
     stream_rows,
 )
 from vqlab.family import model_loader as runtime_load
@@ -89,7 +91,11 @@ def memory_need(model_dir, tokens: int | Sequence[int], kl_cache=None, save_full
     (mem_estimate.hidden_bytes_per_token over all positions but the
     longest row's, which the one-row price already carried) and, with
     `top_k`, every row's stored top-k (TOPK_ROW_BYTES an entry), held
-    until the cache is written. One row prices exactly as it always has.
+    until the cache is written, and every row's ids where the family keeps
+    them for the walk (mem_estimate.row_ids_bytes_per_token: qwen4_exp's
+    PLE lookup). A row's recurrent and KV state is its layer cache, dropped
+    once the row has passed that layer, so only the row in flight holds
+    one. One row prices as it always has, plus a PLE family's ids.
 
     The layer is priced whole, not at the --lazy-over-gb eager budget: a
     tensor left lazy is still materialised by the forward that reads it, so
@@ -127,13 +133,13 @@ def rows_need(cfg: dict, lengths: Sequence[int], save_full: bool = False,
               top_k: int = 0) -> int:
     """memory_need's part for one pass over rows of `lengths` positions:
     the longest row's cache and logits, the other rows' activations and
-    every row's stored top-k."""
+    every row's stored top-k and held ids (qwen4_exp's PLE lookup)."""
     if not lengths:
         raise ValueError("rows_need: no rows to price")
     longest = max(lengths)
     vocab = runtime_load.vocab_size(cfg)
     held = ((sum(lengths) - longest) * mem_estimate.hidden_bytes_per_token(cfg)
-            + sum(lengths) * top_k * TOPK_ROW_BYTES)
+            + sum(lengths) * (top_k * TOPK_ROW_BYTES + mem_estimate.row_ids_bytes_per_token(cfg)))
     return (mem_estimate.cache_bytes(cfg, 1, longest)
             + mem_estimate.logits_bytes(longest, vocab, copies=STREAM_LOGIT_COPIES + save_full)
             + held)
@@ -144,7 +150,7 @@ def _chunk(args) -> int:
     return max(1, int(getattr(args, "chunk", 512) or 512))
 
 
-def score_qwen4_exp(model, ids_list, args):
+def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     """Streamed qwen4_exp scorer — CHUNKED, with per-layer recurrent state.
 
     Rule 5 (F111): the earlier version pushed the WHOLE sequence through each
@@ -162,48 +168,46 @@ def score_qwen4_exp(model, ids_list, args):
     cache, which is exactly the per-layer state the resident chunked forward
     maintains. prev_ctx (the PLE n-gram history) depends only on `ids`, so it
     is derived per chunk directly rather than threaded through a cache.
+
+    SEVERAL ROWS PER PASS, as score_qwen3_5_moe: `rows` is a list of token
+    rows and each row's logits are yielded after one walk over the weights
+    (mem_budget.stream_rows / row_logits). Each row keeps its own ids, PLE
+    n-gram history and make_cache() list (the gated-delta conv and state,
+    the PLE conv window, the attention KV and its QSA indexer keys), so it
+    computes exactly its one-row walk and N rows change no rounding.
     """
     from mlx_lm.models.qwen4_exp import create_attention_mask, create_ssm_mask
 
     core = model.model
-    ids = mx.array([ids_list[:-1]])
-    S = ids.shape[1]
     C = _chunk(args)
     with mx.stream(mx.cpu):
         mx.eval(core.embed_tokens.parameters())
-    h = core.embed_tokens(ids)
-
-    # PLE n-gram context per chunk: the ctx_len ids immediately before the
-    # chunk, EOS-padded at the start of the sequence.
-    prev_ctxs = None
-    if core.ple_layers:
-        ctx = core.args.ngram_size - 1
-        eos = core.args.eos_token_id
-        eos = eos[0] if isinstance(eos, list) else eos
-        pad = mx.full((ids.shape[0], ctx), eos, ids.dtype)
-        hist = mx.concatenate([pad, ids], axis=1)
-        prev_ctxs = [hist[:, s:s + ctx] for s in range(0, S, C)]
-
-    h = mx.tile(h, (1, 1, core.hc))
-    mx.eval(h)
-
-    caches = model.make_cache()
+    ids = [mx.array([r[:-1]]) for r in rows]
+    prev_ctxs = [_ple_contexts(core, i, C) for i in ids]
+    hs = []
+    for i in ids:
+        h = mx.tile(core.embed_tokens(i), (1, 1, core.hc))
+        mx.eval(h)
+        hs.append(h)
+    # make_cache reads the config only, but is built before any layer drops
+    caches = [model.make_cache() for _ in rows]
 
     # Budgeted (in stream_layers): this family's layer 1 is 100.3 GiB of PLE
     # tables in bf16 and no eager eval of it fits (F115). See mem_budget.
-    def forward(blk, c, h):
+    def forward(blk, c, h, r):
+        S = h.shape[1]
         parts = []
         for k, s0 in enumerate(range(0, S, C)):
             e0 = min(s0 + C, S)
             hc_ = h[:, s0:e0]
-            ids_c = ids[:, s0:e0]
+            ids_c = ids[r][:, s0:e0]
             # Each layer consumes only the mask its own type needs, and each
             # mask is built from THAT layer's cache (a linear-attention cache
             # has no make_mask, so it must never reach create_attention_mask).
             is_lin = blk.layer_type == "linear_attention"
             mask = None if is_lin else create_attention_mask(hc_, c)
             conv_mask = create_ssm_mask(hc_, c) if is_lin else None
-            pc = prev_ctxs[k] if prev_ctxs is not None else None
+            pc = prev_ctxs[r][k] if prev_ctxs[r] is not None else None
             # Re-read the indexer EVERY chunk: the reference reads it once per
             # __call__, and one __call__ is one chunk. Hoisting it out of the
             # loop holds a stale object if the cache replaces rather than
@@ -214,8 +218,8 @@ def score_qwen4_exp(model, ids_list, args):
                              ids_c, pc))
         return parts
 
-    h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward, getattr(args, "memory_check", None))
+    hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
+                     forward, getattr(args, "memory_check", None))
 
     mixer = core.hyper_connection_mixer
     head = model.lm_head if not model.args.text.tie_word_embeddings else None
@@ -223,19 +227,27 @@ def score_qwen4_exp(model, ids_list, args):
         mx.eval(mixer.parameters(),
                 head.parameters() if head is not None
                 else core.embed_tokens.parameters())
-    # Head in CHUNKS too. vocab is 248320 here, so a whole-sequence projection
-    # is 9.5 GiB of fp32 logits at 10240 tokens -- the largest length-scaling
-    # op in the pass, and the resident scorer never builds it (it accumulates
-    # NLL per chunk). Chunking keeps each matmul the size the model is
-    # normally run at.
-    lg = []
-    for s0 in range(0, S, C):
-        o = mixer(h[:, s0:min(s0 + C, S)])
-        lg.append((head(o) if head is not None
-                   else core.embed_tokens.as_linear(o)).astype(mx.float32)[0])
-        mx.eval(lg[-1])
-    logits = mx.concatenate(lg, axis=0) if len(lg) > 1 else lg[0]
-    return logits
+    # Head in CHUNKS too (mem_budget.row_logits). vocab is 248320 here, so a
+    # whole-sequence projection is 9.5 GiB of fp32 logits at 10240 tokens --
+    # the largest length-scaling op in the pass, and the resident scorer
+    # never builds it (it accumulates NLL per chunk). Chunking keeps each
+    # matmul the size the model is normally run at.
+    proj = head if head is not None else core.embed_tokens.as_linear
+    yield from row_logits(hs, C, lambda h: proj(mixer(h)))
+
+
+def _ple_contexts(core, ids: mx.array, chunk: int) -> list[mx.array] | None:
+    """One row's PLE n-gram context per `chunk`: the ctx_len ids
+    immediately before the chunk, EOS-padded at the start of the sequence
+    (None without PLE layers)."""
+    if not core.ple_layers:
+        return None
+    ctx = core.args.ngram_size - 1
+    eos = core.args.eos_token_id
+    eos = eos[0] if isinstance(eos, list) else eos
+    pad = mx.full((ids.shape[0], ctx), eos, ids.dtype)
+    hist = mx.concatenate([pad, ids], axis=1)
+    return [hist[:, s:s + ctx] for s in range(0, ids.shape[1], chunk)]
 
 
 def score_glm5_next(model, ids_list, args):
@@ -422,7 +434,7 @@ def score_qwen3_5_moe(model, rows, args):
     # pipeline_layers is a property over core.layers, so stream_layers'
     # dropping the entry drops the only persistent reference to the block.
     hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
-                     lambda blk, c, h: qwen3_5_chunks(blk, c, h, C),
+                     lambda blk, c, h, _r: qwen3_5_chunks(blk, c, h, C),
                      getattr(args, "memory_check", None))
 
     head = None if lm.args.tie_word_embeddings else lm.lm_head
@@ -446,8 +458,11 @@ def score_qwen3_5_moe(model, rows, args):
 # pass has reproduced a direct forward to all printed decimals. Unvalidated
 # scorers refuse without --allow-unvalidated and stamp their output record.
 SCORERS = {
+    # multi_row: a tiny random qwen4_exp (gated-delta and QSA layers, two PLE
+    # layers, hc 2) scores each row identically in one pass and alone, and
+    # one row exactly as the one-row scorer before it (tests/test_stream_score).
     "qwen4_exp": {"fn": score_qwen4_exp, "family": "qwen4_exp",
-                  "validated": True},
+                  "validated": True, "multi_row": True},
     # F113: the 2026-08-29 rule-5 run predates the chunking fix and was done
     # at 33 tokens, where chunking cannot matter. Re-validate before trusting.
     "glm5_next": {"fn": score_glm5_next, "family": "glm5_next",
@@ -481,7 +496,8 @@ from vqlab.family import scorers as _plugin_scorers
 
 SCORERS.update(_plugin_scorers())
 
-MULTI_ROW_ONLY = ("FAIL: multi-row passes are validated on qwen3_5/qwen3_5_moe only; "
+MULTI_ROW_ONLY = ("FAIL: multi-row passes are validated on qwen3_5/qwen3_5_moe/qwen4_exp "
+                  "only; "
                   "pass --rows-per-pass 1 for this family")
 
 
@@ -525,6 +541,12 @@ def _parser() -> argparse.ArgumentParser:
                          "memory_need admits on this machine, printed); each pass's "
                          "top-k is written as it finishes and a rerun keeps the passes "
                          "already written")
+    ap.add_argument("--check-rows", type=int, default=0, metavar="K",
+                    help="with --rows-from: before the run, score the first K rows to "
+                         "score in one pass and then each alone, and refuse the run unless "
+                         "every row's top-k indices and logprobs match exactly (K + 1 "
+                         "reads of the weights; the one-pass result is kept as a pass). "
+                         "Recorded in the cache identity (rows_check)")
     ap.add_argument("--tokens", type=int, default=2048)
     ap.add_argument("--chunk", type=int, default=512,
                     help="prefill chunk. qwen4_exp carries recurrent state, so "
@@ -708,18 +730,24 @@ def _score_rows(a, mp: pathlib.Path, mt: str, entry: dict) -> None:
         plan.source["tuned"] = tuned
     if not entry["validated"]:
         plan.source["unvalidated"] = True           # rule 5: never a training target
-    rows = plan.teacher_rows(plan.done(a.top_k))
     stamp = {"teacher": str(mp), "numerics": plan.source["numerics"],
              "score_chunk": _chunk(a), "top_k": a.save_topk, "tuned": tuned}
-    keys = [row_key(stamp, r) for _, r in rows]
     work = pathlib.Path(a.out).with_name(pathlib.Path(a.out).name + PASSES_SUFFIX)
-    held = scored_rows(work)
-    # one forward per distinct row: duplicate conversations share a key
-    first = {k: i for i, k in reversed(list(enumerate(keys)))}
-    todo = sorted(i for k, i in first.items() if k not in held)
-    print(f"{len(rows)} rows to cache, {len(rows) - len(todo)} already scored, "
-          f"{len(todo)} to score in passes of up to {n} rows", flush=True)
-    _score_passes(a, mp, entry, [rows[i][1] for i in todo], [keys[i] for i in todo], n, work)
+    if a.check_rows:
+        # identity chosen before done(): stamped while a check may still back it
+        plan.source["rows_check"] = ROWS_CHECKED
+    rows, keys, todo = _rows_to_score(a, plan, stamp, work)
+    ids, todo_keys = [rows[i][1] for i in todo], [keys[i] for i in todo]
+    checked = check_rows(a, mp, entry, ids, todo_keys, n, work)
+    if a.check_rows and not checked and not (checked_passes(work) or _cache_checked(plan)):
+        # no check ran, and nothing on disk shows one did: the flag alone
+        # never stamps the cache
+        print("--check-rows: no pass or cache part carries a passed check; the "
+              "cache is written without rows_check", flush=True)
+        del plan.source["rows_check"]
+        rows, keys, todo = _rows_to_score(a, plan, stamp, work)
+        ids, todo_keys = [rows[i][1] for i in todo], [keys[i] for i in todo]
+    _score_passes(a, mp, entry, ids[checked:], todo_keys[checked:], n, work)
     store = RowStore(scored_rows(work))
     by_row = {padded.tobytes(): k for (padded, _), k in zip(rows, keys, strict=True)}
 
@@ -737,6 +765,33 @@ def _score_rows(a, mp: pathlib.Path, mt: str, entry: dict) -> None:
     print(json.dumps({"model": str(mp), "rows_from": a.rows_from, "rows": len(rows),
                       "rows_per_pass": n, "out": a.out, "memory": mem,
                       **provenance.scorer_record(mp, plan.source["numerics"])}), flush=True)
+
+
+ROWS_CHECKED = "exact"     # a --check-rows cache's rows_check: a shared pass matched alone
+
+
+def _rows_to_score(a, plan, stamp: dict, work: pathlib.Path
+                   ) -> tuple[list[tuple[np.ndarray, list[int]]], list[str], list[int]]:
+    """The rows the cache still needs under plan.source's identity (the
+    parts done() does not hold), their row_keys, and the indices of the
+    distinct ones no pass file under `work` holds yet (printed)."""
+    rows = plan.teacher_rows(plan.done(a.top_k))
+    keys = [row_key(stamp, r) for _, r in rows]
+    held = scored_rows(work)
+    # one forward per distinct row: duplicate conversations share a key
+    first = {k: i for i, k in reversed(list(enumerate(keys)))}
+    todo = sorted(i for k, i in first.items() if k not in held)
+    print(f"{len(rows)} rows to cache, {len(rows) - len(todo)} already scored, "
+          f"{len(todo)} to score", flush=True)
+    return rows, keys, todo
+
+
+def _cache_checked(plan) -> bool:
+    """Whether a part an earlier run finished carries rows_check (its pass
+    files are gone once the cache is whole; the part's meta keeps it)."""
+    return any((part / topk_cache.META).exists()
+               and read_json(part / topk_cache.META).get("rows_check") == ROWS_CHECKED
+               for sp in plan.splits for part, *_ in sp.parts)
 
 
 def rows_per_pass(a, entry: dict, lengths: list[int], fixed: int, cfg: dict) -> int:
@@ -767,6 +822,7 @@ def rows_per_pass(a, entry: dict, lengths: list[int], fixed: int, cfg: dict) -> 
 
 PASSES_SUFFIX = ".passes"   # <out>.passes/: scored rows' top-k until the cache is whole
 PASS_GLOB = "pass_*.safetensors"
+PENDING = ".pending.safetensors"   # a --check-rows pass not yet proven: never read
 
 
 def row_key(stamp: dict, ids: list[int]) -> str:
@@ -788,7 +844,7 @@ def scored_rows(work: pathlib.Path) -> dict[str, pathlib.Path]:
     (a partial file, a killed save, is not read)."""
     held = {}
     for f in sorted(work.glob(PASS_GLOB)) if work.exists() else ():
-        if not f.name.endswith(".partial.safetensors"):
+        if not f.name.endswith((".partial.safetensors", PENDING)):
             for k in json.loads(read_header(f, metadata=True)["__metadata__"]["rows"]):
                 held[k] = f
     return held
@@ -811,13 +867,71 @@ def _score_passes(a, mp: pathlib.Path, entry: dict, ids: list[list[int]],
         gc.collect()
 
 
+def check_rows(a, mp: pathlib.Path, entry: dict, ids: list[list[int]], keys: list[str],
+               n: int, work: pathlib.Path) -> int:
+    """--check-rows K on the model itself: k = the least of K, the rows
+    still to score (`ids`) and the pass size `n` (what memory_need priced);
+    the first k rows through one streamed pass, written as a PENDING pass
+    file (scored_rows does not read it), then each row through a pass of
+    its own. Only once every row's top-k indices and logprobs from the
+    shared pass equal its own pass's exactly is the file renamed into an
+    ordinary pass, carrying `checked` in its metadata (checked_passes); a
+    mismatch removes it and exits, and a kill leaves only the pending file,
+    removed by the next check. The tiny-model tests show the walk is
+    row-independent; this shows it for the teacher, its kernels and its
+    lengths. Returns how many of `ids` it scored (0: fewer than 2 rows to
+    check, so no check ran)."""
+    for f in work.glob(f"pass_*{PENDING}") if work.exists() else ():
+        f.unlink()                         # a check killed before it finished
+    k = min(a.check_rows, len(ids), n)
+    if k < 2:
+        if a.check_rows:
+            print(f"--check-rows: {len(ids)} rows left to score, nothing to check",
+                  flush=True)
+        return 0
+    print(f"--check-rows {k}: {k} rows in one pass, then each alone", flush=True)
+    work.mkdir(parents=True, exist_ok=True)
+    pending = write_pass(work, keys[:k], row_logits_of(entry, _load(a, mp, entry)[0],
+                                                       ids[:k], a),
+                         a.save_topk, _chunk(a), k, checked=True)
+    gc.collect()
+    shared = RowStore(dict.fromkeys(keys[:k], pending))
+    for r, key in enumerate(keys[:k]):
+        model = _load(a, mp, entry)[0]
+        (lg,) = row_logits_of(entry, model, [ids[r]], a)
+        del model
+        idx, top, _, _ = row_topk(lg, mx.logsumexp(lg, axis=-1), a.save_topk, _chunk(a))
+        del lg
+        s_idx, s_top, _, _ = shared.get(key)
+        if not (np.array_equal(np.array(idx), np.array(s_idx))
+                and np.array_equal(np.array(top), np.array(s_top))):
+            pending.unlink()               # never reused by a one-row rerun
+            raise SystemExit(f"FAIL: --check-rows: row {r} ({len(ids[r]) - 1} positions) "
+                             f"scored in a pass of {k} differs from its own pass; "
+                             "multi-row passes are not exact on this model: pass "
+                             "--rows-per-pass 1")
+        gc.collect()
+        print(f"--check-rows: row {r + 1}/{k} exact", flush=True)
+    pending.rename(pending.with_name(pending.name.removesuffix(PENDING) + ".safetensors"))
+    return k
+
+
+def checked_passes(work: pathlib.Path) -> bool:
+    """Whether a finished pass file under `work` carries a passed
+    --check-rows (check_rows renames one into place only then)."""
+    return any(read_header(f, metadata=True)["__metadata__"].get("checked") == "true"
+               for f in set(scored_rows(work).values()))
+
+
 def write_pass(work: pathlib.Path, keys: list[str], logits: Iterator[mx.array],
-               top_k: int, chunk: int, n: int) -> None:
+               top_k: int, chunk: int, n: int, checked: bool = False) -> pathlib.Path:
     """One pass's rows' top-k (row_topk) saved whole as one file named for
     its rows (topk_cache.save_safetensors_atomic): each row's indices and
     logprobs under its own key (no concatenated copy), the row keys, each
-    row's captured-mass sum and positions and the pass's --rows-per-pass in
-    the metadata."""
+    row's captured-mass sum and positions, the pass's --rows-per-pass and
+    `checked` in the metadata. A `checked` pass is written PENDING (the
+    name scored_rows skips) for check_rows to rename once it has passed.
+    Returns the file."""
     arrays, mass, pos = {}, {}, {}
     for k, lg in zip(keys, logits, strict=True):
         i, t, cap, _ = row_topk(lg, mx.logsumexp(lg, axis=-1), top_k, chunk)
@@ -825,10 +939,12 @@ def write_pass(work: pathlib.Path, keys: list[str], logits: Iterator[mx.array],
         mass[k], pos[k] = float(cap.sum().item()), cap.size
         del lg, cap
     name = hashlib.sha256("".join(keys).encode()).hexdigest()[:24]
+    path = work / f"pass_{name}{PENDING if checked else '.safetensors'}"
     topk_cache.save_safetensors_atomic(
-        work / f"pass_{name}.safetensors", arrays,
+        path, arrays,
         {"rows": json.dumps(keys), "mass": json.dumps(mass), "positions": json.dumps(pos),
-         "rows_per_pass": str(n)})
+         "rows_per_pass": str(n), "checked": str(checked).lower()})
+    return path
 
 
 class RowStore:
@@ -878,10 +994,13 @@ def score():
             raise SystemExit("FAIL: --rows-from writes a targets cache: give --save-topk "
                              "and --out")
     elif (a.student_template or a.buckets or a.seq_len or a.include_capped or a.drop_ids
-          or a.rows_per_pass):
+          or a.rows_per_pass or a.check_rows):
         raise SystemExit("FAIL: --seq-len, --buckets, --student-template, --include-capped, "
-                         "--drop-ids and --rows-per-pass shape --rows-from's rows; give "
+                         "--drop-ids, --rows-per-pass and --check-rows shape --rows-from's "
+                         "rows; give "
                          "--rows-from")
+    if a.check_rows < 0 or a.check_rows == 1:
+        raise SystemExit("FAIL: --check-rows: give 0 (no check) or at least 2 rows")
     if a.rows_per_pass < 0:
         raise SystemExit("FAIL: --rows-per-pass: give 0 (the most that fits) or a row count")
 
