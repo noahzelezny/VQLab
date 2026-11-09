@@ -32,6 +32,14 @@ def test_a_colon_in_any_other_path_is_part_of_the_path():
     assert steps.bare_path("/V/run:40") == "/V/run:40"
     assert steps.bare_path("/V/run:40", "--tuned") == "/V/run"
     assert steps.bare_path("/V/run:150", "--init-from") == "/V/run"   # train --init-from RUN[:STEP]
+    assert steps.bare_paths("/V/a:128,/V/b", "--skip-seen-from") == ["/V/a", "/V/b"]
+    assert steps.bare_paths("/V/a:1,/V/b", "--tuned") == ["/V/a:1,/V/b"]   # not a list flag
+    assert steps.path_args(["--skip-seen-from", "/V/a:128,/V/b:32", "--out", "/V/c"],
+                           "train")[0] == ["/V/a", "/V/b"]
+    assert steps.path_args(["--skip-seen-from=/V/a,/V/b:3"])[0] == ["/V/a", "/V/b"]
+    # a relative item is no path in either form
+    assert (steps.path_args(["--skip-seen-from=/V/a,b"])[0]
+            == steps.path_args(["--skip-seen-from", "/V/a,b"])[0] == ["/V/a"])
 
 
 def test_a_flag_owns_only_its_own_value():

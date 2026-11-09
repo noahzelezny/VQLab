@@ -63,6 +63,7 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import hashlib
 import json
 import math
 import time
@@ -589,9 +590,12 @@ def anchor_penalty(params: dict[str, mx.array], init: dict[str, mx.array]) -> mx
 
 
 # ------------------------------------------------------------------ data
-def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray:
+def batch_rows(n_rows: int, batch_size: int, seed: int, step: int,
+               index: np.ndarray | None = None) -> np.ndarray:
     """Row ids of batch `step`: epochs of seeded permutations, so the order
-    depends on (seed, step) alone and resume needs no data cursor."""
+    depends on (seed, step) alone and resume needs no data cursor. With
+    `index` (a row subset, `--skip-seen-from`: its len is `n_rows`) the
+    permutation runs over the subset and the ids returned are its real rows."""
     out = []
     pos = step * batch_size
     while len(out) < batch_size:
@@ -600,7 +604,13 @@ def batch_rows(n_rows: int, batch_size: int, seed: int, step: int) -> np.ndarray
         take = perm[off:off + batch_size - len(out)]
         out += take.tolist()
         pos += len(take)
-    return np.array(out)
+    return np.array(out) if index is None else np.asarray(index)[out]
+
+
+def index_sha256(index: Sequence[Sequence[int]]) -> str:
+    """The sha256 of a row subset (one ascending list of real row ids per
+    bucket), as run.json records it."""
+    return hashlib.sha256(json.dumps([list(map(int, b)) for b in index]).encode()).hexdigest()
 
 
 # a bucket's row permutations are seeded seed + BUCKET_SEED_STRIDE x (its
@@ -631,23 +641,34 @@ class BucketSchedule:
     n_rows: tuple[int, ...]      # rows per bucket
     rows: tuple[int, ...]        # rows per step per bucket
     steps: tuple[int, ...]       # steps per epoch per bucket
+    # a row subset (--skip-seen-from): each bucket's real row ids, n_rows of them
+    index: tuple[tuple[int, ...], ...] | None = None
 
     @classmethod
-    def plan(cls, sizes: Sequence[int], n_rows: Sequence[int], batch_size: int
-             ) -> BucketSchedule:
+    def plan(cls, sizes: Sequence[int], n_rows: Sequence[int], batch_size: int,
+             index: Sequence[Sequence[int]] | None = None) -> BucketSchedule:
+        """The schedule over every row, or over `index` (each bucket's
+        subset: its n_rows are the subset's counts, its ids real rows)."""
+        sub = None if index is None else tuple(tuple(map(int, b)) for b in index)
+        n = tuple(n_rows) if sub is None else tuple(map(len, sub))
         rows = tuple(rows_for(batch_size, sizes))
-        return cls(tuple(sizes), tuple(n_rows), rows,
-                   tuple(-(-n // r) for n, r in zip(n_rows, rows, strict=True)))
+        return cls(tuple(sizes), n, rows,
+                   tuple(-(-k // r) for k, r in zip(n, rows, strict=True)), sub)
+
+    @property
+    def longest(self) -> int:
+        """The longest bucket that has steps (a subset can empty a bucket)."""
+        return max(b for b, k in enumerate(self.steps) if k)
 
     def order(self, seed: int, epoch: int) -> np.ndarray:
         """Epoch `epoch`'s bucket index per step. Step 0 of the run is on
-        the LONGEST bucket (epoch 0's first longest step is moved to the
-        front), so the measured step peak a resume prices its step at is
-        the dearest one, taken before any other."""
+        the LONGEST bucket with steps (epoch 0's first such step is moved to
+        the front), so the measured step peak a resume prices its step at
+        is the dearest one, taken before any other."""
         labels = np.repeat(np.arange(len(self.sizes)), self.steps)
         order = np.random.default_rng(seed + epoch).permutation(labels)
         if epoch == 0:
-            i = int(np.argmax(order == len(self.sizes) - 1))
+            i = int(np.argmax(order == self.longest))
             order = np.concatenate([order[i:i + 1], order[:i], order[i + 1:]])
         return order
 
@@ -658,11 +679,14 @@ class BucketSchedule:
         b = int(order[off])
         k = epoch * self.steps[b] + int(np.count_nonzero(order[:off] == b))
         return b, batch_rows(self.n_rows[b], self.rows[b],
-                             seed + BUCKET_SEED_STRIDE * (b + 1), k)
+                             seed + BUCKET_SEED_STRIDE * (b + 1), k,
+                             None if self.index is None else np.array(self.index[b], int))
 
     def as_json(self) -> dict:
-        """The run record's `data`: enough to replay every step's batch."""
-        return {"order": "length buckets", "sizes": list(self.sizes),
+        """The run record's `data`: enough to replay every step's batch
+        (a subset's ids are its run's `skip_seen`, named here by sha256)."""
+        sub = {} if self.index is None else {"index_sha256": index_sha256(self.index)}
+        return {**sub, "order": "length buckets", "sizes": list(self.sizes),
                 "n_rows": list(self.n_rows), "rows_per_step": list(self.rows),
                 "steps_per_epoch": list(self.steps),
                 # every conversation drawn about once an epoch, whatever its length
@@ -693,11 +717,14 @@ def schedule_warnings(sched: BucketSchedule) -> list[str]:
     return out
 
 
-def schedule(targets: Targets | Bucketed, batch_size: int) -> BucketSchedule | None:
-    """A bucketed set's schedule (None: one cache, drawn by `batch_rows`)."""
+def schedule(targets: Targets | Bucketed, batch_size: int,
+             subset: Sequence[np.ndarray] | None = None) -> BucketSchedule | None:
+    """A bucketed set's schedule, over `subset`'s rows if given (None: one
+    cache, drawn by `batch_rows`)."""
     if not isinstance(targets, Bucketed):
         return None
-    return BucketSchedule.plan(targets.sizes, [len(t) for t in targets.caches], batch_size)
+    return BucketSchedule.plan(targets.sizes, [len(t) for t in targets.caches], batch_size,
+                               subset)
 
 
 def step_shapes(targets: Targets | Bucketed, sched: BucketSchedule | None,
@@ -707,7 +734,7 @@ def step_shapes(targets: Targets | Bucketed, sched: BucketSchedule | None,
     bucket, whose rows can be fewer but never shorter)."""
     if sched is None:
         return [(targets.seq_len, batch_size)]
-    return list(zip(sched.sizes, sched.rows, strict=True))
+    return [(s, r) for s, r, k in zip(sched.sizes, sched.rows, sched.steps, strict=True) if k]
 
 
 def dearest_shape(shapes: Sequence[tuple[int, int]]) -> tuple[int, int]:
@@ -720,12 +747,15 @@ def dearest_shape(shapes: Sequence[tuple[int, int]]) -> tuple[int, int]:
 
 
 def step_batch(targets: Targets | Bucketed, sched: BucketSchedule | None,
-               batch_size: int, seed: int, step: int) -> tuple[Batch, int]:
+               batch_size: int, seed: int, step: int,
+               subset: Sequence[np.ndarray] | None = None) -> tuple[Batch, int]:
     """Step `step`'s batch and its row length: one cache's rows by
-    `batch_rows` (as before buckets), else one bucket's by `sched`."""
+    `batch_rows` (as before buckets; over `subset[0]` if given), else one
+    bucket's by `sched` (which carries a bucketed subset itself)."""
     if sched is None:
-        return (targets.batch(batch_rows(len(targets), batch_size, seed, step)),
-                targets.seq_len)
+        index = None if subset is None else np.asarray(subset[0])
+        n = len(targets) if index is None else len(index)
+        return (targets.batch(batch_rows(n, batch_size, seed, step, index)), targets.seq_len)
     b, rows = sched.at(seed, step)
     return targets.caches[b].batch(rows), sched.sizes[b]
 
@@ -1232,15 +1262,16 @@ def _join_memory_record(state: State, record: dict) -> None:
 
 
 def _take_step(strategy: Strategy, targets: Targets | Bucketed,
-               sched: BucketSchedule | None, cfg: TrainConfig, state: State
-               ) -> tuple[float, int]:
+               sched: BucketSchedule | None, cfg: TrainConfig, state: State,
+               subset: Sequence[np.ndarray] | None = None) -> tuple[float, int]:
     """Step `state.step` of the data order -> (its loss, its row length).
     The first step at the longest row length records the peak a resume
     prices its step at (a shorter bucket's would under-price it), the MLX
     peak reset just before it so the load, the parity gate and a canary do
     not count."""
-    batch, seq = step_batch(targets, sched, cfg.batch_size, cfg.seed, state.step)
-    record = "step_peak_bytes" not in state.memory and seq == targets.seq_len
+    batch, seq = step_batch(targets, sched, cfg.batch_size, cfg.seed, state.step, subset)
+    longest = targets.seq_len if sched is None else sched.sizes[sched.longest]
+    record = "step_peak_bytes" not in state.memory and seq == longest
     if record:
         # the step's own peak: not the load's, the parity gate's or a canary's
         mx.reset_peak_memory()
@@ -1256,7 +1287,8 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
           build: Build | None = None, watchdog: Callable[[], None] | None = None,
           memory_record: dict | None = None, write_record: dict | None = None,
           start: Mapping[str, mx.array] | None = None,
-          owns: Callable[[str], bool] | None = None) -> State:
+          owns: Callable[[str], bool] | None = None,
+          subset: Sequence[np.ndarray] | None = None) -> State:
     """Train `model`'s trainable (already unfrozen) parameters against
     `targets` (one cache, or a length-bucketed set drawn by its
     `BucketSchedule`) into `run`, resuming from its latest checkpoint, with the
@@ -1272,7 +1304,8 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     run's Adam starts fresh: a snapshot, best and final keep no moments, and
     the ones a retained checkpoint keeps describe the source's data and lr,
     not this run's; bias-corrected Adam needs no warm state. `owns` limits
-    the run to the params it accepts (`initial`: a pipeline stage's)."""
+    the run to the params it accepts (`initial`: a pipeline stage's);
+    `subset` to those rows of each bucket (distill_seen: `--skip-seen-from`)."""
     run = Path(run)
     for f in prune_partials(run):
         log(f"removed a half-written {f.relative_to(run)}")
@@ -1290,7 +1323,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
     log(f"{len(init)} trainable tensors, {n_params / 1e6:.2f}M "
         f"parameters ({', '.join(sorted(g.value for g in cfg.groups))})")
     pending: list[Logged] = []
-    sched = schedule(targets, cfg.batch_size)
+    sched = schedule(targets, cfg.batch_size, subset)
     # a bucketed run's canaries batch as its longest bucket does, so no
     # canary forward holds more than a training step's rows of that length
     canary = Canaries(tuple(canaries) if cfg.eval_every else (), strategy,
@@ -1305,7 +1338,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
         while state.step < cfg.steps and state.stopped is None:
             if watchdog is not None:
                 _pause_check(watchdog, state, ckpt, pending, run)
-            loss, seq = _take_step(strategy, targets, sched, cfg, state)
+            loss, seq = _take_step(strategy, targets, sched, cfg, state, subset)
             state.step += 1
             state.last_loss = loss
             moved = strategy.latent_moved()
@@ -1964,7 +1997,8 @@ def tuned_params(run: Path, step: int, ckpt: Checkpointer | None = None
 # ------------------------------------------------------------ run record
 def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: TrainConfig,
                dtypes: dict, n_layers: int | None = None,
-               init_from: dict | None = None, data: dict | None = None) -> dict:
+               init_from: dict | None = None, data: dict | None = None,
+               skip_seen: dict | None = None) -> dict:
     """What a run IS (a resume must match it exactly, export reads it):
     inputs by identity, the settings, the vqlab commit and mlx / mlx-lm
     versions that ran it (restamped on resume), and each trainable tensor's storage
@@ -1973,7 +2007,8 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
     one page per layer. `init_from` (distill_export.start_from's record:
     the source run, its step, a hash of the values) joins the identity of
     a run started from another run's params; `data` (a bucketed run's
-    BucketSchedule.as_json) the step-by-step data order. A bucketed
+    BucketSchedule.as_json) the step-by-step data order, `skip_seen`
+    (distill_seen.skip_seen's record) the row subset it draws from. A bucketed
     targets set is named by its buckets.json, which carries every bucket
     meta's sha256."""
     extra = {"n_layers": n_layers} if cfg.stream == "disk" else {}
@@ -1981,6 +2016,8 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
         extra["init_from"] = init_from
     if data is not None:
         extra["data"] = data
+    if skip_seen is not None:
+        extra["skip_seen"] = skip_seen
     return {**extra, "schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
             "artifact_fingerprint": provenance.shard_fingerprint(artifact),
             "targets": str(targets.resolve()),
@@ -2011,8 +2048,8 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if old.get("config", {}).get("no_save") or rec["config"].get("no_save"):
         raise DistillError(f"{run} already holds a run record, and a --no-save run keeps "
                            f"no params to resume from; give each measurement a new --out")
-    # init_from either way: a resume without --init-from is another run
-    diff = sorted(k for k in {*rec, "init_from"}
+    # init_from / skip_seen either way: a resume without the flag is another run
+    diff = sorted(k for k in {*rec, "init_from", "skip_seen"}
                   if k not in (*RESTAMPED, "artifact_fingerprint")
                   and old.get(k) != rec.get(k))
     stamp = old.get("artifact_fingerprint", "")

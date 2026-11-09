@@ -124,9 +124,12 @@ _NAMED = re.compile(r"^[\w.+-]+=(?=[/.~]|src/|scripts/)")
 
 
 # flags whose value is PATH:NAME (kl-snapshots --ref-per-pos DIR:NAME, score kl
-# --tuned RUN[:STEP], train --init-from RUN[:STEP]): only there is a trailing
-# `:NAME` not part of the path, which elsewhere may hold a colon of its own
-SUFFIX_NAMED_FLAGS = frozenset({"--ref-per-pos", "--tuned", "--init-from"})
+# --tuned RUN[:STEP], train --init-from RUN[:STEP] and --skip-seen-from
+# RUN[:STEP],...): only there is a trailing `:NAME` not part of the path,
+# which elsewhere may hold a colon of its own
+SUFFIX_NAMED_FLAGS = frozenset({"--ref-per-pos", "--tuned", "--init-from", "--skip-seen-from"})
+# flags whose value is a comma list of such values (train --skip-seen-from)
+LIST_FLAGS = frozenset({"--skip-seen-from"})
 _SUFFIX_NAMED = re.compile(r"(?<=[^/:]):[\w.+-]+$")
 
 
@@ -142,6 +145,14 @@ def bare_path(v: str, flag: str | None = None) -> str:
     return _SUFFIX_NAMED.sub("", v, count=1) if flag in SUFFIX_NAMED_FLAGS else v
 
 
+def bare_paths(v: str, flag: str | None = None) -> list[str]:
+    """Every path a flag's value names (a value holding a `/`, not a URL):
+    one `bare_path`, or for a flag in LIST_FLAGS each comma-separated item's."""
+    items = v.split(",") if flag in LIST_FLAGS else [v]
+    return [p for p in (bare_path(i, flag) for i in items if i)
+            if "/" in p and not p.startswith(("http:", "https:"))]
+
+
 def path_args(args, cmd: str | None = None):
     """(inputs, outputs) among a step's args: values that look like paths.
     A flag owns only the one value after it: `--flag=value` owns none, and
@@ -153,13 +164,10 @@ def path_args(args, cmd: str | None = None):
         if a.startswith("-"):
             flag, eq, v = a.partition("=")
             prev = None if eq else flag
-            if eq and "/" in v:
-                v = bare_path(v, flag)
-                (outs if flag in outf else ins).append(v)
+            if eq:
+                (outs if flag in outf else ins).extend(bare_paths(v, flag))
             continue
-        a = bare_path(a, prev)
-        if "/" in a and not a.startswith(("http:", "https:")):
-            (outs if prev in outf else ins).append(a)
+        (outs if prev in outf else ins).extend(bare_paths(a, prev))
         prev = None
     return ins, outs
 

@@ -87,6 +87,7 @@ from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.fit import (
     cross_template,
     distill_export,
+    distill_seen,
     distill_train,
     selfgen,
     stream_train,
@@ -640,7 +641,9 @@ def cmd_train(a) -> int:
     from vqlab.core.artifacts.artifact import Artifact
     from vqlab.family.model_loader import load_artifact, vocab_size
     tg = targets.open_targets(cache, prefix=cfg.prefix, strict=True)
-    sched = distill_train.schedule(tg, cfg.batch_size)
+    seen = distill_seen.skip_seen(a.skip_seen_from, cache, tg, _log) if a.skip_seen_from else None
+    subset = seen.subset if seen else None
+    sched = distill_train.schedule(tg, cfg.batch_size, subset)
     for w in distill_train.schedule_warnings(sched) if sched else []:
         _log(f"WARNING: {w}")
     # a bucketed valid split is ONE canary, pooled over its buckets
@@ -652,7 +655,7 @@ def cmd_train(a) -> int:
                       if latent else (distill_train.RunSizes(0, 0, 0, 0), 0))
     trained = _trained_sizes(art, cfg)
     if a.pipeline_cut:
-        return _train_pipelined(a, cfg, art, tg, sched, canaries, trained)
+        return _train_pipelined(a, cfg, art, tg, sched, canaries, trained, seen)
     mem = _train_guard(a, cfg, art, tg, sched, canaries,
                        distill_train.State.read(run) if run.exists() else None,
                        largest if cfg.stream == "disk" else sizes.latent_weights, trained)
@@ -670,7 +673,8 @@ def cmd_train(a) -> int:
                        if a.init_from else (None, None))
     rec = distill_train.run_record(artifact, cache, [Path(c) for c in a.canary_cache],
                                    cfg, dtypes, len(vq_train.decoder_stack(model).layers),
-                                   init_rec, sched.as_json() if sched else None)
+                                   init_rec, sched.as_json() if sched else None,
+                                   seen.record if seen else None)
     if not distill_train.check_run_record(run, rec):
         distill_train.check_exportable(artifact, flat, rec["trainable"])
         heads = [targets.Targets.load(c, rows=1, prefix=cfg.prefix)
@@ -692,19 +696,20 @@ def cmd_train(a) -> int:
     build = (stream_train.streamed(model, cfg, run, artifact, latent_start)
              if cfg.stream else None)
     _run_loop(model, tg, run, cfg, canaries, build,
-              memory.step_watchdog("training", a.force_memory, mem, _log), mem, writes, start)
+              memory.step_watchdog("training", a.force_memory, mem, _log), mem, writes, start,
+              subset=subset)
     return 0
 
 
 def _run_loop(model, tg, run: Path, cfg: distill_train.TrainConfig, canaries: list, build,
               watchdog: Callable[[], None], mem: dict, writes: dict, start,
-              owns: Callable[[str], bool] | None = None) -> None:
+              owns: Callable[[str], bool] | None = None, subset: list | None = None) -> None:
     """distill_train.train under the guard's MLX limit: an allocation it
     refuses is a memory pause (exit 75), and the run resumes from its last
     checkpoint."""
     try:
         distill_train.train(model, tg, run, cfg, canaries, _log, build, watchdog, mem, writes,
-                            start, owns=owns)
+                            start, owns=owns, subset=subset)
     except RuntimeError as e:
         if memory.is_allocation_failure(e):
             raise memory.MemoryPressure(f"an allocation failed ({e})") from e
@@ -815,12 +820,13 @@ def _pipeline_cuts(a, run: Path, costs: distill_train.StageCosts, link) -> tuple
 
 def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int,
                    every: dict, flat: dict, sched, init_rec: dict | None, model,
-                   link) -> None:
+                   link, skip: dict | None) -> None:
     """A pipelined run's records, checked or written as a run's are: the
     top-level run.json (every trainable; `stages` names the sub-runs; rank 0
     writes it) and this rank's stage's own (its trainables and `stage`),
     which a resume, require_saved and export read per stage; both carry
-    `init_rec` (--init-from's source, whole: every rank reads all of it).
+    `init_rec` (--init-from's source, whole: every rank reads all of it)
+    and `skip` (--skip-seen-from's record).
     A new run's parity gate is chained through the stages
     (pipeline_train.parity): every rank takes it when any stage is new, so
     none waits on a peer that skipped it."""
@@ -832,7 +838,7 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
     canary_paths = [Path(c) for c in a.canary_cache]
     top, rec = (distill_train.run_record(artifact, cache, canary_paths, cfg,
                                          {k: v.dtype for k, v in d.items()}, n_layers,
-                                         init_rec, data) for d in (every, flat))
+                                         init_rec, data, skip) for d in (every, flat))
     top["stages"] = [pipeline_train.stage_dir(Path(), st).as_posix() for st in plan]
     rec["stage"] = [lo, hi]
     if not distill_train.check_run_record(run, top) and rank == 0:
@@ -859,7 +865,8 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
 
 
 def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: list,
-                     trained: distill_train.TrainedSizes) -> int:
+                     trained: distill_train.TrainedSizes,
+                     seen: distill_seen.SkipSeen | None) -> int:
     """This rank's stage of a pipelined run (pipeline_train.Pipelined),
     started under mlx.launch: the cuts chosen or read back, the stage's
     step priced and guarded before anything loads, the model loaded lazily
@@ -906,13 +913,14 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     # trainable; `train(owns=)` keeps this stage's in its init, Adam fresh
     start, init_rec = (distill_export.start_from(a.init_from, Path(a.artifact), cfg, every)
                        if a.init_from else (None, None))
-    _stage_records(a, cfg, art, plan, rank, every, flat, sched, init_rec, model, link)
+    _stage_records(a, cfg, art, plan, rank, every, flat, sched, init_rec, model, link,
+                   seen.record if seen else None)
     _log(f"{len(tg)} target rows x {tg.seq_len}, stages "
          f"{[f'{st.lo}-{st.hi}' for st in plan]}, micro-rows {cfg.micro_rows}")
     watch = pipeline_train.coordinated(
         memory.step_watchdog("training", a.force_memory, mem, _log), link)
     _run_loop(model, tg, sub, cfg, canaries, pipeline_train.pipelined(model, cfg, sub, rank, link),
-              watch, mem, writes, start, owns=stage.owns)
+              watch, mem, writes, start, owns=stage.owns, subset=seen.subset if seen else None)
     return 0
 
 
@@ -1368,6 +1376,21 @@ def _train_write_args(r: argparse.ArgumentParser) -> None:
                         "exports or scores from it")
 
 
+def _train_source_args(r: argparse.ArgumentParser) -> None:
+    """`fit distill train`'s earlier runs it builds on: their params
+    (--init-from) and the rows they drew (--skip-seen-from)."""
+    r.add_argument("--init-from", metavar="RUN[:STEP]",
+                   help="start from another run's trained params (its snapshot at STEP, "
+                        "else its final) instead of the base's, on the same --artifact; "
+                        "groups it did not train start from the base, Adam starts fresh")
+    r.add_argument("--skip-seen-from", metavar="RUN[:STEP][,RUN[:STEP]...]",
+                   help="train only on the target rows these earlier runs on the same "
+                        "--targets did not draw (in their first STEP steps, default every "
+                        "committed step of state.json, past a canary stop's best step "
+                        "too: pin :STEP to count fewer), replayed from their run records; "
+                        "an epoch is the unseen rows once")
+
+
 def _train_pipeline_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s pipeline-parallel flags."""
     r.add_argument("--pipeline-cut", metavar="N[,N...]|auto",
@@ -1399,10 +1422,7 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
-    r.add_argument("--init-from", metavar="RUN[:STEP]",
-                   help="start from another run's trained params (its snapshot at STEP, "
-                        "else its final) instead of the base's, on the same --artifact; "
-                        "groups it did not train start from the base, Adam starts fresh")
+    _train_source_args(r)
     r.add_argument("--steps", type=int, default=200,
                    help="steps to train (0 with --no-save: the parity gate alone, recorded "
                         "in run.json; the memory guard still prices a full training step)")
