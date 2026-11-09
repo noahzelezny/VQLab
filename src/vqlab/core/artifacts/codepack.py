@@ -2,6 +2,7 @@
 (pack.py, after the fact) and `vqlab fit-moe --pack` (as each shard
 is written). Both call `pack_codes`, so a fit packed in flight is byte for
 byte the fit packed afterwards (tests/test_fit_pack.py pins that).
+`stored_bpw` prices what that decision stores, per weight (fit-moe, fit refine).
 
 Rules (each one paid for; see pack.py for the history):
   * bits % 8 == 0 (K256, K65536): packing saves zero bytes and costs the
@@ -28,6 +29,19 @@ def pack_bits_for(k: int, nsub: int, pack_unaligned: bool = False) -> int:
     if bits % 8 == 0:
         return 0
     return bits
+
+
+SCALE_BITS = 16    # one 16-bit scale per group; codebook entries are 16-bit too
+
+
+def stored_bpw(dim: int, k: int, group: int, pack_bits: int = 0, weights: int = 0) -> float:
+    """Stored bits per weight of a VQ module: its codes at `pack_bits` when
+    packed, else whole bytes (uint8 for K <= 256, uint16 above: the M2 trap),
+    one 16-bit scale per `group`, and, given the module's weight count, its
+    codebook amortized over it."""
+    code = pack_bits or (8 if k <= 256 else 16)
+    book = k * dim * SCALE_BITS / weights if weights else 0.0
+    return code / dim + SCALE_BITS / group + book
 
 
 def pack_codes(mod: str, codes, k: int, pack_unaligned: bool = False):

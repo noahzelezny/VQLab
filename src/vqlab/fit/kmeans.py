@@ -9,7 +9,7 @@ so the variants keep their own arithmetic and are named for how they work.
         kmeanspp_init(X, K, rng)          exact k-means++ over all of X
         assign(X, C, chunk, prefer_mx)    argmin; MLX above 32768 rows
         assign_mx_np(X, C, chunk)         the MLX half of assign()
-        lloyd(X, C, iters, rng)           vectorised M-step, dead centroids revived
+        lloyd(X, C, iters, rng, prefer_mx) vectorised M-step, dead centroids revived
 
     streamed host data, MLX distances (geo_build.py, fit_additive.py)
         kmeanspp_init_pooled(X, k, rng)   ++ over a 2^18-row sample
@@ -90,12 +90,13 @@ def assign(X, C, chunk=1 << 16, prefer_mx=True):
     return out
 
 
-def lloyd(X, C, iters, rng):
+def lloyd(X, C, iters, rng, prefer_mx=True):
     """Lloyd with a vectorised M-step -- a K-long python loop over 100M-row
-    masks is slower than the assignment it follows. Updates C in place."""
+    masks is slower than the assignment it follows. Updates C in place.
+    prefer_mx=False keeps every assignment on numpy (CPU-only tools)."""
     K, D = C.shape
     for _ in range(iters):
-        a = assign(X, C)
+        a = assign(X, C, prefer_mx=prefer_mx)
         cnt = np.bincount(a, minlength=K).astype(np.float32)
         sums = np.zeros((K, D), np.float32)
         for d in range(D):                     # D is 2/4/8, not K
