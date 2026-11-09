@@ -49,7 +49,7 @@ import math
 import pathlib
 import shutil
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -113,14 +113,23 @@ def memory_need(model_dir, tokens: int | Sequence[int], kl_cache=None, save_full
                              save_full, top_k)
 
 
+def streamed_tables(stream_ple: bool) -> Callable[[str], bool] | None:
+    """The tensors a --stream-ple forward never holds (ple_stream's
+    row-gathered PLE shards), or None without it: one matcher for what
+    memory_need prices and what the layer walk evaluates eagerly."""
+    if not stream_ple:
+        return None
+    from vqlab.core.source import ple_stream
+    return ple_stream.is_streamed_table
+
+
 def fixed_need(model_dir, kl_cache=None, tuned: str | None = None,
                stream_ple: bool = False) -> tuple[int, dict]:
     """memory_need's row-independent part (the top-level weights, the
     largest layer, a full-vocabulary --kl-cache, a --tuned snapshot) and the
     config rows_need prices from: read once, however many groupings of the
     rows are priced."""
-    from vqlab.core.source import ple_stream
-    layers = text_layer_bytes(model_dir, ple_stream.is_streamed_table if stream_ple else None)
+    layers = text_layer_bytes(model_dir, streamed_tables(stream_ple))
     layer = max((n for li, n in layers.items() if li >= 0), default=0)
     cfg = read_json(pathlib.Path(model_dir) / "config.json")
     full = pathlib.Path(kl_cache) / FULL_CACHE if kl_cache else None
@@ -193,7 +202,9 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     caches = [model.make_cache() for _ in rows]
 
     # Budgeted (in stream_layers): this family's layer 1 is 100.3 GiB of PLE
-    # tables in bf16 and no eager eval of it fits (F115). See mem_budget.
+    # tables in bf16 and no eager eval of it fits (F115). With --stream-ple
+    # those tables are never read and leave the budget (streamed_tables), so
+    # the expert stacks are read eagerly, not inside the forward. See mem_budget.
     def forward(blk, c, h, r):
         S = h.shape[1]
         parts = []
@@ -219,7 +230,8 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
         return parts
 
     hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
-                     forward, getattr(args, "memory_check", None))
+                     forward, getattr(args, "memory_check", None),
+                     streamed_tables(getattr(args, "stream_ple", False)))
 
     mixer = core.hyper_connection_mixer
     head = model.lm_head if not model.args.text.tie_word_embeddings else None
@@ -568,7 +580,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", default=None)
     ap.add_argument("--lazy-over-gb", type=float, default=8.0,
                     help="per-BLOCK budget for the eager parameter eval; the "
-                         "rest is left lazy, largest first (F115).")
+                         "rest is left lazy, largest first (F115). With "
+                         "--stream-ple the PLE tables are outside it (F200).")
     ap.add_argument("--kl-per-position", default=None,
                     help="write the per-position KL (millinats) here, so two "
                          "rungs on the same cache can be compared PAIRED.")
@@ -677,7 +690,17 @@ def _load(a, mp: pathlib.Path, entry: dict):
     if a.stream_ple:
         from vqlab.core.source import ple_stream
         if not ple_stream.install_ple_stream(model, str(mp)):
-            print("[ple_stream] no sharded n-gram tables found", flush=True)
+            # Nothing is gathered on the host, so the forward reads every
+            # shard: the walk must eval them (streamed_tables(False)), and a
+            # price that left them out (memory_need ran before this load)
+            # is wrong, so that case is refused.
+            if text_layer_bytes(mp) != text_layer_bytes(mp, ple_stream.is_streamed_table):
+                raise SystemExit(f"FAIL: --stream-ple bound no table on {mp}, but "
+                                 "its index holds PLE shard weights the memory "
+                                 "price left out; rerun without --stream-ple")
+            print("[ple_stream] no sharded n-gram tables found; "
+                  "scoring as without --stream-ple", flush=True)
+            a.stream_ple = False
     return model, tuned
 
 

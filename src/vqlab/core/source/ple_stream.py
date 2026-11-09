@@ -40,6 +40,7 @@ the venv or into a shipped model.py.
     n = install_ple_stream(model, model_path)     # -> number of shard modules bounded
 """
 import os
+import re
 import time
 
 import mlx.core as mx
@@ -48,12 +49,29 @@ from vqlab.core.artifacts.artifact import INDEX, Artifact, read_header
 
 STATS = {"calls": 0, "rows": 0, "secs": 0.0}
 PLE_SHARD = ".ngram_embedding.shard_"
+_LAYER_TAIL = re.compile(r"(?:^|\.)(layers\.\d+\..*)$")
 
 
 def is_streamed_table(key: str) -> bool:
     """True for a PLE n-gram shard weight: the tensor this module gathers
     rows from on disk, so a streamed pass never holds it."""
     return PLE_SHARD in key and key.endswith(".weight")
+
+
+def _layer_tail(name: str) -> str:
+    """`layers.<i>.<rest>` of a module path or index key prefix: the part
+    the loader's sanitize (model.language_model. vs language_model.model.)
+    leaves alone; the whole name when it has no layer."""
+    m = _LAYER_TAIL.search(name)
+    return m.group(1) if m else name
+
+
+def _same_table(key: str, path: str) -> bool:
+    """Whether index key `key` is a shard of the table at module `path`.
+    A model with PLE tables on several layers has a shard_<s> per table,
+    so the shard number alone does not name one."""
+    return _layer_tail(key.partition(PLE_SHARD)[0]) == _layer_tail(
+        path.removesuffix(".ngram_embedding"))
 
 
 def _index(model_path):
@@ -101,7 +119,7 @@ def install_ple_stream(model, model_path, verbose=True):
     for emb, path in targets:
         keys = {}
         for k, f in wmap.items():
-            if not is_streamed_table(k):
+            if not is_streamed_table(k) or not _same_table(k, path):
                 continue
             s = k.split(PLE_SHARD)[1].split(".")[0]
             if s.isdigit():

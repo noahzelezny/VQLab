@@ -25,20 +25,41 @@ import mlx.utils
 from vqlab.util.fs import GIB
 
 
-def eval_params_budgeted(module, budget_gb):
+def eval_params_budgeted(module, budget_gb: float,
+                         streamed: Callable[[str], bool] | None = None,
+                         prefix: str = "") -> tuple[int, int]:
     """Eval a block's weights up to a total budget; leave the rest lazy.
 
     Largest tensors are skipped first, so the cheap weights still get the
-    eager treatment. Skipping an eval costs only peak-memory bookkeeping:
-    the read ops were created under the CPU stream at load time, which is
-    what binds the stream, so what is left lazy does NOT migrate to the GPU
-    stream.
+    eager treatment: they are read in this eval of their own, not inside
+    the forward's command buffer. Which stream the reads run on was fixed
+    when their read ops were created at load: the CPU stream only for a
+    family loaded with cpu_stream_load (model_loader wraps the load only
+    when asked); qwen4_exp is not, so this eval binds no stream, it only
+    moves WHEN the bytes are read. A tensor left lazy is read inside the
+    forward's first command buffer that needs it.
+
+    `streamed(prefix + name)`, when given, names tensors the forward never
+    reads (stream_score.streamed_tables: the PLE shards --stream-ple
+    gathers row by row on the host). They are neither evaluated nor charged
+    to the budget, so it covers the bytes the forward reads, the set
+    stream_score.memory_need prices. Without it, qwen4_exp's layer 1 (128
+    PLE shards of 0.745 GiB beside 4.7 GiB of expert stacks) spent the
+    8 GiB budget reading shards the forward never touches and left the
+    expert stacks to be read inside the forward's command buffer: a
+    watchdog kill from an HDD (F200). With it, the unused shards are not
+    read and the expert stacks are read in this eval instead. That this
+    eval survives the watchdog from an HDD is UNPROVEN: F120's 12.2 GiB
+    blocks died inside eval_params_budgeted itself. Which tensors are
+    evaluated eagerly changes no arithmetic: the same read ops run either
+    way.
 
     Returns (evaluated_bytes, skipped_bytes).
     """
     budget = int(budget_gb * GIB)
     flat = [(n, a) for n, a in mlx.utils.tree_flatten(module.parameters())
-            if isinstance(a, mx.array)]
+            if isinstance(a, mx.array)
+            and not (streamed is not None and streamed(prefix + n))]
     flat.sort(key=lambda t: t[1].nbytes)          # cheapest first
     keep, keep_bytes, skip_bytes = [], 0, 0
     for _, arr in flat:
@@ -52,7 +73,8 @@ def eval_params_budgeted(module, budget_gb):
     return keep_bytes, skip_bytes
 
 
-def stream_layers(core, caches, h, lazy_over_gb, forward, check=None):
+def stream_layers(core, caches, h, lazy_over_gb, forward, check=None,
+                  streamed: Callable[[str], bool] | None = None):
     """The streamed scorers' layer walk: one block materialised at a time.
 
     For each layer i: budgeted eval of its weights under the CPU stream,
@@ -62,13 +84,15 @@ def stream_layers(core, caches, h, lazy_over_gb, forward, check=None):
     after each layer: a core.box.memory.step_watchdog, so a machine at
     critical pressure stops the pass instead of swapping, or a caller's
     per-layer step (reselect's streamed capture writes the layer's Grams).
+    `streamed` is eval_params_budgeted's, called on `layers.<i>.<name>`.
     Returns the final h.
     """
     n = len(core.layers)
     for i in range(n):
         blk = core.layers[i]
         with mx.stream(mx.cpu):
-            _, skipped = eval_params_budgeted(blk, lazy_over_gb)
+            _, skipped = eval_params_budgeted(blk, lazy_over_gb, streamed,
+                                              f"layers.{i}.")
         if skipped:
             print(f"  layer {i}: {skipped / GIB:.1f} GiB left lazy",
                   flush=True)
@@ -111,7 +135,8 @@ def qwen3_5_chunks(blk, cache, h, chunk: int) -> list:
 
 def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: float,
                 forward: Callable[[object, object, mx.array, int], list[mx.array]],
-                check: Callable[[], None] | None = None) -> list[mx.array]:
+                check: Callable[[], None] | None = None,
+                streamed: Callable[[str], bool] | None = None) -> list[mx.array]:
     """`stream_layers` over several rows at once: every row passes a layer
     before the next layer loads, so N rows cost one read of the weights.
 
@@ -142,7 +167,8 @@ def stream_rows(core, caches: list[list], hs: list[mx.array], lazy_over_gb: floa
             layer_caches[r] = None
             del parts
         return [out]
-    return stream_layers(core, per_layer, rows, lazy_over_gb, rows_through, check)
+    return stream_layers(core, per_layer, rows, lazy_over_gb, rows_through, check,
+                         streamed)
 
 
 def row_logits(hs: Iterable[mx.array], chunk: int,

@@ -12,7 +12,7 @@ class _Core:
 
 
 def _no_eval(monkeypatch):
-    monkeypatch.setattr(mem_budget, "eval_params_budgeted", lambda blk, b: (0, 0))
+    monkeypatch.setattr(mem_budget, "eval_params_budgeted", lambda blk, b, *_: (0, 0))
 
 
 def test_stream_layers_checks_memory_after_every_layer(monkeypatch):
@@ -51,11 +51,11 @@ def test_stream_rows_releases_each_rows_input_once_it_has_passed(monkeypatch):
     real = mem_budget.stream_layers
     live = []
 
-    def spy(core, caches, h, lazy, forward, check=None):
+    def spy(core, caches, h, lazy, forward, check=None, streamed=None):
         def watched(blk, c, ins):
             probe.ins = ins                  # the layer's input list, as the walk holds it
             return forward(blk, c, ins)
-        return real(core, caches, h, lazy, watched, check)
+        return real(core, caches, h, lazy, watched, check, streamed)
 
     def probe(_blk, _c, h, _r):
         live.append(sum(x is not None for x in probe.ins))
@@ -84,3 +84,59 @@ def test_row_logits_holds_only_the_yielded_logits_between_rows():
             if isinstance(v, mx.array) or (isinstance(v, list) and v and k != "rows")}
     assert set(held) == {"out"} and held["out"] is first
     assert gen.gi_frame.f_locals["rows"][0] is None
+
+
+class _Ple:
+    """A fake block shaped like qwen4_exp's layer 1: n-gram shards that
+    together exceed the budget, beside an expert stack and a norm."""
+    def __init__(self):
+        self.tensors = {f"ngram_embedding.shard_{i}.weight": mx.zeros((64, 64))
+                        for i in range(4)}                    # 16 KiB each
+        self.tensors["experts.gate_up_proj"] = mx.zeros((96, 64))   # 24 KiB
+        self.tensors["norm.weight"] = mx.zeros((64,))
+
+    def parameters(self):
+        return self.tensors
+
+
+def _evaluated(monkeypatch, streamed):
+    """(names evaluated eagerly, kept bytes, skipped bytes) at a 40 KiB budget."""
+    got = []
+    monkeypatch.setattr(mem_budget.mx, "eval", got.extend)
+    blk = _Ple()
+    kept, skipped = mem_budget.eval_params_budgeted(blk, 40 * 1024 / mem_budget.GIB,
+                                                    streamed, "layers.1.")
+    names = {n for n, a in blk.tensors.items() if any(a is g for g in got)}
+    return names, kept, skipped
+
+
+def test_streamed_tables_leave_the_budget_and_the_rest_is_read_eagerly(monkeypatch):
+    from vqlab.core.source.ple_stream import is_streamed_table
+    names, kept, skipped = _evaluated(monkeypatch, is_streamed_table)
+    assert names == {"experts.gate_up_proj", "norm.weight"}
+    assert kept == 96 * 64 * 4 + 64 * 4 and skipped == 0
+
+
+def test_without_streamed_the_budget_is_spent_cheapest_first(monkeypatch):
+    """The behaviour before --stream-ple reached the walk, unchanged: the
+    shards (each cheaper than the expert stack) take the budget and the
+    expert stack is left lazy."""
+    names, _, skipped = _evaluated(monkeypatch, None)
+    assert "experts.gate_up_proj" not in names and "norm.weight" in names
+    assert sum(n.startswith("ngram") for n in names) == 2
+    assert skipped == 2 * 64 * 64 * 4 + 96 * 64 * 4
+
+
+def test_stream_rows_hands_the_matcher_to_every_layer(monkeypatch):
+    seen = []
+
+    def spy(_blk, _b, streamed=None, prefix=""):
+        seen.append((streamed, prefix))
+        return 0, 0
+    monkeypatch.setattr(mem_budget, "eval_params_budgeted", spy)
+
+    def match(_k):
+        return False
+    mem_budget.stream_rows(_Core(2), [[None, None]], [mx.zeros((1, 1))], 8.0,
+                           lambda _b, _c, h, _r: [h], streamed=match)
+    assert seen == [(match, "layers.0."), (match, "layers.1.")]

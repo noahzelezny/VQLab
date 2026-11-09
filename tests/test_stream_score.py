@@ -745,3 +745,74 @@ def test_rows_need_prices_a_ple_familys_ids_for_every_row():
     # the other rows' activations carry the hc_count streams (hidden 32, bf16)
     assert (stream_score.rows_need(plain, [6, 2, 3]) - stream_score.rows_need(plain, [6])
             == 5 * 32 * 2 * 2)
+
+
+def test_streamed_tables_is_the_one_ple_matcher_or_none():
+    """memory_need's pricing and the layer walk's eager eval share it."""
+    from vqlab.core.source.ple_stream import is_streamed_table
+    assert stream_score.streamed_tables(True) is is_streamed_table
+    assert stream_score.streamed_tables(False) is None
+
+
+@pytest.mark.parametrize("stream_ple", [False, True], ids=["resident-ple", "stream-ple"])
+def test_qwen4_exp_budgeted_walk_is_the_resident_forward(tmp_path, stream_ple):
+    """The tiny qwen4_exp from disk (lazy reads, bf16 PLE shards, an index
+    as install_ple_stream needs), walked with a budget small enough to bite
+    on every layer, with and without --stream-ple's host gather and its
+    streamed_tables exclusion: bit-equal to the resident chunked forward."""
+    import mlx.utils
+
+    from vqlab.core.source import ple_stream
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_qwen4_factory()
+    weights = [(n, w.astype(mx.bfloat16) if ple_stream.is_streamed_table(n) else w)
+               for n, w in weights]
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    (d / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {n: "model.safetensors" for n, _ in weights}}))
+
+    def from_disk():
+        m = build()
+        m.load_weights(str(d / "model.safetensors"))
+        return m
+    row = ROWS[3]
+    m = from_disk()
+    cache = m.make_cache()
+    ids = mx.array([row[:-1]])
+    direct = mx.concatenate([m(ids[:, s:s + 4], cache)[0].astype(mx.float32)
+                             for s in range(0, ids.shape[1], 4)], axis=0)
+    m = from_disk()
+    if stream_ple:
+        assert ple_stream.install_ple_stream(m, str(d), verbose=False) == 2
+    largest = max(w.nbytes for _, w in mlx.utils.tree_flatten(m.parameters()))
+    args = _args()
+    args.lazy_over_gb, args.stream_ple = (largest - 1) / GIB, stream_ple
+    (walked,) = stream_score.score_qwen4_exp(m, [row], args)
+    assert np.array_equal(np.array(walked), np.array(direct))
+
+
+def _load_binding_nothing(monkeypatch, d):
+    from vqlab.core.source import ple_stream
+    monkeypatch.setattr(stream_score.runtime_load, "load_for_family",
+                        lambda *a, **k: (object(), {}))
+    monkeypatch.setattr(stream_score.runtime_load, "resolved_runtime_note", lambda _m: "")
+    monkeypatch.setattr(stream_score.distill_export, "apply_tuned_spec", lambda *a: None)
+    monkeypatch.setattr(ple_stream, "install_ple_stream", lambda *a, **k: 0)
+    a = type("A", (), {"tuned": None, "stream_ple": True})()
+    stream_score._load(a, d, {"family": "qwen4_exp"})
+    return a
+
+
+def test_stream_ple_binding_nothing_scores_as_without_it(tmp_path, monkeypatch):
+    """A rung whose PLE is not .weight shards (quantized): nothing is
+    gathered on the host, so the walk evals the tables like any tensor."""
+    d = _header_only(tmp_path / "q", {**CFG, "vocab_size": 10},
+                     {"model.layers.1.ngram_embedding.shard_0.codes": GIB})
+    assert _load_binding_nothing(monkeypatch, d).stream_ple is False
+
+
+def test_stream_ple_binding_nothing_refuses_a_price_that_left_shards_out(tmp_path, monkeypatch):
+    d = _header_only(tmp_path / "b", {**CFG, "vocab_size": 10},
+                     {"model.layers.1.ngram_embedding.shard_0.weight": GIB})
+    with pytest.raises(SystemExit, match="bound no table"):
+        _load_binding_nothing(monkeypatch, d)
