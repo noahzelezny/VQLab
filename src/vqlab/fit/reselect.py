@@ -253,7 +253,7 @@ def reselect_codes(Wn, codebook, blocks, *, rows_per_chunk=None, eval_every=4):
     picks CPU/GPU). Per expert, rows_per_chunk must be whole experts."""
     import mlx.core as mx
     R, IN = Wn.shape
-    K, D = codebook.shape
+    D = codebook.shape[1]
     nsub = IN // D
     b4, per = _per_block(np.asarray(blocks, dtype=np.float32), R)
     assert nsub * D == IN and b4.shape[1:] == (nsub, D, D), (Wn.shape, blocks.shape)
@@ -294,7 +294,7 @@ def blockdiag_error(Wn, codes, codebook, blocks):
     blocks pooled or per expert as in reselect_codes, which minimizes it
     exactly, subvector by subvector."""
     R, IN = Wn.shape
-    K, D = codebook.shape
+    D = codebook.shape[1]
     nsub = IN // D
     b4, per = _per_block(np.asarray(blocks), R)
     E = (Wn.reshape(R, nsub, D) - codebook[codes]).reshape(-1, per, nsub, D)
@@ -690,6 +690,19 @@ def _fused_expert_weight(tix, n: str):
 
 
 def _target_weight(tix, tcfg, n):
+    """Module n's teacher weight as fp32 numpy (target_tensor, whole)."""
+    import mlx.core as mx
+    w = target_tensor(tix, tcfg, n)
+    with mx.stream(mx.cpu):
+        w = w.astype(mx.float32)
+        mx.eval(w)
+    return np.array(w)
+
+
+def target_tensor(tix, tcfg, n):
+    """Module n's teacher weight [E, OUT, IN] as an evaluated mx array in its
+    stored dtype (an affine teacher dequantized), so a caller can take fp32
+    copies one expert chunk at a time instead of the whole module."""
     import mlx.core as mx
     k = n + ".weight"
     if tix.has(k):
@@ -705,10 +718,7 @@ def _target_weight(tix, tcfg, n):
                               group_size=int(q.get("group_size", 64)),
                               bits=int(q.get("bits", 8)))
             mx.eval(w)
-    with mx.stream(mx.cpu):
-        w = w.astype(mx.float32)
-        mx.eval(w)
-    return np.array(w)
+    return w
 
 
 class BaseRows(NamedTuple):

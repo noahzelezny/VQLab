@@ -16,7 +16,7 @@ An assembled artifact plus `runtime/`.
 - `bundle` on an `sz-pack` output serves it RESIDENT through the runtime switch: carries vq_skipzero modules' geometry over, sets `vq_skipzero.loader = "runtime"`, drops the experimental hooks. `vqlab pin <sz-pack> --out <new> --runtime <profile>` is the one-step build. It refuses to write through a symlinked model.py/config.json.
 
 ## Files
-- `add_model_file.py`: `bundle moe`: write a MoE artifact's self-contained model.py (runtime + loader shim)
+- `add_model_file.py`: `bundle moe`: write a MoE artifact's self-contained model.py (runtime + loader shim); a config with `vq_stages` gets the staged loader appended (`core/artifacts/staged_bundle.py`), and stage codes are not read as expert modules
 - `patch_arch.py`: `bundle patch-arch`: replace a bundle's arch-resolution block, nothing else
 - `rebundle_dense.py`: `bundle dense`: re-splice a dense artifact's model.py from the current runtime
 - `vision_layout.py`: `bundle vision-layout`: report (or rewrite) a grafted tower's patch-embed layout

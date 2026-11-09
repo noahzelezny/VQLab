@@ -8,7 +8,8 @@ per layer, never reloading the base:
     W_k = base + sum_{j<=k} s_j * C[codes_j]
 
 Every stage codes d-dim subvectors into ONE universal codebook C (default
-d4-K16 = 1 bit/weight), fit by k-means to seeded N(0, 1) samples and stored
+d8-K256 aligned with a d8 base's codes, d4-K16 otherwise: both 1 bit/weight;
+`stage_geometry`), fit by k-means to seeded N(0, 1) samples and stored
 once for every module and every stage. A stage's per-(row, 64-group) scale
 is either
 
@@ -49,12 +50,14 @@ materialized arm on the paired KL gate (kl-ladder / kl-pair) decides.
 
     vqlab fit refine --sample s1_real.npz [--json s1_real.json] --out refine.json \\
         [--stages 2] [--sweeps 6] [--seed 1234]
+    vqlab fit refine write ...    the stages for a real artifact (refine_write.py)
 """
 from __future__ import annotations
 
 import argparse
 import logging
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
@@ -71,6 +74,10 @@ log = logging.getLogger(__name__)
 
 STAGE_K = 16            # universal codebook entries: log2(16)/4 = 1 bit/weight at d4
 STAGE_DIM = 4
+# On a d8 base the stage codebook is d8-K256 (also 1 bit/weight), its
+# subvectors aligned with the base's codes: on the real sample it closed the
+# gap to the 3.5 at matched bytes to +7.6% vs +11-12% for d4-K16 (2026-11-09).
+ALIGNED_D8 = (256, 8)
 CODEBOOK_SAMPLES = 200_000   # N(0, 1) draws the universal codebook is fit on (S1's count)
 CODEBOOK_ITERS = 20          # Lloyd iterations (S1's count)
 ALPHA_ITERS = 4         # derived scale: code pick <-> least-squares alpha rounds
@@ -170,8 +177,8 @@ def _module(name: str, a: dict[str, np.ndarray], info: dict) -> Module:
     if t.ndim != 3 or a["live"].shape != t.shape[:2]:
         raise RefineError(f"{name}: live {a['live'].shape} does not index teacher {t.shape}")
     rows_in = t.shape[2]
-    if rows_in % geo_b.group or geo_b.group % STAGE_DIM:
-        raise RefineError(f"{name}: in={rows_in} / group={geo_b.group} / dim={STAGE_DIM}")
+    if rows_in % geo_b.group:
+        raise RefineError(f"{name}: in={rows_in} / group={geo_b.group}")
     if a["scales22"].shape != (*t.shape[:2], rows_in // geo_b.group):
         raise RefineError(f"{name}: scales22 {a['scales22'].shape} is not one per "
                           f"{geo_b.group}-group of {t.shape}")
@@ -179,6 +186,18 @@ def _module(name: str, a: dict[str, np.ndarray], info: dict) -> Module:
     f32 = {k: a[k][live].astype(np.float32) for k in ("teacher", "w22", "w35", "scales22")}
     return Module(name, f32["teacher"], f32["w22"], f32["w35"], f32["scales22"],
                   geo_b, geo_c)
+
+
+def stage_geometry(base_dim: int, k: int | None = None, dim: int | None = None
+                   ) -> tuple[int, int]:
+    """(k, dim) of the stage codebook for a base of subvector width
+    `base_dim`: the given pair, else d8-K256 aligned with a d8 base, d4-K16
+    otherwise. Both default pairs cost 1 bit/weight."""
+    if (k is None) != (dim is None):
+        raise RefineError("give both the stage codebook's k and dim, or neither")
+    if k is not None and dim is not None:
+        return k, dim
+    return ALIGNED_D8 if base_dim == 8 else (STAGE_K, STAGE_DIM)
 
 
 def universal_codebook(seed: int, k: int = STAGE_K, dim: int = STAGE_DIM) -> np.ndarray:
@@ -193,14 +212,22 @@ def _groups(x: np.ndarray, group: int) -> np.ndarray:
     return x.reshape(x.shape[0], -1, group)
 
 
+def code_ids(target: np.ndarray, s: np.ndarray, cb: np.ndarray, group: int) -> np.ndarray:
+    """Index of the nearest codebook point to target/s per subvector,
+    [rows, in / dim]. A zero-scale group is coded as if its scale were 1
+    (its decoded contribution is 0 either way)."""
+    tg = _groups(target, group)
+    safe = np.where(s != 0, s, 1.0)
+    return assign((tg / safe).reshape(-1, cb.shape[1]), cb, prefer_mx=False
+                  ).reshape(target.shape[0], -1)
+
+
 def _pick_codes(target: np.ndarray, s: np.ndarray, cb: np.ndarray, group: int
                 ) -> tuple[np.ndarray, np.ndarray]:
     """Nearest codebook point to target/s per subvector: (the chosen points
     per group, s * them in target's shape). A zero-scale group gets 0."""
     tg = _groups(target, group)
-    safe = np.where(s != 0, s, 1.0)
-    v = (tg / safe).reshape(-1, cb.shape[1])
-    c = cb[assign(v, cb, prefer_mx=False)].reshape(tg.shape)
+    c = cb[code_ids(target, s, cb, group)].reshape(tg.shape)
     return c, (c * s).reshape(target.shape)
 
 
@@ -217,13 +244,30 @@ def _fit_scale(target: np.ndarray, c: np.ndarray, base_s: np.ndarray | None,
     or one fp16 value per group (stored). Returns (per-group s, alpha)."""
     tg = _groups(target, group)
     if base_s is not None:
-        u = c * base_s
-        den = float((u * u).sum())
-        alpha = float((tg * u).sum()) / den if den > 0 else 0.0
+        num, den = alpha_terms(target, c, base_s, group)
+        alpha = num / den if den > 0 else 0.0
         return alpha * base_s, alpha
     den = (c * c).sum(-1, keepdims=True)
     s = np.where(den > 0, (tg * c).sum(-1, keepdims=True) / np.where(den > 0, den, 1.0), 0.0)
     return s.astype(np.float16).astype(np.float32), None
+
+
+def alpha_terms(target: np.ndarray, c: np.ndarray, base_s: np.ndarray, group: int
+                ) -> tuple[float, float]:
+    """(numerator, denominator) of the derived scale's least-squares alpha
+    for fixed code points c [rows, groups, group]: sums over rows, so a
+    module fit in row chunks adds its chunks' terms."""
+    tg, u = _groups(target, group), c * base_s
+    return float((tg * u).sum()), float((u * u).sum())
+
+
+def rms_terms(target: np.ndarray, base_s: np.ndarray, group: int) -> tuple[float, int]:
+    """(sum of squares, count) of target / base_s over groups with a live
+    scale: the derived scale's starting alpha is sqrt(sum / count)."""
+    tg = _groups(target, group)
+    live = np.broadcast_to(base_s > 0, tg.shape)
+    q = np.divide(tg, base_s, where=live, out=np.zeros_like(tg))[live]
+    return float((q.astype(np.float64) ** 2).sum()), int(q.size)
 
 
 def _fit_stage(target: np.ndarray, cb: np.ndarray, base_s: np.ndarray | None,
@@ -235,10 +279,8 @@ def _fit_stage(target: np.ndarray, cb: np.ndarray, base_s: np.ndarray | None,
     if base_s is None:
         s = _stored_rms(target, group)
         return _pick_codes(target, s, cb, group)[1], s, None
-    tg = _groups(target, group)
-    live = np.broadcast_to(base_s > 0, tg.shape)
-    alpha = float(np.sqrt((np.divide(tg, base_s, where=live, out=np.zeros_like(tg)) ** 2)
-                          [live].mean())) if live.any() else 0.0
+    sq, n = rms_terms(target, base_s, group)
+    alpha = math.sqrt(sq / n) if n else 0.0
     s = alpha * base_s
     for _ in range(ALPHA_ITERS):
         c, _ = _pick_codes(target, s, cb, group)
@@ -264,6 +306,8 @@ def fit_stages(residual: np.ndarray, base_scales: np.ndarray, cb: np.ndarray, *,
         raise RefineError(f"metric {metric} is not implemented")
     if residual.shape[1] != base_scales.shape[1] * group:
         raise RefineError(f"residual {residual.shape} vs scales {base_scales.shape}")
+    if group % cb.shape[1]:
+        raise RefineError(f"group {group} is not a whole number of d{cb.shape[1]} subvectors")
     base_s = base_scales[..., None] if scales is Scales.DERIVED else None
     fit, left = StageFit(), residual
     for _ in range(stages):
@@ -414,7 +458,20 @@ def format_table(rows: Sequence[ArmRow]) -> str:
 ARMS = [(m, s) for m in (Method.GREEDY, Method.JOINT) for s in (Scales.DERIVED, Scales.STORED)]
 
 
+def add_codebook_args(ap: argparse.ArgumentParser) -> None:
+    """--seed / --stage-k / --stage-dim: the universal codebook, shared by
+    the report and `write`."""
+    ap.add_argument("--seed", type=int, default=1234, help="universal codebook seed")
+    ap.add_argument("--stage-k", type=int, help="stage codebook entries (with --stage-dim; "
+                    "default d8-K256 on a d8 base, d4-K16 otherwise)")
+    ap.add_argument("--stage-dim", type=int, help="stage codebook subvector width")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(argv) if argv is not None else sys.argv[1:]
+    if argv[:1] == ["write"]:
+        from vqlab.fit import refine_write
+        return refine_write.main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--sample", required=True, type=Path, help="the real-weight sample .npz")
     ap.add_argument("--json", type=Path, help="its geometry json (default: beside --sample)")
@@ -424,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--weights", help="nested weights per stage, comma list (default 1); "
                     "they shape the JOINT arms only, greedy has no objective to weight")
     ap.add_argument("--modules", help="comma list of module keys (default: all)")
-    ap.add_argument("--seed", type=int, default=1234, help="universal codebook seed")
+    add_codebook_args(ap)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if a.seed < 0:
@@ -432,9 +489,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     weights = [float(w) for w in a.weights.split(",")] if a.weights else None
     if weights is not None and len(weights) != a.stages:
         raise SystemExit(f"--weights gives {len(weights)} values for {a.stages} stages")
-    cb = universal_codebook(a.seed)
     try:
         mods = load_sample(a.sample, a.json or a.sample.with_suffix(".json"))
+        geos = {m.name: stage_geometry(m.geo_base.dim, a.stage_k, a.stage_dim) for m in mods}
     except RefineError as e:
         raise SystemExit(f"refused: {e}") from e
     if a.modules:
@@ -443,18 +500,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if unknown:
             raise SystemExit(f"refused: --modules not in the sample: {sorted(unknown)}")
         mods = [m for m in mods if m.name in keep]
+    books = {g: universal_codebook(a.seed, *g) for g in sorted(set(geos.values()))}
     rows = []
     for mod in mods:
         for method, scales in ARMS:
-            rows.append(run_arm(mod, cb, stages=a.stages, scales=scales, method=method,
-                                sweeps=a.sweeps, weights=weights))
+            rows.append(run_arm(mod, books[geos[mod.name]], stages=a.stages, scales=scales,
+                                method=method, sweeps=a.sweeps, weights=weights))
             log.info("%s %s done", mod.name, rows[-1].arm)
     write_json(a.out, {"seed": a.seed, "stages": a.stages, "sweeps": a.sweeps,
                        "weights": weights, "weights_apply_to": "joint arms",
                        "metric": Metric.MSE.value,
-                       "codebook": {"k": STAGE_K, "dim": STAGE_DIM,
-                                    "bytes": STAGE_K * STAGE_DIM * SCALE_BITS // 8,
-                                    "entries": cb.tolist()},
+                       "codebooks": [{"k": k, "dim": d, "bytes": k * d * SCALE_BITS // 8,
+                                      "modules": sorted(n for n, g in geos.items()
+                                                        if g == (k, d) and n in
+                                                        {m.name for m in mods}),
+                                      "entries": cb.tolist()}
+                                     for (k, d), cb in books.items()],
                        "note": "relative WEIGHT error to the teacher; not KL (law I.6)",
                        "rows": [asdict(r) for r in rows]}, indent=1)
     log.info("%s", format_table(rows))

@@ -1,0 +1,296 @@
+"""fit/refine_write.py: refinement stages written as a sidecar artifact over a
+tiny qwen3_5_moe VQ base (plain and skip-zero), loaded back through the
+bundle's own model.py (mlx_lm load_model, the loader stream_score / kl-ladder
+use). Fitting and the sidecar are CPU; the loaded forwards run the Metal
+kernels on tiny shapes (marked gpu)."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
+
+from vqlab.core.artifacts import staged_bundle
+from vqlab.core.artifacts.artifact import Artifact
+from vqlab.fit import refine, refine_write
+from vqlab.runtime import vq_pack, vq_stage
+from vqlab.selftest import synthetic_model as sm
+from vqlab.util.fs import read_json, write_json
+
+LAYERS = 2
+WIDTH = {"hidden": 128, "moe_inter": 128}    # a geometry the Metal kernels serve
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def _bundle(d: Path) -> None:
+    r = subprocess.run([sys.executable, str(SRC / "vqlab/bundle/add_model_file.py"),
+                        "--artifact", str(d), "--k", "16", "--dim", "4", "--group", "64"],
+                       capture_output=True, text=True, check=False,
+                       env=dict(os.environ, PYTHONPATH=str(SRC)))
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _base(root: Path, skipzero: bool) -> Path:
+    model, entries = sm.tiny_dead_row_moe(layers=LAYERS, group=64, **WIDTH)
+    cfg = {**sm.hybrid_moe_config(LAYERS, **WIDTH), "quantization": sm.SZ_AFFINE}
+    if skipzero:
+        d = sm.save_tiny_skipzero_artifact(model, entries, root / "sz")
+        c = read_json(d / "config.json")
+        write_json(d / "config.json", {**c, **cfg})
+    else:
+        d = sm.save_tiny_moe_artifact(model, entries, root / "plain", cfg)
+    _bundle(d)
+    return d
+
+
+def _teacher(root: Path) -> Path:
+    t = sm.tiny_hybrid_moe_lm(seed=3, layers=LAYERS, **WIDTH)
+    d = root / "teacher"
+    d.mkdir()
+    mx.save_safetensors(str(d / "model.safetensors"), dict(tree_flatten(t.parameters())))
+    write_json(d / "config.json", sm.hybrid_moe_config(LAYERS, **WIDTH))
+    return d
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "skipzero"])
+def built(request, tmp_path):
+    base, teacher = _base(tmp_path, request.param), _teacher(tmp_path)
+    out = tmp_path / "staged"
+    argv = ["--artifact", str(base), "--target", str(teacher), "--out", str(out),
+            "--layers", f"0-{LAYERS - 1}", "--stages", "2", "--expert-chunk", "2",
+            "--allow-any-out"]
+    return base, teacher, out, argv
+
+
+def _loaded(d: Path):
+    import inspect
+
+    from mlx_lm import utils
+    kw = ({"trust_remote_code": True} if "trust_remote_code" in
+          inspect.signature(utils.load_model).parameters else {})
+    return utils.load_model(d, lazy=True, **kw)[0]
+
+
+def test_sidecar_links_the_base_and_round_trips(built):
+    base, _t, out, argv = built
+    assert refine_write.main(argv) == 0
+    cfg, src = read_json(out / "config.json"), Artifact(base)
+    vs = cfg["vq_stages"]
+    assert set(vs["modules"]) == set(cfg["vq_modules"])
+    assert vs["codebooks"] == {"d4k16": {"k": 16, "dim": 4, "seed": 1234,
+                                         "samples": refine.CODEBOOK_SAMPLES,
+                                         "iters": refine.CODEBOOK_ITERS}}
+    for f in set(src.index.values()):                   # base bytes linked, not rewritten
+        assert (out / f).is_symlink()
+    idx = Artifact(out).index
+    assert {k: v for k, v in idx.items() if k in src.index} == src.index
+    C = refine.universal_codebook(1234, 16, 4)
+    for n, m in vs["modules"].items():
+        rep = read_json(out.with_name("staged.parts") / (n + ".safetensors.json"))
+        assert rep["rel_err"][2] < rep["rel_err"][1] < rep["rel_err"][0]
+        assert (rep["seed"], rep["expert_chunk"], rep["codebook"]) == (1234, 2, "d4k16")
+        t = mx.load(str(out / idx[f"{n}.stage0.codes"]))
+        codes = np.array(t[f"{n}.stage0.codes"])
+        assert codes.dtype == np.uint32 and m["pack_bits"] == 4
+        book = t[f"{n}.stage1.codebook"]                 # folded, the base codebook's dtype
+        assert book.dtype == t.get(n + ".codebook", mx.load(
+            str(base / src.index[n + ".codebook"]))[n + ".codebook"]).dtype
+        assert np.array_equal(np.array(book), np.array(
+            refine_write.fold(rep["alphas"][1], C, book.dtype)))
+        lead = (m["live_rows"],) if "vq_skipzero" in cfg else (6, cfg["vq_modules"][n]["out"])
+        assert codes.shape[:-1] == lead
+    text = (out / "model.py").read_text()
+    assert text == staged_bundle.compose((base / "model.py").read_text(), cfg)
+    assert staged_bundle.split(text) == ((base / "model.py").read_text(), True)
+
+
+def test_write_resumes_per_module_and_refuses_other_parts(built, monkeypatch):
+    _b, _t, out, argv = built
+    monkeypatch.setattr(refine_write, "assemble", lambda *a: (_ for _ in ()).throw(
+        RuntimeError("stopped")))
+    with pytest.raises(RuntimeError):
+        refine_write.main(argv)
+    parts = out.with_name("staged.parts")
+    first = {p.name: p.read_bytes() for p in parts.iterdir()}
+    assert len(first) == 2 * 3 * LAYERS and not out.exists()
+    monkeypatch.undo()
+    for other in (["--seed", "7"], ["--stages", "1"], ["--expert-chunk", "3"]):
+        with pytest.raises(SystemExit, match="was fitted with"):
+            refine_write.main([*argv, *other])
+    monkeypatch.setattr(refine_write, "fit_module", lambda *a: pytest.fail("refit"))
+    assert refine_write.main(argv) == 0
+    assert {p.name: p.read_bytes() for p in parts.iterdir()} == first
+
+
+def test_refuses_a_staged_base(built):
+    _b, _t, out, argv = built
+    assert refine_write.main(argv) == 0
+    again = [a if a != str(out) else str(out) + "2" for a in argv]
+    again[again.index("--artifact") + 1] = str(out)
+    with pytest.raises(SystemExit, match="already carries vq_stages"):
+        refine_write.main(again)
+
+
+def test_link_never_writes_over_an_existing_name(tmp_path):
+    src, base = tmp_path / "part", tmp_path / "base_sidecar"
+    src.write_bytes(b"new")
+    base.write_bytes(b"base")
+    dst = tmp_path / "dst"
+    dst.symlink_to(base)
+    with pytest.raises(FileExistsError):
+        refine_write._link(src, dst)
+    assert base.read_bytes() == b"base"
+    refine_write._link(src, tmp_path / "fresh")
+    assert (tmp_path / "fresh").read_bytes() == b"new"
+
+
+def test_rebundle_keeps_a_staged_artifact_staged_and_check_bundle_gates_it(built):
+    from vqlab.gate import check_bundle
+    _b, _t, out, argv = built
+    assert refine_write.main(argv) == 0
+    cfg = read_json(out / "config.json")
+    for f in ("model.py", "config.json"):        # real copies, as a pin's small files are
+        assert not (out / f).is_symlink()
+    _bundle(out)
+    after = read_json(out / "config.json")
+    assert after["vq_modules"] == cfg["vq_modules"] and after["vq_stages"] == cfg["vq_stages"]
+    text = (out / "model.py").read_text()
+    assert staged_bundle.split(text)[1]
+    code, lines = check_bundle.check(out)
+    assert code == 0, lines
+    (out / "model.py").write_text(text.replace("acc = acc + st(", "acc = acc - st("))
+    code, lines = check_bundle.check(out)
+    assert code == 1 and any("vq_stage.py" in ln for ln in lines)
+
+
+def test_chunked_fit_is_refines_greedy_derived_stage(built):
+    base, teacher, _o, _a = built
+    from vqlab.fit import reselect
+    cfg = read_json(base / "config.json")
+    n = min(cfg["vq_modules"])
+    data = refine_write.ModuleData(reselect._Index(str(base)), reselect._Index(str(teacher)),
+                                   {}, n, cfg["vq_modules"][n])
+    cb = refine.universal_codebook(1234, 16, 4)
+    whole = refine_write.chunks(data.base.live, 99)[0]
+    t, b, s = data.rows(whole)
+    want = refine.fit_stages(t - b, s[..., 0], cb, stages=1, scales=refine.Scales.DERIVED,
+                             method=refine.Method.GREEDY, group=data.group)
+    for step in (1, 99):
+        st = refine_write.fit_module(data, cb, 2, step)
+        assert st[0].alpha == pytest.approx(want.alphas[0], rel=1e-5)
+        got = refine_write.decode_rows(cb, st[0].ids[:, :], st[0].alpha * s, data.group)
+        assert np.allclose(got, want.contribs[0], rtol=1e-4, atol=1e-7)
+
+
+def test_select_modules_refuses():
+    vqm = {"a.layers.3.mlp.switch_mlp.up_proj": {}}
+    assert refine_write.select_modules(vqm, None, "2-4") == list(vqm)
+    with pytest.raises(SystemExit, match="no VQ expert stack"):
+        refine_write.select_modules(vqm, None, "5-9")
+    with pytest.raises(SystemExit, match="not VQ modules"):
+        refine_write.select_modules(vqm, "nope", None)
+
+
+def test_stage_geometry_aligns_d8():
+    assert refine.stage_geometry(8) == (256, 8)
+    assert refine.stage_geometry(4) == (16, 4)
+    assert refine.stage_geometry(8, 16, 4) == (16, 4)
+    with pytest.raises(refine.RefineError):
+        refine.stage_geometry(8, 16)
+
+
+def _dense(lin) -> np.ndarray:
+    """A loaded (staged) VQSwitchLinear's weight [E, OUT, IN] as numpy, from
+    its own tensors: base + every stage, dead skip-zero rows 0."""
+    IN, G = lin.input_dims, lin.group_size
+    sc = np.array(lin["vq_scales"].astype(mx.float32))
+    rows = sc.shape[:-1]
+
+    def dec(codes, cb, bits):
+        dim = cb.shape[1]
+        ids = vq_pack.unpack(np.array(codes).reshape(-1, 1, codes.shape[-1]), IN // dim, bits)
+        w = np.array(cb.astype(mx.float32))[ids.reshape(-1, IN // dim).astype(np.int64)]
+        return (w.reshape(-1, IN // G, G) * sc.reshape(-1, IN // G, 1)).reshape(*rows, IN)
+    b = lin["codes"]
+    w = (dec(b, lin["codebook"], lin.pack_bits) if b.dtype == mx.uint32 else
+         dec(vq_pack.pack(np.array(b).reshape(-1, 1, b.shape[-1]).astype(np.uint32), 4),
+             lin["codebook"], 4))
+    for s in range(getattr(lin, "n_stages", 0)):
+        w = w + dec(lin[f"stage{s}"]["codes"], lin[f"stage{s}"]["codebook"],
+                    lin.stage_pack_bits)
+    if not lin.skipzero:
+        return w
+    tbl = np.array(lin["row_table"])
+    full = np.zeros((*tbl.shape, IN), np.float32)
+    full[tbl >= 0] = w[tbl[tbl >= 0]]
+    return full
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("T", [3, 300])
+def test_loaded_staged_forward_is_the_dense_reconstruction(built, T):
+    base, _t, out, argv = built
+    assert refine_write.main(argv) == 0
+    staged, plain = _loaded(out), _loaded(base)
+    rng = np.random.default_rng(T)
+    for layer, ref in zip(staged.language_model.model.layers,
+                          plain.language_model.model.layers, strict=True):
+        for proj in sm.PROJS:
+            lin, b = getattr(layer.mlp.switch_mlp, proj), getattr(ref.mlp.switch_mlp, proj)
+            assert lin.n_stages == 2 and type(b).__name__ == "VQSwitchLinear"
+            E, IN = lin.num_experts, lin.input_dims
+            x = mx.array(rng.standard_normal((T, 1, 1, IN)).astype(np.float16))
+            idx = mx.array(rng.integers(0, E, (T, 2)).astype(np.uint32))
+            y = np.array(lin(x, idx).astype(mx.float32))[:, :, 0]
+            W = _dense(lin)
+            want = np.einsum("ti,tkoi->tko", np.array(x.astype(mx.float32))[:, 0, 0],
+                             W[np.array(idx)])
+            assert np.abs(y - want).max() <= 4e-3 * np.abs(want).max()
+            for name in ("codes", "codebook", "vq_scales"):     # base tensors untouched
+                assert np.array_equal(np.array(lin[name]), np.array(b[name]))
+    ids = mx.array([[1, 2, 3, 4, 5]])
+    assert not np.array_equal(np.array(staged(ids)), np.array(plain(ids)))
+
+
+@pytest.mark.gpu
+def test_unstaged_base_loads_as_before(built):
+    base, *_ = built
+    m = _loaded(base)
+    lin = m.language_model.model.layers[0].mlp.switch_mlp.up_proj
+    assert type(lin).__name__ == "VQSwitchLinear" and "stage0" not in lin
+    assert "staged_model" not in (base / "model.py").read_text()
+    assert vq_stage.staged_model(type(m), {}, None, None, None) is type(m)
+
+
+@pytest.mark.gpu
+def test_shard_by_shard_load_serves_the_stages_or_refuses(built):
+    """The stored stage tensors are the parameters: a loader filling the
+    model one shard at a time (strict=False) gets the same staged forward,
+    and one that never reaches a stage shard is refused, not served the base."""
+    _b, _t, out, argv = built
+    assert refine_write.main(argv) == 0
+    whole = _loaded(out)
+    shards = sorted(set(Artifact(out).index.values()))
+    ids = mx.array([[1, 2, 3, 4, 5]])
+
+    def by_shard(files):
+        from mlx import nn
+        m = type(whole)(whole.args)
+        index = Artifact(out).index
+        q = sm.SZ_AFFINE
+        nn.quantize(m, q["group_size"], q["bits"],
+                    class_predicate=lambda p, _m: f"{p}.scales" in index)
+        for f in files:
+            m.load_weights(list(m.sanitize(mx.load(str(out / f))).items()), strict=False)
+        m.eval()
+        return m
+    got = by_shard(shards)
+    assert np.array_equal(np.array(got(ids)), np.array(whole(ids)))
+    missing = by_shard([f for f in shards if f != refine_write.STAGES_SHARD.format(0)])
+    with pytest.raises(RuntimeError, match="never loaded"):
+        missing(ids)

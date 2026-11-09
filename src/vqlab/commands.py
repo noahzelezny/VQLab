@@ -99,8 +99,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('fit-additive', 'vqlab.fit.fit_additive', 'fit_additive.py', 'fit', False, True,
        'additive VQ: two small codebooks per module, expanded to one d4-K(K1*K2) fit for zero-kernel KL tests'),
     _C('fit-refine', 'vqlab.fit.refine', 'refine.py', 'fit', False, False,
-       'graduated refinement stages (one universal d4-K16 codebook) on a frozen VQ base vs '
-       'the next rung at matched bytes, weight error on a real sample (CPU)'),
+       'graduated refinement stages (one universal 1-bit codebook) on a frozen VQ base vs '
+       'the next rung at matched bytes, weight error on a real sample (CPU); `write`: '
+       'stages for a real artifact as a sidecar artifact the runtime serves'),
     _C('harvest-parts', 'vqlab.fit.harvest_parts', 'harvest_parts.py', 'fit', False, True,
        "extract a shipped rung's VQ fits into a geo-build --reuse parts dir"),
     _C('pack', 'vqlab.build.pack', 'pack.py', 'build', False, True,

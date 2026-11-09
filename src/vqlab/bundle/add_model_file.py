@@ -7,6 +7,7 @@ generates) and adds config.json: model_file + vq_modules.
     ./add_model_file.py --artifact <dir> [--k 256 --dim 4 --group 64]
 """
 import argparse
+import re
 import sys
 import pathlib
 
@@ -18,6 +19,7 @@ from vqlab.runtime.arch_resolve import PATHWALK as _ARCH_PATHWALK
 from vqlab.runtime.arch_resolve import PRELUDE as _ARCH_PRELUDE
 from vqlab.runtime.arch_resolve import VLM_SANITIZE as _ARCH_VLM_SANITIZE
 from vqlab.util.fs import read_json, write_json
+from vqlab.core.artifacts import staged_bundle
 from vqlab.core.artifacts.artifact import Artifact
 
 _SHIM = '''
@@ -173,6 +175,9 @@ class Model(_arch.Model):
 '''
 
 
+_STAGE_CODES = re.compile(r"\.stage\d+\.codes$")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -228,7 +233,9 @@ def main(argv=None) -> int:
     vq_modules = {}
     by_shard = {}
     for k, sh in idx.items():
-        if k.endswith(".codes"):
+        # a refinement stage's codes (<m>.stage{k}.codes, config vq_stages) are
+        # not an expert module of their own: vq_stage.py serves them
+        if k.endswith(".codes") and not _STAGE_CODES.search(k):
             by_shard.setdefault(sh, []).append(k[:-6])
     prev = read_json(ART / "config.json").get("vq_modules", {})
 
@@ -313,6 +320,12 @@ def main(argv=None) -> int:
     for _l in _report:
         print(_l)
     _model_py = runtime + _SHIM
+    # STAGED (config vq_stages, `fit refine write`): the refinement-stage
+    # loader rides on the bundle, so a rebundle keeps the artifact staged.
+    try:
+        _model_py = staged_bundle.compose(_model_py, cfg)
+    except staged_bundle.StagedBundleError as e:
+        raise SystemExit(f"REFUSING: {e}") from e
     # NEVER ship a model.py that cannot parse. The dense bundler has always done
     # this; this one did not, and wrote a bundle with a SyntaxError in it that was
     # only caught when a smoke run came back silent.

@@ -1,0 +1,178 @@
+# VQ REFINEMENT STAGES (the accordion runtime, opt-in; config `vq_stages`).
+#
+# A staged expert stack serves
+#
+#     W = base + sum_k B_k[stage_k codes] * base_scale
+#
+# where B_k = alpha_k * C is stage k's FOLDED codebook, stored per module as
+# {p}.stage{k}.codebook in the base codebook's dtype: C is a universal
+# codebook (config `vq_stages.codebooks`, with its k, dim and seed: d8-K256
+# aligned with a d8 base's subvectors, d4-K16 otherwise; each module entry
+# names its own) and alpha_k one scalar per (module, stage) (`vqlab fit
+# refine`'s derived scales: a stage stores codes and a k x dim table only).
+# Since a linear layer is linear in W, a stage is served as its OWN
+# VQSwitchLinear (codes = the stage's, packed at log2(k) bits; codebook =
+# B_k; scales and skip-zero row table = the base's, the SAME arrays) and its
+# output is added to the base's. Every existing kernel therefore serves a
+# stage unchanged: fused decode at decode N, gemmseg2 / wdec+GEMM at prefill
+# N, the skip-zero row-table kernels when the base has a row table. No new
+# kernel and no edit to vq_switch.py: an artifact without `vq_stages` never
+# executes this file.
+#
+# The stored tensors ARE the module's parameters (no load-time conversion),
+# so any loader -- strict, strict=False, shard by shard -- fills them the
+# way it fills the base's. A stage tensor no load replaced is still its
+# build-time placeholder, and a call REFUSES rather than serve the base
+# alone.
+#
+# ARITHMETIC. y = base(x) + sum_k stage_k(x), the partial outputs summed in
+# fp32 and rounded once to the input dtype. Each partial output is rounded
+# to its kernel's output dtype first, so the result equals x @ W^T of the
+# dense reconstruction to within that rounding (one rounding per term), not
+# bit for bit.
+#
+# SPLICED, NOT IMPORTED. A staged artifact's model.py is a MoE bundle
+# (vq_switch.py + its loader shim) followed by THIS file's text and one line
+# `Model = staged_model(Model, _cfg, VQSwitchLinear, _reach_vq, _attach_vq)`
+# (core/artifacts/staged_bundle.py, run by the MoE bundler and `fit refine
+# write`). So this file imports only mlx, takes the switch class and the
+# shim's path helpers as arguments, and must not carry a `from __future__`
+# line (illegal mid-file).
+#
+# NOT SUPPORTED: a tensor-parallel split of a staged module (exo's in-place
+# shard of codes/vq_scales would cut the stage codes' words differently).
+import mlx.core as mx
+
+# A d8 stage codebook is SERVED zero-padded to 2048 rows (in memory only;
+# stored k x 8; codes unchanged; 2048 * 8 * 2 B = 32 KiB per stage).
+# Measured 2026-11-09 on this runtime, packed d8 prefill (gemmseg2 with its
+# threadgroup codebook) is exact for codes < K/2 and wrong (rel err 1.0) for
+# codes >= K/2 at K256 and K512: the cache holds K half4, a d8 entry reads
+# two of them (tests/test_vq_stage.py, xfail). And skip-zero decode refuses,
+# because K * 8 * 2 < 32768 selects the d8 _tg kernel, which has no
+# row-table form. Padded to 2048 rows, every stage code is < 1024 and both
+# paths serve it, measured at 3e-4.
+D8_SERVED_ROWS = 2048
+
+
+def served_rows(k, dim):
+    """Rows of a k x dim stage codebook as the kernels are given it."""
+    return max(k, D8_SERVED_ROWS) if dim == 8 else k
+
+
+def served_codebook(book):
+    """A stored stage codebook as the kernels are given it (served_rows).
+    On the CPU stream: a derived tensor left on the GPU stream pulls its
+    pending disk read into the first forward's command buffer (F120)."""
+    k, dim = book.shape
+    pad = served_rows(k, dim) - k
+    if not pad:
+        return book
+    with mx.stream(mx.cpu):
+        return mx.concatenate([book, mx.zeros((pad, dim), dtype=book.dtype)])
+
+
+def stage_code_shape(lead, in_features, dim, pack_bits):
+    """Shape of a stage's packed codes over the base's rows `lead`."""
+    nsub = in_features // dim
+    return (*lead, (nsub + 31) // 32 * pack_bits)
+
+
+def staged_switch(switch_cls):
+    """The staged form of `switch_cls` (VQSwitchLinear): same base tensors at
+    the same names, plus stage{k}.codes / stage{k}.codebook per stage."""
+
+    class VQStagedSwitchLinear(switch_cls):
+        @classmethod
+        def from_base(cls, base, n_stages, k, dim, pack_bits):
+            """A staged module over `base`'s tensors with `n_stages`
+            placeholder stages of a k x dim codebook (the base codebook's
+            dtype), codes packed at pack_bits."""
+            if not pack_bits:
+                raise ValueError("stage codes are always packed (pack_bits > 0)")
+            rt = base["row_table"] if base.skipzero else None
+            m = cls(base["codes"], base["codebook"], base["vq_scales"],
+                    group_size=base.group_size, pack_bits=base.pack_bits,
+                    in_features=base._in_features, row_table=rt)
+            shape = stage_code_shape(tuple(base["vq_scales"].shape[:-1]),
+                                     base.input_dims, dim, pack_bits)
+            held = []
+            for s in range(n_stages):
+                st = {"codes": mx.zeros(shape, dtype=mx.uint32),
+                      "codebook": mx.zeros((k, dim), dtype=base["codebook"].dtype)}
+                setattr(m, f"stage{s}", st)
+                held += [st["codes"], st["codebook"]]
+            m.stage_pack_bits = pack_bits
+            m.n_stages = n_stages
+            object.__setattr__(m, "_stage_placeholders", held)
+            m.freeze()
+            return m
+
+        def _stage_arrays(self):
+            out = []
+            for s in range(self.n_stages):
+                st = self[f"stage{s}"]
+                out += [st["codes"], st["codebook"]]
+            return out
+
+        def _stage_modules(self):
+            """One switch_cls per stage over the CURRENT arrays (rebuilt when
+            a load replaces any of them); kept outside the module tree, so
+            parameters() and saving see exactly the stored tensors."""
+            stages = self._stage_arrays()
+            if any(a is b for a, b in zip(stages, self._stage_placeholders)):
+                raise RuntimeError(
+                    "vq_stages: a stage tensor of this module was never loaded "
+                    "(still its placeholder); refusing to serve the base alone")
+            arrays = [self["vq_scales"]] + ([self["row_table"]] if self.skipzero
+                                            else []) + stages
+            cached = getattr(self, "_stage_cache", None)
+            if cached is not None and len(cached[0]) == len(arrays) and all(
+                    a is b for a, b in zip(cached[0], arrays)):
+                return cached[1]
+            rt = self["row_table"] if self.skipzero else None
+            mods = [switch_cls(self[f"stage{s}"]["codes"],
+                               served_codebook(self[f"stage{s}"]["codebook"]),
+                               self["vq_scales"], group_size=self.group_size,
+                               pack_bits=self.stage_pack_bits,
+                               in_features=self.input_dims, row_table=rt)
+                    for s in range(self.n_stages)]
+            object.__setattr__(self, "_stage_cache", (arrays, mods))
+            return mods
+
+        def __call__(self, x, indices, sorted_indices=False):
+            y = super().__call__(x, indices, sorted_indices)
+            if not self.n_stages:
+                return y
+            acc = y.astype(mx.float32)
+            for st in self._stage_modules():
+                acc = acc + st(x, indices, sorted_indices).astype(mx.float32)
+            return acc.astype(y.dtype)
+
+    return VQStagedSwitchLinear
+
+
+def staged_model(model_cls, cfg, switch_cls, reach, attach):
+    """`model_cls` with every module in cfg["vq_stages"]["modules"] swapped
+    for its staged form. No `vq_stages`: model_cls itself, unchanged."""
+    stages = cfg.get("vq_stages")
+    if not stages:
+        return model_cls
+    staged_cls = staged_switch(switch_cls)
+    books = stages["codebooks"]
+
+    class Model(model_cls):
+        def __init__(self, args):
+            super().__init__(args)
+            for path, m in stages["modules"].items():
+                obj, leaf = reach(self, path)
+                base = getattr(obj, leaf)
+                if not isinstance(base, switch_cls):
+                    raise TypeError(f"vq_stages: {path} is a "
+                                    f"{type(base).__name__}, not a VQ expert stack")
+                book = books[m["codebook"]]
+                attach(obj, leaf, staged_cls.from_base(
+                    base, int(m["stages"]), int(book["k"]), int(book["dim"]),
+                    int(m["pack_bits"])))
+
+    return Model

@@ -44,14 +44,16 @@ def stored_bpw(dim: int, k: int, group: int, pack_bits: int = 0, weights: int = 
     return code / dim + SCALE_BITS / group + book
 
 
-def pack_codes(mod: str, codes, k: int, pack_unaligned: bool = False):
+def pack_codes(mod: str, codes, k: int, pack_unaligned: bool = False, always: bool = False):
     """(codes array, pack_bits). `codes` is an [E, OUT, NSUB] integer array
     (mx or numpy); the result is uint32 words (mx) when it packs, else the
-    input unchanged with pack_bits 0. Raises SystemExit if the packed
-    tensor does not round-trip."""
+    input unchanged with pack_bits 0. `always` packs at log2(K) whatever the
+    rules above say (refinement stage codes: the runtime serves them only
+    through the packed kernels, runtime/vq_stage.py). Raises SystemExit if
+    the packed tensor does not round-trip."""
     import mlx.core as mx
     nsub = codes.shape[2]
-    bits = pack_bits_for(k, nsub, pack_unaligned)
+    bits = vq_pack.bits_for_k(int(k)) if always else pack_bits_for(k, nsub, pack_unaligned)
     if not bits:
         return codes, 0
     c = np.array(codes, copy=False).astype(np.uint16)
