@@ -1,0 +1,167 @@
+"""fit/refine_mask.py: a pin of a subset of refinement-stage units, and one
+composed from two writes over one base, on the tiny qwen3_5_moe of
+test_fit_refine_write. A mask must BE a fresh write of its subset: same
+config, model.py, index keys and stage bytes; every shard a symlink."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from test_fit_refine_write import LAYERS, _base, _loaded, _teacher
+
+from vqlab.core.artifacts.artifact import Artifact
+from vqlab.fit import refine_mask, refine_write
+from vqlab.util.fs import read_json, write_json
+
+
+def _write(base: Path, teacher: Path, out: Path, layers: str, stages: int, *extra: str) -> Path:
+    assert refine_write.main(["--artifact", str(base), "--target", str(teacher),
+                              "--out", str(out), "--layers", layers, "--stages", str(stages),
+                              "--expert-chunk", "2", "--allow-any-out", *extra]) == 0
+    return out
+
+
+@pytest.fixture(scope="module")
+def writes(tmp_path_factory):
+    root = tmp_path_factory.mktemp("mask")
+    base, teacher = _base(root, False), _teacher(root)
+    return {"root": root, "base": base, "teacher": teacher,
+            "full": _write(base, teacher, root / "full", f"0-{LAYERS - 1}", 2),
+            "l0s1": _write(base, teacher, root / "l0s1", "0", 1)}
+
+
+def _mask(root: Path, name: str, *argv: str) -> Path:
+    out = root / name
+    assert refine_mask.main([*argv, "--out", str(out), "--allow-any-out"]) == 0
+    return out
+
+
+def _tensors(d: Path) -> dict[str, np.ndarray]:
+    a = Artifact(d)
+    return {k: np.array(mx.load(str(d / f))[k]) for k, f in a.index.items()}
+
+
+def _same_artifact(got: Path, want: Path, linked: bool = True) -> None:
+    """Config, model.py, every tensor; (linked) every shard of `got` a symlink."""
+    assert read_json(got / "config.json") == read_json(want / "config.json")
+    assert (got / "model.py").read_text() == (want / "model.py").read_text()
+    g, w = _tensors(got), _tensors(want)
+    assert g.keys() == w.keys()
+    for k in g:
+        assert g[k].dtype == w[k].dtype and np.array_equal(g[k], w[k]), k
+    if linked:
+        assert all((got / f).is_symlink() for f in set(Artifact(got).index.values()))
+
+
+def test_mask_is_a_fresh_write_of_the_subset(writes):
+    pin = _mask(writes["root"], "pin-l0s1", "--source", str(writes["full"]),
+                "--layers", "0", "--stages", "1")
+    _same_artifact(pin, writes["l0s1"])
+    idx = Artifact(pin).index
+    for k, f in idx.items():                          # stage shards are full's own files
+        if ".stage" in k:
+            assert Path(os.path.realpath(pin / f)).parent == writes["full"].resolve()
+    rec = read_json(pin / "vqlab_provenance.json")["method"]
+    keys = [k for k in idx if ".stage" in k]
+    assert rec["stage_bytes"] == Artifact(writes["l0s1"]).stored_bytes(keys) > 0
+    assert rec["total_bytes"] == Artifact(writes["l0s1"]).stored_bytes(idx)
+
+
+def test_mask_of_every_unit_is_the_source(writes):
+    pin = _mask(writes["root"], "pin-all", "--source", str(writes["full"]),
+                "--layers", f"0-{LAYERS - 1}", "--stages", "2")
+    _same_artifact(pin, writes["full"])
+
+
+def test_compose_two_writes_over_one_base(writes):
+    """Stage 1 of layer 0 from one write, stages 1-2 of layer 1 from another
+    = the same units masked out of the full write."""
+    root = writes["root"]
+    plan = root / "plan.json"
+    plan.write_text(json.dumps([{"layers": "0", "stages": 1, "source": 0},
+                                {"layers": "1", "stages": [1, 2], "source": 1}]))
+    pin = _mask(root, "pin-composed", "--source", str(writes["l0s1"]),
+                "--source", str(writes["full"]), "--plan", str(plan))
+    flags = _mask(root, "pin-flags", "--source", str(writes["full"]),
+                  "--layers", "0", "--stages", "1", "--layers", "1", "--stages", "2")
+    _same_artifact(pin, flags)
+    idx = Artifact(pin).index
+    for k, f in idx.items():
+        if ".stage" in k:
+            want = writes["l0s1"] if ".layers.0." in k else writes["full"]
+            assert Path(os.path.realpath(pin / f)).parent == want.resolve()
+    mods = read_json(pin / "config.json")["vq_stages"]["modules"]
+    assert {n: m["stages"] for n, m in mods.items()} == {
+        n: 1 if ".layers.0." in n else 2 for n in mods}
+
+
+@pytest.mark.parametrize("argv, match", [
+    (["--layers", "0", "--stages", "3"], "fitted 2"),
+    (["--layers", "0", "--stages", "1", "--layers", "0-1", "--stages", "1"], "named twice"),
+    (["--layers", "7", "--stages", "1"], "has no stages"),
+    (["--layers", "0", "--stages", "0"], ">= 1"),
+    (["--layers", "0"], "one --stages"),
+])
+def test_refuses_bad_units(writes, argv, match):
+    with pytest.raises(SystemExit, match=match):
+        refine_mask.main(["--source", str(writes["full"]), *argv,
+                          "--out", str(writes["root"] / "never"), "--allow-any-out"])
+    assert not (writes["root"] / "never").exists()
+
+
+def test_refuses_a_stage_without_the_stages_before_it(tmp_path, writes):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps([{"layers": "0", "stages": [2]}]))
+    with pytest.raises(SystemExit, match=r"without stage\(s\) \[1\]"):
+        refine_mask.main(["--source", str(writes["full"]), "--plan", str(plan),
+                          "--out", str(tmp_path / "never"), "--allow-any-out"])
+
+
+def test_refuses_sources_that_disagree(writes):
+    """Another base (other real shards), another codebook seed, an unstaged
+    source: none composes with the full write."""
+    root = writes["root"]
+    other_base = _base(root / "other", False)
+    other = _write(other_base, writes["teacher"], root / "other-write", "0", 1)
+    seed7 = _write(writes["base"], writes["teacher"], root / "seed7", "0", 1, "--seed", "7")
+    for src, match in ((other, "not stages of one base"), (seed7, "codebook d4k16 differs"),
+                       (writes["base"], "no vq_stages")):
+        with pytest.raises(SystemExit, match=match):
+            refine_mask.main(["--source", str(writes["full"]), "--source", str(src),
+                              "--layers", "1", "--stages", "1", "--layers", "0",
+                              "--stages", "1", "--from", "0", "--from", "1",
+                              "--out", str(root / "never"), "--allow-any-out"])
+
+
+def test_a_legacy_module_shard_is_refused_or_copied(writes):
+    """A write from before one shard per unit (both stages of a module in
+    one shard): masking it to stage 1 refuses, --copy-legacy writes it."""
+    root = writes["root"]
+    legacy = _mask(root, "legacy", "--source", str(writes["full"]),
+                   "--layers", f"0-{LAYERS - 1}", "--stages", "2")
+    idx = Artifact(legacy).index
+    n = min(read_json(legacy / "config.json")["vq_stages"]["modules"])
+    both = {k: mx.load(str(legacy / idx[k]))[k] for s in range(2)
+            for k in refine_write.unit_keys(n, s)}
+    for k in both:
+        (legacy / idx[k]).unlink(missing_ok=True)
+    mx.save_safetensors(str(legacy / "model-refine-stages-legacy.safetensors"), both)
+    write_json(legacy / "model.safetensors.index.json", {"metadata": {}, "weight_map": {
+        **idx, **dict.fromkeys(both, "model-refine-stages-legacy.safetensors")}})
+    argv = ["--source", str(legacy), "--layers", "0", "--stages", "1", "--allow-any-out"]
+    with pytest.raises(SystemExit, match="--copy-legacy"):
+        refine_mask.main([*argv, "--out", str(root / "never")])
+    pin = _mask(root, "pin-legacy", *argv[:-1], "--copy-legacy")
+    _same_artifact(pin, writes["l0s1"], linked=False)
+
+
+@pytest.mark.gpu
+def test_masked_pin_serves_what_the_fresh_write_serves(writes):
+    pin = _mask(writes["root"], "pin-serve", "--source", str(writes["full"]),
+                "--layers", "0", "--stages", "1")
+    ids = mx.array([[1, 2, 3, 4, 5]])
+    assert np.array_equal(np.array(_loaded(pin)(ids)), np.array(_loaded(writes["l0s1"])(ids)))

@@ -1,6 +1,7 @@
 """core/artifacts/artifact.py: the teacher files a build copies verbatim, the
 single-file index, stored tensor bytes, and the replace-some-tensors writer
-(write_with_tensors), and how a linear is stored (linear)."""
+(write_with_tensors, write_rewritten), placing a shard (place), and how a
+linear is stored (linear)."""
 from vqlab.core.artifacts.artifact import copy_config_files, copy_tokenizer_files
 
 
@@ -170,3 +171,37 @@ def test_text_config_is_a_vlms_text_block_else_the_config():
     flat = {"hidden_size": 8, "num_hidden_layers": 2}
     assert text_config(flat) is flat
     assert text_config({"text_config": None, "hidden_size": 8})["hidden_size"] == 8
+
+
+def test_place_never_writes_over_an_existing_name(tmp_path):
+    """A hard link falls back to a copy across volumes, and a copy onto an
+    existing symlink would write through it into another artifact."""
+    import pytest
+
+    from vqlab.core.artifacts.artifact import place
+    src, base = tmp_path / "part", tmp_path / "base_sidecar"
+    src.write_bytes(b"new")
+    base.write_bytes(b"base")
+    dst = tmp_path / "dst"
+    dst.symlink_to(base)
+    for kw in ({"hard": True}, {"copy": True}, {}):
+        with pytest.raises(FileExistsError):
+            place(str(src), dst, **kw)
+    assert base.read_bytes() == b"base"
+    place(str(src), tmp_path / "fresh", hard=True)
+    assert src.samefile(tmp_path / "fresh")
+
+
+def test_write_rewritten_drops_the_named_files(tmp_path):
+    import mlx.core as mx
+
+    from vqlab.core.artifacts.artifact import Artifact, write_rewritten
+    src = tmp_path / "src"
+    src.mkdir()
+    for f in ("model-a.safetensors", "model-b.safetensors"):
+        mx.save_safetensors(str(src / f), {f[:7]: mx.zeros((2,))})
+    (src / "config.json").write_text("{}")
+    write_rewritten(Artifact(src), tmp_path / "out", set(), lambda t: t,
+                    drop=frozenset({"model-b.safetensors"}))
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        "config.json", "model-a.safetensors"]

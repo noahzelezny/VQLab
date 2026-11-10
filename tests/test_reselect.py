@@ -490,7 +490,7 @@ def test_per_expert_hook_takes_the_runtime_expert_count(skipzero):
 
 
 class _DictIndex:
-    """_Index's has/get over an in-memory dict."""
+    """TensorIndex's has/get over an in-memory dict."""
 
     def __init__(self, d):
         self.d = d

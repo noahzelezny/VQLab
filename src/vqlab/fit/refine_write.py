@@ -10,14 +10,16 @@ lab plan 2026-11-06: base per-group scale x one alpha per module and stage,
 against the teacher's weight, and writes a NEW artifact dir that links every
 base shard unchanged and adds:
 
-  model-refine-stages-NNNNN.safetensors  one per module, per stage k:
-        <module>.stage{k}.codes     packed at log2(k) bits over the base's
+  model-refine-stages-NNNNN.safetensors  one per UNIT (module, stage s),
+                                    holding exactly two tensors:
+        <module>.stage{s}.codes     packed at log2(k) bits over the base's
                                     rows ([E, OUT, W], or the compact live
                                     rows [NLIVE, W] of a skip-zero base)
-        <module>.stage{k}.codebook  alpha_k * C, folded, k x dim, in the base
+        <module>.stage{s}.codebook  alpha_s * C, folded, k x dim, in the base
                                     codebook's dtype (what the runtime serves)
   config.json `vq_stages`           the universal codebooks (k, dim, seed) and
-                                    per module its stages and codebook
+                                    per module its stages (served as stages
+                                    0..n-1), codebook, pack_bits, live_rows
   model.py                          the base's model.py + the staged loader
                                     (core/artifacts/staged_bundle.compose)
 
@@ -32,8 +34,11 @@ chunks; what a stage leaves for the next is computed with the folded,
 rounded codebook the runtime decodes. Memory is one module's teacher tensor
 in its stored dtype (a fused gate_up holds both halves) plus one chunk's
 fp32 working set. Resumable per module: each finished module is a part file
-in <out>.parts, refused on resume if it was fitted with other stages, seed,
-codebook or chunking; the assembled shards are hard links to the parts.
+in <out>.parts (one file per unit plus the module's record), refused on
+resume if it was fitted with other stages, seed, codebook or chunking; the
+assembled shards are hard links to the unit parts. One unit per shard is
+what lets `fit refine mask` (refine_mask.py) keep any prefix of a module's
+stages as symlinks alone.
 
 Joint fitting is not offered here: S2 measured it ~1% at 2 stages and
 0.1-0.2% at 1 on a frozen base. Weight error is reported, not KL (I.6);
@@ -43,9 +48,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
-import re
-import shutil
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,23 +55,49 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from vqlab import config
 from vqlab.core.artifacts import staged_bundle
-from vqlab.core.artifacts.artifact import Artifact, write_index, write_rewritten
+from vqlab.core.artifacts.artifact import (
+    Artifact,
+    layer_of,
+    place,
+    read_header,
+    write_index,
+    write_rewritten,
+)
 from vqlab.core.artifacts.codepack import pack_codes
 from vqlab.fit import refine, reselect
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack
 from vqlab.util.fs import building, read_json, write_json
 from vqlab.util.log import make_log
+from vqlab.util.ranges import parse_ranges
 
 _log = make_log(stamp=True)
 
 EXPERT_CHUNK = 16       # experts per fp32 working set: 16 x 1024 x 4096 x 4 B = 256 MiB
 STAGES_SHARD = "model-refine-stages-{:05d}.safetensors"   # model*: the glob mlx_lm loads
+UNIT_TENSORS = ("codes", "codebook")
 
 
 def codebook_tag(k: int, dim: int) -> str:
+    """A universal codebook's name in config `vq_stages.codebooks`."""
     return f"d{dim}k{k}"
+
+
+def stage_key(module: str, s: int, tensor: str) -> str:
+    """Name of unit (module, stage s)'s `tensor` (one of UNIT_TENSORS)."""
+    return f"{module}.stage{s}.{tensor}"
+
+
+def unit_keys(module: str, s: int) -> list[str]:
+    """Every tensor of unit (module, stage s): what its one shard holds."""
+    return [stage_key(module, s, t) for t in UNIT_TENSORS]
+
+
+def unit_part(module: str, s: int) -> str:
+    """Unit (module, stage s)'s file name in a write's parts dir."""
+    return reselect.module_file(f"{module}.stage{s}")
 
 
 @dataclass(frozen=True)
@@ -105,7 +133,7 @@ def fold(alpha: float, cb: np.ndarray, dtype: mx.Dtype) -> mx.array:
 class ModuleData:
     """One module's teacher and base, read once, served per chunk as fp32 rows."""
 
-    def __init__(self, aix: reselect._Index, tix: reselect._Index, tcfg: dict,
+    def __init__(self, aix: reselect.TensorIndex, tix: reselect.TensorIndex, tcfg: dict,
                  name: str, geo: dict) -> None:
         self.name, self.group = name, int(geo.get("group", 64))
         E, OUT, IN = int(geo["experts"]), int(geo["out"]), int(geo["in"])
@@ -166,10 +194,10 @@ def fit_module(data: ModuleData, cb: np.ndarray, n_stages: int, step: int) -> li
     stages: list[Stage] = []
     for _ in range(n_stages):
         ids = np.zeros((rows, data.inp // cb.shape[1]), np.uint16)
-        sq = n = 0
+        sq, n = 0.0, 0
         for _c, left, s in _lefts(data, plan, stages):
-            a, b = refine.rms_terms(left, s, g)
-            sq, n = sq + a, n + b
+            part_sq, part_n = refine.rms_terms(left, s, g)
+            sq, n = sq + part_sq, n + part_n
         alpha = math.sqrt(sq / n) if n else 0.0
         for _ in range(refine.ALPHA_ITERS):
             num = den = 0.0
@@ -203,18 +231,25 @@ def rel_errors(data: ModuleData, stages: list[Stage], step: int) -> list[float]:
     return [math.sqrt(e / norm) if norm else 0.0 for e in err]
 
 
-def stage_tensors(data: ModuleData, stages: list[Stage], k: int
-                  ) -> tuple[dict[str, mx.array], int]:
-    """The part file's tensors (codes packed over the base's row layout,
-    folded codebooks in the base codebook's dtype) and the codes' pack_bits."""
-    out: dict[str, mx.array] = {}
-    bits = vq_pack.bits_for_k(k)
+def unit_tensors(data: ModuleData, st: Stage, s: int, k: int
+                 ) -> tuple[dict[str, mx.array], int]:
+    """Unit (module, stage s)'s tensors (codes packed over the base's row
+    layout, the folded codebook in the base codebook's dtype) and the codes'
+    pack_bits."""
     lead = tuple(data.base.scales.shape[:-1])     # [E, OUT] or [NLIVE]
-    for s, st in enumerate(stages):
-        packed, bits = pack_codes(f"{data.name}.stage{s}", st.ids[:, None, :], k, always=True)
-        out[f"{data.name}.stage{s}.codes"] = packed.reshape(*lead, -1)
-        out[f"{data.name}.stage{s}.codebook"] = mx.array(st.book).astype(data.dtype)
-    return out, bits
+    packed, bits = pack_codes(f"{data.name}.stage{s}", st.ids[:, None, :], k, always=True)
+    codes, book = unit_keys(data.name, s)
+    return {codes: packed.reshape(*lead, -1),
+            book: mx.array(st.book).astype(data.dtype)}, bits
+
+
+def in_layers(names: Sequence[str], layers: str) -> list[str]:
+    """The names in `names` whose layer is in `layers` ("A-B", "A-B,C"), sorted."""
+    try:
+        want = set(parse_ranges(layers))
+    except ValueError:
+        raise SystemExit(f"REFUSED: --layers {layers!r} is not A-B[,C...]") from None
+    return sorted(n for n in names if layer_of(n) in want)
 
 
 def select_modules(vqm: dict, modules: str | None, layers: str | None) -> list[str]:
@@ -225,12 +260,9 @@ def select_modules(vqm: dict, modules: str | None, layers: str | None) -> list[s
         if unknown:
             raise SystemExit(f"REFUSED: not VQ modules of the base: {unknown[:3]}")
         return names
-    lo, _, hi = (layers or "").partition("-")
-    if not lo.isdigit() or not (hi or lo).isdigit():
+    if not layers:
         raise SystemExit("REFUSED: name --modules a,b or --layers A-B")
-    want = range(int(lo), int(hi or lo) + 1)
-    pat = re.compile(r"layers\.(\d+)\.mlp\.switch_mlp\.")
-    names = sorted(n for n in vqm if (m := pat.search(n)) and int(m.group(1)) in want)
+    names = in_layers([n for n in vqm if ".switch_mlp." in n], layers)
     if not names:
         raise SystemExit(f"REFUSED: no VQ expert stack in layers {layers}")
     return names
@@ -248,54 +280,73 @@ class ModuleReport:
     alphas: list[float]
     rel_err: list[float]
 
-    def identity(self) -> tuple:
+    def identity(self) -> tuple[int, str, int, int]:
         return self.stages, self.codebook, self.seed, self.expert_chunk
 
 
-def _link(src: Path, dst: Path) -> None:
-    """dst as a hard link to src (a copy across volumes); never over an
-    existing name, which could be a symlink into the base artifact."""
-    if dst.exists() or dst.is_symlink():
-        raise FileExistsError(f"{dst} exists; refusing to write a stage shard over it")
+def stages_config(codebooks: dict[str, dict], modules: dict[str, dict]) -> dict:
+    """Config `vq_stages`: the universal codebooks by tag and, per module,
+    {stages, codebook, pack_bits, live_rows}. The one place it is spelled."""
+    return {"format": "vq_stages", "version": 1, "scales": "derived", "method": "greedy",
+            "codebooks": codebooks, "modules": modules}
+
+
+def codebook_entry(k: int, dim: int, seed: int) -> dict:
+    """A universal codebook's config entry: everything that rebuilds it."""
+    return {"k": k, "dim": dim, "seed": seed, "samples": refine.CODEBOOK_SAMPLES,
+            "iters": refine.CODEBOOK_ITERS}
+
+
+def link_units(d: Path, units: Sequence[tuple[str, int, Path]], wm: dict[str, str],
+               hard: bool) -> None:
+    """Place each unit (module, stage, its file) as the next stage shard of
+    `d` -- a hard link (write: the dir owns its shards) or a symlink to the
+    file's real path (mask: a pin) -- and add its tensors to the weight map
+    `wm`. Refuses a file holding anything but exactly the unit's tensors
+    (mlx_lm loads every model*.safetensors, so an extra tensor would load)
+    and a name the map already has. Nothing is ever rewritten."""
+    for i, (n, s, f) in enumerate(units):
+        shard = STAGES_SHARD.format(i)
+        keys = sorted(read_header(f))
+        if keys != sorted(unit_keys(n, s)):
+            raise SystemExit(f"REFUSED: {f} holds {keys}, not exactly unit ({n}, stage {s})")
+        clash = [k for k in keys if k in wm]
+        if clash:
+            raise SystemExit(f"REFUSED: the base already has {clash[0]}")
+        place(f if hard else Path(f).resolve(), d / shard, hard=hard)
+        wm.update(dict.fromkeys(keys, shard))
+
+
+def write_staged_files(d: Path, base_model_py: str, cfg: dict) -> None:
+    """config.json and model.py of a staged dir: `base_model_py` (an
+    unstaged MoE bundle) with the stage loader composed on when cfg has
+    `vq_stages`."""
+    write_json(d / "config.json", cfg, indent=1)
     try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copyfile(src, dst)
+        text = staged_bundle.compose(base_model_py, cfg)
+    except staged_bundle.StagedBundleError as e:
+        raise SystemExit(f"REFUSED: the base's {e}") from e
+    (d / "model.py").write_text(text)
 
 
 def assemble(a: argparse.Namespace, names: list[str], parts: Path,
              report: dict[str, ModuleReport], books: dict[tuple[int, int], np.ndarray]
              ) -> None:
-    """Write the NEW dir: base shards linked, one stage shard per module
-    (linked from its part), index, config, model.py, build record."""
+    """Write the NEW dir: base shards linked, one stage shard per unit
+    (hard-linked from its part), index, config, model.py, build record."""
     src = Artifact(a.artifact)
     wm = dict(src.index)
     with building(a.out, _log, what="refine write") as d:
         write_rewritten(src, d, set(), lambda t: t)
-        for i, n in enumerate(names):
-            shard = STAGES_SHARD.format(i)
-            _link(parts / reselect._fname(n), d / shard)
-            keys = list(mx.load(str(d / shard)))
-            clash = [k for k in keys if k in wm]
-            if clash:
-                raise SystemExit(f"REFUSED: the base already has {clash[0]}")
-            wm.update(dict.fromkeys(keys, shard))
+        link_units(d, [(n, s, parts / unit_part(n, s))
+                       for n in names for s in range(report[n].stages)], wm, hard=True)
         write_index(d, wm)
         cfg = read_json(Path(a.artifact) / "config.json")
-        cfg["vq_stages"] = {
-            "format": "vq_stages", "version": 1, "scales": "derived", "method": "greedy",
-            "codebooks": {codebook_tag(k, dim): {
-                "k": k, "dim": dim, "seed": a.seed, "samples": refine.CODEBOOK_SAMPLES,
-                "iters": refine.CODEBOOK_ITERS} for k, dim in books},
-            "modules": {n: {"stages": r.stages, "codebook": r.codebook,
-                            "pack_bits": r.pack_bits, "live_rows": r.live_rows}
-                        for n, r in report.items()}}
-        write_json(d / "config.json", cfg, indent=1)
-        try:
-            text = staged_bundle.compose((Path(a.artifact) / "model.py").read_text(), cfg)
-        except staged_bundle.StagedBundleError as e:
-            raise SystemExit(f"REFUSED: the base's {e}") from e
-        (d / "model.py").write_text(text)
+        cfg["vq_stages"] = stages_config(
+            {codebook_tag(k, dim): codebook_entry(k, dim, a.seed) for k, dim in books},
+            {n: {"stages": r.stages, "codebook": r.codebook, "pack_bits": r.pack_bits,
+                 "live_rows": r.live_rows} for n, r in report.items()})
+        write_staged_files(d, (Path(a.artifact) / "model.py").read_text(), cfg)
         provenance.write_build_record(
             d, tool="fit-refine-write", script=__file__, ap=_parser(), args=a,
             method={"recipe": "greedy refinement stages, derived scales (S2)",
@@ -340,14 +391,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if Path(a.out).exists():
         raise SystemExit(f"REFUSED: {a.out} exists; write always makes a NEW dir")
     if not a.allow_any_out:
-        reselect._require_storage(a.out)
+        config.require_storage(a.out)
     cfg = read_json(Path(a.artifact) / "config.json")
     if cfg.get("vq_stages"):
         raise SystemExit("REFUSED: the base already carries vq_stages; stages are fitted "
                          "on an unstaged base (composing stage sets is not supported)")
     vqm = cfg.get("vq_modules") or {}
     names = select_modules(vqm, a.modules, a.layers)
-    aix, tix = reselect._Index(a.artifact), reselect._Index(a.target)
+    aix, tix = reselect.TensorIndex(a.artifact), reselect.TensorIndex(a.target)
     tcfg = read_json(Path(a.target) / "config.json")
     try:
         geos = {n: refine.stage_geometry(int(vqm[n]["dim"]), a.stage_k, a.stage_dim)
@@ -361,8 +412,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     for i, n in enumerate(names):
         k, dim = geos[n]
         want = (a.stages, codebook_tag(k, dim), a.seed, a.expert_chunk)
-        part, rep = parts / reselect._fname(n), parts / (reselect._fname(n) + ".json")
-        if part.exists() and rep.exists():
+        rep = parts / (reselect.module_file(n) + ".json")
+        if (parts / reselect.module_file(n)).exists():
+            raise SystemExit(f"REFUSED: {parts} holds {n}'s stages as one module part "
+                             "(an earlier layout, before one shard per unit); use another --out")
+        if rep.exists() and all((parts / unit_part(n, s)).exists() for s in range(a.stages)):
             report[n] = _resumed(rep, want, n)
             _log(f"[{i + 1}/{len(names)}] {n}: resumed from its part")
             continue
@@ -371,8 +425,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise SystemExit(f"REFUSED: {n}: group {data.group} is not whole d{dim} subvectors")
         stages = fit_module(data, books[geos[n]], a.stages, a.expert_chunk)
         errs = rel_errors(data, stages, a.expert_chunk)
-        tensors, bits = stage_tensors(data, stages, k)
-        mx.save_safetensors(str(part), tensors, metadata={"format": "mlx"})
+        bits = 0
+        for s, st in enumerate(stages):
+            tensors, bits = unit_tensors(data, st, s, k)
+            mx.save_safetensors(str(parts / unit_part(n, s)), tensors, metadata={"format": "mlx"})
         report[n] = ModuleReport(*want, bits, int(data.base.live.sum()),
                                  [st.alpha for st in stages], errs)
         write_json(rep, asdict(report[n]))
@@ -381,6 +437,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         _log(f"[{i + 1}/{len(names)}] {n}: rel err "
              + " -> ".join(f"{e:.4f}" for e in errs))
     assemble(a, names, parts, report, books)
-    _log(f"REFINE-WRITE-DONE: {len(names)} modules -> {a.out}; the parts in {parts} "
+    _log(f"REFINE-WRITE-DONE: {len(names)} modules -> {a.out}; the unit parts in {parts} "
          "are hard links of its stage shards (remove the dir to drop the second name)")
     return 0

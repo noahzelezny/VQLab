@@ -16,4 +16,4 @@ stamp fields, and comparisons against its Hugging Face repo.
 - `pin_record.py`: the pin record (`vqlab_pin.json`) and the check every scorer runs on it
 - `stamp_fields.py`: what a numerics build stamp holds, and how two are compared and printed
 - `hub.py`: Hugging Face Hub comparisons: what a local artifact holds vs its repo
-- `staged_bundle.py`: the ONE composition of a staged model.py (config `vq_stages`): a MoE bundle + `runtime/vq_stage.py` + its install line (`compose`), and the check that a bundle ends with the current text (`split`). The MoE bundler, `fit refine write` and `gate check-bundle` all go through it
+- `staged_bundle.py`: the ONE composition of a staged model.py (config `vq_stages`): a MoE bundle + `runtime/vq_stage.py` + its install line (`compose`), and the check that a bundle ends with the current text (`split`). The MoE bundler, `fit refine write` and `mask` (via `refine_write.write_staged_files`) and `gate check-bundle` all go through it

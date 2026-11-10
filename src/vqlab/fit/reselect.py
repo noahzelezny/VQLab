@@ -215,14 +215,14 @@ def _require_storage(p):
 
 
 
-def _fname(module: str) -> str:
+def module_file(module: str) -> str:
     """A module's file name in a bank's grams/ dir and apply's parts dir."""
     return module.replace("/", "_") + ".safetensors"
 
 
 def bank_path(bank: str | Path, module: str) -> Path:
     """Where a bank keeps one module's Gram tensors: <bank>/grams/<module>."""
-    return Path(bank) / GRAMS_DIR / _fname(module)
+    return Path(bank) / GRAMS_DIR / module_file(module)
 
 
 # ======================================================================= math
@@ -635,7 +635,7 @@ def _write_bank(out: Path, grams: dict, counts: dict, *,
 
 
 # ==================================================================== apply
-class _Index:
+class TensorIndex:
     """tensor name -> real file, over one mlx safetensors dir."""
 
     def __init__(self, d):
@@ -749,7 +749,7 @@ class BaseRows(NamedTuple):
         return mx.array(full)
 
 
-def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:
+def base_rows(aix: TensorIndex, n: str, E: int, OUT: int) -> BaseRows:
     """Module n's shipped codes/scales (BaseRows) for a target of [E, OUT, *]."""
     if not aix.has(n + ".sz_rowmask"):
         return BaseRows(aix.get(n + ".codes"), aix.get(n + ".vq_scales"),
@@ -811,7 +811,7 @@ def _method(a, man_sha, man):
                    "which is now printed on the card with its sign, not gated"}
 
 
-def _reselect_module(a, aix: _Index, vqm: dict, n: str,
+def _reselect_module(a, aix: TensorIndex, vqm: dict, n: str,
                      W: np.ndarray) -> tuple[dict, dict]:
     """Re-select module n's codes against target W [E, OUT, IN] (and, with
     --scales recompute, its scales) -> (the tensors replacing its shipped
@@ -877,7 +877,7 @@ def _assemble(a, mods, parts, report, man_path, man_sha, man):
     import mlx.core as mx
     new = {}
     for n in mods:
-        new.update(mx.load(os.path.join(parts, _fname(n))))
+        new.update(mx.load(os.path.join(parts, module_file(n))))
     with building(a.out, _log, what="apply") as d:
         write_with_tensors(Artifact(a.artifact), d, new)
         write_json(d / "reselect_report.json", report, indent=1)
@@ -907,7 +907,7 @@ def cmd_apply(a):
     cfg = read_json(os.path.join(a.artifact, "config.json"))
     vqm = cfg.get("vq_modules") or cfg.get("text_config", {}).get("vq_modules")
     tcfg = read_json(os.path.join(a.target, "config.json"))
-    aix, tix = _Index(a.artifact), _Index(a.target)
+    aix, tix = TensorIndex(a.artifact), TensorIndex(a.target)
     mods = sorted(man["modules"])
     if a.modules:
         want = set(a.modules.split(","))
@@ -924,8 +924,8 @@ def cmd_apply(a):
     report = {}
     t0 = time.time()
     for i, n in enumerate(mods):
-        part = os.path.join(parts, _fname(n))
-        rep = os.path.join(parts, _fname(n) + ".json")
+        part = os.path.join(parts, module_file(n))
+        rep = os.path.join(parts, module_file(n) + ".json")
         if os.path.exists(part) and os.path.exists(rep):
             report[n] = read_json(rep)
             continue

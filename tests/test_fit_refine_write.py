@@ -94,12 +94,16 @@ def test_sidecar_links_the_base_and_round_trips(built):
         rep = read_json(out.with_name("staged.parts") / (n + ".safetensors.json"))
         assert rep["rel_err"][2] < rep["rel_err"][1] < rep["rel_err"][0]
         assert (rep["seed"], rep["expert_chunk"], rep["codebook"]) == (1234, 2, "d4k16")
-        t = mx.load(str(out / idx[f"{n}.stage0.codes"]))
-        codes = np.array(t[f"{n}.stage0.codes"])
+        for s in range(2):                               # one shard per unit, linked
+            shard = out / idx[f"{n}.stage{s}.codes"]
+            assert idx[f"{n}.stage{s}.codebook"] == shard.name and not shard.is_symlink()
+            assert sorted(mx.load(str(shard))) == sorted(refine_write.unit_keys(n, s))
+            assert shard.samefile(out.with_name("staged.parts") / refine_write.unit_part(n, s))
+        codes = np.array(mx.load(str(out / idx[f"{n}.stage0.codes"]))[f"{n}.stage0.codes"])
         assert codes.dtype == np.uint32 and m["pack_bits"] == 4
-        book = t[f"{n}.stage1.codebook"]                 # folded, the base codebook's dtype
-        assert book.dtype == t.get(n + ".codebook", mx.load(
-            str(base / src.index[n + ".codebook"]))[n + ".codebook"]).dtype
+        book = mx.load(str(out / idx[f"{n}.stage1.codebook"]))[f"{n}.stage1.codebook"]
+        assert book.dtype == mx.load(str(base / src.index[n + ".codebook"]))[
+            n + ".codebook"].dtype                   # folded, the base codebook's dtype
         assert np.array_equal(np.array(book), np.array(
             refine_write.fold(rep["alphas"][1], C, book.dtype)))
         lead = (m["live_rows"],) if "vq_skipzero" in cfg else (6, cfg["vq_modules"][n]["out"])
@@ -117,7 +121,7 @@ def test_write_resumes_per_module_and_refuses_other_parts(built, monkeypatch):
         refine_write.main(argv)
     parts = out.with_name("staged.parts")
     first = {p.name: p.read_bytes() for p in parts.iterdir()}
-    assert len(first) == 2 * 3 * LAYERS and not out.exists()
+    assert len(first) == 3 * 3 * LAYERS and not out.exists()   # 2 units + record per module
     monkeypatch.undo()
     for other in (["--seed", "7"], ["--stages", "1"], ["--expert-chunk", "3"]):
         with pytest.raises(SystemExit, match="was fitted with"):
@@ -136,17 +140,15 @@ def test_refuses_a_staged_base(built):
         refine_write.main(again)
 
 
-def test_link_never_writes_over_an_existing_name(tmp_path):
-    src, base = tmp_path / "part", tmp_path / "base_sidecar"
-    src.write_bytes(b"new")
-    base.write_bytes(b"base")
-    dst = tmp_path / "dst"
-    dst.symlink_to(base)
-    with pytest.raises(FileExistsError):
-        refine_write._link(src, dst)
-    assert base.read_bytes() == b"base"
-    refine_write._link(src, tmp_path / "fresh")
-    assert (tmp_path / "fresh").read_bytes() == b"new"
+def test_resume_refuses_a_module_part_of_the_earlier_layout(built):
+    _b, _t, out, argv = built
+    parts = out.with_name("staged.parts")
+    parts.mkdir()
+    n = min(read_json(_b / "config.json")["vq_modules"])
+    from vqlab.fit import reselect
+    (parts / reselect.module_file(n)).write_bytes(b"")
+    with pytest.raises(SystemExit, match="earlier layout"):
+        refine_write.main(argv)
 
 
 def test_rebundle_keeps_a_staged_artifact_staged_and_check_bundle_gates_it(built):
@@ -173,7 +175,8 @@ def test_chunked_fit_is_refines_greedy_derived_stage(built):
     from vqlab.fit import reselect
     cfg = read_json(base / "config.json")
     n = min(cfg["vq_modules"])
-    data = refine_write.ModuleData(reselect._Index(str(base)), reselect._Index(str(teacher)),
+    data = refine_write.ModuleData(reselect.TensorIndex(str(base)),
+                                   reselect.TensorIndex(str(teacher)),
                                    {}, n, cfg["vq_modules"][n])
     cb = refine.universal_codebook(1234, 16, 4)
     whole = refine_write.chunks(data.base.live, 99)[0]

@@ -51,6 +51,7 @@ materialized arm on the paired KL gate (kl-ladder / kl-pair) decides.
     vqlab fit refine --sample s1_real.npz [--json s1_real.json] --out refine.json \\
         [--stages 2] [--sweeps 6] [--seed 1234]
     vqlab fit refine write ...    the stages for a real artifact (refine_write.py)
+    vqlab fit refine mask ...     a pin of a subset of written stages (refine_mask.py)
 """
 from __future__ import annotations
 
@@ -280,8 +281,8 @@ def _fit_stage(target: np.ndarray, cb: np.ndarray, base_s: np.ndarray | None,
         s = _stored_rms(target, group)
         return _pick_codes(target, s, cb, group)[1], s, None
     sq, n = rms_terms(target, base_s, group)
-    alpha = math.sqrt(sq / n) if n else 0.0
-    s = alpha * base_s
+    alpha: float | None = math.sqrt(sq / n) if n else 0.0
+    s = (alpha or 0.0) * base_s
     for _ in range(ALPHA_ITERS):
         c, _ = _pick_codes(target, s, cb, group)
         s, alpha = _fit_scale(target, c, base_s, group)
@@ -472,6 +473,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["write"]:
         from vqlab.fit import refine_write
         return refine_write.main(argv[1:])
+    if argv[:1] == ["mask"]:
+        from vqlab.fit import refine_mask
+        return refine_mask.main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--sample", required=True, type=Path, help="the real-weight sample .npz")
     ap.add_argument("--json", type=Path, help="its geometry json (default: beside --sample)")
