@@ -20,7 +20,7 @@ is either
            (S1's arm, the comparison).
 
 Fitting is
-  greedy   stage k fit on what stages < k left (S1, lab/scripts/s1_stage.py);
+  greedy   stage k fit on what stages < k left;
   joint    Drop-by-Drop's nested objective, sum_k w_k ||r - P_k||^2 over the
            prefix reconstructions P_1..P_K, minimised by coordinate descent
            from the greedy start: each stage's codes and scale re-picked
