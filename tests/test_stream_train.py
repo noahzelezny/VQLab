@@ -963,9 +963,13 @@ def test_stage_alpha_loops_drop_stages_stream_and_export(request, tmp_path, monk
 @pytest.mark.parametrize("mode", vq_train.STAGE_ALPHA_MODES)
 def test_stage_alpha_export_serves_through_the_runtime_call(request, tmp_path, monkeypatch,
                                                             mode, kind):
-    """The export's runtime forward (vq_stage's __call__ over the Metal
-    kernels, row alphas applied after them) computes what the training
-    graph computes on the same export."""
+    """The export's staged modules served by the runtime (vq_stage's
+    __call__ over the Metal kernels, row alphas applied after them) compute
+    what the training graph's call computes, module by module on the same
+    inputs and routing. Not whole-model logits: the kernels' rounding moves
+    a layer's input by ~1e-2 on this tiny model, which flips a near-tie
+    top-k route in the next MoE block and moves the logits by O(1) with no
+    stage involved."""
     staged = request.getfixturevalue(kind)
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     tg, canary = _stage_setup(tmp_path, staged)
@@ -974,11 +978,13 @@ def test_stage_alpha_export_serves_through_the_runtime_call(request, tmp_path, m
     out = tmp_path / "export"
     assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
     exported = sm.load_bundled(out)
-    ids = mx.array([[1, 2, 3, 4, 5, 6]])
-    served = np.array(exported(ids).astype(mx.float32))
-    with vq_train.train_graph(exported, checkpoint_layers=False):
-        graph = np.array(exported(ids).astype(mx.float32))
-    assert np.abs(served - graph).max() <= 2e-2 * np.abs(graph).max()
+    rng = np.random.default_rng(0)
+    for _, mod in vq_train.staged_modules(exported):
+        x = mx.array(rng.standard_normal((6, 1, 1, mod.input_dims)).astype(np.float16))
+        idx = mx.array(rng.integers(0, mod.num_experts, (6, 2)).astype(np.uint32))
+        served = np.array(mod(x, idx).astype(mx.float32))
+        graph = np.array(vq_train.staged_graph_call(mod, x, idx).astype(mx.float32))
+        assert np.abs(served - graph).max() <= 4e-3 * np.abs(graph).max()
 
 
 def test_stage_dropout_run_resumes_equal_to_uninterrupted(staged_artifact, tmp_path):
