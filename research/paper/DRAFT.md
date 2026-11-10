@@ -2,7 +2,7 @@
 
 **Noah Zelezny**
 
-*October 2026 · doi:[10.5281/zenodo.23147587](https://doi.org/10.5281/zenodo.23147587).
+*October 2026 · doi:[10.5281/zenodo.23147587](https://doi.org/10.5281/zenodo.23147587) (this version, v5; all versions: [10.5281/zenodo.22119017](https://doi.org/10.5281/zenodo.22119017)).
 Every quality comparison holds the non-quantized skeleton byte-identical
 between arms, is paired on identical token positions, and is read against
 a measured fit-to-fit noise floor.*

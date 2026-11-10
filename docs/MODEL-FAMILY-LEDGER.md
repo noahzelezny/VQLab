@@ -17,6 +17,11 @@ named result files — nothing reconstructed from memory.
 * **v3** — reserved for gradient-tuned codebooks (through-the-model NLL
   loss; the one unexplored fit-side road after F78 killed proxy-objective
   re-selection).
+  *Superseded 2026-10-21:* gradient-tuned builds do not become v3.
+* **VQCD** (vector-quantized codebook distillation) — a build tuned
+  against its teacher's output KL (`vqlab fit distill`) ships as its own
+  repo, `<model>-VQCD-<bpw>bpw` beside the VQ base it was tuned from, with
+  its own v1/v2 sequence; the VQ repo keeps its v1/v2.
 * **arc6** — orthogonal: the 2026-09-09 runtime republish (all 20 repos).
   A runtime version, not a codebook generation.
 

@@ -76,9 +76,12 @@ streaming SSE, natural stop, served acceptance 0.773–0.925 — matching the
 offline `mtp-accept` sweep, which is what confirms the served loop is the
 measured loop.
 
-Known limits: single user, no continuous batching, no cross-request prefix
-reuse (a reused prefix cache would mis-position the drafting head, so the loop
-**raises** rather than decoding at wrong positions).
+Known limits of this loop and its `serve`: single user, no continuous
+batching, no cross-request prefix reuse (a reused prefix cache would
+mis-position the drafting head, so the loop **raises** rather than decoding at
+wrong positions). These are limits of vqlab's reference loop, not of the
+heads: Knurlogic serves the same heads batched and on pipeline-split models,
+with an adaptive `dynamic` mode (see [MTP.md](MTP.md)).
 
 ### Measured (Qwen3.8-Flash-Next, 6-bit head, greedy, 96 tokens)
 

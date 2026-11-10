@@ -7,7 +7,9 @@ data-free, pack to true bit-width, verify, and serve through stock `mlx-lm`
 files). The runtime ships inside the artifact.
 
 Paper: *Data-Free Vector Quantization Beats Affine Quantization at Matched
-Bytes Below 5 Bits*, doi:[10.5281/zenodo.22119017](https://doi.org/10.5281/zenodo.22119017).
+Bytes Below 5 Bits*, doi:[10.5281/zenodo.22119017](https://doi.org/10.5281/zenodo.22119017)
+(the concept DOI: it covers all versions and resolves to the latest; version 5
+is [10.5281/zenodo.23147587](https://doi.org/10.5281/zenodo.23147587)).
 Artifacts: [TheDrainFlorist](https://huggingface.co/TheDrainFlorist) on
 Hugging Face.
 
@@ -78,7 +80,8 @@ lab folder (`lab`, `~/VQLab`); set any of them with
 
 ## Published models
 
-Every artifact this tool's pipeline has shipped (20 repos, live list on the Hub):
+Every artifact this tool's pipeline has published (23 repos as of 2026-11-10; the
+[Hub profile](https://huggingface.co/TheDrainFlorist) is the live list):
 
 | model | family |
 |---|---|
@@ -86,6 +89,7 @@ Every artifact this tool's pipeline has shipped (20 repos, live list on the Hub)
 | [Qwen3.5-397B-A17B-VQ-2.4bpw](https://huggingface.co/TheDrainFlorist/Qwen3.5-397B-A17B-VQ-2.4bpw) | 397B MoE |
 | [Qwen3.5-397B-A17B-VQ-2.6bpw](https://huggingface.co/TheDrainFlorist/Qwen3.5-397B-A17B-VQ-2.6bpw) | 397B MoE |
 | [Qwen3.5-397B-A17B-VQ-3.1bpw](https://huggingface.co/TheDrainFlorist/Qwen3.5-397B-A17B-VQ-3.1bpw) | 397B MoE (flagship) |
+| [Qwen3.5-397B-A17B-VQ-3.5bpw](https://huggingface.co/TheDrainFlorist/Qwen3.5-397B-A17B-VQ-3.5bpw) | 397B MoE |
 | [Qwen3.6-35B-A3B-VQ-3.4bpw](https://huggingface.co/TheDrainFlorist/Qwen3.6-35B-A3B-VQ-3.4bpw) | 35B MoE |
 | [Qwen3.6-35B-A3B-VQ-3.8bpw](https://huggingface.co/TheDrainFlorist/Qwen3.6-35B-A3B-VQ-3.8bpw) | 35B MoE |
 | [Qwen3.6-35B-A3B-VQ-4.6bpw](https://huggingface.co/TheDrainFlorist/Qwen3.6-35B-A3B-VQ-4.6bpw) | 35B MoE |
@@ -100,6 +104,8 @@ Every artifact this tool's pipeline has shipped (20 repos, live list on the Hub)
 | [GLM-5.3-Flash-VQ-2.7bpw](https://huggingface.co/TheDrainFlorist/GLM-5.3-Flash-VQ-2.7bpw) | GLM-5.3-Flash MoE |
 | [GLM-5.3-Flash-VQ-3.1bpw](https://huggingface.co/TheDrainFlorist/GLM-5.3-Flash-VQ-3.1bpw) | GLM-5.3-Flash MoE |
 | [GLM-5.3-Flash-VQ-3.6bpw](https://huggingface.co/TheDrainFlorist/GLM-5.3-Flash-VQ-3.6bpw) | GLM-5.3-Flash MoE |
+| [DeepSeek-V4-Flash-VQ-3.2bpw](https://huggingface.co/TheDrainFlorist/DeepSeek-V4-Flash-VQ-3.2bpw) | DeepSeek-V4-Flash MoE |
+| [DeepSeek-V4-Flash-Vision-Exp-VQ-3.2bpw](https://huggingface.co/TheDrainFlorist/DeepSeek-V4-Flash-Vision-Exp-VQ-3.2bpw) | DeepSeek-V4-Flash MoE (vision) |
 | [gemma-4-26b-a4b-it-VQ-6.2bpw](https://huggingface.co/TheDrainFlorist/gemma-4-26b-a4b-it-VQ-6.2bpw) | gemma MoE * |
 | [gemma-4-e4b-it-VQ-PLE](https://huggingface.co/TheDrainFlorist/gemma-4-e4b-it-VQ-PLE) | gemma dense * |
 

@@ -4,8 +4,26 @@ Working notes for the MTP arc. The README carries the user-facing summary;
 this is where per-family evidence, falsified predictions and open questions
 live, so the next family does not re-derive them.
 
-Status 2026-08-31: one family shipped and measured (`qwen4_exp`), four
-identified and unimplemented, one measurement instrument built.
+Status 2026-11-10: drafting heads ship with 18 of the 23 published artifacts
+(`mtp-head-q6.safetensors`: the 397B, 35B, Flash-Next, GLM-5.3-Flash and
+DeepSeek-V4-Flash rungs; `mtp-head-dspark-mxfp4.safetensors` on
+DeepSeek-V4-Flash-Vision-Exp). The gemma and dense 27B repos carry none. The
+repo's file list on the Hub is the record of which artifact has one.
+
+Scope split. vqlab BUILDS and measures heads (`src/vqlab/mtp/`: graft,
+capture, a single-stream decode loop and its bench); the measurements in
+this file are single-stream, one request at a time. Serving is
+Knurlogic's: it drafts across a batch of requests (one-token drafting, and
+K-token block drafting for the DSpark head), runs on a pipeline-split model
+across machines with the head held by the first machine alone, and has three
+modes, `off`, `every` (draft every step) and `dynamic` (the default
+preset's mode: per batch width it times drafting against plain steps and takes the cheaper). Numbers
+below are single-stream vqlab-loop numbers; they do not describe batched or
+split serving, which this file does not measure.
+
+*Historical status (2026-08-31): one family shipped and measured
+(`qwen4_exp`), four identified and unimplemented, one measurement instrument
+built.*
 
 ---
 

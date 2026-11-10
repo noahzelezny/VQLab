@@ -6,7 +6,8 @@ record; this is the readable account and the paper's spine. Status:
 at the 2.1 knee; 3.2 rung's v2 in build.
 
 Naming: artifacts are "<rung> v2" (v1 = first codebooks, v2 = mixed
-codebooks, v3 reserved for gradient-tuned). Letters like R0/R1 below are
+codebooks, v3 reserved for gradient-tuned; since 2026-10-21 distilled
+builds are separate VQCD repos, see MODEL-FAMILY-LEDGER.md). Letters like R0/R1 below are
 PROBE ARMS inside the campaign, never artifact names.
 
 ## The one-paragraph version

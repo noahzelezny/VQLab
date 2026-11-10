@@ -1,9 +1,16 @@
 # The v2 runtime — what it is, where it lives, and how to ship it
 
-**One-line status (2026-09-15): the v2 runtime is DONE, committed, and is the
-repo default — but NOT YET PUBLISHED. The Hub still serves the arc6 runtime
-frozen 2026-09-09. Shipping v2 = re-bundle + re-publish the 20 artifacts.
-Publish is gated on Noah.**
+**Status (2026-11-10): SHIPPED.** The v2 runtime and the kernel rounds
+after it (F179-F206) are in every published artifact: all serving copies were
+rebundled on 2026-10-09 (F205, F206 for skip-zero modules) and every repo
+under TheDrainFlorist on the Hub carries that `model.py` from a 2026-10-11
+commit. No Hub repo serves the arc6 runtime (2026-09-09) any more. The
+authoritative record of what a repo runs is its own `model.py` (its
+`VQ_FUSED_MAX_N` default is 512 since F200-F206); the flag table below is the
+2026-09-15 v2 stack and has been extended since, see `docs/FINDINGS.md` IV.
+
+*Historical status (2026-09-15): done and the repo default, but not yet
+published; the Hub then served arc6.*
 
 This doc exists because "the v2 runtime" was only ever recorded as scattered
 findings (F50–F58) and flag defaults inside `src/vqlab/runtime/vq_switch.py`; a fresh
@@ -54,13 +61,13 @@ execution — **the runtime IS the `model.py` bundled inside each artifact.**
 There is no separately-installed package. So:
 
 - **What's published** = each repo's `model.py`, frozen at bundle time
-  (2026-09-09 for all 20 = arc6).
+  (2026-09-09 = arc6 until the 2026-10-11 republish).
 - **`bundle` re-splices the CURRENT `src/vqlab/runtime/vq_switch.py`** into an
   artifact's `model.py` (`add_model_file.py:83` reads vq_switch.py verbatim).
 - Therefore **shipping v2 = re-bundle each artifact, then re-upload.** No
   weights move; only `model.py` changes.
 
-## Ship-everywhere procedure (20 repos)
+## Ship-everywhere procedure (every published repo)
 
 Per artifact (`../.venv/bin/python` from vqlab; HF token via `HF_HOME`):
 
@@ -100,7 +107,7 @@ runtime-only refresh.
 Orthogonal. v2 is a **runtime/kernel** speed upgrade (same weights). Code
 re-selection (F67–F98) changes **weights/codes** for quality at fixed bytes.
 They ship independently:
-- v2 runtime → re-bundle + re-publish existing 20 artifacts (this doc).
+- v2 runtime → re-bundle + re-publish the existing artifacts (this doc; done 2026-10-11).
 - re-selection → new artifact weights, its own quality gate, a v2-MODEL
   release.
 If you want "v2 Flash," decide which you mean: the faster runtime (this,

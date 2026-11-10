@@ -148,7 +148,8 @@ recorded verbatim). `publish` is not exposed; it is a human's action.
   var, then `~/.config/vqlab/config.toml`); teachers are archived there, not
   re-downloaded.
 * **Version vocabulary:** v1 = first codebooks; v2 = mixed codebooks
-  (measured per-layer allocation); v3 reserved for gradient-tuned. Artifacts
+  (measured per-layer allocation); a distilled (gradient-tuned) build is a
+  separate VQCD repo, `<model>-VQCD-<bpw>bpw`, with its own v1/v2. Artifacts
   never carry campaign letters.
 
 ## The law book — `docs/FINDINGS.md`

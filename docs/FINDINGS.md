@@ -4,8 +4,10 @@
 re-opens a retraction, cite new evidence or drop it. EXPERIMENTS.md is the
 chronological lab notebook (E-numbers); this file is the distillation. Keep it
 under ~150 lines; when you add a law, delete anything it supersedes.
-Last updated: 2026-08-25 (through E147, plus the E142 split). Experiments
-are finished; this file is now a closed record, not a working one.
+Last updated: 2026-11-10 (through E147, plus F-entries to F223 from the
+lab's findings log; each added item cites its F-number). The F-numbered
+record behind it is kept outside this repo; this file carries its
+conclusions only.
 
 ## I. Settled laws (each has survived at least one attempt to kill it)
 
@@ -175,6 +177,57 @@ are finished; this file is now a closed record, not a working one.
     4.50-6.00). Two independent routes to the same wall. [E133, E126, E124,
     E128C]
 
+### Added 2026-11-10 (findings log F95-F223)
+
+- **Allocation is ranked by the trajectory JUMP, and single-layer KL deltas
+  compose.** `layer-leverage`'s jump column beat both analogy and
+  `local_rel` at matched bytes (prose -2.11%, literary -2.87%) [F95].
+  Leave-one-out / add-one KL arms predict a composition to ~1 mnat, so a
+  rung's mix is chosen in hours with no new fits [F118].
+- **Allocation is RUNG-local as well as family-local.** On Flash-Next the
+  3.2's best layer is the 4.4's worst and the top-5 sets do not overlap; a
+  seed-2 refit confirms it is the layer, not the fit [F119]. Never carry a
+  measured mix from one rung to another.
+- **Codebook ENTRY precision is not expressiveness.** int8 entries halve the
+  table and move KL 0.08-0.32 mnats (|t| <= 1.0); q4 is detectable [F123].
+  One codebook shared across experts is right: expert subvector
+  distributions are homogeneous [F65].
+- **Doubling K is not a uniform buy per corpus** (27B d2 K256 vs K512:
+  literary -27.9%, code -20.3%, prose +10.4%), so I.1 holds in aggregate, not
+  per corpus [F141].
+- **Measured v2 mixes beat the uniform rung at equal bytes.** 397B mix
+  (d4-K128 L0-21, d4-K256 L22-59, 8-bit non-experts) vs the published
+  VQ-2.4 at 95.7 GiB: code -5.7%, literary -17.1%, prose no difference [F208].
+- **Against a GRADIENT-TUNED affine comparator the 35B VQ rungs lose.**
+  mlx-community's 4-bit DWQ beats the same-size VQ-4.6 on every corpus (KL
+  +26..+59% for VQ) [F210]; on an 8-bit skeleton a d2-K512 rung beats it at
+  23 vs 19 GiB [F212]. So "VQ beats affine at matched bytes" is a claim
+  about the comparators measured, not about gradient-tuned affine. (On the
+  397B every uniform VQ rung beats a 2.6-bit affine comparator on KL and
+  top-1, on our instrument [F170].)
+- **Rotation (randomized Hadamard, QuaRot R1) hurts d4-K256 experts** on
+  every corpus (+3.9..+29.9% KL), as E32 found for affine [F211].
+- **Distillation: the affine SKELETON is the lever, not the codebooks.**
+  Training codebooks+scales recovers 1-13% of KL on the 35B; training only
+  the skeleton recovers 13-28% [F214]. On the 397B VQ-2.2 skeleton-only
+  training is the most stable gain measured (-9.3..-12.9% KL, |t| >= 9, same
+  bytes) but recovers a smaller share than on the 35B [F219]. Held-out KL to
+  a teacher is not the stop rule for behaviour distillation: snapshots that
+  cut KL 40-49% lost task ability until the student adopted the teacher's
+  register [F217].
+- **Active-expert count is a speed dial, downward only.** 397B 2.2:
+  top_k 12-14 buys nothing measurable and costs 5-8% decode; top_k 8 is
+  1.09x decode at no measurable task cost; top_k 6 is 1.18x but +12..+39% KL
+  [F222].
+- **Speed vs affine (latest runtime):** VQ beats 8-bit affine decode on the
+  dense 27B (x1.23-1.31) and decodes at 0.64-0.89x of affine on every MoE
+  family [F190]. Decode is not bandwidth-bound: ~44% of a fatter rung's
+  marginal cost is bytes [F152], and Flash's hyper-connections are 44% of
+  its decode for 13% of the bytes [F131].
+- **Dead-row skip (skip-zero) is free where the teacher has dead rows**:
+  397B 2.4 -10.8% on disk, -11.1% resident, KL SAME on all corpora; on the
+  35B it is bit-identical [F175, F176, F178].
+
 ## II. Retracted / false leads — do NOT re-chase without new evidence
 
 - **"Cheap-shallow beats the rung above it" — FALSE.** Root cause: E71 used a
@@ -208,6 +261,17 @@ are finished; this file is now a closed record, not a working one.
   was code extraction (the bit-walker), not codebook placement. [F182]
 - **simd_shuffle-resident codebook — ceiling ~0.** F58 arm 2 already deleted
   the gather at no gain. [F58, F179]
+
+- **Activation-aware code re-selection — closed on the 397B too.** An
+  independent replication of F174 on the 397B VQ-2.2: lower weight-space
+  objective, higher KL (pooled Grams code +4.2%, per-expert +8.9..+20.6%).
+  Law I.6 again; do not re-chase without a held-out objective that tracks KL
+  [F218].
+- **Straight-through code switching (`vq-latent`)** learns faster but
+  plateaus and regresses on prose while frozen codes keep improving [F216].
+- **"ppl is junk" — overstated.** ppl ranks correctly unless the rungs
+  undershoot the teacher's own perplexity, where it inverts [F125]. KL stays
+  the gate (F118); ppl is printed with its sign.
 
 Scratch for the falsified experiments above was deleted on 2026-09-29; the
 code (`fit-additive`, `reselect`) and the F-entries are the record. Rerunning
@@ -547,6 +611,28 @@ them needs new evidence first, not disk.
   score 2-3 `VQ_DIAG_WALK` null arms beside it, and measure accuracy
   directly: `kernel-truth --acts-corpus` (real activations vs fp64).
 
+### Added 2026-11-10 (findings log F99-F164)
+
+- **Score at 12288 tokens, three corpora.** A 2048-token score saw 0.17% of
+  the literary corpus and inverted a sign on the same artifact [F99].
+- **A streamed scorer must chunk its forward AND its head projection**, and
+  be checked against a direct forward at the length it is used [F111-F113].
+- **Bill a decode step by `active-bytes`**, every tensor as the step reads
+  it; counting the quantized stack alone understated Flash's traffic ~9x
+  [F130].
+- **Rounding disagreement is not error.** Ask which path is closer to an
+  exact float64 reference (`kernel-truth`): the fused dense kernel is 1.43x
+  more accurate than the fallback the KL gate scores [F138, F146].
+- **The KL gate does not exercise the decode kernels** on dense artifacts
+  (N<=32 fused gate) or on top-k MoE at chunk 512 (N counts token-expert
+  pairs) [F137, F164]. Smoke, `decode-ladder` and serving do.
+- **Pair after the fact.** Two rungs scored on one shared cache pair with
+  `kl-pair` from their saved per-position arrays at zero GPU cost [F141].
+- **Pin, then smoke, then measure:** a concurrent rebundle changed the
+  runtime under a campaign mid-run [F151]. An instrument that skips the
+  loader's own path reports the instrument (vision "defects" that were a
+  skipped `sanitize()` and a naming remap) [F161, F163].
+
 ## IV. MLX/Metal engineering rules (each cost ≥1 run to learn)
 
 - **THE d4/d2 FUSED KERNELS CACHE THE CODEBOOK IN THREADGROUP MEMORY, SO
@@ -716,6 +802,20 @@ them needs new evidence first, not disk.
   in letter. Used 08-21 to drop the d4/K2048 rung after Noah's target moved
   to q4-size, without disturbing the running K1024 fit.
 
+### Added 2026-11-10 (findings log F124-F206)
+
+- **Device-memory codebooks beat threadgroup ones on prefill** at d4-K2048
+  (+20.9%); the 16 KB device preference is measured, not assumed [F124].
+- **Decode kernel rounds shipped bit-exact:** the d4 big-codebook walk
+  (+9.1% decode on d4-K8192, holds on GLM at x1.104), the d2 walk (+11.7%),
+  one staged input per token for all its expert pairs (XKREP, +5.1% on the
+  35B); they stack [F179, F181, F182, F185]. Variants
+  that lost: two-rows-per-thread (0.906x), subgroup walk (-16%) [F187, F179].
+- **Prefill cutoff 512 needs accumulator-side scaling.** Moving the fused
+  cutoff 4096 -> 512 is 1.4-2.6x on short prompts; with ACCS the GEMM path
+  matches the walk's accuracy on every fleet geometry [F200-F203]. Skip-zero
+  row tables take ACCS too (397B 2.2 256-token prefill 2.13x) [F206].
+
 ## V. Open questions (the honest frontier)
 
 - E80 (tonight): does harvest cost keep falling at K2048? Bar = 2.3997.
@@ -732,6 +832,11 @@ them needs new evidence first, not disk.
   "169h" predates the k-means fixes). Decisive test is a 35B fit pair scored
   on kl_cache_qwen36 — quality first, kernel work only if it wins.
 - Why is creation-binding insufficient for lazy loads? (MLX-side curiosity.)
+- **Refinement stages on a resident base (accordion)** — open. Two stages on
+  the 397B VQCD-2.2, layers 30-59, recover 49-94% of the base's KL but are
+  41-43% worse than the published VQ-3.5 at 0.93x its bytes; the stage
+  allocation (back half only) and the weight-error objective are the
+  untested suspects [F223].
 ## VI. Kernel ideas live in `docs/KernelProposals.md` (separate file, 2026-10-07)
 
 Round-2 prefill ideas (affine-borrowing round) were moved OUT of this file into
