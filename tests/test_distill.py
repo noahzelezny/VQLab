@@ -591,6 +591,16 @@ def test_latent_flags_need_vq_latent(tmp_path):
                       str(tmp_path / "run"), "--latent-opt", "sign"])
 
 
+def test_stage_alpha_lr_needs_stage_alpha_and_defaults_with_it(tmp_path):
+    with pytest.raises(SystemExit, match="REFUSED: --stage-alpha-lr sets stage-alpha's lr"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--stage-alpha-lr", "1e-3"])
+    base = ["train", "--artifact", "a", "--targets", "t", "--out", str(tmp_path / "run")]
+    staged = distill._train_config(distill.parser().parse_args([*base, "--train", "stage-alpha"]))
+    assert staged.stage_alpha_lr == distill.DEFAULT_STAGE_ALPHA_LR
+    assert distill._train_config(distill.parser().parse_args(base)).stage_alpha_lr == 0.0
+
+
 def test_lora_flags_need_a_lora_group_and_no_latent(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --lora-rank / --lora-alpha"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",

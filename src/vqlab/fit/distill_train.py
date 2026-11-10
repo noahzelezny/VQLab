@@ -122,7 +122,7 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "attn_chunk": 0, "scan_chunk": 0,
                "mlp_chunk": 0, "no_save": False, "pipeline_cuts": [], "micro_rows": 0,
                "lr_schedule": "constant", "warmup_steps": 0, "lr_min_frac": 0.1,
-               "stage_alpha": "scalar", "stage_dropout": 0.0}
+               "stage_alpha": "scalar", "stage_dropout": 0.0, "stage_alpha_lr": 0.0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -205,6 +205,7 @@ class TrainConfig:
     lr_min_frac: float = 0.1         # linear / cosine: the multiplier at the last step
     stage_alpha: str = "scalar"      # stage-alpha's granularity (vq_train.STAGE_ALPHA_MODES)
     stage_dropout: float = 0.0       # P a refinement stage (and those above) is off a step
+    stage_alpha_lr: float = 0.0      # stage-alpha's own lr (0: lr)
 
     def __post_init__(self) -> None:
         if self.lr_schedule not in LR_SCHEDULES:
@@ -264,12 +265,15 @@ class TrainConfig:
         vq-latent weight flips a code only once it crosses a Voronoi
         boundary (~scale x half a codeword gap away), so it may want its
         own lr too. LoRA adapters start at B = 0 and are conventionally
-        trained near 1e-4, far above a VQ codebook's lr."""
+        trained near 1e-4, far above a VQ codebook's lr. A stage factor
+        starts at 1.0 and must clear the 16-bit ulp it is refolded into, so
+        it wants one far above the codebooks' too."""
         own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
                (self.lora_lr, vq_train.LORA_GROUPS),
                (self.latent_lr, frozenset({vq_train.Group.VQ_LATENT})),
                (self.codebook_lr, vq_train.CODEBOOK_GROUPS),
-               (self.attn_lr, frozenset({vq_train.Group.AFFINE_ATTN})))
+               (self.attn_lr, frozenset({vq_train.Group.AFFINE_ATTN})),
+               (self.stage_alpha_lr, frozenset({vq_train.Group.STAGE_ALPHA})))
         return {k: lr / self.lr for k in keys for lr, groups in own
                 if lr and vq_train.key_group(k) in groups}
 

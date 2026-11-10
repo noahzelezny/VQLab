@@ -145,6 +145,15 @@ def test_lora_lr_scales_only_the_adapters_and_is_recorded_only_when_set():
     assert "lora_rank" not in T.TrainConfig(groups=vq_train.DEFAULT_GROUPS).as_json()
 
 
+def test_stage_alpha_lr_scales_only_the_stage_factors_and_is_recorded_only_when_set():
+    groups = frozenset({vq_train.Group.STAGE_ALPHA})
+    cfg = T.TrainConfig(groups=groups, lr=1e-5, stage_alpha_lr=1e-3)
+    f = f"m.layers.0.mlp.switch_mlp.up_proj.{vq_train.STAGE_ALPHA}"
+    assert cfg.lr_scale([f, "m.layers.0.input_layernorm.weight"]) == {f: pytest.approx(100)}
+    assert cfg.as_json()["stage_alpha_lr"] == 1e-3
+    assert "stage_alpha_lr" not in T.TrainConfig(groups=groups).as_json()
+
+
 def test_bias_correction_is_recorded_so_a_plain_adam_run_does_not_resume_under_it():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS)
     assert cfg.as_json()["bias_correction"] is True

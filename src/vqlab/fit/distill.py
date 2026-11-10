@@ -104,6 +104,11 @@ SELFGEN_TOKENS = 65536      # training tokens `targets` self-generates by defaul
 DEFAULT_LORA_RANK = 16      # the plan's r16-32 range, low end (PLAN-27B-TO-35B section 2)
 DEFAULT_LORA_LR = 1e-4      # the plan's LoRA lr (section 6); B starts at 0, so --lr's 1e-5
                             # (sized for VQ codebooks) would barely move it
+# stage-alpha's lr: a factor starts at 1.0 and Adam moves it ~lr a step, so
+# --lr's 1e-5 moves it ~1e-3 in 100 steps, under the 16-bit ulp at 1.0
+# (fp16 9.8e-4, bf16 7.8e-3) a scalar factor is refolded into on export;
+# 1e-3 lets it move ~0.1 in such a run
+DEFAULT_STAGE_ALPHA_LR = 1e-3
 _log = make_log(stamp=True)
 DEFAULT_SEQ_LEN = 1024      # targets' row length without --seq-len or --buckets
 
@@ -602,6 +607,7 @@ def _train_config(a) -> distill_train.TrainConfig:
     """The run's TrainConfig from `fit distill train`'s flags."""
     groups = vq_train.parse_groups(a.train)
     rank = (a.lora_rank or DEFAULT_LORA_RANK) if groups & vq_train.LORA_GROUPS else 0
+    staged = vq_train.Group.STAGE_ALPHA in groups
     return distill_train.TrainConfig(
         groups=groups, steps=a.steps, lr=a.lr, affine_lr=a.affine_lr,
         lora_rank=rank, lora_alpha=(a.lora_alpha or 2.0 * rank) if rank else 0.0,
@@ -622,7 +628,9 @@ def _train_config(a) -> distill_train.TrainConfig:
         latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "",
         no_save=a.no_save, micro_rows=a.micro_rows if a.pipeline_cut else 0,
         lr_schedule=a.lr_schedule, warmup_steps=a.warmup_steps, lr_min_frac=a.lr_min_frac,
-        stage_alpha=a.stage_alpha, stage_dropout=a.stage_dropout)
+        stage_alpha=a.stage_alpha, stage_dropout=a.stage_dropout,
+        stage_alpha_lr=(DEFAULT_STAGE_ALPHA_LR if a.stage_alpha_lr is None
+                        else a.stage_alpha_lr) if staged else 0.0)
 
 
 def cmd_train(a) -> int:
@@ -1032,12 +1040,12 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     if cfg.lora_rank and (latent or cfg.groups & vq_train.PROBE_GROUPS):
         raise DistillError("a LoRA run exports merged weights, vq-latent codes and a probe "
                            "materialized ones; train them in separate runs")
-    _refuse_stage_alpha(cfg)
+    _refuse_stage_alpha(cfg, a.stage_alpha_lr)
 
 
-def _refuse_stage_alpha(cfg: distill_train.TrainConfig) -> None:
+def _refuse_stage_alpha(cfg: distill_train.TrainConfig, lr: float | None = None) -> None:
     """stage-alpha beside a group that exports another form, or its
-    granularity without it."""
+    granularity or its lr (`lr`, --stage-alpha-lr as given) without it."""
     staged = vq_train.Group.STAGE_ALPHA in cfg.groups
     other = cfg.groups & (vq_train.PROBE_GROUPS | {vq_train.Group.VQ_LATENT})
     if staged and (other or cfg.lora_rank):
@@ -1047,6 +1055,8 @@ def _refuse_stage_alpha(cfg: distill_train.TrainConfig) -> None:
     if cfg.stage_alpha != "scalar" and not staged:
         raise DistillError("--stage-alpha sets stage-alpha's granularity; --train has no "
                            "stage-alpha")
+    if lr is not None and not staged:
+        raise DistillError("--stage-alpha-lr sets stage-alpha's lr; --train has no stage-alpha")
 
 
 def _init_stage_alphas(model, cfg: distill_train.TrainConfig) -> None:
@@ -1439,6 +1449,11 @@ def _train_stage_args(r: argparse.ArgumentParser) -> None:
                    help="stage-alpha's factors: one per (module, stage), refolded into the "
                         "stage codebook on export (scalar), or one per (stage, expert, "
                         "output row), stored as the stage's row alpha (row)")
+    r.add_argument("--stage-alpha-lr", type=float,
+                   help=f"stage-alpha's own lr (default {DEFAULT_STAGE_ALPHA_LR:g}: a factor "
+                        "starts at 1.0 and moves ~lr a step, and --lr's codebook-sized 1e-5 "
+                        "would stay under the 16-bit ulp a scalar factor is refolded into; "
+                        "0: --lr)")
     r.add_argument("--stage-dropout", type=float, default=0.0,
                    help="each step, per staged module, each refinement stage is off with "
                         "this probability, and every stage above it (seeded by --seed, the "
