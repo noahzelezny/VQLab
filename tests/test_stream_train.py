@@ -11,7 +11,7 @@ import re
 import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.fit import distill, distill_export, vq_train
 from vqlab.fit import distill_train as T
@@ -857,3 +857,80 @@ def test_skipzero_skeleton_trains_streams_and_exports_skipzero(tmp_path, monkeyp
     x = mx.array(np.arange(16, dtype=np.int32)[None] % sm.DISTILL_VOCAB)
     with vq_train.train_graph(scored):
         assert not mx.array_equal(scored(x), fresh(wrap=False)(x)).item()
+
+
+# ------------------------------------------------------------- stage-alpha
+STAGE = frozenset({vq_train.Group.STAGE_ALPHA})
+
+
+def test_staged_stage_alpha_streams_bit_for_bit(tmp_path):
+    res = stream_check.check_staged(tmp_path, log=lambda *_: None)
+    assert set(res) == {f"{m}-{s}" for m in vq_train.STAGE_ALPHA_MODES
+                        for s in ("resident", "disk")}
+    assert all(r.exact for r in res.values())
+
+
+def _stage_setup(root, staged):
+    teacher = sm.tiny_hybrid_moe_lm(seed=3, layers=2, hidden=sm.STAGED_HIDDEN,
+                                    moe_inter=sm.STAGED_MOE_INTER)
+    rng = np.random.default_rng(7)
+    cache = sm.tiny_targets(teacher, rng.integers(0, sm.DISTILL_VOCAB, (4, 16)).astype(np.int32),
+                            root / "targets")
+    sm.tiny_targets(teacher, rng.integers(0, sm.DISTILL_VOCAB, (2, 16)).astype(np.int32),
+                    cache / "valid")
+    return Targets.load(cache), Targets.load(cache / "valid")
+
+
+def _train_stages(staged, tg, canary, run, stream, mode, steps=4):
+    cfg = T.TrainConfig(groups=STAGE, steps=steps, lr=3e-2, ckpt_every=2, eval_every=2,
+                        canary_stop=False, stream=stream, grad_checkpoint=False,
+                        stage_alpha=mode, stage_dropout=0.5)
+    run.mkdir(exist_ok=True)
+    model = stream_check.with_stage_alpha(sm.load_bundled(staged), mode)
+    build = S.streamed(model, cfg, run, staged) if stream else None
+    T.train(model, tg, run, cfg, [canary], lambda *_: None, build)
+    rec = T.run_record(staged, run.parent / "targets", [], cfg, T.masters(model)[1],
+                       len(decoder_stack(model).layers))
+    write_json_atomic(run / T.RUN_JSON, {**rec, "parity": {"skipped": True}})
+    return model
+
+
+@pytest.mark.parametrize("mode", vq_train.STAGE_ALPHA_MODES)
+def test_stage_alpha_loops_drop_stages_stream_and_export(staged_artifact, tmp_path,
+                                                         monkeypatch, mode):
+    """stage-alpha under stage dropout through the one loop: resident and
+    disk equal the in-memory loop, the factors moved, the base-only canary
+    is logged at step 0, and the export (refolded codebooks,
+    or stored row alphas the runtime applies) loads through its own bundle
+    and computes what the tuned model computes."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    tg, canary = _stage_setup(tmp_path, staged_artifact)
+    runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
+    for m, r in runs.items():
+        model = _train_stages(staged_artifact, tg, canary, r, m, mode)
+    ref = _final(runs[""])
+    assert {k.rsplit(".", 1)[-1] for k in ref} == {vq_train.STAGE_ALPHA} and len(ref) == 6
+    assert all(float(mx.max(mx.abs(v - 1)).item()) > 0 for v in ref.values())
+    assert _equal(_final(runs["resident"]), ref) and _equal(_final(runs["disk"]), ref)
+    # the base alone, scored once: stage factors alone cannot move it
+    lines = [json.loads(x) for x in (runs[""] / T.STAGE_CANARY_LOG).read_text().splitlines()]
+    assert [(x["step"], x["stages_on"]) for x in lines] == [(0, 0)]
+    assert lines[0]["kl"][0] > 0
+
+    assert distill_export.export_write_bytes(runs[""]) > 0
+    out = tmp_path / "export"
+    assert distill.main(["export", "--run", str(runs[""]), "--out", str(out)]) == 0
+    vs = json.loads((out / "config.json").read_text())["vq_stages"]["modules"]
+    assert all(e.get("row_alpha", False) == (mode == "row") for e in vs.values())
+    exported = sm.load_bundled(out)
+    model.update(tree_unflatten(list(ref.items())))
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        want = np.array(model(ids).astype(mx.float32))
+    with vq_train.train_graph(exported, checkpoint_layers=False):
+        got = np.array(exported(ids).astype(mx.float32))
+    base = sm.load_bundled(staged_artifact)
+    with vq_train.train_graph(base, checkpoint_layers=False):
+        was = np.array(base(ids).astype(mx.float32))
+    # the stored factors are rounded to the stage codebook's dtype
+    assert np.abs(got - want).max() < 0.1 * np.abs(was - want).max()

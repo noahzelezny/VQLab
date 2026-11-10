@@ -165,7 +165,7 @@ def test_rebundle_keeps_a_staged_artifact_staged_and_check_bundle_gates_it(built
     assert staged_bundle.split(text)[1]
     code, lines = check_bundle.check(out)
     assert code == 0, lines
-    (out / "model.py").write_text(text.replace("acc = acc + st(", "acc = acc - st("))
+    (out / "model.py").write_text(text.replace("acc = acc + ", "acc = acc - "))
     code, lines = check_bundle.check(out)
     assert code == 1 and any("vq_stage.py" in ln for ln in lines)
 

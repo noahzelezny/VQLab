@@ -11,7 +11,9 @@ attention (B moved off zero so A gets a gradient too; disk mode pages the
 wrapped base under its model name); `--train lora-*` with `--lora-rank`
 checks a real artifact's adapters. `check_chunked` checks the head and loss
 over position chunks (--loss-chunk) against the whole row in every
-strategy, on the tiny llama and the tiny qwen3_5_moe. The
+strategy, on the tiny llama and the tiny qwen3_5_moe. `check_staged`
+checks `--train stage-alpha` (scalar and row factors, moved off one) on a
+tiny staged qwen3_5_moe (refinement stages, runtime/vq_stage.py). The
 check needs the tiny synthetic model and a whole-model reference step
 (pipeline_train.whole_step), neither of which the streaming library may
 import (selftest sits above every stage), so it lives here and the command's
@@ -21,6 +23,7 @@ selftest's check 5 (distill_checks).
 from __future__ import annotations
 
 import argparse
+import functools
 import gc
 import sys
 import tempfile
@@ -366,6 +369,8 @@ def hybrid_batch(rows: int, seq: int, n_micro: int) -> list[Batch]:
     return microbatches((mx.array(tokens), top.indices, top.logprobs, None), n_micro)
 
 
+# the staged arm's group
+STAGE_CHECK = frozenset({vq_train.Group.STAGE_ALPHA})
 # the LoRA arm's groups and rank
 LORA_CHECK = frozenset({vq_train.Group.LORA_ATTN})
 LORA_RANK = 4
@@ -384,17 +389,32 @@ def with_lora(model: nn.Module, groups: frozenset[vq_train.Group], rank: int,
     return model
 
 
+def with_stage_alpha(model: nn.Module, mode: str, moved: bool = False) -> nn.Module:
+    """`model` (staged) with stage-alpha's factors at `mode` (ones, as a run
+    starts; `moved`: seeded off one, so every stage's term is scaled), and
+    only those trainable."""
+    vq_train.init_stage_alphas(model, mode)
+    for i, (_, m) in enumerate(vq_train.staged_modules(model) if moved else ()):
+        a = m[vq_train.STAGE_ALPHA]
+        setattr(m, vq_train.STAGE_ALPHA, a + 0.1 * mx.random.normal(a.shape, key=mx.random.key(i)))
+    vq_train.unfreeze(model, STAGE_CHECK)
+    return model
+
+
 def artifact_batch(artifact: Path, targets: Path, rows: int, seq: int, n_micro: int,
-                   groups: frozenset[vq_train.Group], lora_rank: int = 0
-                   ) -> tuple[nn.Module, list[Batch]]:
+                   groups: frozenset[vq_train.Group], lora_rank: int = 0,
+                   stage_alpha: str = "scalar") -> tuple[nn.Module, list[Batch]]:
     """A real artifact loaded lazily (nothing read until a layer is paged
     in) and microbatches from a `fit distill targets` cache; with LoRA
-    groups, their adapters at `lora_rank` (B at zero, as a run starts)."""
+    groups, their adapters at `lora_rank` (B at zero, as a run starts);
+    with stage-alpha, its factors at `stage_alpha`."""
     from vqlab.family.model_loader import load_artifact
     model, _ = load_artifact(artifact, lazy=True)
     if groups & vq_train.LORA_GROUPS:
         with_lora(model, groups, lora_rank)
     else:
+        if vq_train.Group.STAGE_ALPHA in groups:
+            vq_train.init_stage_alphas(model, stage_alpha)
         vq_train.unfreeze(model, groups)
     t = Targets.load(targets, rows, prefix=seq)
     return model, microbatches(t.batch(range(len(t))), n_micro)
@@ -423,6 +443,29 @@ def check_tiny(root: Path, log: Callable[..., None] = print) -> dict[str, Parity
     return res
 
 
+def _moved_staged(d: Path, mode: str) -> nn.Module:
+    """The staged artifact `d` loaded with its stage factors moved off one."""
+    return with_stage_alpha(sm.load_bundled(d), mode, moved=True)
+
+
+def check_staged(root: Path, log: Callable[..., None] = print) -> dict[str, Parity]:
+    """The streamed `stage-alpha` step on a tiny staged qwen3_5_moe
+    (sm.tiny_staged_artifact), scalar and row factors, resident and disk,
+    equals the whole step bit for bit, or DistillError."""
+    staged = sm.tiny_staged_artifact(root / "staged-src")
+    micro = hybrid_batch(rows=2, seq=16, n_micro=2)
+    res = {}
+    for mode in vq_train.STAGE_ALPHA_MODES:
+        got = compare_both(functools.partial(_moved_staged, staged, mode), micro, staged,
+                           root / f"stage-pages-{mode}", 2.0, 1e-3, log=log)
+        res.update({f"{mode}-{store}": r for store, r in got.items()})
+    for arm, r in res.items():
+        if not r.exact:
+            raise vq_train.DistillError(f"the staged {arm} streamed step differs from the "
+                                        f"whole step: {r}")
+    return res
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="vqlab fit stream-check",
                                  description=__doc__.split("\n\n")[0])
@@ -436,6 +479,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--train", default="codebooks,scales", help="trainable groups")
     ap.add_argument("--lora-rank", type=int, default=16,
                     help="the adapters' rank when --train names a lora-* group")
+    ap.add_argument("--stage-alpha", choices=vq_train.STAGE_ALPHA_MODES, default="scalar",
+                    help="stage-alpha's factors when --train names it")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--temperature", type=float, default=2.0)
     ap.add_argument("--cpu-stream-load", action="store_true",
@@ -452,7 +497,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_attention(Path(d))
             check_scan(Path(d))
             check_mlp(Path(d))
-        print("PASS: the layer-streamed step (resident and disk, VQ and LoRA) equals "
+            check_staged(Path(d))
+        print("PASS: the layer-streamed step (resident and disk, VQ, LoRA and staged "
+              "stage-alpha) equals "
               "the step in memory bit for bit, and the head over position chunks "
               "(--loss-chunk) and attention over query chunks (--attn-chunk) equal "
               "the whole row up to summation order, as does the segmented scan "
@@ -465,9 +512,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def fresh() -> nn.Module:
         return artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups,
-                              a.lora_rank)[0]
+                              a.lora_rank, a.stage_alpha)[0]
     micro = artifact_batch(a.artifact, a.targets, a.rows, a.seq, a.micro, groups,
-                           a.lora_rank)[1]
+                           a.lora_rank, a.stage_alpha)[1]
     with tempfile.TemporaryDirectory(prefix="stream-check-",
                                      dir=config.scratch()) as root:
         res = compare_both(fresh, micro, a.artifact, Path(root), a.temperature, a.lr,

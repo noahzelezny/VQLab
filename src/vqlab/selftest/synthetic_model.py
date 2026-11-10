@@ -3,10 +3,12 @@ MoE teacher + VQ base (geo-build), an affine MoE base (fit-moe), an
 unknown-family teacher (family-profile / onboard), a decoder that turns any
 VQ artifact back into dense weights, a 2-layer llama teacher with its VQ
 student (fit distill), and a tiny qwen3_5_moe in the 35B's shape (LoRA; as a
-skip-zero VQ base, `tiny_dead_row_moe` packed by sz-pack)."""
+skip-zero VQ base, `tiny_dead_row_moe` packed by sz-pack; with refinement
+stages over it, `tiny_staged_artifact`)."""
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -427,3 +429,53 @@ def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path,
                                    "vq_modules": entries, **(config or {})})
     (d / "tokenizer.json").write_text("{}")
     return d
+
+
+# the tiny staged base's widths (hidden, MoE intermediate): a geometry the
+# Metal kernels serve
+STAGED_HIDDEN = STAGED_MOE_INTER = 128
+
+
+def tiny_staged_artifact(root: pathlib.Path, layers: int = 2, stages: int = 2,
+                         skipzero: bool = False) -> pathlib.Path:
+    """A bundled tiny qwen3_5_moe VQ base (d4-K16; `skipzero`: its dead rows
+    as a row table) with `stages` refinement stages on every expert stack,
+    fitted by `fit refine write` against a differently seeded teacher of its
+    shape -> the staged artifact dir (root/"staged"). CPU only."""
+    from mlx.utils import tree_flatten
+
+    from vqlab.bundle import add_model_file
+    from vqlab.fit import refine_write
+    width = {"hidden": STAGED_HIDDEN, "moe_inter": STAGED_MOE_INTER}
+    model, entries = tiny_dead_row_moe(layers=layers, group=64, **width)
+    cfg = {**hybrid_moe_config(layers, **width), "quantization": SZ_AFFINE}
+    if skipzero:
+        base = save_tiny_skipzero_artifact(model, entries, root / "base")
+        write_json(base / "config.json", {**read_json(base / "config.json"), **cfg})
+    else:
+        base = save_tiny_moe_artifact(model, entries, root / "base", cfg)
+    if add_model_file.main(["--artifact", str(base), "--k", "16", "--dim", "4",
+                            "--group", "64"]):
+        raise RuntimeError("bundling the tiny staged base failed")
+    teacher = root / "teacher"
+    teacher.mkdir()
+    t = tiny_hybrid_moe_lm(seed=3, layers=layers, hidden=STAGED_HIDDEN,
+                           moe_inter=STAGED_MOE_INTER)
+    mx.save_safetensors(str(teacher / "model.safetensors"), dict(tree_flatten(t.parameters())))
+    write_json(teacher / "config.json", hybrid_moe_config(layers, **width))
+    out = root / "staged"
+    if refine_write.main(["--artifact", str(base), "--target", str(teacher), "--out", str(out),
+                          "--layers", f"0-{layers - 1}", "--stages", str(stages),
+                          "--expert-chunk", "2", "--allow-any-out"]):
+        raise RuntimeError("fit refine write on the tiny staged base failed")
+    return out
+
+
+def load_bundled(d: pathlib.Path) -> Any:
+    """An artifact dir's model through its own bundled model.py (mlx-lm's
+    load_model, lazily; no tokenizer)."""
+    from mlx_lm import utils
+
+    from vqlab.family.model_loader import trust_remote_code_kwargs
+    kw: dict[str, Any] = trust_remote_code_kwargs(utils.load_model)
+    return utils.load_model(d, lazy=True, **kw)[0]

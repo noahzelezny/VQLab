@@ -77,6 +77,44 @@ def test_mask_of_every_unit_is_the_source(writes):
     _same_artifact(pin, writes["full"])
 
 
+def _with_row_alphas(src: Path, out: Path) -> Path:
+    """`src` as a stage-alpha row export lays it out: every unit shard also
+    holds its stage's row alpha, every staged module marked `row_alpha`."""
+    a = Artifact(src)
+    out.mkdir()
+    for f in src.iterdir():
+        if f.name.startswith("model-refine-stages-") or f.name in (
+                "config.json", "model.safetensors.index.json"):
+            continue
+        (out / f.name).symlink_to(f.resolve())
+    idx = dict(a.index)
+    for shard in sorted({v for k, v in a.index.items() if ".stage" in k}):
+        tens = dict(mx.load(str(src / shard)))
+        m, rest = next(iter(tens)).rsplit(".stage", 1)
+        rkey = refine_write.stage_key(m, int(rest.split(".")[0]), refine_write.ROW_ALPHA)
+        tens[rkey] = mx.ones((2, 3), dtype=mx.float16)
+        mx.save_safetensors(str(out / shard), tens, metadata={"format": "mlx"})
+        idx[rkey] = shard
+    write_json(out / "model.safetensors.index.json", {"metadata": {}, "weight_map": idx})
+    cfg = read_json(src / "config.json")
+    for entry in cfg["vq_stages"]["modules"].values():
+        entry["row_alpha"] = True
+    write_json(out / "config.json", cfg)
+    return out
+
+
+def test_mask_keeps_only_kept_units_row_alphas(writes):
+    """A trained (row-alpha) source masks like any other: the kept units'
+    row alphas come along, the dropped units' do not, nothing is legacy."""
+    src = _with_row_alphas(writes["full"], writes["root"] / "full-ra")
+    pin = _mask(writes["root"], "pin-ra-l0s1", "--source", str(src),
+                "--layers", "0", "--stages", "1")
+    ra = sorted(k for k in Artifact(pin).index if k.endswith("." + refine_write.ROW_ALPHA))
+    staged = read_json(pin / "config.json")["vq_stages"]["modules"]
+    assert ra == sorted(refine_write.stage_key(m, 0, refine_write.ROW_ALPHA) for m in staged)
+    assert all(e["row_alpha"] for e in staged.values())
+
+
 def test_compose_two_writes_over_one_base(writes):
     """Stage 1 of layer 0 from one write, stages 1-2 of layer 1 from another
     = the same units masked out of the full write."""

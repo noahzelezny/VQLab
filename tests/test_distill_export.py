@@ -422,3 +422,41 @@ def test_start_from_on_the_35b_shape_with_expert_adapters(tmp_path):
     x = mx.array(rows[:1])
     assert mx.array_equal(model(x), tuned(x)).item()
     assert not mx.array_equal(fresh(experts)(x), tuned(x)).item()
+
+
+# ------------------------------------------------------------- stage-alpha
+def _stage_ones(art, mode):
+    from vqlab.fit import vq_train
+    out = {}
+    for m, e in art.config["vq_stages"]["modules"].items():
+        n = int(e["stages"])
+        out[f"{m}.{vq_train.STAGE_ALPHA}"] = (
+            mx.ones((n,)) if mode == "scalar" else mx.ones((n, *(
+                art.header(art.index[f"{m}.stage0.codes"])[f"{m}.stage0.codes"]["shape"][:2]))))
+    return out
+
+
+@pytest.mark.usefixtures("cpu")
+def test_untrained_stage_alpha_exports_the_base_bit_for_bit(staged_artifact, tmp_path):
+    art = Artifact.open(staged_artifact)
+    got, rows = distill_export.stage_tensors(art, _stage_ones(art, "scalar"))
+    assert not rows and len(got) == 12
+    for k, v in got.items():                   # every refolded codebook is the base's
+        assert np.array_equal(np.array(v), np.array(distill_export._base_tensor(art, k)))
+        assert v.dtype == distill_export._base_tensor(art, k).dtype
+    got, rows = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    assert rows == set(art.config["vq_stages"]["modules"])
+    assert all(k.endswith(".row_alpha") and np.all(np.array(v) == 1) for k, v in got.items())
+
+
+@pytest.mark.usefixtures("cpu")
+def test_row_alphas_refuse_a_base_not_bundled_with_the_current_stage_runtime(
+        staged_artifact, tmp_path):
+    import shutil
+    stale = tmp_path / "stale"
+    shutil.copytree(staged_artifact, stale, symlinks=True)
+    (stale / "model.py").write_text((stale / "model.py").read_text() + "\n# older\n")
+    art = Artifact.open(stale)
+    new, rows = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    with pytest.raises(DistillError, match="rebundle"):
+        distill_export.write_row_alphas(art, tmp_path / "out", new, rows)

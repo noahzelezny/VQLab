@@ -83,9 +83,16 @@ class Source:
             raise SystemExit(f"REFUSED: {path} carries no vq_stages (not a staged artifact)")
         return cls(Path(path), art, cfg, cfg["vq_stages"])
 
+    def row_alpha(self, module: str) -> bool:
+        """Whether `module`'s units carry a row alpha (a stage-alpha row export)."""
+        return bool(self.stages["modules"][module].get("row_alpha"))
+
+    def unit_keys(self, module: str, s: int) -> list[str]:
+        return RW.unit_keys(module, s, self.row_alpha(module))
+
     def stage_keys(self) -> set[str]:
-        return {RW.stage_key(n, s, t) for n, m in self.stages["modules"].items()
-                for s in range(int(m["stages"])) for t in RW.UNIT_TENSORS}
+        return {k for n, m in self.stages["modules"].items()
+                for s in range(int(m["stages"])) for k in self.unit_keys(n, s)}
 
     def base(self) -> tuple[dict[str, str], dict, str]:
         """What must agree across sources: every base tensor's real file,
@@ -204,7 +211,8 @@ def _legacy(sources: Sequence[Source], keep: dict[str, tuple[int, int]]
     """Kept units whose source shard holds more than the unit (a write from
     before one shard per unit)."""
     return [(n, s) for n, (i, k) in keep.items() for s in range(k)
-            if sorted(read_header(sources[i].unit_file(n, s))) != sorted(RW.unit_keys(n, s))]
+            if sorted(read_header(sources[i].unit_file(n, s)))
+            != sorted(sources[i].unit_keys(n, s))]
 
 
 def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, int]],
@@ -219,8 +227,8 @@ def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, in
                          "shard with other units (a write from before one shard per unit); "
                          "--copy-legacy writes them into the pin")
     if legacy:
-        n_bytes = sum(sources[keep[n][0]].art.stored_bytes(RW.unit_keys(n, s))
-                      for n, s in legacy)
+        n_bytes = sum(sources[keep[n][0]].art.stored_bytes(
+                          sources[keep[n][0]].unit_keys(n, s)) for n, s in legacy)
         _log(f"--copy-legacy: writing {len(legacy)} unit(s), {n_bytes / 2**30:.3f} GiB")
     with building(out, _log, what="refine mask") as d:
         write_rewritten(src.art, d, set(), lambda t: t,
@@ -229,11 +237,12 @@ def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, in
         base_keys = set(wm)
         linked = [(n, s, sources[i].unit_file(n, s)) for n, (i, k) in sorted(keep.items())
                   for s in range(k) if (n, s) not in legacy]
-        RW.link_units(d, linked, wm, hard=False)
+        trained = frozenset(n for n, (i, _k) in keep.items() if sources[i].row_alpha(n))
+        RW.link_units(d, linked, wm, hard=False, row_alpha=trained)
         for j, (n, s) in enumerate(sorted(legacy)):
             f = sources[keep[n][0]].unit_file(n, s)
             shard = f"model-refine-stages-copied-{j:05d}.safetensors"
-            keys = RW.unit_keys(n, s)
+            keys = sources[keep[n][0]].unit_keys(n, s)
             tens = cast(dict[str, mx.array], mx.load(str(f)))
             mx.save_safetensors(str(d / shard), {k: tens[k] for k in keys},
                                 metadata={"format": "mlx"})

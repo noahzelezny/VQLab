@@ -5,16 +5,17 @@ base + sum_k fold(alpha_k, C)[codes_k] * base_scale. Tolerance: each partial
 output is rounded once to fp16 by its kernel before the fp32 sum, so the
 gap is a few fp16 ulps of the output scale (rtol 4e-3 of max |y|), not bit
 equality. A 0-stage staged module and an unstaged one are bit-equal to the
-base. Tiny shapes, Metal kernels: marked gpu.
+base. Tiny shapes, Metal kernels: marked gpu. A stage's row alpha (ROW
+ALPHA) is checked on the CPU through the training graph's decode-then-GEMM
+switch call (vq_train.switch_graph_call), which is pure mx ops.
 """
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from vqlab.runtime import vq_pack, vq_stage
 from vqlab.runtime import vq_switch as VS
-
-pytestmark = pytest.mark.gpu
 
 E, OUT, IN, G = 4, 16, 256, 64
 Staged = vq_stage.staged_switch(VS.VQSwitchLinear)
@@ -44,9 +45,9 @@ def _dense(codes, cb, sc):
     return (w * sc.astype(np.float32)[..., None]).reshape(E, OUT, IN)
 
 
-def _staged(rng, base, sc, live, n, k, dim):
-    """Staged over `base` with n random stages -> (module, dense stage sum)."""
-    m = Staged.from_base(base, n, k, dim, vq_pack.bits_for_k(k))
+def _staged(rng, base, sc, live, n, k, dim, cls=Staged):
+    """`cls` over `base` with n random stages -> (module, dense stage sum)."""
+    m = cls.from_base(base, n, k, dim, vq_pack.bits_for_k(k))
     C = rng.standard_normal((k, dim)).astype(np.float32)
     total = np.zeros((E, OUT, IN), np.float32)
     w = {}
@@ -74,6 +75,7 @@ def _ref(x, idx, W):
     return np.einsum("ti,tkoi->tko", xn, W[ix])
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("dim,k", [(4, 16), (8, 256)])
 @pytest.mark.parametrize("T", [3, 700])           # fused decode, prefill
 @pytest.mark.parametrize("sz", [False, True])
@@ -91,6 +93,7 @@ def test_staged_forward_matches_dense(dim, k, T, sz):
     assert np.abs(y - want).max() <= 4e-3 * np.abs(want).max()
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("T", [3, 700])
 def test_zero_stages_and_unstaged_are_the_base(T):
     rng = np.random.default_rng(T)
@@ -102,10 +105,12 @@ def test_zero_stages_and_unstaged_are_the_base(T):
     assert np.array_equal(np.array(m0(x, idx)).view(np.uint16), want)
 
 
+@pytest.mark.gpu
 def test_staged_model_without_stages_is_the_class():
     assert vq_stage.staged_model(object, {}, VS.VQSwitchLinear, None, None) is object
 
 
+@pytest.mark.gpu
 def test_unloaded_stage_refuses_rather_than_serving_the_base():
     rng = np.random.default_rng(5)
     base = _base(rng, 4, 2048)[0]
@@ -117,6 +122,7 @@ def test_unloaded_stage_refuses_rather_than_serving_the_base():
         m(*_x(rng, 3))
 
 
+@pytest.mark.gpu
 def test_served_codebook_pads_d8_only():
     assert vq_stage.served_codebook(mx.ones((256, 8))).shape == (2048, 8)
     assert vq_stage.served_codebook(mx.ones((16, 4))).shape == (16, 4)
@@ -127,6 +133,7 @@ def test_served_codebook_pads_d8_only():
     strict=True, reason="gemmseg2's threadgroup codebook holds K half4 and a d8 entry "
     "reads two of them: packed d8 prefill is wrong for codes >= K/2 (not fixed here; "
     "vq_stage serves d8 stage codebooks padded to 2048 rows instead)"))])
+@pytest.mark.gpu
 def test_d8_prefill_threadgroup_codebook(K, upper):
     """Documents the existing d8 prefill bug the stage padding avoids."""
     rng = np.random.default_rng(K)
@@ -141,3 +148,39 @@ def test_d8_prefill_threadgroup_codebook(K, upper):
     y = np.array(m(x, idx).astype(mx.float32))[..., 0, :]
     want = _ref(x, idx, _dense(codes, cb, sc))
     assert np.abs(y - want).max() <= 4e-3 * np.abs(want).max()
+
+
+class _OpsSwitch(VS.VQSwitchLinear):
+    """VQSwitchLinear served by pure mx ops (the training graph's call), so
+    the staged composition runs on the CPU."""
+    def __call__(self, x, indices, sorted_indices=False):
+        from vqlab.fit import vq_train
+        return vq_train.switch_graph_call(self, x, indices, sorted_indices)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_all_ones_row_alpha_is_bit_identical_to_none_and_scales_rows():
+    rng = np.random.default_rng(0)
+    base, _codes, _cb, sc = _base(rng, 4, 16)
+    base = _OpsSwitch(base["codes"], base["codebook"], base["vq_scales"], group_size=G,
+                      pack_bits=base.pack_bits, in_features=IN)
+    ops = vq_stage.staged_switch(_OpsSwitch)
+    plain, _ = _staged(np.random.default_rng(1), base, sc, None, 2, 16, 4, ops)
+    rows = ops.from_base(base, 2, 16, 4, vq_pack.bits_for_k(16), row_alpha=True)
+    w = dict(tree_flatten(plain.parameters()))
+    ones = {f"stage{s}.row_alpha": mx.ones((E, OUT), dtype=mx.float16) for s in range(2)}
+    rows.load_weights(list({**w, **ones}.items()))
+    x, idx = _x(rng, 5)
+    assert np.array_equal(np.array(rows(x, idx)), np.array(plain(x, idx)))
+    # a row alpha scales its stage's output row by row: stage 1 off by a zero alpha
+    half = {**ones, "stage1.row_alpha": mx.zeros((E, OUT), dtype=mx.float16)}
+    rows.load_weights(list({**w, **half}.items()))
+    one = ops.from_base(base, 1, 16, 4, vq_pack.bits_for_k(16))
+    one.load_weights([(k, v) for k, v in w.items() if not k.startswith("stage1.")])
+    assert np.allclose(np.array(rows(x, idx).astype(mx.float32)),
+                       np.array(one(x, idx).astype(mx.float32)), atol=1e-3)
+    held = ops.from_base(base, 1, 16, 4, vq_pack.bits_for_k(16), row_alpha=True)
+    held.load_weights([(k, v) for k, v in w.items() if not k.startswith("stage1.")],
+                      strict=False)
+    with pytest.raises(RuntimeError, match="never loaded"):
+        held(x, idx)                    # the row alpha placeholder refuses too

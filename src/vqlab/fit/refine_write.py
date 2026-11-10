@@ -78,6 +78,7 @@ _log = make_log(stamp=True)
 EXPERT_CHUNK = 16       # experts per fp32 working set: 16 x 1024 x 4096 x 4 B = 256 MiB
 STAGES_SHARD = "model-refine-stages-{:05d}.safetensors"   # model*: the glob mlx_lm loads
 UNIT_TENSORS = ("codes", "codebook")
+ROW_ALPHA = "row_alpha"   # a unit's optional 3rd tensor (a stage-alpha row export)
 
 
 def codebook_tag(k: int, dim: int) -> str:
@@ -86,13 +87,15 @@ def codebook_tag(k: int, dim: int) -> str:
 
 
 def stage_key(module: str, s: int, tensor: str) -> str:
-    """Name of unit (module, stage s)'s `tensor` (one of UNIT_TENSORS)."""
+    """Name of unit (module, stage s)'s `tensor` (a UNIT_TENSORS or ROW_ALPHA)."""
     return f"{module}.stage{s}.{tensor}"
 
 
-def unit_keys(module: str, s: int) -> list[str]:
-    """Every tensor of unit (module, stage s): what its one shard holds."""
-    return [stage_key(module, s, t) for t in UNIT_TENSORS]
+def unit_keys(module: str, s: int, row_alpha: bool = False) -> list[str]:
+    """Every tensor of unit (module, stage s): what its one shard holds, with
+    its row alpha when the module's `vq_stages` entry has `row_alpha`."""
+    return [stage_key(module, s, t)
+            for t in (*UNIT_TENSORS, *((ROW_ALPHA,) * row_alpha))]
 
 
 def unit_part(module: str, s: int) -> str:
@@ -298,17 +301,18 @@ def codebook_entry(k: int, dim: int, seed: int) -> dict:
 
 
 def link_units(d: Path, units: Sequence[tuple[str, int, Path]], wm: dict[str, str],
-               hard: bool) -> None:
+               hard: bool, row_alpha: frozenset[str] = frozenset()) -> None:
     """Place each unit (module, stage, its file) as the next stage shard of
     `d` -- a hard link (write: the dir owns its shards) or a symlink to the
     file's real path (mask: a pin) -- and add its tensors to the weight map
-    `wm`. Refuses a file holding anything but exactly the unit's tensors
+    `wm` (`row_alpha`: the modules whose units carry a row alpha). Refuses a
+    file holding anything but exactly the unit's tensors
     (mlx_lm loads every model*.safetensors, so an extra tensor would load)
     and a name the map already has. Nothing is ever rewritten."""
     for i, (n, s, f) in enumerate(units):
         shard = STAGES_SHARD.format(i)
         keys = sorted(read_header(f))
-        if keys != sorted(unit_keys(n, s)):
+        if keys != sorted(unit_keys(n, s, n in row_alpha)):
             raise SystemExit(f"REFUSED: {f} holds {keys}, not exactly unit ({n}, stage {s})")
         clash = [k for k in keys if k in wm]
         if clash:
