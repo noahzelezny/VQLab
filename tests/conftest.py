@@ -100,17 +100,34 @@ def lab_dirs(tmp_path, monkeypatch):
     return types.SimpleNamespace(root=tmp_path, **dirs)
 
 
-@pytest.fixture(scope="module")
-def staged_artifact(tmp_path_factory):
-    """A tiny staged qwen3_5_moe artifact (two refinement stages on every
-    expert stack, synthetic_model.tiny_staged_artifact), built on the CPU
-    once per module."""
+def _tiny_staged(tmp_path_factory, name: str, **kw):
+    """synthetic_model.tiny_staged_artifact(**kw), built on the CPU."""
     import mlx.core as mx
 
     from vqlab.selftest import synthetic_model as sm
     device = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
-        return sm.tiny_staged_artifact(tmp_path_factory.mktemp("staged"))
+        return sm.tiny_staged_artifact(tmp_path_factory.mktemp(name), **kw)
     finally:
         mx.set_default_device(device)
+
+
+@pytest.fixture(scope="module")
+def staged_artifact(tmp_path_factory):
+    """A tiny staged qwen3_5_moe artifact (two refinement stages on every
+    expert stack, synthetic_model.tiny_staged_artifact), built on the CPU
+    once per module."""
+    return _tiny_staged(tmp_path_factory, "staged")
+
+
+@pytest.fixture(scope="module")
+def staged_artifact_sz(tmp_path_factory):
+    """staged_artifact over a skip-zero base (its dead rows a row table)."""
+    return _tiny_staged(tmp_path_factory, "staged-sz", skipzero=True)
+
+
+@pytest.fixture(scope="module")
+def staged_artifact_d8(tmp_path_factory):
+    """staged_artifact over a d8-K256 base (widths 256): d8-K256 stages."""
+    return _tiny_staged(tmp_path_factory, "staged-d8", k=256, dim=8, width=256)

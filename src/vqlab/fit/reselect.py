@@ -772,6 +772,15 @@ def unpack_rows(packed: np.ndarray, nsub: int, bits: int) -> np.ndarray:
     return vq_pack.unpack(p, nsub, bits).reshape(p.shape[0], nsub)
 
 
+def code_rows(codes: np.ndarray, nsub: int, k: int) -> np.ndarray:
+    """Stored code rows (packed uint32 words, or one code per entry; any
+    leading shape) of a K-entry codebook -> int64 code ids [R, nsub]."""
+    c = np.asarray(codes)
+    if c.dtype == np.uint32:
+        return unpack_rows(c, nsub, vq_pack.bits_for_k(k)).astype(np.int64)
+    return c.reshape(-1, nsub).astype(np.int64)
+
+
 def by_expert(live: np.ndarray, blocks: np.ndarray,
               fn: Callable[[slice, np.ndarray], np.ndarray]) -> np.ndarray:
     """fn(rows, blocks) over the live rows of `live` [E, OUT] (rows = a slice
@@ -845,14 +854,9 @@ def _reselect_module(a, aix: TensorIndex, vqm: dict, n: str,
         Wn[s], cb, b, rows_per_chunk=a.row_chunk * OUT))
     bc = np.array(base.codes)
     R = codes.shape[0]               # E * OUT, or the live rows
-    if base.codes.dtype == mx.uint32:
-        bits = vq_pack.bits_for_k(K)
-        old = unpack_rows(bc, nsub, bits)
-        new_t = vq_pack.pack(codes.reshape(R, 1, nsub), bits).reshape(bc.shape)
-    else:
-        old = bc.reshape(R, nsub)
-        new_t = codes.reshape(bc.shape).astype(bc.dtype)
-    old = old.astype(np.int64)
+    old = code_rows(bc, nsub, K)
+    new_t = (vq_pack.pack(codes.reshape(R, 1, nsub), vq_pack.bits_for_k(K)).reshape(bc.shape)
+             if bc.dtype == np.uint32 else codes.reshape(bc.shape).astype(bc.dtype))
     j_old = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(
         Wn[s], old[s], cb, b)).sum())
     j_new = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(

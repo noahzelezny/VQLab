@@ -15,7 +15,7 @@ from mlx_lm.models.switch_layers import SwitchLinear
 from vqlab.fit import vq_train
 from vqlab.runtime import vq_pack, vq_switch
 from vqlab.runtime.vq_dense import VQLinear
-from vqlab.selftest import distill_checks
+from vqlab.selftest import distill_checks, stream_check
 from vqlab.selftest import synthetic_model as sm
 
 G = vq_train.Group
@@ -1594,12 +1594,7 @@ def test_skipzero_experts_refuse_latents_and_expert_adapters(tmp_path):
 # ------------------------------------------------------------ stage-alpha
 def _staged(d, mode=None, moved=False):
     m = sm.load_bundled(d)
-    if mode:
-        vq_train.init_stage_alphas(m, mode)
-        for i, (_, mod) in enumerate(vq_train.staged_modules(m) if moved else ()):
-            a = mod[vq_train.STAGE_ALPHA]
-            mod[vq_train.STAGE_ALPHA] = a + 0.1 * mx.random.normal(a.shape, key=mx.random.key(i))
-    return m
+    return stream_check.with_stage_alpha(m, mode, moved) if mode else m
 
 
 def _graph_logits(m, states=None):
@@ -1642,6 +1637,36 @@ def test_stages_off_is_the_base_and_states_are_nested(staged_artifact, tmp_path)
     assert np.array_equal(two, _graph_logits(m))
     # the state is the block's only: closed, every stage serves again
     assert all(mod._stages_on is None for _, mod in vq_train.staged_modules(m))
+
+
+@pytest.mark.parametrize("groups", ["codebooks,scales", "vq-offsets", "codebooks-per-expert"])
+def test_vq_groups_train_a_staged_module_as_its_switch(staged_artifact, groups):
+    """A staged expert stack is a VQSwitchLinear with stages: the VQ groups
+    unfreeze its base tensors as they would the plain switch's, and its spec
+    is a switch's (group from its scales' width)."""
+    m = sm.load_bundled(staged_artifact)
+    paths = vq_train.unfreeze(m, vq_train.parse_groups(groups))
+    mods = vq_train.staged_modules(m)
+    want = {"codebooks": "codebook", "scales": "vq_scales", "vq-offsets": vq_train.OFFSETS,
+            "codebooks-per-expert": vq_train.EXPERT_CODEBOOKS}
+    for name, mod in mods:
+        assert vq_train.is_switch(mod)
+        assert {f"{name}.{want[g]}" for g in groups.split(",")} <= set(paths)
+        assert vq_train.module_spec(mod).group_size == mod.input_dims // mod.vq_scales.shape[-1]
+        assert vq_train.linear_dims(mod)[0] == mod.num_experts
+    assert not any(".stage" in p for p in paths)
+
+
+def test_unfreeze_logs_vq_modules_a_vq_group_leaves_untouched(staged_artifact, caplog):
+    m = sm.load_bundled(staged_artifact)
+    vq_train.init_stage_alphas(m, "scalar")
+    with caplog.at_level("WARNING", logger=vq_train.__name__):
+        vq_train.unfreeze(m, frozenset({G.STAGE_ALPHA}))
+    assert not caplog.records                   # stage-alpha is no VQ tensor group
+    with caplog.at_level("WARNING", logger=vq_train.__name__), \
+            pytest.raises(vq_train.DistillError):
+        vq_train.unfreeze(m, frozenset({G.VQ_LATENT}))
+    assert "trains nothing in 6 of 6 VQ modules" in caplog.text
 
 
 def test_stage_dropout_states_are_nested_seeded_and_reproducible():

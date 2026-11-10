@@ -51,13 +51,17 @@ per staged module, a factor on each refinement stage's output, never an
 artifact tensor (`stage_tensors`). Scalar ([S]) factors are REFOLDED:
 stage k's stored codebook alpha_k * C becomes (codebook * factor_k) in its
 own dtype, so the export is an ordinary staged artifact on the base's
-runtime and an untrained factor (1.0) writes the base's bytes. Row factors
-([S, E, out]) are STORED: {p}.stage{k}.row_alpha in the stage codebook's
-dtype (times any row alpha the base already carries), added to the shard
-holding that module's stage codebooks, with the module's `vq_stages`
-entry marked `row_alpha` (runtime/vq_stage.py ROW ALPHA); the base must be
-bundled with the current vq_stage.py, which serves it. Either way such a
-run is scored from its export, not in place.
+runtime and an untrained factor (1.0) writes the base's bytes; a factor
+closer to 1 than the codebook dtype's resolution writes them too. Row
+factors ([S, E, out]) are STORED: {p}.stage{k}.row_alpha in fp32 (times
+any row alpha the base already carries), added to unit (p, k)'s book shard
+(refine_write.BOOKS_SHARD, beside its codebook), with the module's
+`vq_stages` entry marked `row_alpha` (runtime/vq_stage.py ROW ALPHA); the
+base must be bundled with the current vq_stage.py, which serves it. Either
+way only the units' small book shards are rewritten, never their codes,
+and the export logs how many stored entries differ from the base's (the
+"nothing differs" refusal reads the stored tensors, not the fp32 masters).
+Such a run is scored from its export, not in place.
 
 INIT-FROM. A run started from another run's params (`train --init-from`,
 `start_from`) keeps whole trained values in its snapshots, best and final,
@@ -79,6 +83,7 @@ import logging
 import math
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -157,8 +162,10 @@ def scores_in_place(rec: dict) -> bool:
 def export_write_bytes(run: Path, base: Path | None = None) -> int:
     """Bytes one `export` of `run` writes: every base shard it rewrites
     whole (the ones holding a tuned tensor; materialized, the ones holding a
-    VQ tensor) plus, materialized, every VQ module's dense weight in the
-    model's dtype. Its other shards are symlinks and cost nothing."""
+    VQ tensor; stage-alpha, every unit's book shard) plus, materialized,
+    every VQ module's dense weight in the model's dtype, and a stage-alpha
+    row run's new row alphas (their data; a shard header grows by under a
+    KiB). Its other shards are symlinks and cost nothing."""
     rec = read_json(Path(run) / distill_train.RUN_JSON)
     base = Artifact.open(base or rec["artifact"])
     dense = 0
@@ -176,10 +183,21 @@ def export_write_bytes(run: Path, base: Path | None = None) -> int:
         dense = sum(max(e, 1) * o * i for e, o, i in shapes) * _model_dtype(base).size
     else:
         # a vq-latent's export writes its module's codes, a stage factor the
-        # shard of its module's stage codebooks
-        written = {vq_train.LATENT: "codes", vq_train.STAGE_ALPHA: "stage0.codebook"}
-        keys = {f"{m}.{written[t]}" if t in written else k
-                for k in rec["dtypes"] for m, t in [k.rsplit(".", 1)]}
+        # book shard of every one of its module's units (codebook, row alpha)
+        # (plus, a row run, each unit's new fp32 [E, out] row alpha)
+        staged = base.config.get("vq_stages", {}).get("modules", {})
+        row = rec["config"].get("stage_alpha") == "row"
+        keys = set()
+        for k in rec["dtypes"]:
+            m, t = k.rsplit(".", 1)
+            if t != vq_train.STAGE_ALPHA:
+                keys.add(f"{m}.codes" if t == vq_train.LATENT else k)
+                continue
+            e = base.map("vq_modules")[m]
+            for s in range(int(staged[m]["stages"])):
+                keys.add(refine_write.stage_key(m, s, refine_write.CODEBOOK))
+                if row and refine_write.stage_key(m, s, refine_write.ROW_ALPHA) not in base.index:
+                    dense += int(e["experts"]) * int(e["out"]) * mx.float32.size
     shards = {base.index[k] for k in keys if k in base.index}
     return sum(Path(base.shard_path(f)).stat().st_size for f in shards) + dense
 
@@ -662,46 +680,60 @@ def latent_codes(base: Artifact, params: dict[str, mx.array],
     return out, changed
 
 
-def stage_tensors(base: Artifact, params: dict[str, mx.array]
-                  ) -> tuple[dict[str, mx.array], set[str]]:
+class StageExport(NamedTuple):
+    """What stage_tensors makes of a run's stage factors."""
+    tensors: dict[str, mx.array]    # the params, each stage_alpha replaced
+    rows: set[str]                  # the modules given row alphas
+    moved: dict[str, int]           # module -> stored entries that differ from the base's
+    entries: dict[str, int]         # module -> stored entries written
+
+
+def stage_tensors(base: Artifact, params: dict[str, mx.array]) -> StageExport:
     """`params` with every `<module>.stage_alpha` replaced by the stage
     tensors it becomes (module docstring, STAGE ALPHA): refolded stage
-    codebooks for a scalar factor, row alphas for a row one -> (the tensors,
-    the modules given row alphas)."""
+    codebooks for a scalar factor, fp32 row alphas for a row one, each
+    counted against what the base stores (its codebook; its row alpha, or
+    ones)."""
     out, rows = dict(params), set()
+    moved: dict[str, int] = {}
+    entries: dict[str, int] = {}
     for key in sorted(k for k in params if k.rsplit(".", 1)[-1] == vq_train.STAGE_ALPHA):
         m, alpha = key.rsplit(".", 1)[0], out.pop(key).astype(mx.float32)
+        moved[m] = entries[m] = 0
         for k in range(alpha.shape[0]):
-            bkey = refine_write.stage_key(m, k, "codebook")
-            book = _base_tensor(base, bkey)
+            bkey = refine_write.stage_key(m, k, refine_write.CODEBOOK)
             if alpha.ndim == 1:
-                out[bkey] = (book.astype(mx.float32)
-                                                 * alpha[k]).astype(book.dtype)
-                continue
-            rkey = refine_write.stage_key(m, k, refine_write.ROW_ALPHA)
-            row = alpha[k]
-            if rkey in base.index:
-                row = row * _base_tensor(base, rkey).astype(mx.float32)
-            out[rkey] = row.astype(book.dtype)
-            rows.add(m)
-    return out, rows
+                old = _base_tensor(base, bkey)
+                new = (old.astype(mx.float32) * alpha[k]).astype(old.dtype)
+                key_k = bkey
+            else:
+                key_k = refine_write.stage_key(m, k, refine_write.ROW_ALPHA)
+                old = (_base_tensor(base, key_k).astype(mx.float32) if key_k in base.index
+                       else mx.ones(alpha[k].shape, dtype=mx.float32))
+                new = alpha[k] * old
+                rows.add(m)
+            out[key_k] = new
+            moved[m] += int(mx.sum(new != old).item())
+            entries[m] += new.size
+    return StageExport(out, rows, moved, entries)
 
 
 def write_row_alphas(base: Artifact, out: Path, new: dict[str, mx.array],
                      rows: set[str]) -> None:
     """Write the NEW dir `out`: `base` with `new`'s tensors (stage tensors
-    among them) in place, each new row alpha added to the shard holding its
-    module's stage codebooks, the index and the `vq_stages` entries of
-    `rows` amended. Refuses a base whose model.py does not end with the
-    current vq_stage.py (it could not serve a row alpha)."""
+    among them) in place, each new row alpha added to its unit's book shard
+    (the one holding that unit's codebook), the index and the `vq_stages`
+    entries of `rows` amended. Refuses a base whose model.py does not end
+    with the current vq_stage.py (it could not serve a row alpha)."""
     from vqlab.core.artifacts import staged_bundle
     if not staged_bundle.split((base.dir / "model.py").read_text())[1]:
         raise DistillError(f"{base.dir}/model.py is not bundled with the current "
                            f"runtime/vq_stage.py, which serves row alphas; rebundle the "
                            f"base (vqlab bundle moe) and train on it")
-    # a new row alpha goes beside its stage codebook ({p}.stage{k}.codebook)
-    added = {k: base.index[f"{k.rsplit('.', 1)[0]}.codebook"]
-             for k in new if k not in base.index}
+    staged = base.config["vq_stages"]["modules"]
+    added = {rkey: base.index[refine_write.stage_key(m, s, refine_write.CODEBOOK)]
+             for m in rows for s in range(int(staged[m]["stages"]))
+             if (rkey := refine_write.stage_key(m, s, refine_write.ROW_ALPHA)) not in base.index}
     by_shard: dict[str, list[str]] = {}
     for k, shard in added.items():
         by_shard.setdefault(shard, []).append(k)
@@ -716,8 +748,30 @@ def write_row_alphas(base: Artifact, out: Path, new: dict[str, mx.array],
     write_index(out, {**base.index, **added})
     cfg = json.loads(json.dumps(base.config))
     for m in rows:
-        cfg["vq_stages"]["modules"][m]["row_alpha"] = True
+        cfg["vq_stages"]["modules"][m][refine_write.ROW_ALPHA] = True
     write_config(out, cfg)
+
+
+def _unchanged(kept: Iterable[str], new: dict[str, mx.array], init: dict[str, mx.array],
+               dtypes: dict, moved: dict[str, int]) -> list[str]:
+    """The tuned params that store the base's values: a stage factor judged
+    by the stage tensors it writes (`moved`, rounded to their dtype), not by
+    its fp32 master; any other by its storage cast."""
+    return [k for k in kept if (moved[k.rsplit(".", 1)[0]] == 0
+                                if k.rsplit(".", 1)[-1] == vq_train.STAGE_ALPHA
+                                else mx.array_equal(new[k], init[k].astype(dtypes[k])).item())]
+
+
+def _record_stage_moves(staged: StageExport, modules: dict, log: Callable[[str], None]
+                        ) -> None:
+    """Each stage factor's stored entries that differ from the base's, into
+    the build record's `modules` and one log line."""
+    for m, n in staged.moved.items():
+        modules.setdefault(f"{m}.{vq_train.STAGE_ALPHA}", {})["stored_changed_vs_base"] = n
+    if staged.moved:
+        log(f"stage-alpha: {sum(staged.moved.values()):,} of {sum(staged.entries.values()):,} "
+            f"stored stage entries differ from the base's, in "
+            f"{sum(1 for v in staged.moved.values() if v)} of {len(staged.moved)} modules")
 
 
 def _model_dtype(base: Artifact) -> mx.Dtype:
@@ -772,14 +826,16 @@ def export(run: Path, out: Path, step: int, ap: argparse.ArgumentParser,
                    "max_abs_init": float(mx.max(mx.abs(init[k])).item()),
                    "max_abs_tuned": float(mx.max(mx.abs(new[k].astype(mx.float32))).item())}
                for k in sorted(kept)}
-    unchanged = [k for k in kept if mx.array_equal(new[k], init[k].astype(dtypes[k])).item()]
+    staged = stage_tensors(Artifact.open(base), new)
+    new, rows = staged.tensors, staged.rows
+    unchanged = _unchanged(kept, new, init, dtypes, staged.moved)
+    _record_stage_moves(staged, modules, log)
     # a run started --init-from another holds values its start already had;
     # nothing equal to the start is still a change from the base
-    if len(unchanged) == len(new) and not plain and not coded and "init_from" not in rec:
+    if len(unchanged) == len(final) and not plain and not coded and "init_from" not in rec:
         raise DistillError("after rounding to the storage dtype no tuned tensor differs "
                            "from the base; nothing to write")
     new, switched = latent_codes(Artifact.open(base), new, coded)
-    new, rows = stage_tensors(Artifact.open(base), new)
     if switched:
         log(f"vq-latent: {len(switched)} modules re-coded, "
             f"{sum(switched.values()) / len(switched):.4%} of codes switched on average")

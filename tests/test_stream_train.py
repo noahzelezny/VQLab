@@ -881,8 +881,8 @@ def _stage_setup(root, staged):
     return Targets.load(cache), Targets.load(cache / "valid")
 
 
-def _train_stages(staged, tg, canary, run, stream, mode, steps=4):
-    cfg = T.TrainConfig(groups=STAGE, steps=steps, lr=3e-2, ckpt_every=2, eval_every=2,
+def _train_stages(staged, tg, canary, run, stream, mode, steps=4, lr=3e-2):
+    cfg = T.TrainConfig(groups=STAGE, steps=steps, lr=lr, ckpt_every=2, eval_every=2,
                         canary_stop=False, stream=stream, grad_checkpoint=False,
                         stage_alpha=mode, stage_dropout=0.5)
     run.mkdir(exist_ok=True)
@@ -895,14 +895,26 @@ def _train_stages(staged, tg, canary, run, stream, mode, steps=4):
     return model
 
 
+def _rewritten_bytes(out):
+    """Bytes of the shards an export wrote (its other shards are symlinks)."""
+    return sum(f.stat().st_size for f in out.glob("*.safetensors") if not f.is_symlink())
+
+
+STAGED_BASES = ["staged_artifact", "staged_artifact_sz", "staged_artifact_d8"]
+
+
+@pytest.mark.parametrize("kind", STAGED_BASES)
 @pytest.mark.parametrize("mode", vq_train.STAGE_ALPHA_MODES)
-def test_stage_alpha_loops_drop_stages_stream_and_export(staged_artifact, tmp_path,
-                                                         monkeypatch, mode):
-    """stage-alpha under stage dropout through the one loop: resident and
-    disk equal the in-memory loop, the factors moved, the base-only canary
-    is logged at step 0, and the export (refolded codebooks,
-    or stored row alphas the runtime applies) loads through its own bundle
-    and computes what the tuned model computes."""
+def test_stage_alpha_loops_drop_stages_stream_and_export(request, tmp_path, monkeypatch,
+                                                         mode, kind):
+    """stage-alpha under stage dropout through the one loop, on a plain, a
+    skip-zero and a d8-K256 base: resident and disk equal the in-memory
+    loop, the factors moved, the base-only canary is logged at step 0, the
+    export rewrites exactly the shards export_write_bytes priced (the units'
+    book shards, never their codes), and it (refolded codebooks, or stored
+    fp32 row alphas the runtime applies) loads through its own bundle and
+    computes what the tuned model computes."""
+    staged_artifact = request.getfixturevalue(kind)
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     tg, canary = _stage_setup(tmp_path, staged_artifact)
     runs = {m: tmp_path / (m or "memory") for m in ("", "resident", "disk")}
@@ -917,11 +929,21 @@ def test_stage_alpha_loops_drop_stages_stream_and_export(staged_artifact, tmp_pa
     assert [(x["step"], x["stages_on"]) for x in lines] == [(0, 0)]
     assert lines[0]["kl"][0] > 0
 
-    assert distill_export.export_write_bytes(runs[""]) > 0
+    priced = distill_export.export_write_bytes(runs[""])
     out = tmp_path / "export"
     assert distill.main(["export", "--run", str(runs[""]), "--out", str(out)]) == 0
+    written = _rewritten_bytes(out)
+    books = {f for f in out.glob("*.safetensors") if not f.is_symlink()}
+    assert books and all(f.name.startswith("model-refine-books-") for f in books)
+    if mode == "scalar":
+        assert written == priced
+    else:                                 # + each book shard's header growth
+        assert 0 <= written - priced < 1024 * len(books)
     vs = json.loads((out / "config.json").read_text())["vq_stages"]["modules"]
     assert all(e.get("row_alpha", False) == (mode == "row") for e in vs.values())
+    if mode == "row":
+        ra = {k: v for k, v in mx.load(str(next(iter(books)))).items() if "row_alpha" in k}
+        assert ra and all(v.dtype == mx.float32 for v in ra.values())
     exported = sm.load_bundled(out)
     model.update(tree_unflatten(list(ref.items())))
     ids = mx.array([[1, 2, 3, 4, 5, 6]])
@@ -934,3 +956,92 @@ def test_stage_alpha_loops_drop_stages_stream_and_export(staged_artifact, tmp_pa
         was = np.array(base(ids).astype(mx.float32))
     # the stored factors are rounded to the stage codebook's dtype
     assert np.abs(got - want).max() < 0.1 * np.abs(was - want).max()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", STAGED_BASES)
+@pytest.mark.parametrize("mode", vq_train.STAGE_ALPHA_MODES)
+def test_stage_alpha_export_serves_through_the_runtime_call(request, tmp_path, monkeypatch,
+                                                            mode, kind):
+    """The export's runtime forward (vq_stage's __call__ over the Metal
+    kernels, row alphas applied after them) computes what the training
+    graph computes on the same export."""
+    staged = request.getfixturevalue(kind)
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    tg, canary = _stage_setup(tmp_path, staged)
+    run = tmp_path / "memory"
+    _train_stages(staged, tg, canary, run, "", mode, steps=2)
+    out = tmp_path / "export"
+    assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
+    exported = sm.load_bundled(out)
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    served = np.array(exported(ids).astype(mx.float32))
+    with vq_train.train_graph(exported, checkpoint_layers=False):
+        graph = np.array(exported(ids).astype(mx.float32))
+    assert np.abs(served - graph).max() <= 2e-2 * np.abs(graph).max()
+
+
+def test_stage_dropout_run_resumes_equal_to_uninterrupted(staged_artifact, tmp_path):
+    """A stage-dropout run stopped at step 2 and resumed draws the same
+    stage states (seeded by step) and ends where the whole run ends."""
+    tg, canary = _stage_setup(tmp_path, staged_artifact)
+    for stream in ("", "disk"):
+        whole, split = tmp_path / f"whole{stream}", tmp_path / f"split{stream}"
+        _train_stages(staged_artifact, tg, canary, whole, stream, "scalar", steps=4)
+        _train_stages(staged_artifact, tg, canary, split, stream, "scalar", steps=2)
+        _train_stages(staged_artifact, tg, canary, split, stream, "scalar", steps=4)
+        assert T.State.read(split).step == 4
+        assert _equal(_final(whole), _final(split))
+
+
+def test_stage_alpha_init_from_starts_at_the_source_factors(staged_artifact, tmp_path):
+    """`--init-from` a scalar stage-alpha run: the new run's step-0 factors
+    are the source's final ones; a row run cannot start from scalar ones."""
+    tg, canary = _stage_setup(tmp_path, staged_artifact)
+    source = tmp_path / "source"
+    _train_stages(staged_artifact, tg, canary, source, "", "scalar", steps=2)
+    for mode in vq_train.STAGE_ALPHA_MODES:
+        cfg = T.TrainConfig(groups=STAGE, steps=0, stage_alpha=mode)
+        model = stream_check.with_stage_alpha(sm.load_bundled(staged_artifact), mode)
+        if mode == "row":
+            with pytest.raises(DistillError, match="not this run's"):
+                distill_export.start_from(str(source), staged_artifact, cfg,
+                                          T.flat_trainable(model))
+            continue
+        start, rec = distill_export.start_from(str(source), staged_artifact, cfg,
+                                               T.flat_trainable(model))
+        assert _equal(start, _final(source)) and rec["groups"] == ["stage-alpha"]
+        run = tmp_path / "continued"
+        run.mkdir()
+        T.train(model, tg, run, cfg, [], lambda *_: None, start=start)
+        assert _equal(T.initial_params(run), _final(source))
+
+
+def test_disk_page_out_releases_the_stage_modules(staged_artifact, tmp_path):
+    """A paged-out layer's staged modules hold no per-stage module (and so no
+    evaluated stage array): weights_out clears the cache a forward built."""
+    model = stream_check.with_stage_alpha(sm.load_bundled(staged_artifact), "scalar")
+    ids = mx.array([[1, 2, 3]])
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        mx.eval(model(ids))
+    staged = vq_train.staged_modules(model)
+    assert staged and all(m._stage_cache is not None for _, m in staged)
+    pages = S.DiskPages(model, staged_artifact, tmp_path / "pages", False)
+    for i in range(len(pages.layers)):
+        pages.weights_out(i)
+    assert all(m._stage_cache is None for _, m in staged)
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        mx.eval(model(ids))                     # paged back in by the forward's reads
+
+
+def test_a_stage_alpha_run_that_rounds_away_is_refused(staged_artifact, tmp_path, monkeypatch):
+    """Factors that moved by less than the fp16 codebook's resolution store
+    the base's bytes: the export refuses (judged on the stored tensors, not
+    the fp32 masters, which did move)."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    tg, canary = _stage_setup(tmp_path, staged_artifact)
+    run = tmp_path / "tiny"
+    _train_stages(staged_artifact, tg, canary, run, "", "scalar", steps=2, lr=1e-7)
+    assert any(float(mx.max(mx.abs(v - 1)).item()) > 0 for v in _final(run).values())
+    with pytest.raises(SystemExit, match="no tuned tensor differs"):
+        distill.main(["export", "--run", str(run), "--out", str(tmp_path / "export")])

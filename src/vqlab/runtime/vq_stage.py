@@ -27,8 +27,9 @@
 #
 # ROW ALPHA (opt-in per module: its entry's `row_alpha: true`, written by
 # `vqlab fit distill export` of a `--train stage-alpha --stage-alpha row`
-# run). Stage k may carry {p}.stage{k}.row_alpha [E, out] in the base
-# codebook's dtype: one factor per (expert, output row), applied to that
+# run). Stage k may carry {p}.stage{k}.row_alpha [E, out] in fp32 (a
+# trained factor near 1.0 moves less than a 16-bit ulp): one factor per
+# (expert, output row), applied to that
 # stage's OUTPUT (an elementwise multiply on y in fp32, `row_scaled`), so
 # no kernel changes. An all-ones row alpha is bit-identical to none.
 #
@@ -46,9 +47,26 @@
 # shim's path helpers as arguments, and must not carry a `from __future__`
 # line (illegal mid-file).
 #
-# NOT SUPPORTED: a tensor-parallel split of a staged module (exo's in-place
-# shard of codes/vq_scales would cut the stage codes' words differently).
+# LOADED, NOT PLACEHOLDER. Each stage's tensors sit in a `StageTensors`
+# dict that records which of them an assignment replaced (a load, an
+# update, a page-in); a float placeholder is NaN-filled, so a dtype cast of
+# one (a new array, but still NaN) is refused too. `set_stages(n)` serves a
+# different prefix live: stages above n are dropped, new ones arrive as
+# placeholders to load.
+#
+# NOT SUPPORTED, AND REFUSED: a tensor-parallel split of a staged module
+# (exo's in-place shard of codes/vq_scales would cut the stage codes' words
+# differently). The model refuses a base the shim built for a shard
+# (`_vq_sharded`, `_vq_sz_shard_args`), and a call refuses stage codes whose
+# rows no longer match the base's scales.
 import mlx.core as mx
+
+# the staged class's name (vqlab's trainers dispatch on it) and one stage's
+# tensors, {p}.stage{k}.<name>; fit/refine_write.py spells the stored keys
+# and tests/test_vq_stage.py holds the two spellings equal
+STAGED_SWITCH = "VQStagedSwitchLinear"
+STAGE_TENSORS = ("codes", "codebook")
+ROW_ALPHA = "row_alpha"
 
 # A d8 stage codebook is SERVED zero-padded to 2048 rows (in memory only;
 # stored k x 8; codes unchanged; 2048 * 8 * 2 B = 32 KiB per stage).
@@ -93,6 +111,31 @@ def row_scaled(t, row_alpha, indices):
     return t * a.reshape(*indices.shape, *([1] * (t.ndim - lead - 1)), a.shape[-1])
 
 
+class StageTensors(dict):
+    """One stage's tensors, recording which an assignment replaced: a load
+    (or update, or page-in) assigns a new array; set_dtype re-assigns an
+    integer tensor as itself, which does not count."""
+
+    def __init__(self, placeholders):
+        super().__init__(placeholders)
+        self.assigned = set()
+
+    def __setitem__(self, key, value):
+        if value is not self.get(key):
+            self.assigned.add(key)
+        super().__setitem__(key, value)
+
+
+def unloaded(st):
+    """The tensors of stage dict `st` still at (or cast from) a placeholder:
+    never assigned, or a float holding NaN. A plain dict (a whole stage
+    assigned at once) counts as assigned."""
+    never = [k for k in st if isinstance(st, StageTensors) and k not in st.assigned]
+    nan = [k for k, v in st.items() if k not in never
+           and mx.issubdtype(v.dtype, mx.floating) and mx.any(mx.isnan(v)).item()]
+    return never + nan
+
+
 def staged_switch(switch_cls):
     """The staged form of `switch_cls` (VQSwitchLinear): same base tensors at
     the same names, plus stage{k}.codes / stage{k}.codebook per stage."""
@@ -103,29 +146,50 @@ def staged_switch(switch_cls):
             """A staged module over `base`'s tensors with `n_stages`
             placeholder stages of a k x dim codebook (the base codebook's
             dtype), codes packed at pack_bits; `row_alpha`: each stage also
-            holds a placeholder [E, out] row alpha (ROW ALPHA)."""
+            holds a placeholder [E, out] fp32 row alpha (ROW ALPHA)."""
             if not pack_bits:
                 raise ValueError("stage codes are always packed (pack_bits > 0)")
             rt = base["row_table"] if base.skipzero else None
             m = cls(base["codes"], base["codebook"], base["vq_scales"],
                     group_size=base.group_size, pack_bits=base.pack_bits,
                     in_features=base._in_features, row_table=rt)
-            shape = stage_code_shape(tuple(base["vq_scales"].shape[:-1]),
-                                     base.input_dims, dim, pack_bits)
-            held = []
-            for s in range(n_stages):
-                st = {"codes": mx.zeros(shape, dtype=mx.uint32),
-                      "codebook": mx.zeros((k, dim), dtype=base["codebook"].dtype)}
-                if row_alpha:
-                    st["row_alpha"] = mx.zeros((base.num_experts, base.output_dims),
-                                               dtype=base["codebook"].dtype)
-                setattr(m, f"stage{s}", st)
-                held += list(st.values())
-            m.stage_pack_bits = pack_bits
-            m.n_stages = n_stages
-            object.__setattr__(m, "_stage_placeholders", held)
+            m.stage_pack_bits, m.stage_k, m.stage_dim = pack_bits, k, dim
+            m.stage_row_alpha = bool(row_alpha)
+            m.n_stages = 0
             m.freeze()
+            m.set_stages(n_stages)
             return m
+
+        def _placeholder(self):
+            shape = stage_code_shape(tuple(self["vq_scales"].shape[:-1]),
+                                     self.input_dims, self.stage_dim, self.stage_pack_bits)
+            nan = float("nan")
+            st = {"codes": mx.zeros(shape, dtype=mx.uint32),
+                  "codebook": mx.full((self.stage_k, self.stage_dim), nan,
+                                      dtype=self["codebook"].dtype)}
+            if self.stage_row_alpha:
+                st[ROW_ALPHA] = mx.full((self.num_experts, self.output_dims), nan,
+                                        dtype=mx.float32)
+            return StageTensors(st)
+
+        def set_stages(self, n):
+            """Serve stages 0..n-1 (always a prefix): stages above n are
+            dropped, stages added arrive as frozen placeholders a load must
+            fill before a call serves them."""
+            if n < 0:
+                raise ValueError(f"vq_stages: {n} stages")
+            for s in range(n, self.n_stages):
+                del self[f"stage{s}"]
+            for s in range(self.n_stages, n):
+                setattr(self, f"stage{s}", self._placeholder())
+                self.freeze(recurse=False, keys=[f"stage{s}"])
+            self.n_stages = n
+            self.clear_stage_cache()
+
+        def clear_stage_cache(self):
+            """Drop the per-stage modules (and their references to every
+            stage array): a paged-out layer keeps nothing resident."""
+            object.__setattr__(self, "_stage_cache", None)
 
         def _stage_arrays(self):
             out = []
@@ -138,16 +202,25 @@ def staged_switch(switch_cls):
             a load replaces any of them); kept outside the module tree, so
             parameters() and saving see exactly the stored tensors."""
             stages = self._stage_arrays()
-            if any(a is b for a, b in zip(stages, self._stage_placeholders)):
-                raise RuntimeError(
-                    "vq_stages: a stage tensor of this module was never loaded "
-                    "(still its placeholder); refusing to serve the base alone")
             arrays = [self["vq_scales"]] + ([self["row_table"]] if self.skipzero
                                             else []) + stages
             cached = getattr(self, "_stage_cache", None)
             if cached is not None and len(cached[0]) == len(arrays) and all(
                     a is b for a, b in zip(cached[0], arrays)):
                 return cached[1]
+            rows = tuple(self["vq_scales"].shape[:-1])
+            for s in range(self.n_stages):
+                st = self[f"stage{s}"]
+                bad = unloaded(st)
+                if bad:
+                    raise RuntimeError(
+                        f"vq_stages: stage{s}.{bad[0]} of this module was never "
+                        "loaded (still its placeholder); refusing to serve the base alone")
+                if tuple(st["codes"].shape[:-1]) != rows:
+                    raise RuntimeError(
+                        f"vq_stages: stage{s}'s codes cover rows {st['codes'].shape[:-1]}, "
+                        f"the base's scales {rows} (a tensor-parallel split of a staged "
+                        "module is not supported)")
             rt = self["row_table"] if self.skipzero else None
             mods = [switch_cls(self[f"stage{s}"]["codes"],
                                served_codebook(self[f"stage{s}"]["codebook"]),
@@ -165,7 +238,7 @@ def staged_switch(switch_cls):
             acc = y.astype(mx.float32)
             for s, st in enumerate(self._stage_modules()):
                 t = st(x, indices, sorted_indices).astype(mx.float32)
-                ra = self[f"stage{s}"].get("row_alpha")
+                ra = self[f"stage{s}"].get(ROW_ALPHA)
                 acc = acc + (t if ra is None else row_scaled(t, ra, indices))
             return acc.astype(y.dtype)
 
@@ -184,15 +257,20 @@ def staged_model(model_cls, cfg, switch_cls, reach, attach):
     class Model(model_cls):
         def __init__(self, args):
             super().__init__(args)
+            sharded = getattr(self, "_vq_sz_shard_args", None) is not None
             for path, m in stages["modules"].items():
                 obj, leaf = reach(self, path)
                 base = getattr(obj, leaf)
                 if not isinstance(base, switch_cls):
                     raise TypeError(f"vq_stages: {path} is a "
                                     f"{type(base).__name__}, not a VQ expert stack")
+                if sharded or getattr(base, "_vq_sharded", None) is not None:
+                    raise NotImplementedError(
+                        f"vq_stages: {path} was built for a tensor-parallel shard; "
+                        "a staged module cannot be split (serve it on one box)")
                 book = books[m["codebook"]]
                 attach(obj, leaf, staged_cls.from_base(
                     base, int(m["stages"]), int(book["k"]), int(book["dim"]),
-                    int(m["pack_bits"]), bool(m.get("row_alpha", False))))
+                    int(m["pack_bits"]), bool(m.get(ROW_ALPHA, False))))
 
     return Model

@@ -437,36 +437,42 @@ STAGED_HIDDEN = STAGED_MOE_INTER = 128
 
 
 def tiny_staged_artifact(root: pathlib.Path, layers: int = 2, stages: int = 2,
-                         skipzero: bool = False) -> pathlib.Path:
-    """A bundled tiny qwen3_5_moe VQ base (d4-K16; `skipzero`: its dead rows
-    as a row table) with `stages` refinement stages on every expert stack,
-    fitted by `fit refine write` against a differently seeded teacher of its
-    shape -> the staged artifact dir (root/"staged"). CPU only."""
+                         skipzero: bool = False, k: int = 16, dim: int = 4,
+                         width: int = STAGED_HIDDEN) -> pathlib.Path:
+    """A bundled tiny qwen3_5_moe VQ base (d`dim`-K`k`, default d4-K16;
+    `skipzero`: its dead rows as a row table) with `stages` refinement
+    stages on every expert stack (the stage geometry refine_write picks for
+    it: d8-K256 on a d8 base), fitted by `fit refine write` against a
+    differently seeded teacher of its shape -> the staged artifact dir
+    (root/"staged"). `width` is the hidden and MoE widths: a d8 base wants
+    256, whose in/8 subvectors fill whole 32-code pack blocks (the training
+    graph's unpack reads whole blocks only). CPU only; written under `root`
+    wherever it is (the write's storage check is its command line's, not
+    this fixture's)."""
     from mlx.utils import tree_flatten
 
     from vqlab.bundle import add_model_file
     from vqlab.fit import refine_write
-    width = {"hidden": STAGED_HIDDEN, "moe_inter": STAGED_MOE_INTER}
-    model, entries = tiny_dead_row_moe(layers=layers, group=64, **width)
-    cfg = {**hybrid_moe_config(layers, **width), "quantization": SZ_AFFINE}
+    widths = {"hidden": width, "moe_inter": width}
+    model, entries = tiny_dead_row_moe(layers=layers, k=k, dim=dim, group=64, **widths)
+    cfg = {**hybrid_moe_config(layers, **widths), "quantization": SZ_AFFINE}
     if skipzero:
         base = save_tiny_skipzero_artifact(model, entries, root / "base")
         write_json(base / "config.json", {**read_json(base / "config.json"), **cfg})
     else:
         base = save_tiny_moe_artifact(model, entries, root / "base", cfg)
-    if add_model_file.main(["--artifact", str(base), "--k", "16", "--dim", "4",
+    if add_model_file.main(["--artifact", str(base), "--k", str(k), "--dim", str(dim),
                             "--group", "64"]):
         raise RuntimeError("bundling the tiny staged base failed")
     teacher = root / "teacher"
     teacher.mkdir()
-    t = tiny_hybrid_moe_lm(seed=3, layers=layers, hidden=STAGED_HIDDEN,
-                           moe_inter=STAGED_MOE_INTER)
+    t = tiny_hybrid_moe_lm(seed=3, layers=layers, **widths)
     mx.save_safetensors(str(teacher / "model.safetensors"), dict(tree_flatten(t.parameters())))
-    write_json(teacher / "config.json", hybrid_moe_config(layers, **width))
+    write_json(teacher / "config.json", hybrid_moe_config(layers, **widths))
     out = root / "staged"
-    if refine_write.main(["--artifact", str(base), "--target", str(teacher), "--out", str(out),
-                          "--layers", f"0-{layers - 1}", "--stages", str(stages),
-                          "--expert-chunk", "2", "--allow-any-out"]):
+    if refine_write.write(refine_write.parse_args(
+            ["--artifact", str(base), "--target", str(teacher), "--out", str(out),
+             "--layers", f"0-{layers - 1}", "--stages", str(stages), "--expert-chunk", "2"])):
         raise RuntimeError("fit refine write on the tiny staged base failed")
     return out
 

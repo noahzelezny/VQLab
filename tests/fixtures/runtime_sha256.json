@@ -1,7 +1,7 @@
 {
  "_doc": "sha256 of every shipped runtime file (tests/test_runtime_frozen.py).",
  "sha256": {
-  "CONTEXT.md": "0987bebe9a6dc0aad954fa630bd6de6087d33cc5f2f9d20d6e86909ba047bad7",
+  "CONTEXT.md": "ec1979e96d9d7eaeb6b51e4715564d7b84ff08fd096ba5bb220900d619ebcada",
   "__init__.py": "e16b31132d06284b02c5ea38c856a9440c29e7fa2a504b710078212f83024890",
   "arch_resolve.py": "1eadf85416c3c03727318780e13852b8220c4bdad0e85f0b613b473478224e1f",
   "dense_shim.py": "1d4d348933931e47d89ecdac99d5fc961600a6f760b2f0df6c54b16ea2a83aa8",
@@ -19,7 +19,7 @@
   "runtime_profile.py": "1a2fe9db680e2d97ae7b3fae7553762cffb9bb32c9d5e512dbda4593083b62fe",
   "vq_dense.py": "49b9c4cf3593c7ad506b94f1c832d4a10734c5792e7ed24818b84d0c7f976240",
   "vq_pack.py": "a6b75db8d1969b3d5995d53ec075d0c267f469324f9e93d0de0a5d4dbd274d29",
-  "vq_stage.py": "466b2691fe5c6f17095b0c3800b5c0dc958862c65a60ea8fb28de498ce0078b4",
+  "vq_stage.py": "d09416faacb5893d7b4a83b1318a499540e1e6e528a6d3a2ae563d77954db422",
   "vq_switch.py": "defdec40bcfe6d71b1648eb6de078c4610b86fea5e741ca36f15b7f7c926632d"
  }
 }

@@ -1,6 +1,6 @@
 """fit/refine_mask.py: a pin of a subset of refinement-stage units, and one
 composed from two writes over one base, on the tiny qwen3_5_moe of
-test_fit_refine_write. A mask must BE a fresh write of its subset: same
+test_refine_write. A mask must BE a fresh write of its subset: same
 config, model.py, index keys and stage bytes; every shard a symlink."""
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from test_fit_refine_write import LAYERS, _base, _loaded, _teacher
+from test_refine_write import LAYERS, _base, _loaded, _teacher
 
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.fit import refine_mask, refine_write
@@ -21,13 +21,23 @@ from vqlab.util.fs import read_json, write_json
 def _write(base: Path, teacher: Path, out: Path, layers: str, stages: int, *extra: str) -> Path:
     assert refine_write.main(["--artifact", str(base), "--target", str(teacher),
                               "--out", str(out), "--layers", layers, "--stages", str(stages),
-                              "--expert-chunk", "2", "--allow-any-out", *extra]) == 0
+                              "--expert-chunk", "2", *extra]) == 0
     return out
 
 
 @pytest.fixture(scope="module")
-def writes(tmp_path_factory):
+def storage(tmp_path_factory):
+    """This module's configured storage: one scratch root for every write
+    and pin (the commands refuse an --out outside it)."""
     root = tmp_path_factory.mktemp("mask")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VQLAB_SCRATCH", str(root))
+        yield root
+
+
+@pytest.fixture(scope="module")
+def writes(storage):
+    root = storage
     base, teacher = _base(root, False), _teacher(root)
     return {"root": root, "base": base, "teacher": teacher,
             "full": _write(base, teacher, root / "full", f"0-{LAYERS - 1}", 2),
@@ -36,7 +46,7 @@ def writes(tmp_path_factory):
 
 def _mask(root: Path, name: str, *argv: str) -> Path:
     out = root / name
-    assert refine_mask.main([*argv, "--out", str(out), "--allow-any-out"]) == 0
+    assert refine_mask.main([*argv, "--out", str(out)]) == 0
     return out
 
 
@@ -78,21 +88,22 @@ def test_mask_of_every_unit_is_the_source(writes):
 
 
 def _with_row_alphas(src: Path, out: Path) -> Path:
-    """`src` as a stage-alpha row export lays it out: every unit shard also
-    holds its stage's row alpha, every staged module marked `row_alpha`."""
+    """`src` as a stage-alpha row export lays it out: every unit's book shard
+    also holds its stage's row alpha, every staged module marked `row_alpha`."""
     a = Artifact(src)
     out.mkdir()
     for f in src.iterdir():
-        if f.name.startswith("model-refine-stages-") or f.name in (
+        if f.name.startswith("model-refine-books-") or f.name in (
                 "config.json", "model.safetensors.index.json"):
             continue
         (out / f.name).symlink_to(f.resolve())
     idx = dict(a.index)
-    for shard in sorted({v for k, v in a.index.items() if ".stage" in k}):
+    for shard in sorted({v for k, v in a.index.items() if k.endswith(".codebook")
+                         and refine_write.is_stage_key(k)}):
         tens = dict(mx.load(str(src / shard)))
         m, rest = next(iter(tens)).rsplit(".stage", 1)
         rkey = refine_write.stage_key(m, int(rest.split(".")[0]), refine_write.ROW_ALPHA)
-        tens[rkey] = mx.ones((2, 3), dtype=mx.float16)
+        tens[rkey] = mx.ones((2, 3), dtype=mx.float32)
         mx.save_safetensors(str(out / shard), tens, metadata={"format": "mlx"})
         idx[rkey] = shard
     write_json(out / "model.safetensors.index.json", {"metadata": {}, "weight_map": idx})
@@ -147,7 +158,7 @@ def test_compose_two_writes_over_one_base(writes):
 def test_refuses_bad_units(writes, argv, match):
     with pytest.raises(SystemExit, match=match):
         refine_mask.main(["--source", str(writes["full"]), *argv,
-                          "--out", str(writes["root"] / "never"), "--allow-any-out"])
+                          "--out", str(writes["root"] / "never")])
     assert not (writes["root"] / "never").exists()
 
 
@@ -156,7 +167,27 @@ def test_refuses_a_stage_without_the_stages_before_it(tmp_path, writes):
     plan.write_text(json.dumps([{"layers": "0", "stages": [2]}]))
     with pytest.raises(SystemExit, match=r"without stage\(s\) \[1\]"):
         refine_mask.main(["--source", str(writes["full"]), "--plan", str(plan),
-                          "--out", str(tmp_path / "never"), "--allow-any-out"])
+                          "--out", str(writes["root"] / "never")])
+
+
+def test_refuses_an_out_outside_the_configured_storage(tmp_path, writes):
+    with pytest.raises(SystemExit, match="outside the configured storage"):
+        refine_mask.main(["--source", str(writes["full"]), "--layers", "0", "--stages", "1",
+                          "--out", str(tmp_path / "never")])
+
+
+def test_refuses_a_source_whose_model_py_is_stale(writes):
+    """A source whose model.py does not end with the current vq_stage.py
+    (rebundled before a runtime change) is refused, nothing written."""
+    root = writes["root"]
+    stale = _mask(root, "stale", "--source", str(writes["full"]),
+                  "--layers", f"0-{LAYERS - 1}", "--stages", "2")
+    text = (stale / "model.py").read_text()
+    (stale / "model.py").write_text(text.replace("acc = acc + ", "acc = acc - "))
+    with pytest.raises(SystemExit, match="rebundle it first"):
+        refine_mask.main(["--source", str(stale), "--layers", "0", "--stages", "1",
+                          "--out", str(root / "never")])
+    assert not (root / "never").exists()
 
 
 def test_refuses_sources_that_disagree(writes):
@@ -172,12 +203,13 @@ def test_refuses_sources_that_disagree(writes):
             refine_mask.main(["--source", str(writes["full"]), "--source", str(src),
                               "--layers", "1", "--stages", "1", "--layers", "0",
                               "--stages", "1", "--from", "0", "--from", "1",
-                              "--out", str(root / "never"), "--allow-any-out"])
+                              "--out", str(root / "never")])
 
 
 def test_a_legacy_module_shard_is_refused_or_copied(writes):
-    """A write from before one shard per unit (both stages of a module in
-    one shard): masking it to stage 1 refuses, --copy-legacy writes it."""
+    """A write of an earlier layout (both stages of a module, codes and
+    codebooks, in one shard): masking it to stage 1 refuses, --copy-legacy
+    writes it."""
     root = writes["root"]
     legacy = _mask(root, "legacy", "--source", str(writes["full"]),
                    "--layers", f"0-{LAYERS - 1}", "--stages", "2")
@@ -190,10 +222,10 @@ def test_a_legacy_module_shard_is_refused_or_copied(writes):
     mx.save_safetensors(str(legacy / "model-refine-stages-legacy.safetensors"), both)
     write_json(legacy / "model.safetensors.index.json", {"metadata": {}, "weight_map": {
         **idx, **dict.fromkeys(both, "model-refine-stages-legacy.safetensors")}})
-    argv = ["--source", str(legacy), "--layers", "0", "--stages", "1", "--allow-any-out"]
+    argv = ["--source", str(legacy), "--layers", "0", "--stages", "1"]
     with pytest.raises(SystemExit, match="--copy-legacy"):
         refine_mask.main([*argv, "--out", str(root / "never")])
-    pin = _mask(root, "pin-legacy", *argv[:-1], "--copy-legacy")
+    pin = _mask(root, "pin-legacy", *argv, "--copy-legacy")
     _same_artifact(pin, writes["l0s1"], linked=False)
 
 

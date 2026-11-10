@@ -3,8 +3,8 @@
     vqlab fit refine mask --source STAGED [--source STAGED2 ...] --out PIN
         (--plan plan.json | --layers A-B --stages N [--from I] [...])
 
-A staged artifact (`fit refine write`) carries units (module, stage): one
-shard per unit. `mask` writes a NEW dir of symlinks -- the base shards, and
+A staged artifact (`fit refine write`) carries units (module, stage): two
+shards per unit, its codes and its book. `mask` writes a NEW dir of symlinks -- the base shards, and
 the stage shards of the units it keeps -- with an index, a config whose
 `vq_stages` names only those units, and the staged model.py for them. No
 tensor is fitted, rewritten or copied, and no source is edited, so any
@@ -26,10 +26,10 @@ codebook (k, dim, seed, samples, iters) under each tag a kept unit uses. A
 module's units come from ONE source: its stages were fitted together, so
 stage 2 of one write never sits on stage 1 of another.
 
-A source written before one shard per unit (a shard holding a module's
-whole stage set) is refused for a unit whose shard holds more than it;
-`--copy-legacy` writes those units' tensors into the pin instead, after
-printing the bytes it will write.
+A source written in an earlier layout (a shard holding a module's whole
+stage set, or a unit's codes and codebook in one shard) is refused for a
+unit whose shards hold more than its own two; `--copy-legacy` writes those
+units' tensors into the pin instead, after printing the bytes it will write.
 
 The pin's stage bytes and total bytes are read from the shards' headers
 (Artifact.stored_bytes). Smoke the pin (`vqlab pin` / `vqlab smoke`) before
@@ -85,7 +85,7 @@ class Source:
 
     def row_alpha(self, module: str) -> bool:
         """Whether `module`'s units carry a row alpha (a stage-alpha row export)."""
-        return bool(self.stages["modules"][module].get("row_alpha"))
+        return bool(self.stages["modules"][module].get(RW.ROW_ALPHA))
 
     def unit_keys(self, module: str, s: int) -> list[str]:
         return RW.unit_keys(module, s, self.row_alpha(module))
@@ -109,8 +109,18 @@ class Source:
                              "vq_stage.py; rebundle it first")
         return text
 
-    def unit_file(self, n: str, s: int) -> Path:
-        return Path(self.art.shard_path(self.art.index[RW.stage_key(n, s, "codes")]))
+    def unit_files(self, n: str, s: int) -> tuple[Path, Path]:
+        """Unit (n, s)'s (codes, book) shards: its codes' and its codebook's."""
+        codes, book = RW.unit_shards(n, s)
+        return (Path(self.art.shard_path(self.art.index[codes[0]])),
+                Path(self.art.shard_path(self.art.index[book[0]])))
+
+    def legacy(self, n: str, s: int) -> bool:
+        """Whether unit (n, s)'s shards hold more than its own two shards'
+        tensors (a write of an earlier layout)."""
+        return any(sorted(read_header(f)) != sorted(want) for f, want in
+                   zip(self.unit_files(n, s), RW.unit_shards(n, s, self.row_alpha(n)),
+                       strict=True))
 
 
 def _stage_count(v: int | list[int], where: str) -> int:
@@ -208,11 +218,9 @@ def codebooks(sources: Sequence[Source], keep: dict[str, tuple[int, int]]) -> di
 
 def _legacy(sources: Sequence[Source], keep: dict[str, tuple[int, int]]
             ) -> list[tuple[str, int]]:
-    """Kept units whose source shard holds more than the unit (a write from
-    before one shard per unit)."""
-    return [(n, s) for n, (i, k) in keep.items() for s in range(k)
-            if sorted(read_header(sources[i].unit_file(n, s)))
-            != sorted(sources[i].unit_keys(n, s))]
+    """Kept units whose source shards hold more than the unit's own (a
+    write of an earlier layout)."""
+    return [(n, s) for n, (i, k) in keep.items() for s in range(k) if sources[i].legacy(n, s)]
 
 
 def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, int]],
@@ -224,7 +232,7 @@ def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, in
     legacy = set(_legacy(sources, keep))
     if legacy and not copy_legacy:
         raise SystemExit(f"REFUSED: {len(legacy)} kept unit(s), e.g. {min(legacy)}, share a "
-                         "shard with other units (a write from before one shard per unit); "
+                         "shard with other tensors (a write of an earlier layout); "
                          "--copy-legacy writes them into the pin")
     if legacy:
         n_bytes = sum(sources[keep[n][0]].art.stored_bytes(
@@ -235,18 +243,21 @@ def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, in
                         drop=frozenset(src.art.index[k] for k in stage))
         wm = {k: v for k, v in src.art.index.items() if k not in stage}
         base_keys = set(wm)
-        linked = [(n, s, sources[i].unit_file(n, s)) for n, (i, k) in sorted(keep.items())
-                  for s in range(k) if (n, s) not in legacy]
+        linked = [RW.Unit(n, s, *sources[i].unit_files(n, s))
+                  for n, (i, k) in sorted(keep.items()) for s in range(k) if (n, s) not in legacy]
         trained = frozenset(n for n, (i, _k) in keep.items() if sources[i].row_alpha(n))
         RW.link_units(d, linked, wm, hard=False, row_alpha=trained)
         for j, (n, s) in enumerate(sorted(legacy)):
-            f = sources[keep[n][0]].unit_file(n, s)
-            shard = f"model-refine-stages-copied-{j:05d}.safetensors"
-            keys = sources[keep[n][0]].unit_keys(n, s)
-            tens = cast(dict[str, mx.array], mx.load(str(f)))
-            mx.save_safetensors(str(d / shard), {k: tens[k] for k in keys},
-                                metadata={"format": "mlx"})
-            wm.update(dict.fromkeys(keys, shard))
+            src_n = sources[keep[n][0]]
+            held: dict[str, mx.array] = {}
+            for f in set(src_n.unit_files(n, s)):
+                held.update(cast(dict[str, mx.array], mx.load(str(f))))
+            for what, keys in zip(("codes", "book"), RW.unit_shards(n, s, src_n.row_alpha(n)),
+                                  strict=True):
+                shard = f"model-refine-copied-{what}-{j:05d}.safetensors"
+                mx.save_safetensors(str(d / shard), {k: held[k] for k in keys},
+                                    metadata={"format": "mlx"})
+                wm.update(dict.fromkeys(keys, shard))
         write_index(d, wm)
         cfg = {k: v for k, v in src.cfg.items() if k != "vq_stages"}
         if keep:
@@ -282,7 +293,6 @@ def _parser() -> argparse.ArgumentParser:
                     help="the --source index of each --layers (default 0)")
     ap.add_argument("--copy-legacy", action="store_true",
                     help="write units that share a shard with others into the pin")
-    ap.add_argument("--allow-any-out", action="store_true", help=argparse.SUPPRESS)
     return ap
 
 
@@ -293,8 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("REFUSED: give --plan or --layers/--stages, not both or neither")
     if Path(a.out).exists():
         raise SystemExit(f"REFUSED: {a.out} exists; mask always makes a NEW dir")
-    if not a.allow_any_out:
-        config.require_storage(a.out)
+    config.require_storage(a.out)
     wants = read_plan(a.plan) if a.plan else flag_wants(a.layers, a.stages, a.froms)
     sources = [Source.open(p) for p in a.source]
     check_sources(sources)

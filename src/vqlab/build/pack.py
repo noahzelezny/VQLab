@@ -24,7 +24,6 @@ paying full uint16, so the achieved size will miss the analytic target —
 the run prints exactly which ones and why.
 """
 import argparse
-import json
 import pathlib
 import shutil
 import subprocess
@@ -34,6 +33,7 @@ import mlx.core as mx
 
 from vqlab.runtime import vq_pack
 from vqlab.core.artifacts import codepack  # the packing rule fit-moe --pack shares
+from vqlab.fit.refine_write import is_stage_key
 from vqlab.util.fs import GIB, read_json, write_json
 
 def _assert_tower_belongs(src_cfg, art_cfg, src_name, art_name):
@@ -81,8 +81,8 @@ def _packable(art, pack_unaligned=False):
         return hdr[f][key]
 
     for key in art.index:
-        if not key.endswith(".codes"):
-            continue
+        if not key.endswith(".codes") or is_stage_key(key):
+            continue                      # a refinement stage's codes are always packed
         mod = key[:-len(".codes")]
         e = vqm.get(mod, {})
         shape = meta(key)["shape"]
@@ -164,8 +164,8 @@ def main(argv=None) -> int:
         out_data = {}
         n_packed = 0
         for key, val in data.items():
-            if not key.endswith(".codes"):
-                out_data[key] = val
+            if not key.endswith(".codes") or is_stage_key(key):
+                out_data[key] = val           # a refinement stage's codes: packed already
                 continue
             mod = key[:-len(".codes")]
             if _vqm.get(mod, {}).get("pack_bits"):

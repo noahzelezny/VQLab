@@ -58,12 +58,11 @@ def _teacher(root: Path) -> Path:
 
 
 @pytest.fixture(params=[False, True], ids=["plain", "skipzero"])
-def built(request, tmp_path):
+def built(request, tmp_path, lab_dirs):
     base, teacher = _base(tmp_path, request.param), _teacher(tmp_path)
-    out = tmp_path / "staged"
+    out = lab_dirs.scratch / "staged"
     argv = ["--artifact", str(base), "--target", str(teacher), "--out", str(out),
-            "--layers", f"0-{LAYERS - 1}", "--stages", "2", "--expert-chunk", "2",
-            "--allow-any-out"]
+            "--layers", f"0-{LAYERS - 1}", "--stages", "2", "--expert-chunk", "2"]
     return base, teacher, out, argv
 
 
@@ -94,11 +93,13 @@ def test_sidecar_links_the_base_and_round_trips(built):
         rep = read_json(out.with_name("staged.parts") / (n + ".safetensors.json"))
         assert rep["rel_err"][2] < rep["rel_err"][1] < rep["rel_err"][0]
         assert (rep["seed"], rep["expert_chunk"], rep["codebook"]) == (1234, 2, "d4k16")
-        for s in range(2):                               # one shard per unit, linked
-            shard = out / idx[f"{n}.stage{s}.codes"]
-            assert idx[f"{n}.stage{s}.codebook"] == shard.name and not shard.is_symlink()
-            assert sorted(mx.load(str(shard))) == sorted(refine_write.unit_keys(n, s))
-            assert shard.samefile(out.with_name("staged.parts") / refine_write.unit_part(n, s))
+        for s in range(2):                               # two shards per unit, linked
+            for keys, part in zip(refine_write.unit_shards(n, s), refine_write.unit_parts(n, s),
+                                  strict=True):
+                shard = out / idx[keys[0]]
+                assert not shard.is_symlink() and sorted(mx.load(str(shard))) == keys
+                assert shard.samefile(out.with_name("staged.parts") / part)
+            assert idx[f"{n}.stage{s}.codes"] != idx[f"{n}.stage{s}.codebook"]
         codes = np.array(mx.load(str(out / idx[f"{n}.stage0.codes"]))[f"{n}.stage0.codes"])
         assert codes.dtype == np.uint32 and m["pack_bits"] == 4
         book = mx.load(str(out / idx[f"{n}.stage1.codebook"]))[f"{n}.stage1.codebook"]
@@ -115,20 +116,65 @@ def test_sidecar_links_the_base_and_round_trips(built):
 
 def test_write_resumes_per_module_and_refuses_other_parts(built, monkeypatch):
     _b, _t, out, argv = built
+    assemble = refine_write.assemble
     monkeypatch.setattr(refine_write, "assemble", lambda *a: (_ for _ in ()).throw(
         RuntimeError("stopped")))
     with pytest.raises(RuntimeError):
         refine_write.main(argv)
     parts = out.with_name("staged.parts")
     first = {p.name: p.read_bytes() for p in parts.iterdir()}
-    assert len(first) == 3 * 3 * LAYERS and not out.exists()   # 2 units + record per module
-    monkeypatch.undo()
+    # 2 units x (codes, book) + the record, per module; no temp file left
+    assert len(first) == 5 * 3 * LAYERS and not out.exists()
+    assert not [f for f in first if "partial" in f or f.endswith(".tmp")]
+    monkeypatch.setattr(refine_write, "assemble", assemble)
     for other in (["--seed", "7"], ["--stages", "1"], ["--expert-chunk", "3"]):
         with pytest.raises(SystemExit, match="was fitted with"):
             refine_write.main([*argv, *other])
     monkeypatch.setattr(refine_write, "fit_module", lambda *a: pytest.fail("refit"))
     assert refine_write.main(argv) == 0
     assert {p.name: p.read_bytes() for p in parts.iterdir()} == first
+
+
+def test_resume_refuses_other_teacher_bytes(built, monkeypatch):
+    """A part's identity holds the base's and the teacher's shard
+    fingerprints: the same paths with other bytes are refused."""
+    _b, teacher, _o, argv = built
+    monkeypatch.setattr(refine_write, "assemble", lambda *a: (_ for _ in ()).throw(
+        RuntimeError("stopped")))
+    with pytest.raises(RuntimeError):
+        refine_write.main(argv)
+    t = sm.tiny_hybrid_moe_lm(seed=4, layers=LAYERS, **WIDTH)
+    mx.save_safetensors(str(teacher / "model.safetensors"), dict(tree_flatten(t.parameters())))
+    with pytest.raises(SystemExit, match="was fitted with"):
+        refine_write.main(argv)
+
+
+def test_a_module_without_its_record_is_refitted_whole(built, monkeypatch):
+    """A kill between a module's parts and its record leaves parts and no
+    record: that module (only) is fitted again, its record removed first."""
+    _b, _t, out, argv = built
+    monkeypatch.setattr(refine_write, "assemble", lambda *a: (_ for _ in ()).throw(
+        RuntimeError("stopped")))
+    with pytest.raises(RuntimeError):
+        refine_write.main(argv)
+    parts = out.with_name("staged.parts")
+    recs = sorted(parts.glob("*.json"))
+    recs[0].unlink()
+    fitted = []
+    real = refine_write.fit_module
+    monkeypatch.setattr(refine_write, "fit_module",
+                        lambda data, *a: fitted.append(data.name) or real(data, *a))
+    with pytest.raises(RuntimeError):
+        refine_write.main(argv)
+    assert fitted == [recs[0].name.removesuffix(".safetensors.json")]
+    assert recs[0].exists()
+
+
+def test_refuses_an_out_outside_the_configured_storage(built, tmp_path):
+    _b, _t, _o, argv = built
+    argv[argv.index("--out") + 1] = str(tmp_path / "elsewhere")
+    with pytest.raises(SystemExit, match="outside the configured storage"):
+        refine_write.main(argv)
 
 
 def test_refuses_a_staged_base(built):
@@ -140,13 +186,16 @@ def test_refuses_a_staged_base(built):
         refine_write.main(again)
 
 
-def test_resume_refuses_a_module_part_of_the_earlier_layout(built):
+@pytest.mark.parametrize("layout", ["module", "unit"])
+def test_resume_refuses_a_part_of_an_earlier_layout(built, layout):
+    """One part per module, or one per unit holding codes and codebook."""
     _b, _t, out, argv = built
     parts = out.with_name("staged.parts")
     parts.mkdir()
     n = min(read_json(_b / "config.json")["vq_modules"])
     from vqlab.fit import reselect
-    (parts / reselect.module_file(n)).write_bytes(b"")
+    old = reselect.module_file(n) if layout == "module" else refine_write.legacy_part(n, 1)
+    (parts / old).write_bytes(b"")
     with pytest.raises(SystemExit, match="earlier layout"):
         refine_write.main(argv)
 
@@ -294,6 +343,7 @@ def test_shard_by_shard_load_serves_the_stages_or_refuses(built):
         return m
     got = by_shard(shards)
     assert np.array_equal(np.array(got(ids)), np.array(whole(ids)))
-    missing = by_shard([f for f in shards if f != refine_write.STAGES_SHARD.format(0)])
-    with pytest.raises(RuntimeError, match="never loaded"):
-        missing(ids)
+    for pattern in (refine_write.STAGES_SHARD, refine_write.BOOKS_SHARD):
+        missing = by_shard([f for f in shards if f != pattern.format(0)])
+        with pytest.raises(RuntimeError, match="never loaded"):
+            missing(ids)

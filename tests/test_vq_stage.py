@@ -5,9 +5,11 @@ base + sum_k fold(alpha_k, C)[codes_k] * base_scale. Tolerance: each partial
 output is rounded once to fp16 by its kernel before the fp32 sum, so the
 gap is a few fp16 ulps of the output scale (rtol 4e-3 of max |y|), not bit
 equality. A 0-stage staged module and an unstaged one are bit-equal to the
-base. Tiny shapes, Metal kernels: marked gpu. A stage's row alpha (ROW
-ALPHA) is checked on the CPU through the training graph's decode-then-GEMM
-switch call (vq_train.switch_graph_call), which is pure mx ops.
+base. Tiny shapes, Metal kernels: marked gpu (row alphas among them). The
+composition itself (row alpha, the loaded guard, set_stages, the
+tensor-parallel refusals, the names refine_write shares) is checked on the
+CPU through the training graph's decode-then-GEMM switch call
+(vq_train.switch_graph_call), which is pure mx ops.
 """
 import mlx.core as mx
 import numpy as np
@@ -45,9 +47,10 @@ def _dense(codes, cb, sc):
     return (w * sc.astype(np.float32)[..., None]).reshape(E, OUT, IN)
 
 
-def _staged(rng, base, sc, live, n, k, dim, cls=Staged):
-    """`cls` over `base` with n random stages -> (module, dense stage sum)."""
-    m = cls.from_base(base, n, k, dim, vq_pack.bits_for_k(k))
+def _staged(rng, base, sc, live, n, k, dim, cls=Staged, row_alpha=False):
+    """`cls` over `base` with n random stages (`row_alpha`: each with a
+    random fp32 row alpha) -> (module, dense stage sum)."""
+    m = cls.from_base(base, n, k, dim, vq_pack.bits_for_k(k), row_alpha=row_alpha)
     C = rng.standard_normal((k, dim)).astype(np.float32)
     total = np.zeros((E, OUT, IN), np.float32)
     w = {}
@@ -58,7 +61,12 @@ def _staged(rng, base, sc, live, n, k, dim, cls=Staged):
         packed = vq_pack.pack(codes, vq_pack.bits_for_k(k))
         w[f"stage{s}.codes"] = mx.array(packed[live] if live is not None else packed)
         w[f"stage{s}.codebook"] = book
-        total += _dense(codes, np.array(book), sc)
+        stage = _dense(codes, np.array(book), sc)
+        if row_alpha:
+            ra = rng.uniform(0.5, 1.5, (E, OUT)).astype(np.float32)
+            w[f"stage{s}.row_alpha"] = mx.array(ra)
+            stage = stage * ra[..., None]
+        total += stage
     w.update(dict(base.parameters().items()))
     m.load_weights(list(w.items()))
     return m, total
@@ -79,14 +87,15 @@ def _ref(x, idx, W):
 @pytest.mark.parametrize("dim,k", [(4, 16), (8, 256)])
 @pytest.mark.parametrize("T", [3, 700])           # fused decode, prefill
 @pytest.mark.parametrize("sz", [False, True])
-def test_staged_forward_matches_dense(dim, k, T, sz):
-    rng = np.random.default_rng(dim * 1000 + T + sz)
+@pytest.mark.parametrize("row_alpha", [False, True])
+def test_staged_forward_matches_dense(dim, k, T, sz, row_alpha):
+    rng = np.random.default_rng(dim * 1000 + T + sz + 7 * row_alpha)
     live = None
     if sz:
         live = rng.random((E, OUT)) > 0.4
         live[1] = False
     base, bc, bcb, bsc = _base(rng, 4 if dim == 4 else 8, 2048 if dim == 4 else 16384, live)
-    m, stage_w = _staged(rng, base, bsc, live, 2, k, dim)
+    m, stage_w = _staged(rng, base, bsc, live, 2, k, dim, row_alpha=row_alpha)
     x, idx = _x(rng, T)
     y = np.array(m(x, idx).astype(mx.float32))[..., 0, :]
     want = _ref(x, idx, _dense(bc, bcb, bsc) + stage_w)
@@ -105,24 +114,10 @@ def test_zero_stages_and_unstaged_are_the_base(T):
     assert np.array_equal(np.array(m0(x, idx)).view(np.uint16), want)
 
 
-@pytest.mark.gpu
 def test_staged_model_without_stages_is_the_class():
     assert vq_stage.staged_model(object, {}, VS.VQSwitchLinear, None, None) is object
 
 
-@pytest.mark.gpu
-def test_unloaded_stage_refuses_rather_than_serving_the_base():
-    rng = np.random.default_rng(5)
-    base = _base(rng, 4, 2048)[0]
-    m = Staged.from_base(base, 1, 16, 4, 4)
-    w = dict(base.parameters().items())
-    w["stage0.codebook"] = mx.ones((16, 4), mx.float16)    # codes never loaded
-    m.load_weights(list(w.items()), strict=False)
-    with pytest.raises(RuntimeError, match="never loaded"):
-        m(*_x(rng, 3))
-
-
-@pytest.mark.gpu
 def test_served_codebook_pads_d8_only():
     assert vq_stage.served_codebook(mx.ones((256, 8))).shape == (2048, 8)
     assert vq_stage.served_codebook(mx.ones((16, 4))).shape == (16, 4)
@@ -168,12 +163,12 @@ def test_all_ones_row_alpha_is_bit_identical_to_none_and_scales_rows():
     plain, _ = _staged(np.random.default_rng(1), base, sc, None, 2, 16, 4, ops)
     rows = ops.from_base(base, 2, 16, 4, vq_pack.bits_for_k(16), row_alpha=True)
     w = dict(tree_flatten(plain.parameters()))
-    ones = {f"stage{s}.row_alpha": mx.ones((E, OUT), dtype=mx.float16) for s in range(2)}
+    ones = {f"stage{s}.row_alpha": mx.ones((E, OUT), dtype=mx.float32) for s in range(2)}
     rows.load_weights(list({**w, **ones}.items()))
     x, idx = _x(rng, 5)
     assert np.array_equal(np.array(rows(x, idx)), np.array(plain(x, idx)))
     # a row alpha scales its stage's output row by row: stage 1 off by a zero alpha
-    half = {**ones, "stage1.row_alpha": mx.zeros((E, OUT), dtype=mx.float16)}
+    half = {**ones, "stage1.row_alpha": mx.zeros((E, OUT), dtype=mx.float32)}
     rows.load_weights(list({**w, **half}.items()))
     one = ops.from_base(base, 1, 16, 4, vq_pack.bits_for_k(16))
     one.load_weights([(k, v) for k, v in w.items() if not k.startswith("stage1.")])
@@ -184,3 +179,114 @@ def test_all_ones_row_alpha_is_bit_identical_to_none_and_scales_rows():
                       strict=False)
     with pytest.raises(RuntimeError, match="never loaded"):
         held(x, idx)                    # the row alpha placeholder refuses too
+
+
+def _ops_base(seed=0):
+    rng = np.random.default_rng(seed)
+    base, _codes, _cb, sc = _base(rng, 4, 16)
+    base = _OpsSwitch(base["codes"], base["codebook"], base["vq_scales"], group_size=G,
+                      pack_bits=base.pack_bits, in_features=IN)
+    return rng, base, sc
+
+
+OPS = vq_stage.staged_switch(_OpsSwitch)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_names_agree_with_refine_write():
+    """runtime/ cannot import vqlab: its own spelling of the staged class and
+    a unit's tensors must be refine_write's (the format's one home)."""
+    from vqlab.fit import refine_write, vq_train
+    assert Staged.__name__ == vq_stage.STAGED_SWITCH == vq_train.STAGED_SWITCH
+    assert vq_stage.STAGE_TENSORS == refine_write.UNIT_TENSORS
+    assert vq_stage.ROW_ALPHA == refine_write.ROW_ALPHA
+    _rng, base, _sc = _ops_base()
+    for ra in (False, True):
+        m = OPS.from_base(base, 2, 16, 4, 4, row_alpha=ra)
+        stage = {f"p.{k}" for k, _ in tree_flatten(m.parameters()) if k.startswith("stage")}
+        assert stage == {k for s in range(2) for k in refine_write.unit_keys("p", s, ra)}
+        assert all(refine_write.is_stage_key(k) for k in stage)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_unloaded_stage_refuses_rather_than_serving_the_base():
+    rng, base, _sc = _ops_base(5)
+    m = OPS.from_base(base, 1, 16, 4, 4)
+    w = dict(base.parameters().items())
+    w["stage0.codebook"] = mx.ones((16, 4), mx.float16)    # codes never loaded
+    m.load_weights(list(w.items()), strict=False)
+    with pytest.raises(RuntimeError, match="never loaded"):
+        m(*_x(rng, 3))
+
+
+@pytest.mark.usefixtures("cpu")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_a_cast_placeholder_still_refuses(dtype):
+    """set_dtype re-assigns every float tensor (a new array): a cast
+    codebook placeholder is still NaN, so the stage still refuses."""
+    rng, base, sc = _ops_base(6)
+    full, _ = _staged(np.random.default_rng(1), base, sc, None, 1, 16, 4, OPS)
+    m = OPS.from_base(base, 1, 16, 4, 4)
+    w = dict(tree_flatten(full.parameters()))
+    m.load_weights([(k, v) for k, v in w.items() if k != "stage0.codebook"], strict=False)
+    m.set_dtype(dtype)
+    with pytest.raises(RuntimeError, match=r"stage0\.codebook .*never loaded"):
+        m(*_x(rng, 3))
+
+
+@pytest.mark.usefixtures("cpu")
+def test_set_stages_down_and_up_equals_a_fresh_build():
+    rng, base, sc = _ops_base(7)
+    full, _ = _staged(np.random.default_rng(2), base, sc, None, 2, 16, 4, OPS)
+    w = dict(tree_flatten(full.parameters()))
+    x, idx = _x(rng, 5)
+    one = OPS.from_base(base, 1, 16, 4, 4)
+    one.load_weights([(k, v) for k, v in w.items() if not k.startswith("stage1.")])
+    want1, want2 = np.array(one(x, idx)), np.array(full(x, idx))
+    full.set_stages(1)
+    assert "stage1" not in full and full.n_stages == 1
+    assert np.array_equal(np.array(full(x, idx)), want1)
+    full.set_stages(2)                    # stage 2 is back as a placeholder to load
+    with pytest.raises(RuntimeError, match="never loaded"):
+        full(x, idx)
+    full.load_weights([(k, v) for k, v in w.items() if k.startswith("stage1.")],
+                      strict=False)
+    assert np.array_equal(np.array(full(x, idx)), want2)
+    assert "stage1" not in dict(full.trainable_parameters())
+    with pytest.raises(ValueError):
+        full.set_stages(-1)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_stage_codes_of_other_rows_than_the_scales_refuse():
+    """A tensor-parallel loader cutting codes/vq_scales in place leaves the
+    stage codes at their full rows: the call refuses, never mixes them."""
+    _rng, base, sc = _ops_base(8)
+    m, _ = _staged(np.random.default_rng(3), base, sc, None, 1, 16, 4, OPS)
+    m["vq_scales"] = m["vq_scales"][:, : OUT // 2]
+    with pytest.raises(RuntimeError, match="tensor-parallel"):
+        m._stage_modules()
+
+
+@pytest.mark.usefixtures("cpu")
+@pytest.mark.parametrize("where", ["module", "model"])
+def test_a_tensor_parallel_shard_of_a_staged_module_is_refused(where):
+    from mlx import nn
+    _rng, base, _sc = _ops_base(9)
+
+    class Tiny(nn.Module):
+        def __init__(self, _args):
+            super().__init__()
+            self.lin = _OpsSwitch(base["codes"], base["codebook"], base["vq_scales"],
+                                  group_size=G, pack_bits=base.pack_bits, in_features=IN)
+            if where == "module":
+                object.__setattr__(self.lin, "_vq_sharded", (0, 2))
+            else:
+                object.__setattr__(self, "_vq_sz_shard_args", ({}, (0, 2)))
+
+    cfg = {"vq_stages": {"codebooks": {"d4k16": {"k": 16, "dim": 4}},
+                         "modules": {"lin": {"stages": 1, "codebook": "d4k16",
+                                             "pack_bits": 4}}}}
+    model = vq_stage.staged_model(Tiny, cfg, _OpsSwitch, lambda m, p: (m, p), setattr)
+    with pytest.raises(NotImplementedError, match="tensor-parallel"):
+        model(None)

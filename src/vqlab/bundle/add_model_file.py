@@ -7,7 +7,6 @@ generates) and adds config.json: model_file + vq_modules.
     ./add_model_file.py --artifact <dir> [--k 256 --dim 4 --group 64]
 """
 import argparse
-import re
 import sys
 import pathlib
 
@@ -21,6 +20,7 @@ from vqlab.runtime.arch_resolve import VLM_SANITIZE as _ARCH_VLM_SANITIZE
 from vqlab.util.fs import read_json, write_json
 from vqlab.core.artifacts import staged_bundle
 from vqlab.core.artifacts.artifact import Artifact
+from vqlab.fit.refine_write import is_stage_key
 
 _SHIM = '''
 
@@ -175,9 +175,6 @@ class Model(_arch.Model):
 '''
 
 
-_STAGE_CODES = re.compile(r"\.stage\d+\.codes$")
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -235,7 +232,7 @@ def main(argv=None) -> int:
     for k, sh in idx.items():
         # a refinement stage's codes (<m>.stage{k}.codes, config vq_stages) are
         # not an expert module of their own: vq_stage.py serves them
-        if k.endswith(".codes") and not _STAGE_CODES.search(k):
+        if k.endswith(".codes") and not is_stage_key(k):
             by_shard.setdefault(sh, []).append(k[:-6])
     prev = read_json(ART / "config.json").get("vq_modules", {})
 

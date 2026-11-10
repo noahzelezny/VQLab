@@ -439,14 +439,29 @@ def _stage_ones(art, mode):
 @pytest.mark.usefixtures("cpu")
 def test_untrained_stage_alpha_exports_the_base_bit_for_bit(staged_artifact, tmp_path):
     art = Artifact.open(staged_artifact)
-    got, rows = distill_export.stage_tensors(art, _stage_ones(art, "scalar"))
-    assert not rows and len(got) == 12
-    for k, v in got.items():                   # every refolded codebook is the base's
+    got = distill_export.stage_tensors(art, _stage_ones(art, "scalar"))
+    assert not got.rows and len(got.tensors) == 12 and not any(got.moved.values())
+    for k, v in got.tensors.items():           # every refolded codebook is the base's
         assert np.array_equal(np.array(v), np.array(distill_export._base_tensor(art, k)))
         assert v.dtype == distill_export._base_tensor(art, k).dtype
-    got, rows = distill_export.stage_tensors(art, _stage_ones(art, "row"))
-    assert rows == set(art.config["vq_stages"]["modules"])
-    assert all(k.endswith(".row_alpha") and np.all(np.array(v) == 1) for k, v in got.items())
+    got = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    assert got.rows == set(art.config["vq_stages"]["modules"]) and not any(got.moved.values())
+    assert all(k.endswith(".row_alpha") and v.dtype == mx.float32 and np.all(np.array(v) == 1)
+               for k, v in got.tensors.items())
+
+
+@pytest.mark.usefixtures("cpu")
+def test_stage_factors_are_judged_by_what_they_store(staged_artifact):
+    """A scalar factor 1 + 1e-5 rounds away in the fp16 codebook (0 entries
+    moved); the same factor as an fp32 row alpha is stored, every entry
+    moved."""
+    art = Artifact.open(staged_artifact)
+    for mode, moved in (("scalar", False), ("row", True)):
+        tiny = {k: v * (1 + 1e-5) for k, v in _stage_ones(art, mode).items()}
+        got = distill_export.stage_tensors(art, tiny)
+        assert all(bool(n) == moved for n in got.moved.values())
+        if moved:
+            assert got.moved == got.entries
 
 
 @pytest.mark.usefixtures("cpu")
@@ -457,6 +472,6 @@ def test_row_alphas_refuse_a_base_not_bundled_with_the_current_stage_runtime(
     shutil.copytree(staged_artifact, stale, symlinks=True)
     (stale / "model.py").write_text((stale / "model.py").read_text() + "\n# older\n")
     art = Artifact.open(stale)
-    new, rows = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    got = distill_export.stage_tensors(art, _stage_ones(art, "row"))
     with pytest.raises(DistillError, match="rebundle"):
-        distill_export.write_row_alphas(art, tmp_path / "out", new, rows)
+        distill_export.write_row_alphas(art, tmp_path / "out", got.tensors, got.rows)

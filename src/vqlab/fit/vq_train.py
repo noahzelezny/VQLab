@@ -159,6 +159,7 @@ import contextlib
 import enum
 import functools
 import importlib
+import logging
 import re
 import sys
 import zlib
@@ -180,6 +181,8 @@ from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime import vq_pack, vq_stage
 from vqlab.runtime.vq_dense import _unpack_rows
 from vqlab.util.ranges import parse_ranges
+
+log = logging.getLogger(__name__)
 
 
 class Group(enum.Enum):
@@ -236,6 +239,10 @@ PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
 PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
 # the groups `--codebook-lr` sets the lr of
 CODEBOOK_GROUPS = frozenset({Group.CODEBOOKS, Group.CODEBOOKS_PER_EXPERT})
+# the groups that train a VQ module's own tensors (unfreeze counts the VQ
+# modules they leave untouched)
+VQ_TENSOR_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES, Group.VQ_OFFSETS,
+                              Group.CODEBOOKS_PER_EXPERT, Group.VQ_LATENT})
 # the low-rank adapter groups (`--lora-rank`, `--lora-alpha`, `--lora-lr`)
 LORA_GROUPS = frozenset({Group.LORA_ATTN, Group.LORA_LINEAR_ATTN, Group.LORA_MLP,
                          Group.LORA_SHARED, Group.LORA_EXPERTS})
@@ -248,7 +255,9 @@ LORA_BASE = "lora_base"
 # a staged module's train-only stage factors (`stage-alpha`; export refolds or
 # stores them) and the class runtime/vq_stage.py serves a staged stack as
 STAGE_ALPHA = "stage_alpha"
-STAGED_SWITCH = "VQStagedSwitchLinear"
+STAGED_SWITCH = vq_stage.STAGED_SWITCH
+# a routed VQ expert stack's runtime class; a staged one is one too
+SWITCH = "VQSwitchLinear"
 STAGE_ALPHA_MODES = ("scalar", "row")
 UNSTORED_PARAMS = (*PROBE_PARAMS, LATENT, *LORA_PARAMS, STAGE_ALPHA)
 
@@ -332,15 +341,21 @@ def _affine_selected(name: str, module: nn.Module, groups: frozenset[Group]) -> 
     return group is not None and (group in groups or (Group.AFFINE in groups and not expert))
 
 
+def is_switch(m: nn.Module) -> bool:
+    """A routed VQ expert stack: VQSwitchLinear, or its staged form
+    (runtime/vq_stage.py), which holds the same base tensors."""
+    return type(m).__name__ in (SWITCH, STAGED_SWITCH)
+
+
 def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[str]:
     """The parameter names of `module` at path `name` (its own, not its
     children's) that `groups` make trainable."""
     cls = type(module).__name__
     keys = []
-    if cls in ("VQLinear", "VQSwitchLinear"):
+    if cls == "VQLinear" or is_switch(module):
         if Group.VQ_LATENT in groups and LATENT in module:
             keys.append(LATENT)    # only the modules init_latents gave one
-        per_expert = cls == "VQSwitchLinear" and Group.CODEBOOKS_PER_EXPERT in groups
+        per_expert = is_switch(module) and Group.CODEBOOKS_PER_EXPERT in groups
         if per_expert:
             keys.append(EXPERT_CODEBOOKS)
         elif Group.CODEBOOKS in groups:
@@ -349,11 +364,11 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
             keys.append("vq_scales")
         if Group.VQ_OFFSETS in groups:
             keys.append(OFFSETS)
+        if cls == STAGED_SWITCH and Group.STAGE_ALPHA in groups and module.n_stages:
+            keys.append(STAGE_ALPHA)
     elif cls in ("QuantizedLinear", "QuantizedSwitchLinear") \
             and _affine_selected(name, module, groups):
         keys += ["scales", "biases"]
-    elif cls == STAGED_SWITCH and Group.STAGE_ALPHA in groups and module.n_stages:
-        keys.append(STAGE_ALPHA)
     elif (cls.endswith("Norm") or cls == "RMSNormGated") and Group.NORMS in groups \
             and "weight" in module:
         keys.append("weight")
@@ -410,8 +425,12 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     none match."""
     model.freeze()
     paths = []
+    vq_groups = groups & VQ_TENSOR_GROUPS
+    vq_mods = untouched = 0
     for name, m in model.named_modules():
         keys = module_keys(name, m, groups)
+        if vq_groups and is_vq_module(m):
+            vq_mods, untouched = vq_mods + 1, untouched + (not keys)
         refuse_skipzero(name, m, (g for k in keys
                                   if (g := key_group(f"{name}.{k}")) is not Group.STAGE_ALPHA))
         if STAGE_ALPHA in keys and STAGE_ALPHA not in m:
@@ -424,6 +443,10 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
+    if untouched:
+        log.warning("--train %s trains nothing in %d of %d VQ modules (e.g. no latent "
+                    "outside --latent-layers)", ",".join(sorted(g.value for g in vq_groups)),
+                    untouched, vq_mods)
     if not paths:
         raise DistillError("the selected groups match no parameter in this model")
     inner = [p for p in paths if f".{LORA_BASE}." in p]
@@ -473,7 +496,7 @@ def linear_dims(m: nn.Module) -> tuple[int, int, int]:
     dense one): what an adapter on it is shaped by."""
     cls = type(m).__name__
     if cls.startswith("VQ"):
-        experts = int(m.num_experts) if cls == "VQSwitchLinear" else 0
+        experts = int(m.num_experts) if is_switch(m) else 0
         return experts, int(m.output_dims), int(m.input_dims)
     w = m["weight"]
     if cls.startswith("Quantized"):
@@ -797,7 +820,7 @@ def module_spec(module: nn.Module) -> VQSpec:
     """A VQ module's `VQSpec`: a dense one's own group size; a switch one's
     from its scales' width (its group_size attribute is the runtime's
     default, not necessarily the fit's)."""
-    if type(module).__name__ == "VQSwitchLinear":
+    if is_switch(module):
         return _vq_spec(module, module.input_dims // int(module.vq_scales.shape[-1]))
     return _vq_spec(module, module.group_size)
 
@@ -1060,7 +1083,7 @@ def staged_graph_call(self, x: mx.array, indices: mx.array,
     acc = y.astype(mx.float32)
     for k, st in enumerate(stages[:len(stages) if n is None else n]):
         t = switch_graph_call(st, x, indices, sorted_indices).astype(mx.float32)
-        ra = self[f"stage{k}"].get("row_alpha")
+        ra = self[f"stage{k}"].get(vq_stage.ROW_ALPHA)
         t = t if ra is None else vq_stage.row_scaled(t, ra, indices)
         if alpha is not None:
             t = t * alpha[k] if alpha.ndim == 1 else vq_stage.row_scaled(t, alpha[k], indices)
@@ -1288,7 +1311,7 @@ def latent_source(model: nn.Module, init: LatentInit, teacher: Path | None = Non
     def start(name: str) -> mx.array:
         m = modules[name]
         spec = module_spec(m)
-        switch = type(m).__name__ == "VQSwitchLinear"
+        switch = is_switch(m)
         if init is LatentInit.TEACHER:
             w = teacher_weight(teacher, index, name, spec,
                                int(m.num_experts) if switch else None)
@@ -1384,6 +1407,15 @@ def release_latents(root: nn.Module) -> None:
     for _, m in latent_modules(root):
         setattr(m, LATENT, mx.zeros(DEFERRED, m[LATENT].dtype))
         bind_codes(m, None)
+
+
+def release_stages(root: nn.Module) -> None:
+    """A streamed layer paged out: each staged module under `root` drops its
+    per-stage modules, which hold the evaluated scales, row table and every
+    stage's codes and codebook (runtime/vq_stage.py), so none stays resident."""
+    for _, m in root.named_modules():
+        if type(m).__name__ == STAGED_SWITCH:
+            m.clear_stage_cache()
 
 
 def reassign_codes(root: nn.Module) -> dict:
