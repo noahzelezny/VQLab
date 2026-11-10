@@ -105,9 +105,9 @@ DEFAULT_LORA_RANK = 16      # the plan's r16-32 range, low end (PLAN-27B-TO-35B 
 DEFAULT_LORA_LR = 1e-4      # the plan's LoRA lr (section 6); B starts at 0, so --lr's 1e-5
                             # (sized for VQ codebooks) would barely move it
 # stage-alpha's lr: a factor starts at 1.0 and Adam moves it ~lr a step, so
-# --lr's 1e-5 moves it ~1e-3 in 100 steps, under the 16-bit ulp at 1.0
-# (fp16 9.8e-4, bf16 7.8e-3) a scalar factor is refolded into on export;
-# 1e-3 lets it move ~0.1 in such a run
+# --lr's 1e-5 moves it ~1e-3 in 100 steps: about one fp16 ulp at 1.0
+# (9.8e-4) and under bf16's (7.8e-3), the codebook a scalar factor is
+# refolded into on export; 1e-3 lets it move ~0.1 in such a run
 DEFAULT_STAGE_ALPHA_LR = 1e-3
 _log = make_log(stamp=True)
 DEFAULT_SEQ_LEN = 1024      # targets' row length without --seq-len or --buckets
@@ -673,7 +673,7 @@ def cmd_train(a) -> int:
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
     if cfg.lora_rank:
         _add_lora(model, cfg, art, trained.held(cfg.stream)[0])
-    _init_stage_alphas(model, cfg)
+    _init_stage_alphas(model, cfg, artifact)
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
@@ -910,7 +910,7 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     model, _ = load_artifact(Path(a.artifact), lazy=True)
     if cfg.lora_rank:
         _add_lora(model, cfg, art, trained.held("")[0])
-    _init_stage_alphas(model, cfg)
+    _init_stage_alphas(model, cfg, Path(a.artifact))
     vq_train.unfreeze(model, cfg.groups)
     stage = pipeline_train.stage_of(model, cfg, rank)
     _log(f"rank {rank}/{group.size()}: stage [{lo},{hi}) read "
@@ -1059,9 +1059,17 @@ def _refuse_stage_alpha(cfg: distill_train.TrainConfig, lr: float | None = None)
         raise DistillError("--stage-alpha-lr sets stage-alpha's lr; --train has no stage-alpha")
 
 
-def _init_stage_alphas(model, cfg: distill_train.TrainConfig) -> None:
+def _init_stage_alphas(model, cfg: distill_train.TrainConfig, artifact: Path) -> None:
     """stage-alpha's factors on every staged module (vq_train.init_stage_alphas,
-    at cfg.stage_alpha); --stage-dropout refused on a model with no stages."""
+    at cfg.stage_alpha); --stage-dropout refused on a model with no stages; a
+    staged `artifact` whose model.py does not end with the current
+    vq_stage.py refused (an older one lacks what training calls)."""
+    from vqlab.core.artifacts import staged_bundle
+    if read_json(artifact / "config.json").get("vq_stages") and not staged_bundle.split(
+            (artifact / "model.py").read_text())[1]:
+        raise DistillError(f"{artifact}/model.py is not bundled with the current "
+                           "runtime/vq_stage.py; rebundle it (vqlab bundle moe) and train "
+                           "on it")
     if vq_train.Group.STAGE_ALPHA in cfg.groups:
         n = vq_train.init_stage_alphas(model, cfg.stage_alpha)
         _log(f"stage-alpha: {cfg.stage_alpha} factors on {n} staged modules")
@@ -1452,7 +1460,7 @@ def _train_stage_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--stage-alpha-lr", type=float,
                    help=f"stage-alpha's own lr (default {DEFAULT_STAGE_ALPHA_LR:g}: a factor "
                         "starts at 1.0 and moves ~lr a step, and --lr's codebook-sized 1e-5 "
-                        "would stay under the 16-bit ulp a scalar factor is refolded into; "
+                        "would move it about one fp16 ulp (under a bf16 one) in 100 steps; "
                         "0: --lr)")
     r.add_argument("--stage-dropout", type=float, default=0.0,
                    help="each step, per staged module, each refinement stage is off with "

@@ -561,7 +561,9 @@ def _grid(model, tok, a) -> int:
     Prints best-of-reps seconds, the ratio to 'base', and an all-position
     argmax checksum per cell (a bit-exact arm must match base)."""
     from mlx_lm.models.cache import make_prompt_cache
+    from vqlab.core.artifacts.staged_bundle import refuse_staged
     from vqlab.score.kernel_truth import module_attr, parse_arm
+    refuse_staged(model, "decode-ladder --grid")
     vq = next((m for _, m in model.named_modules()
                if type(m).__name__ == "VQSwitchLinear"), None)
     if vq is None:

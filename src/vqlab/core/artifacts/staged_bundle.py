@@ -11,10 +11,22 @@ with `split`.
 from __future__ import annotations
 
 from vqlab import _layout
+from vqlab.runtime.vq_stage import STAGED_SWITCH
 
 GLUE = "\nModel = staged_model(Model, _cfg, VQSwitchLinear, _reach_vq, _attach_vq)\n"
 SEPARATOR = "\n\n\n"
 NEEDS = ("class VQSwitchLinear", "def _reach_vq", "def _attach_vq", "_cfg =")
+
+
+def refuse_staged(model, what: str) -> None:
+    """SystemExit when `model` holds a staged expert stack: `what` (a tool
+    that finds its modules by the class name VQSwitchLinear) would leave
+    every staged stack, and so its refinement stages, out unseen."""
+    staged = [n for n, m in model.named_modules() if type(m).__name__ == STAGED_SWITCH]
+    if staged:
+        raise SystemExit(f"REFUSED: {what} reads plain VQSwitchLinear stacks; {staged[0]} "
+                         f"(and {len(staged) - 1} more) carries refinement stages "
+                         "(config vq_stages); run it on the unstaged base")
 
 
 class StagedBundleError(ValueError):

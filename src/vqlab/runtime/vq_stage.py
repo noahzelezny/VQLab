@@ -155,18 +155,22 @@ def staged_switch(switch_cls):
                     in_features=base._in_features, row_table=rt)
             m.stage_pack_bits, m.stage_k, m.stage_dim = pack_bits, k, dim
             m.stage_row_alpha = bool(row_alpha)
+            # the shapes a load must keep: the base's scales and a stage's
+            # codes over them (a tensor-parallel cut changes either)
+            m.stage_scales_shape = tuple(base["vq_scales"].shape)
+            m.stage_codes_shape = stage_code_shape(m.stage_scales_shape[:-1],
+                                                   base.input_dims, dim, pack_bits)
             m.n_stages = 0
             m.freeze()
             m.set_stages(n_stages)
             return m
 
         def _placeholder(self):
-            shape = stage_code_shape(tuple(self["vq_scales"].shape[:-1]),
-                                     self.input_dims, self.stage_dim, self.stage_pack_bits)
+            codes, book = STAGE_TENSORS
             nan = float("nan")
-            st = {"codes": mx.zeros(shape, dtype=mx.uint32),
-                  "codebook": mx.full((self.stage_k, self.stage_dim), nan,
-                                      dtype=self["codebook"].dtype)}
+            st = {codes: mx.zeros(self.stage_codes_shape, dtype=mx.uint32),
+                  book: mx.full((self.stage_k, self.stage_dim), nan,
+                                dtype=self["codebook"].dtype)}
             if self.stage_row_alpha:
                 st[ROW_ALPHA] = mx.full((self.num_experts, self.output_dims), nan,
                                         dtype=mx.float32)
@@ -208,19 +212,7 @@ def staged_switch(switch_cls):
             if cached is not None and len(cached[0]) == len(arrays) and all(
                     a is b for a, b in zip(cached[0], arrays)):
                 return cached[1]
-            rows = tuple(self["vq_scales"].shape[:-1])
-            for s in range(self.n_stages):
-                st = self[f"stage{s}"]
-                bad = unloaded(st)
-                if bad:
-                    raise RuntimeError(
-                        f"vq_stages: stage{s}.{bad[0]} of this module was never "
-                        "loaded (still its placeholder); refusing to serve the base alone")
-                if tuple(st["codes"].shape[:-1]) != rows:
-                    raise RuntimeError(
-                        f"vq_stages: stage{s}'s codes cover rows {st['codes'].shape[:-1]}, "
-                        f"the base's scales {rows} (a tensor-parallel split of a staged "
-                        "module is not supported)")
+            self._check_stages()
             rt = self["row_table"] if self.skipzero else None
             mods = [switch_cls(self[f"stage{s}"]["codes"],
                                served_codebook(self[f"stage{s}"]["codebook"]),
@@ -230,6 +222,37 @@ def staged_switch(switch_cls):
                     for s in range(self.n_stages)]
             object.__setattr__(self, "_stage_cache", (arrays, mods))
             return mods
+
+        def _check_stages(self):
+            """Refuse a stage never loaded, a stage or base tensor of another
+            shape than the module was built for (a tensor-parallel cut, on
+            either axis), and a row alpha that is not fp32 (a cast would
+            round trained factors away)."""
+            if tuple(self["vq_scales"].shape) != self.stage_scales_shape:
+                raise RuntimeError(
+                    f"vq_stages: the base's scales are {self['vq_scales'].shape}, built "
+                    f"for {self.stage_scales_shape} (a tensor-parallel split of a staged "
+                    "module is not supported)")
+            want = {"codes": self.stage_codes_shape,
+                    "codebook": (self.stage_k, self.stage_dim),
+                    ROW_ALPHA: (self.num_experts, self.output_dims)}
+            for s in range(self.n_stages):
+                st = self[f"stage{s}"]
+                bad = unloaded(st)
+                if bad:
+                    raise RuntimeError(
+                        f"vq_stages: stage{s}.{bad[0]} of this module was never "
+                        "loaded (still its placeholder); refusing to serve the base alone")
+                for k, v in st.items():
+                    if tuple(v.shape) != tuple(want[k]):
+                        raise RuntimeError(
+                            f"vq_stages: stage{s}.{k} is {tuple(v.shape)}, built for "
+                            f"{tuple(want[k])} (a tensor-parallel split of a staged module "
+                            "is not supported)")
+                if ROW_ALPHA in st and st[ROW_ALPHA].dtype != mx.float32:
+                    raise RuntimeError(
+                        f"vq_stages: stage{s}.{ROW_ALPHA} is {st[ROW_ALPHA].dtype}, not "
+                        "float32 (a cast would round trained factors); load it as stored")
 
         def __call__(self, x, indices, sorted_indices=False):
             y = super().__call__(x, indices, sorted_indices)

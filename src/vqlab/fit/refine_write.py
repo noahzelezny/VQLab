@@ -4,8 +4,8 @@
         (--layers 30-59 | --modules a,b) [--stages 2] [--stage-k K --stage-dim D]
         [--seed 1234] [--expert-chunk 16]
 
-Fits `--stages` greedy refinement stages with DERIVED scales (the S2 winner,
-lab plan 2026-11-06: base per-group scale x one alpha per module and stage,
+Fits `--stages` greedy refinement stages with DERIVED scales (the S2 winner:
+base per-group scale x one alpha per module and stage,
 0 bytes per weight beyond the codes) on each named expert stack of BASE,
 against the teacher's weight, and writes a NEW artifact dir that links every
 base shard unchanged and adds:
@@ -90,6 +90,9 @@ EXPERT_CHUNK = 16       # experts per fp32 working set: 16 x 1024 x 4096 x 4 B =
 # a unit's two shards (model*: the glob mlx_lm loads), numbered by unit
 STAGES_SHARD = "model-refine-stages-{:05d}.safetensors"   # its codes
 BOOKS_SHARD = "model-refine-books-{:05d}.safetensors"     # its codebook (+ row alpha)
+# ...as `fit refine mask --copy-legacy` writes them from an earlier layout
+COPIED_SHARDS = ("model-refine-copied-codes-{:05d}.safetensors",
+                 "model-refine-copied-book-{:05d}.safetensors")
 CODES, CODEBOOK = "codes", "codebook"
 CODE_TENSORS = (CODES,)
 BOOK_TENSORS = (CODEBOOK,)
@@ -131,8 +134,8 @@ def unit_keys(module: str, s: int, row_alpha: bool = False) -> list[str]:
 def unit_parts(module: str, s: int) -> tuple[str, str]:
     """Unit (module, stage s)'s two file names (codes, book) in a write's
     parts dir."""
-    return (reselect.module_file(f"{module}.stage{s}.codes"),
-            reselect.module_file(f"{module}.stage{s}.book"))
+    return (reselect.module_file(stage_key(module, s, CODES)),
+            reselect.module_file(stage_key(module, s, CODEBOOK)))
 
 
 def legacy_part(module: str, s: int) -> str:
@@ -310,9 +313,9 @@ def select_modules(vqm: dict, modules: str | None, layers: str | None) -> list[s
 
 @dataclass
 class ModuleReport:
-    """A module's part record; the first six fields are its fit's identity
-    (a record written before base and teacher were in it has them empty,
-    so it never matches)."""
+    """A module's part record. Its fit's identity (`identity`) is stages,
+    codebook, seed and expert_chunk plus base and teacher (a record written
+    before those two were in it has them empty, so it never matches)."""
     stages: int
     codebook: str
     seed: int
@@ -391,7 +394,7 @@ def write_staged_files(d: Path, base_model_py: str, cfg: dict) -> None:
 def assemble(a: argparse.Namespace, names: list[str], parts: Path,
              report: dict[str, ModuleReport], books: dict[tuple[int, int], np.ndarray]
              ) -> None:
-    """Write the NEW dir: base shards linked, one stage shard per unit
+    """Write the NEW dir: base shards linked, a stage and a book shard per unit
     (hard-linked from its part), index, config, model.py, build record."""
     src = Artifact(a.artifact)
     wm = dict(src.index)

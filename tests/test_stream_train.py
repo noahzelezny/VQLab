@@ -974,17 +974,33 @@ def test_stage_alpha_export_serves_through_the_runtime_call(request, tmp_path, m
     monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
     tg, canary = _stage_setup(tmp_path, staged)
     run = tmp_path / "memory"
-    _train_stages(staged, tg, canary, run, "", mode, steps=2)
+    tuned = _train_stages(staged, tg, canary, run, "", mode, steps=2)
+    tuned.update(tree_unflatten(list(_final(run).items())))
     out = tmp_path / "export"
     assert distill.main(["export", "--run", str(run), "--out", str(out)]) == 0
     exported = sm.load_bundled(out)
     rng = np.random.default_rng(0)
-    for _, mod in vq_train.staged_modules(exported):
+
+    def close(got, want, tol):
+        got, want = np.array(got.astype(mx.float32)), np.array(want.astype(mx.float32))
+        assert np.isfinite(got).all() and np.abs(got - want).max() <= tol * np.abs(want).max()
+    pairs = zip(vq_train.staged_modules(tuned), vq_train.staged_modules(exported), strict=True)
+    for (_, before), (_, mod) in pairs:
         x = mx.array(rng.standard_normal((6, 1, 1, mod.input_dims)).astype(np.float16))
         idx = mx.array(rng.integers(0, mod.num_experts, (6, 2)).astype(np.uint32))
-        served = np.array(mod(x, idx).astype(mx.float32))
-        graph = np.array(vq_train.staged_graph_call(mod, x, idx).astype(mx.float32))
-        assert np.abs(served - graph).max() <= 4e-3 * np.abs(graph).max()
+        close(mod(x, idx), vq_train.staged_graph_call(mod, x, idx), 4e-3)
+        # the export serves what the tuned factors computed before export
+        # (refolded into a 16-bit codebook, or stored fp32 row alphas)
+        close(mod(x, idx), vq_train.staged_graph_call(before, x, idx), 1e-2)
+        # >= 64 (token, expert) pairs, sorted and flat: the sorted prefill
+        # path, row_scaled over 1-D indices
+        flat = mx.array(np.sort(rng.integers(0, mod.num_experts, 96)).astype(np.uint32))
+        xs = mx.array(rng.standard_normal((96, 1, mod.input_dims)).astype(np.float16))
+        close(mod(xs, flat, sorted_indices=True),
+              vq_train.staged_graph_call(mod, xs, flat, sorted_indices=True), 4e-3)
+    logits = exported(mx.array([[1, 2, 3, 4, 5, 6]]))
+    mx.eval(logits)
+    assert np.isfinite(np.array(logits.astype(mx.float32))).all()
 
 
 def test_stage_dropout_run_resumes_equal_to_uninterrupted(staged_artifact, tmp_path):

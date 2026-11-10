@@ -1639,7 +1639,20 @@ def test_stages_off_is_the_base_and_states_are_nested(staged_artifact, tmp_path)
     assert all(mod._stages_on is None for _, mod in vq_train.staged_modules(m))
 
 
-@pytest.mark.parametrize("groups", ["codebooks,scales", "vq-offsets", "codebooks-per-expert"])
+@pytest.mark.parametrize("groups", ["vq-offsets", "codebooks-per-expert", "lora-experts"])
+def test_probe_and_expert_lora_groups_refuse_a_staged_stack(staged_artifact, groups):
+    """A probe exports materialized and lora-experts exports merged: neither
+    has a form for refinement stages, so both refuse a staged stack."""
+    m = sm.load_bundled(staged_artifact)
+    g = vq_train.parse_groups(groups)
+    with pytest.raises(vq_train.DistillError, match="staged expert stack"):
+        if groups == "lora-experts":
+            vq_train.add_lora(m, g, 2, 4.0, seed=1)
+        else:
+            vq_train.unfreeze(m, g)
+
+
+@pytest.mark.parametrize("groups", ["codebooks,scales"])
 def test_vq_groups_train_a_staged_module_as_its_switch(staged_artifact, groups):
     """A staged expert stack is a VQSwitchLinear with stages: the VQ groups
     unfreeze its base tensors as they would the plain switch's, and its spec

@@ -512,9 +512,9 @@ def materialize(base: Artifact, out: Path, params: dict[str, mx.array], dtype: m
     tensor (codebook, vq_scales, vq_offsets, expert_codebooks: the last
     replacing the shared codebook) and the base's otherwise."""
     if base.config.get("vq_skipzero") or any(
-            base.config.get(k) for k in ("vq_linear", "vq_embed", "vq_ple")):
-        raise DistillError("materialize covers vq_modules only (no skip-zero, dense VQ "
-                           "linear, VQ embedding or PLE)")
+            base.config.get(k) for k in ("vq_linear", "vq_embed", "vq_ple", "vq_stages")):
+        raise DistillError("materialize covers vq_modules only (no skip-zero, refinement "
+                           "stages, dense VQ linear, VQ embedding or PLE)")
     mods = base.map("vq_modules")
     stored = {f"{m}.{t}" for m in mods for t in VQ_TENSORS}
     write_rewritten(base, out, {base.index[k] for k in stored},

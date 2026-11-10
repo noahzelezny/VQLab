@@ -43,6 +43,7 @@ import pathlib
 import numpy as np
 import mlx.core as mx
 
+from vqlab.core.artifacts import staged_bundle
 from vqlab.family import model_loader as runtime_load
 
 
@@ -210,6 +211,7 @@ def acts_main(a) -> int:
     from vqlab.runtime import vq_pack
     model, tok = runtime_load.load_artifact(a.artifact)
     want = tuple(x.strip() for x in a.switch_modules.split(",") if x.strip())
+    staged_bundle.refuse_staged(model, "kernel-truth")
     pick = [(n, m) for n, m in model.named_modules()
             if type(m).__name__ == "VQSwitchLinear" and n.endswith(want)]
     if not pick:
@@ -373,6 +375,7 @@ def switch_main(a) -> int:
     from vqlab.runtime import vq_pack
     model, _ = runtime_load.load_artifact(a.artifact)
     want = tuple(x.strip() for x in a.switch_modules.split(",") if x.strip())
+    staged_bundle.refuse_staged(model, "kernel-truth")
     pick = [(n, m) for n, m in model.named_modules()
             if type(m).__name__ == "VQSwitchLinear" and n.endswith(want)]
     if not pick:

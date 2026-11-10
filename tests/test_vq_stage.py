@@ -198,7 +198,7 @@ def test_names_agree_with_refine_write():
     a unit's tensors must be refine_write's (the format's one home)."""
     from vqlab.fit import refine_write, vq_train
     assert Staged.__name__ == vq_stage.STAGED_SWITCH == vq_train.STAGED_SWITCH
-    assert vq_stage.STAGE_TENSORS == refine_write.UNIT_TENSORS
+    assert vq_stage.STAGE_TENSORS == refine_write.UNIT_TENSORS   # _placeholder's names
     assert vq_stage.ROW_ALPHA == refine_write.ROW_ALPHA
     _rng, base, _sc = _ops_base()
     for ra in (False, True):
@@ -258,13 +258,31 @@ def test_set_stages_down_and_up_equals_a_fresh_build():
 
 
 @pytest.mark.usefixtures("cpu")
-def test_stage_codes_of_other_rows_than_the_scales_refuse():
-    """A tensor-parallel loader cutting codes/vq_scales in place leaves the
-    stage codes at their full rows: the call refuses, never mixes them."""
+@pytest.mark.parametrize("cut", ["rows", "scales-in", "codes-in", "book"])
+def test_a_tensor_parallel_cut_on_either_axis_refuses(cut):
+    """A loader cutting codes/vq_scales in place -- the output rows, or the
+    input axis exo cuts for a down_proj -- or a stage tensor of another
+    shape: the call refuses, never serves another rank's code words."""
     _rng, base, sc = _ops_base(8)
     m, _ = _staged(np.random.default_rng(3), base, sc, None, 1, 16, 4, OPS)
-    m["vq_scales"] = m["vq_scales"][:, : OUT // 2]
+    if cut == "rows":
+        m["vq_scales"] = m["vq_scales"][:, : OUT // 2]
+    elif cut == "scales-in":
+        m["vq_scales"] = m["vq_scales"][..., :2]
+    elif cut == "codes-in":
+        m.stage0["codes"] = m.stage0["codes"][..., :1]
+    else:
+        m.stage0["codebook"] = m.stage0["codebook"][:8]
     with pytest.raises(RuntimeError, match="tensor-parallel"):
+        m._stage_modules()
+
+
+@pytest.mark.usefixtures("cpu")
+def test_a_row_alpha_not_in_fp32_refuses():
+    _rng, base, sc = _ops_base(10)
+    m, _ = _staged(np.random.default_rng(4), base, sc, None, 1, 16, 4, OPS, row_alpha=True)
+    m.set_dtype(mx.float16)
+    with pytest.raises(RuntimeError, match="not float32"):
         m._stage_modules()
 
 

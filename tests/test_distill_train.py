@@ -343,6 +343,9 @@ def test_a_mismatched_run_record_is_refused(tmp_path):
     other = T.run_record(base, tmp_path / "targets", [], _cfg(4, seed=9), dtypes)
     with pytest.raises(DistillError, match="config differ"):
         T.check_run_record(run, other)
+    lr = T.run_record(base, tmp_path / "targets", [], _cfg(4, stage_alpha_lr=1e-3), dtypes)
+    with pytest.raises(DistillError, match="resume it with --stage-alpha-lr 0"):
+        T.check_run_record(run, lr)               # a run recorded before the flag
 
 
 def test_a_v1_stamped_run_resumes_and_stays_v1(tmp_path):

@@ -525,6 +525,8 @@ def _hooked(model, *, per_expert: bool) -> Iterator[tuple[dict, dict]]:
     import mlx.core as mx
     grams: dict = {}
     counts: dict = {}
+    from vqlab.core.artifacts.staged_bundle import refuse_staged
+    refuse_staged(model, "reselect's input statistics")
     found = [(n, m) for n, m in model.named_modules()
              if type(m).__name__ == MODULE_CLASS]
     if not found:

@@ -44,7 +44,8 @@ would train it (codebooks, scales, vq-offsets, codebooks-per-expert,
 vq-latent, lora-experts) is refused by name (`refuse_skipzero`).
 
 TRAINABLE GROUPS (`--train`, Group):
-  codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
+  codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear, a staged
+             stack's base codebook: `is_switch`)
   scales     VQ per-group scales (vq_scales)
   vq-offsets a per-group additive offset the VQ format does not carry,
              W = scales*codebook[codes] + offset (affine's scale*q + bias),
@@ -52,7 +53,8 @@ TRAINABLE GROUPS (`--train`, Group):
              base). A PROBE: the runtime kernels do not read it, so a run
              with it exports only MATERIALIZED (`export` writes plain
              weights) and refuses `--stream`.
-  codebooks-per-expert  a PROBE likewise: each VQSwitchLinear's shared
+  codebooks-per-expert  a PROBE likewise (refused on a staged stack, as
+             vq-offsets is: `refuse_staged_probe`): each VQSwitchLinear's shared
              codebook [K, d] untied into a private per-expert stack
              `expert_codebooks` [E, K, d], E identical copies (step 0 is the
              base), each expert decoding through its own; it replaces
@@ -415,6 +417,17 @@ def refuse_skipzero(name: str, module: nn.Module, groups: Iterable[Group]) -> No
                            f"lora-shared, ...)")
 
 
+def refuse_staged_probe(name: str, module: nn.Module, keys: Sequence[str]) -> None:
+    """DistillError when a probe group would train the staged expert stack
+    `module`: a probe run exports MATERIALIZED, decoding the base terms
+    only, so its refinement stages would be dropped."""
+    probe = [k for k in keys if k in (OFFSETS, EXPERT_CODEBOOKS)]
+    if probe and type(module).__name__ == STAGED_SWITCH:
+        raise DistillError(f"{probe[0]} would train the staged expert stack {name}; a probe "
+                           "run is exported materialized, which has no form for refinement "
+                           "stages (probe an unstaged base)")
+
+
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     """Freeze `model`, then unfreeze exactly the selected groups (giving
     each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected, and
@@ -429,6 +442,7 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     vq_mods = untouched = 0
     for name, m in model.named_modules():
         keys = module_keys(name, m, groups)
+        refuse_staged_probe(name, m, keys)
         if vq_groups and is_vq_module(m):
             vq_mods, untouched = vq_mods + 1, untouched + (not keys)
         refuse_skipzero(name, m, (g for k in keys
@@ -566,6 +580,10 @@ def _adaptable(name: str, m: nn.Module, groups: frozenset[Group]) -> bool:
     group, cls = linear_group(name), type(m).__name__
     if group not in groups:
         return False
+    if cls == STAGED_SWITCH:
+        raise DistillError(f"--train {group.value} would wrap the staged expert stack {name}; "
+                           "a merged LoRA export would orphan its refinement stages (train "
+                           "stage-alpha, or LoRA on an unstaged base)")
     return cls in (_SWITCH_LINEARS if group is Group.LORA_EXPERTS else _DENSE_LINEARS)
 
 

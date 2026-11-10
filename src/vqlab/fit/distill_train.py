@@ -266,8 +266,8 @@ class TrainConfig:
         boundary (~scale x half a codeword gap away), so it may want its
         own lr too. LoRA adapters start at B = 0 and are conventionally
         trained near 1e-4, far above a VQ codebook's lr. A stage factor
-        starts at 1.0 and must clear the 16-bit ulp it is refolded into, so
-        it wants one far above the codebooks' too."""
+        starts at 1.0 and must clear the ulp of the 16-bit codebook it is
+        refolded into, so it wants one far above the codebooks' too."""
         own = ((self.affine_lr, vq_train.AFFINE_GROUPS),
                (self.lora_lr, vq_train.LORA_GROUPS),
                (self.latent_lr, frozenset({vq_train.Group.VQ_LATENT})),
@@ -2105,8 +2105,12 @@ def check_run_record(run: Path, rec: dict) -> bool:
     if not provenance.fingerprint_matches(rec["artifact"], stamp):
         diff.append("artifact_fingerprint")
     if diff:
+        hint = (" (a stage-alpha run recorded before --stage-alpha-lr trained at --lr: "
+                "resume it with --stage-alpha-lr 0)"
+                if "config" in diff and rec["config"].get("stage_alpha_lr")
+                and "stage_alpha_lr" not in old.get("config", {}) else "")
         raise DistillError(f"{run} holds a different run ({', '.join(diff)} differ); give "
-                           f"a new --out, or re-run with the settings it records")
+                           f"a new --out, or re-run with the settings it records{hint}")
     restamp = {k: rec[k] for k in RESTAMPED if k in rec and old.get(k) != rec[k]}
     if restamp:
         # another commit / mlx resuming: brought to the current stamp, the

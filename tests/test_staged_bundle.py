@@ -25,3 +25,10 @@ def test_refuses_a_non_bundle_and_a_staged_one():
         SB.compose("x = 1\n", STAGED)
     with pytest.raises(SB.StagedBundleError, match="already"):
         SB.compose(SB.compose(BUNDLE, STAGED), STAGED)
+
+
+def test_tools_reading_plain_switch_stacks_refuse_a_staged_model(staged_artifact):
+    from vqlab.selftest import synthetic_model as sm
+    with pytest.raises(SystemExit, match="refinement stages"):
+        SB.refuse_staged(sm.load_bundled(staged_artifact), "kernel-truth")
+    SB.refuse_staged(sm.load_bundled(staged_artifact.parent / "base"), "x")

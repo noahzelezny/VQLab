@@ -475,3 +475,11 @@ def test_row_alphas_refuse_a_base_not_bundled_with_the_current_stage_runtime(
     got = distill_export.stage_tensors(art, _stage_ones(art, "row"))
     with pytest.raises(DistillError, match="rebundle"):
         distill_export.write_row_alphas(art, tmp_path / "out", got.tensors, got.rows)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_materialize_refuses_refinement_stages(staged_artifact, tmp_path):
+    """A materialized export decodes base terms only: it would drop stages."""
+    with pytest.raises(DistillError, match="refinement stages"):
+        distill_export.materialize(Artifact.open(staged_artifact), tmp_path / "out", {},
+                                   mx.float16, lambda *_: None)

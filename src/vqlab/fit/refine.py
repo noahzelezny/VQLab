@@ -1,6 +1,6 @@
 """vqlab fit refine -- graduated refinement stages on a frozen VQ base (the accordion).
 
-THE IDEA (lab plan 2026-11-06, graduated refinement). Keep a shipped VQ base
+THE IDEA (graduated refinement). Keep a shipped VQ base
 (the 397B VQ-2.2) whole and add STAGES that quantize what it leaves of the
 bf16 teacher, so a runtime moves between rungs by loading or dropping stages
 per layer, never reloading the base:

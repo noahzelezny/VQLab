@@ -50,7 +50,7 @@ def mod(tmp_path):
 
 
 def _s1_stage(r, cb):
-    """lab/scripts/s1_stage.py's stage(), verbatim arithmetic."""
+    """The S1 arm's stage, an independent reimplementation of its arithmetic."""
     rg = r.reshape(r.shape[0], -1, G)
     s = np.sqrt((rg ** 2).mean(-1, keepdims=True)) + 1e-12
     s = s.astype(np.float16).astype(np.float32)

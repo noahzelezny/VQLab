@@ -252,9 +252,9 @@ def write_pin(out: str, sources: Sequence[Source], keep: dict[str, tuple[int, in
             held: dict[str, mx.array] = {}
             for f in set(src_n.unit_files(n, s)):
                 held.update(cast(dict[str, mx.array], mx.load(str(f))))
-            for what, keys in zip(("codes", "book"), RW.unit_shards(n, s, src_n.row_alpha(n)),
-                                  strict=True):
-                shard = f"model-refine-copied-{what}-{j:05d}.safetensors"
+            for pattern, keys in zip(RW.COPIED_SHARDS, RW.unit_shards(n, s, src_n.row_alpha(n)),
+                                     strict=True):
+                shard = pattern.format(j)
                 mx.save_safetensors(str(d / shard), {k: held[k] for k in keys},
                                     metadata={"format": "mlx"})
                 wm.update(dict.fromkeys(keys, shard))
