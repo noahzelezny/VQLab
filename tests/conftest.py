@@ -98,3 +98,19 @@ def lab_dirs(tmp_path, monkeypatch):
         dirs[name].mkdir()
         monkeypatch.setenv(var, str(dirs[name]))
     return types.SimpleNamespace(root=tmp_path, **dirs)
+
+
+@pytest.fixture(scope="module")
+def staged_artifact(tmp_path_factory):
+    """A tiny staged qwen3_5_moe artifact (two refinement stages on every
+    expert stack, synthetic_model.tiny_staged_artifact), built on the CPU
+    once per module."""
+    import mlx.core as mx
+
+    from vqlab.selftest import synthetic_model as sm
+    device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        return sm.tiny_staged_artifact(tmp_path_factory.mktemp("staged"))
+    finally:
+        mx.set_default_device(device)

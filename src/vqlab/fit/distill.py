@@ -621,7 +621,8 @@ def _train_config(a) -> distill_train.TrainConfig:
         latent_dtype=a.latent_dtype, latent_opt=a.latent_opt,
         latent_rounding=a.latent_rounding, latent_layers=a.latent_layers or "",
         no_save=a.no_save, micro_rows=a.micro_rows if a.pipeline_cut else 0,
-        lr_schedule=a.lr_schedule, warmup_steps=a.warmup_steps, lr_min_frac=a.lr_min_frac)
+        lr_schedule=a.lr_schedule, warmup_steps=a.warmup_steps, lr_min_frac=a.lr_min_frac,
+        stage_alpha=a.stage_alpha, stage_dropout=a.stage_dropout)
 
 
 def cmd_train(a) -> int:
@@ -664,6 +665,7 @@ def cmd_train(a) -> int:
     latent_start = _init_latents(model, cfg, cache, deferred) if latent else None
     if cfg.lora_rank:
         _add_lora(model, cfg, art, trained.held(cfg.stream)[0])
+    _init_stage_alphas(model, cfg)
     vq_train.unfreeze(model, cfg.groups)
     flat = distill_train.flat_trainable(model)
     writes = _write_guard(cfg, dataclasses.replace(sizes, params=4 * sum(
@@ -900,6 +902,7 @@ def _train_pipelined(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries
     model, _ = load_artifact(Path(a.artifact), lazy=True)
     if cfg.lora_rank:
         _add_lora(model, cfg, art, trained.held("")[0])
+    _init_stage_alphas(model, cfg)
     vq_train.unfreeze(model, cfg.groups)
     stage = pipeline_train.stage_of(model, cfg, rank)
     _log(f"rank {rank}/{group.size()}: stage [{lo},{hi}) read "
@@ -1029,6 +1032,32 @@ def _refuse_train(cfg: distill_train.TrainConfig, a) -> None:
     if cfg.lora_rank and (latent or cfg.groups & vq_train.PROBE_GROUPS):
         raise DistillError("a LoRA run exports merged weights, vq-latent codes and a probe "
                            "materialized ones; train them in separate runs")
+    _refuse_stage_alpha(cfg)
+
+
+def _refuse_stage_alpha(cfg: distill_train.TrainConfig) -> None:
+    """stage-alpha beside a group that exports another form, or its
+    granularity without it."""
+    staged = vq_train.Group.STAGE_ALPHA in cfg.groups
+    other = cfg.groups & (vq_train.PROBE_GROUPS | {vq_train.Group.VQ_LATENT})
+    if staged and (other or cfg.lora_rank):
+        raise DistillError("stage-alpha exports a staged artifact's own stage tensors; "
+                           "vq-latent, LoRA and probe groups export other forms: train "
+                           "them in separate runs")
+    if cfg.stage_alpha != "scalar" and not staged:
+        raise DistillError("--stage-alpha sets stage-alpha's granularity; --train has no "
+                           "stage-alpha")
+
+
+def _init_stage_alphas(model, cfg: distill_train.TrainConfig) -> None:
+    """stage-alpha's factors on every staged module (vq_train.init_stage_alphas,
+    at cfg.stage_alpha); --stage-dropout refused on a model with no stages."""
+    if vq_train.Group.STAGE_ALPHA in cfg.groups:
+        n = vq_train.init_stage_alphas(model, cfg.stage_alpha)
+        _log(f"stage-alpha: {cfg.stage_alpha} factors on {n} staged modules")
+    if cfg.stage_dropout and not vq_train.staged_modules(model):
+        raise DistillError("--stage-dropout drops refinement stages; this model has none "
+                           "(config vq_stages)")
 
 
 def _refuse_no_save(cfg: distill_train.TrainConfig, parity_tokens: int) -> None:
@@ -1404,6 +1433,18 @@ def _train_pipeline_args(r: argparse.ArgumentParser) -> None:
                         "fewer rows, less memory per stage, more sends)")
 
 
+def _train_stage_args(r: argparse.ArgumentParser) -> None:
+    """`fit distill train`'s stage-alpha flags."""
+    r.add_argument("--stage-alpha", choices=vq_train.STAGE_ALPHA_MODES, default="scalar",
+                   help="stage-alpha's factors: one per (module, stage), refolded into the "
+                        "stage codebook on export (scalar), or one per (stage, expert, "
+                        "output row), stored as the stage's row alpha (row)")
+    r.add_argument("--stage-dropout", type=float, default=0.0,
+                   help="each step, per staged module, each refinement stage is off with "
+                        "this probability, and every stage above it (seeded by --seed, the "
+                        "step and the module), so the factors serve any loaded prefix")
+
+
 def _train_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s flags."""
     r.add_argument("--artifact", required=True, help="base VQ artifact (never edited)")
@@ -1418,7 +1459,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "(merged on export): lora-attn,lora-linear-attn,lora-mlp (dense "
                         "MLP),lora-shared (MoE shared expert),lora-experts (routed "
                         "experts); full-linear trains a small dense student's plain "
-                        "linears whole; probes that "
+                        "linears whole; stage-alpha trains a staged artifact's "
+                        "refinement-stage factors only (--stage-alpha, --stage-dropout); "
+                        "probes that "
                         "export materialized only: vq-offsets, "
                         "codebooks-per-expert; +name adds to the default "
                         "(e.g. +affine-mlp)")
@@ -1556,8 +1599,8 @@ def _train_args(r: argparse.ArgumentParser) -> None:
     r.add_argument("--force-memory", action="store_true",
                    help="skip the memory preflight, limit and watchdog (recorded in "
                         "state.json)")
-    _train_write_args(r)
-    _train_pipeline_args(r)
+    for more in (_train_write_args, _train_pipeline_args, _train_stage_args):
+        more(r)
 
 
 def parser() -> argparse.ArgumentParser:

@@ -25,6 +25,13 @@
 # build-time placeholder, and a call REFUSES rather than serve the base
 # alone.
 #
+# ROW ALPHA (opt-in per module: its entry's `row_alpha: true`, written by
+# `vqlab fit distill export` of a `--train stage-alpha --stage-alpha row`
+# run). Stage k may carry {p}.stage{k}.row_alpha [E, out] in the base
+# codebook's dtype: one factor per (expert, output row), applied to that
+# stage's OUTPUT (an elementwise multiply on y in fp32, `row_scaled`), so
+# no kernel changes. An all-ones row alpha is bit-identical to none.
+#
 # ARITHMETIC. y = base(x) + sum_k stage_k(x), the partial outputs summed in
 # fp32 and rounded once to the input dtype. Each partial output is rounded
 # to its kernel's output dtype first, so the result equals x @ W^T of the
@@ -78,16 +85,25 @@ def stage_code_shape(lead, in_features, dim, pack_bits):
     return (*lead, (nsub + 31) // 32 * pack_bits)
 
 
+def row_scaled(t, row_alpha, indices):
+    """A stage's fp32 output `t` [*indices.shape, ..., out] times each
+    routed expert's row alpha (`row_alpha` [E, out]) for its own rows."""
+    a = row_alpha[indices].astype(mx.float32)
+    lead = indices.ndim
+    return t * a.reshape(*indices.shape, *([1] * (t.ndim - lead - 1)), a.shape[-1])
+
+
 def staged_switch(switch_cls):
     """The staged form of `switch_cls` (VQSwitchLinear): same base tensors at
     the same names, plus stage{k}.codes / stage{k}.codebook per stage."""
 
     class VQStagedSwitchLinear(switch_cls):
         @classmethod
-        def from_base(cls, base, n_stages, k, dim, pack_bits):
+        def from_base(cls, base, n_stages, k, dim, pack_bits, row_alpha=False):
             """A staged module over `base`'s tensors with `n_stages`
             placeholder stages of a k x dim codebook (the base codebook's
-            dtype), codes packed at pack_bits."""
+            dtype), codes packed at pack_bits; `row_alpha`: each stage also
+            holds a placeholder [E, out] row alpha (ROW ALPHA)."""
             if not pack_bits:
                 raise ValueError("stage codes are always packed (pack_bits > 0)")
             rt = base["row_table"] if base.skipzero else None
@@ -100,8 +116,11 @@ def staged_switch(switch_cls):
             for s in range(n_stages):
                 st = {"codes": mx.zeros(shape, dtype=mx.uint32),
                       "codebook": mx.zeros((k, dim), dtype=base["codebook"].dtype)}
+                if row_alpha:
+                    st["row_alpha"] = mx.zeros((base.num_experts, base.output_dims),
+                                               dtype=base["codebook"].dtype)
                 setattr(m, f"stage{s}", st)
-                held += [st["codes"], st["codebook"]]
+                held += list(st.values())
             m.stage_pack_bits = pack_bits
             m.n_stages = n_stages
             object.__setattr__(m, "_stage_placeholders", held)
@@ -111,8 +130,7 @@ def staged_switch(switch_cls):
         def _stage_arrays(self):
             out = []
             for s in range(self.n_stages):
-                st = self[f"stage{s}"]
-                out += [st["codes"], st["codebook"]]
+                out += list(self[f"stage{s}"].values())
             return out
 
         def _stage_modules(self):
@@ -145,8 +163,10 @@ def staged_switch(switch_cls):
             if not self.n_stages:
                 return y
             acc = y.astype(mx.float32)
-            for st in self._stage_modules():
-                acc = acc + st(x, indices, sorted_indices).astype(mx.float32)
+            for s, st in enumerate(self._stage_modules()):
+                t = st(x, indices, sorted_indices).astype(mx.float32)
+                ra = self[f"stage{s}"].get("row_alpha")
+                acc = acc + (t if ra is None else row_scaled(t, ra, indices))
             return acc.astype(y.dtype)
 
     return VQStagedSwitchLinear
@@ -173,6 +193,6 @@ def staged_model(model_cls, cfg, switch_cls, reach, attach):
                 book = books[m["codebook"]]
                 attach(obj, leaf, staged_cls.from_base(
                     base, int(m["stages"]), int(book["k"]), int(book["dim"]),
-                    int(m["pack_bits"])))
+                    int(m["pack_bits"]), bool(m.get("row_alpha", False))))
 
     return Model

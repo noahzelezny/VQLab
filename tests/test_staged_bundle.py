@@ -17,7 +17,7 @@ def test_compose_appends_the_current_stage_text_and_split_inverts_it():
     assert text.endswith(SB.stage_suffix())
     assert SB.split(text) == (BUNDLE, True)
     assert SB.split(BUNDLE) == (BUNDLE, False)
-    assert SB.split(text.replace("acc + st(", "acc - st("))[1] is False
+    assert SB.split(text.replace("acc = acc + ", "acc = acc - "))[1] is False
 
 
 def test_refuses_a_non_bundle_and_a_staged_one():

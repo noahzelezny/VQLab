@@ -93,6 +93,8 @@ from vqlab.util.hashing import sha256_file
 
 STATE = "state.json"
 LOSS_LOG = "loss.jsonl"
+# a staged run's base-only canary (every refinement stage off), one line per canary
+STAGE_CANARY_LOG = "stage_canary.jsonl"
 CODE_LOG = "codes.jsonl"       # vq-latent: per step, the codes switched (vq_train.reassign_codes)
 CKPT_DIR = "ckpt"
 INIT = "init.safetensors"
@@ -119,7 +121,8 @@ LATE_FIELDS = {"stream": "", "cpu_stream_load": False, "device": "gpu",
                "lora_rank_experts": 0, "loss_chunk": 0,
                "attn_chunk": 0, "scan_chunk": 0,
                "mlp_chunk": 0, "no_save": False, "pipeline_cuts": [], "micro_rows": 0,
-               "lr_schedule": "constant", "warmup_steps": 0, "lr_min_frac": 0.1}
+               "lr_schedule": "constant", "warmup_steps": 0, "lr_min_frac": 0.1,
+               "stage_alpha": "scalar", "stage_dropout": 0.0}
 # vq-latent's optimizers (`--latent-opt`): Adam keeps two moments per latent
 # weight; sgd and sign keep none (the 35B's latents alone are ~64 GB in bf16)
 LATENT_OPTS = ("adam", "sgd", "sign")
@@ -200,12 +203,16 @@ class TrainConfig:
     lr_schedule: str = "constant"    # every group's lr multiplier after warmup (LR_SCHEDULES)
     warmup_steps: int = 0            # linear warmup from 0 over N steps (0: none)
     lr_min_frac: float = 0.1         # linear / cosine: the multiplier at the last step
+    stage_alpha: str = "scalar"      # stage-alpha's granularity (vq_train.STAGE_ALPHA_MODES)
+    stage_dropout: float = 0.0       # P a refinement stage (and those above) is off a step
 
     def __post_init__(self) -> None:
         if self.lr_schedule not in LR_SCHEDULES:
             raise DistillError(f"lr_schedule {self.lr_schedule!r}: one of {LR_SCHEDULES}")
         if self.warmup_steps < 0 or not 0.0 <= self.lr_min_frac <= 1.0:
             raise DistillError("warmup_steps must be >= 0 and lr_min_frac in [0, 1]")
+        if not 0.0 <= self.stage_dropout < 1.0:
+            raise DistillError(f"stage_dropout {self.stage_dropout}: must be in [0, 1)")
         if self.steps and self.warmup_steps >= self.steps:
             raise DistillError(f"warmup_steps {self.warmup_steps} must be below --steps "
                                f"{self.steps}: the run would never reach its lr")
@@ -1261,10 +1268,20 @@ def _join_memory_record(state: State, record: dict) -> None:
     state.memory.update(record)
 
 
-def _take_step(strategy: Strategy, targets: Targets | Bucketed,
+def stage_states(model: nn.Module, cfg: TrainConfig, step: int) -> dict[str, int] | None:
+    """The refinement stages each staged module serves at `step` under the
+    run's stage dropout (vq_train.stage_dropout_states), None without it."""
+    if not cfg.stage_dropout:
+        return None
+    mods = [(path, m.n_stages) for path, m in vq_train.staged_modules(model)]
+    return vq_train.stage_dropout_states(mods, cfg.stage_dropout, cfg.seed, step)
+
+
+def _take_step(model: nn.Module, strategy: Strategy, targets: Targets | Bucketed,
                sched: BucketSchedule | None, cfg: TrainConfig, state: State,
                subset: Sequence[np.ndarray] | None = None) -> tuple[float, int]:
-    """Step `state.step` of the data order -> (its loss, its row length).
+    """Step `state.step` of the data order -> (its loss, its row length),
+    with `model`'s refinement stages at the step's dropout states.
     The first step at the longest row length records the peak a resume
     prices its step at (a shorter bucket's would under-price it), the MLX
     peak reset just before it so the load, the parity gate and a canary do
@@ -1275,7 +1292,8 @@ def _take_step(strategy: Strategy, targets: Targets | Bucketed,
     if record:
         # the step's own peak: not the load's, the parity gate's or a canary's
         mx.reset_peak_memory()
-    loss = strategy.step(batch)
+    with vq_train.stages_on(model, stage_states(model, cfg, state.step)):
+        loss = strategy.step(batch)
     if record:
         state.memory["step_peak_bytes"] = int(mx.get_peak_memory())
         state.memory["step_shape"] = [seq, int(batch[0].shape[0])]     # what it measured
@@ -1330,15 +1348,12 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
                       canary_batch(sched, cfg.batch_size))
     with strategy.graph():
         if not state.canary and canary.groups:
-            state.canary.append([0, *canary.evaluate()])
-            state.best_canary = sum(state.canary[0][1])
-            keep(cfg, run / BEST, strategy.kept)
-            log(f"canary step 0: {_fmt(state.canary[0][1])}")
+            _first_canary(model, state, canary, strategy, run, cfg, log)
         t0, first = time.time(), state.step
         while state.step < cfg.steps and state.stopped is None:
             if watchdog is not None:
                 _pause_check(watchdog, state, ckpt, pending, run)
-            loss, seq = _take_step(strategy, targets, sched, cfg, state, subset)
+            loss, seq = _take_step(model, strategy, targets, sched, cfg, state, subset)
             state.step += 1
             state.last_loss = loss
             moved = strategy.latent_moved()
@@ -1352,6 +1367,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
                     f"{mx.get_peak_memory() / 2**30:.1f}G)")
             if canary.groups and (state.step % cfg.eval_every == 0 or last):
                 _canary_step(state, canary.evaluate(), strategy, init, run, cfg, log)
+                _base_canary(model, canary, run, state.step, cfg, log)
             if cfg.snapshot_every and state.step % cfg.snapshot_every == 0:
                 keep(cfg, snapshot(run, state.step), strategy.kept)
             if (ckpt.every_step or state.step % cfg.ckpt_every == 0 or last
@@ -1930,6 +1946,35 @@ def _canary_step(state: State, evaluated: list[list[float]], strategy: Strategy,
         f"{max(drift.values()):.2e} ({max(drift, key=drift.get)})")
     if cfg.canary_stop and total > sum(state.canary[0][1]):
         state.stopped = f"canary rose above its step-0 value at step {state.step}"
+
+
+def _first_canary(model: nn.Module, state: State, canary: Canaries, strategy: Strategy,
+                  run: Path, cfg: TrainConfig, log: Callable[..., None]) -> None:
+    """The step-0 canary: the run's first entry, its best so far (kept), and
+    a staged model's base-only one (`_base_canary`)."""
+    state.canary.append([0, *canary.evaluate()])
+    state.best_canary = sum(state.canary[0][1])
+    keep(cfg, run / BEST, strategy.kept)
+    log(f"canary step 0: {_fmt(state.canary[0][1])}")
+    _base_canary(model, canary, run, 0, cfg, log)
+
+
+def _base_canary(model: nn.Module, canary: Canaries, run: Path, step: int,
+                 cfg: TrainConfig, log: Callable[..., None]) -> None:
+    """On a staged model, the canaries again with every refinement stage off
+    (the base alone; the loop's canary is all stages on), logged and
+    appended to STAGE_CANARY_LOG: the two ends of the states stage dropout
+    trains for. Nothing on an unstaged model. The loop runs it at step 0,
+    and later only when the run trains more than stage-alpha: the stages'
+    factors alone cannot move the base."""
+    if (step and not cfg.groups - {vq_train.Group.STAGE_ALPHA}) \
+            or not vq_train.staged_modules(model):
+        return
+    with vq_train.stages_on(model, 0):
+        kls = canary.evaluate()[0]
+    log(f"canary step {step} base only (stages off): {_fmt(kls)}")
+    with (run / STAGE_CANARY_LOG).open("a") as f:
+        f.write(json.dumps({"step": step, "stages_on": 0, "kl": kls}) + "\n")
 
 
 def _fmt(kls: Sequence[float]) -> str:
