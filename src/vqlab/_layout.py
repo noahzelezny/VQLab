@@ -41,6 +41,7 @@ PERMANENT = {
     'runtime_profile': 'vqlab.runtime.runtime_profile',
     'vq_dense': 'vqlab.runtime.vq_dense',
     'vq_pack': 'vqlab.runtime.vq_pack',
+    'vq_stage': 'vqlab.runtime.vq_stage',
     'vq_switch': 'vqlab.runtime.vq_switch',
     'vqlab.arch_resolve': 'vqlab.runtime.arch_resolve',
     'vqlab.build.pack_artifact': 'vqlab.build.pack',
@@ -57,6 +58,7 @@ PERMANENT = {
     'vqlab.vq_397b_codes': 'vqlab.fit.fit_moe',
     'vqlab.vq_dense': 'vqlab.runtime.vq_dense',
     'vqlab.vq_pack': 'vqlab.runtime.vq_pack',
+    'vqlab.vq_stage': 'vqlab.runtime.vq_stage',
     'vqlab.vq_switch': 'vqlab.runtime.vq_switch',
 }
 

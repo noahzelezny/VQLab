@@ -3,10 +3,12 @@ MoE teacher + VQ base (geo-build), an affine MoE base (fit-moe), an
 unknown-family teacher (family-profile / onboard), a decoder that turns any
 VQ artifact back into dense weights, a 2-layer llama teacher with its VQ
 student (fit distill), and a tiny qwen3_5_moe in the 35B's shape (LoRA; as a
-skip-zero VQ base, `tiny_dead_row_moe` packed by sz-pack)."""
+skip-zero VQ base, `tiny_dead_row_moe` packed by sz-pack; with refinement
+stages over it, `tiny_staged_artifact`)."""
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -282,14 +284,27 @@ def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
     return student, entries
 
 
-def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True):
+def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True,
+                       hidden: int = 32, moe_inter: int = 12):
     """A tiny mlx-lm qwen3_5_moe (the 35B's shape: linear-attention and
     full-attention layers alternating, every second one full, 6 routed
     experts top-2 and a gated shared expert, a VLM-style `language_model.`
     prefix) that runs on the CPU. materialize=False leaves its random init
-    lazy: a skeleton for load_weights to fill, which allocates nothing."""
+    lazy: a skeleton for load_weights to fill, which allocates nothing.
+    hidden / moe_inter: the expert stacks' widths (the default 32 x 12 runs
+    on the CPU only; 128 x 128 is a geometry the Metal kernels serve)."""
     from mlx_lm.models import qwen3_5_moe
-    text = {"model_type": "qwen3_5_moe_text", "hidden_size": 32, "num_hidden_layers": layers,
+    mx.random.seed(seed)
+    model = qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(
+        hybrid_moe_config(layers, hidden, moe_inter)))
+    if materialize:
+        mx.eval(model.parameters())
+    return model
+
+
+def hybrid_moe_config(layers: int = 2, hidden: int = 32, moe_inter: int = 12) -> dict:
+    """tiny_hybrid_moe_lm's config.json body (model_type + text_config)."""
+    text = {"model_type": "qwen3_5_moe_text", "hidden_size": hidden, "num_hidden_layers": layers,
             "layer_types": ["linear_attention", "full_attention"] * (layers // 2)
             + ["linear_attention"] * (layers % 2),
             "full_attention_interval": 2, "num_attention_heads": 4,
@@ -298,26 +313,23 @@ def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True)
             "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
             "intermediate_size": 24, "vocab_size": DISTILL_VOCAB, "rms_norm_eps": 1e-6,
             "hidden_act": "silu", "max_position_embeddings": 512, "attn_output_gate": True,
-            "num_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 12,
+            "num_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": moe_inter,
             "shared_expert_intermediate_size": 10, "tie_word_embeddings": False,
             "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0,
                                 "partial_rotary_factor": 0.5}}
-    mx.random.seed(seed)
-    model = qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(
-        {"model_type": "qwen3_5_moe", "text_config": text}))
-    if materialize:
-        mx.eval(model.parameters())
-    return model
+    return {"model_type": "qwen3_5_moe", "text_config": text}
 
 
 def tiny_vq_hybrid_moe(layers: int = 2, k: int = 16, dim: int = 2,
-                       materialize: bool = True, seed: int = 0, group: int = 0):
+                       materialize: bool = True, seed: int = 0, group: int = 0,
+                       hidden: int = 32, moe_inter: int = 12):
     """tiny_hybrid_moe_lm (`seed`) with every expert stack a random
     VQSwitchLinear (tiny_vq_switch; `group`, default min(32, IN), the down
     projections being 12 wide), in eval mode as a loaded model is ->
     (model, vq_modules entries). materialize=False: nothing evaluated, the
     skeleton for a lazy load_weights."""
-    model = tiny_hybrid_moe_lm(seed, layers, materialize=materialize)
+    model = tiny_hybrid_moe_lm(seed, layers, materialize=materialize, hidden=hidden,
+                               moe_inter=moe_inter)
     entries = {}
     for li, layer in enumerate(model.language_model.model.layers):
         sw = layer.mlp.switch_mlp
@@ -340,14 +352,16 @@ SZ_AFFINE = {"group_size": 32, "bits": 4, "mode": "affine"}
 
 
 def tiny_dead_row_moe(seed: int = 0, layers: int = 2, dead_frac: float = 0.4,
-                      k: int = 16, dim: int = 4, group: int = 4):
+                      k: int = 16, dim: int = 4, group: int = 4,
+                      hidden: int = 32, moe_inter: int = 12):
     """`tiny_vq_hybrid_moe` as a VQ base with dead expert rows, the plain
     form `sz-pack` packs: its linears of input width 32 affine 4-bit
     (`SZ_AFFINE`), every routed expert stack's dead output rows (a share
     `dead_frac`, expert 0 dead whole) code 0 and scale +0 -> (model, its
     config's vq_modules entries)."""
     from mlx import nn
-    model, entries = tiny_vq_hybrid_moe(layers, k, dim, seed=seed, group=group)
+    model, entries = tiny_vq_hybrid_moe(layers, k, dim, seed=seed, group=group,
+                                        hidden=hidden, moe_inter=moe_inter)
     nn.quantize(model, SZ_AFFINE["group_size"], SZ_AFFINE["bits"],
                 class_predicate=lambda _p, m: isinstance(m, nn.Linear)
                 and m.weight.shape[-1] % SZ_AFFINE["group_size"] == 0)
@@ -415,3 +429,59 @@ def save_tiny_moe_artifact(model, entries: dict, d: pathlib.Path,
                                    "vq_modules": entries, **(config or {})})
     (d / "tokenizer.json").write_text("{}")
     return d
+
+
+# the tiny staged base's widths (hidden, MoE intermediate): a geometry the
+# Metal kernels serve
+STAGED_HIDDEN = STAGED_MOE_INTER = 128
+
+
+def tiny_staged_artifact(root: pathlib.Path, layers: int = 2, stages: int = 2,
+                         skipzero: bool = False, k: int = 16, dim: int = 4,
+                         width: int = STAGED_HIDDEN) -> pathlib.Path:
+    """A bundled tiny qwen3_5_moe VQ base (d`dim`-K`k`, default d4-K16;
+    `skipzero`: its dead rows as a row table) with `stages` refinement
+    stages on every expert stack (the stage geometry refine_write picks for
+    it: d8-K256 on a d8 base), fitted by `fit refine write` against a
+    differently seeded teacher of its shape -> the staged artifact dir
+    (root/"staged"). `width` is the hidden and MoE widths: a d8 base wants
+    256, whose in/8 subvectors fill whole 32-code pack blocks (the training
+    graph's unpack reads whole blocks only). CPU only; written under `root`
+    wherever it is (the write's storage check is its command line's, not
+    this fixture's)."""
+    from mlx.utils import tree_flatten
+
+    from vqlab.bundle import add_model_file
+    from vqlab.fit import refine_write
+    widths = {"hidden": width, "moe_inter": width}
+    model, entries = tiny_dead_row_moe(layers=layers, k=k, dim=dim, group=64, **widths)
+    cfg = {**hybrid_moe_config(layers, **widths), "quantization": SZ_AFFINE}
+    if skipzero:
+        base = save_tiny_skipzero_artifact(model, entries, root / "base")
+        write_json(base / "config.json", {**read_json(base / "config.json"), **cfg})
+    else:
+        base = save_tiny_moe_artifact(model, entries, root / "base", cfg)
+    if add_model_file.main(["--artifact", str(base), "--k", str(k), "--dim", str(dim),
+                            "--group", "64"]):
+        raise RuntimeError("bundling the tiny staged base failed")
+    teacher = root / "teacher"
+    teacher.mkdir()
+    t = tiny_hybrid_moe_lm(seed=3, layers=layers, **widths)
+    mx.save_safetensors(str(teacher / "model.safetensors"), dict(tree_flatten(t.parameters())))
+    write_json(teacher / "config.json", hybrid_moe_config(layers, **widths))
+    out = root / "staged"
+    if refine_write.write(refine_write.parse_args(
+            ["--artifact", str(base), "--target", str(teacher), "--out", str(out),
+             "--layers", f"0-{layers - 1}", "--stages", str(stages), "--expert-chunk", "2"])):
+        raise RuntimeError("fit refine write on the tiny staged base failed")
+    return out
+
+
+def load_bundled(d: pathlib.Path) -> Any:
+    """An artifact dir's model through its own bundled model.py (mlx-lm's
+    load_model, lazily; no tokenizer)."""
+    from mlx_lm import utils
+
+    from vqlab.family.model_loader import trust_remote_code_kwargs
+    kw: dict[str, Any] = trust_remote_code_kwargs(utils.load_model)
+    return utils.load_model(d, lazy=True, **kw)[0]

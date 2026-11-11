@@ -422,3 +422,64 @@ def test_start_from_on_the_35b_shape_with_expert_adapters(tmp_path):
     x = mx.array(rows[:1])
     assert mx.array_equal(model(x), tuned(x)).item()
     assert not mx.array_equal(fresh(experts)(x), tuned(x)).item()
+
+
+# ------------------------------------------------------------- stage-alpha
+def _stage_ones(art, mode):
+    from vqlab.fit import vq_train
+    out = {}
+    for m, e in art.config["vq_stages"]["modules"].items():
+        n = int(e["stages"])
+        out[f"{m}.{vq_train.STAGE_ALPHA}"] = (
+            mx.ones((n,)) if mode == "scalar" else mx.ones((n, *(
+                art.header(art.index[f"{m}.stage0.codes"])[f"{m}.stage0.codes"]["shape"][:2]))))
+    return out
+
+
+@pytest.mark.usefixtures("cpu")
+def test_untrained_stage_alpha_exports_the_base_bit_for_bit(staged_artifact, tmp_path):
+    art = Artifact.open(staged_artifact)
+    got = distill_export.stage_tensors(art, _stage_ones(art, "scalar"))
+    assert not got.rows and len(got.tensors) == 12 and not any(got.moved.values())
+    for k, v in got.tensors.items():           # every refolded codebook is the base's
+        assert np.array_equal(np.array(v), np.array(distill_export._base_tensor(art, k)))
+        assert v.dtype == distill_export._base_tensor(art, k).dtype
+    got = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    assert got.rows == set(art.config["vq_stages"]["modules"]) and not any(got.moved.values())
+    assert all(k.endswith(".row_alpha") and v.dtype == mx.float32 and np.all(np.array(v) == 1)
+               for k, v in got.tensors.items())
+
+
+@pytest.mark.usefixtures("cpu")
+def test_stage_factors_are_judged_by_what_they_store(staged_artifact):
+    """A scalar factor 1 + 1e-5 rounds away in the fp16 codebook (0 entries
+    moved); the same factor as an fp32 row alpha is stored, every entry
+    moved."""
+    art = Artifact.open(staged_artifact)
+    for mode, moved in (("scalar", False), ("row", True)):
+        tiny = {k: v * (1 + 1e-5) for k, v in _stage_ones(art, mode).items()}
+        got = distill_export.stage_tensors(art, tiny)
+        assert all(bool(n) == moved for n in got.moved.values())
+        if moved:
+            assert got.moved == got.entries
+
+
+@pytest.mark.usefixtures("cpu")
+def test_row_alphas_refuse_a_base_not_bundled_with_the_current_stage_runtime(
+        staged_artifact, tmp_path):
+    import shutil
+    stale = tmp_path / "stale"
+    shutil.copytree(staged_artifact, stale, symlinks=True)
+    (stale / "model.py").write_text((stale / "model.py").read_text() + "\n# older\n")
+    art = Artifact.open(stale)
+    got = distill_export.stage_tensors(art, _stage_ones(art, "row"))
+    with pytest.raises(DistillError, match="rebundle"):
+        distill_export.write_row_alphas(art, tmp_path / "out", got.tensors, got.rows)
+
+
+@pytest.mark.usefixtures("cpu")
+def test_materialize_refuses_refinement_stages(staged_artifact, tmp_path):
+    """A materialized export decodes base terms only: it would drop stages."""
+    with pytest.raises(DistillError, match="refinement stages"):
+        distill_export.materialize(Artifact.open(staged_artifact), tmp_path / "out", {},
+                                   mx.float16, lambda *_: None)

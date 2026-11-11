@@ -215,14 +215,14 @@ def _require_storage(p):
 
 
 
-def _fname(module: str) -> str:
+def module_file(module: str) -> str:
     """A module's file name in a bank's grams/ dir and apply's parts dir."""
     return module.replace("/", "_") + ".safetensors"
 
 
 def bank_path(bank: str | Path, module: str) -> Path:
     """Where a bank keeps one module's Gram tensors: <bank>/grams/<module>."""
-    return Path(bank) / GRAMS_DIR / _fname(module)
+    return Path(bank) / GRAMS_DIR / module_file(module)
 
 
 # ======================================================================= math
@@ -253,7 +253,7 @@ def reselect_codes(Wn, codebook, blocks, *, rows_per_chunk=None, eval_every=4):
     picks CPU/GPU). Per expert, rows_per_chunk must be whole experts."""
     import mlx.core as mx
     R, IN = Wn.shape
-    K, D = codebook.shape
+    D = codebook.shape[1]
     nsub = IN // D
     b4, per = _per_block(np.asarray(blocks, dtype=np.float32), R)
     assert nsub * D == IN and b4.shape[1:] == (nsub, D, D), (Wn.shape, blocks.shape)
@@ -294,7 +294,7 @@ def blockdiag_error(Wn, codes, codebook, blocks):
     blocks pooled or per expert as in reselect_codes, which minimizes it
     exactly, subvector by subvector."""
     R, IN = Wn.shape
-    K, D = codebook.shape
+    D = codebook.shape[1]
     nsub = IN // D
     b4, per = _per_block(np.asarray(blocks), R)
     E = (Wn.reshape(R, nsub, D) - codebook[codes]).reshape(-1, per, nsub, D)
@@ -525,6 +525,8 @@ def _hooked(model, *, per_expert: bool) -> Iterator[tuple[dict, dict]]:
     import mlx.core as mx
     grams: dict = {}
     counts: dict = {}
+    from vqlab.core.artifacts.staged_bundle import refuse_staged
+    refuse_staged(model, "reselect's input statistics")
     found = [(n, m) for n, m in model.named_modules()
              if type(m).__name__ == MODULE_CLASS]
     if not found:
@@ -635,7 +637,7 @@ def _write_bank(out: Path, grams: dict, counts: dict, *,
 
 
 # ==================================================================== apply
-class _Index:
+class TensorIndex:
     """tensor name -> real file, over one mlx safetensors dir."""
 
     def __init__(self, d):
@@ -690,6 +692,19 @@ def _fused_expert_weight(tix, n: str):
 
 
 def _target_weight(tix, tcfg, n):
+    """Module n's teacher weight as fp32 numpy (target_tensor, whole)."""
+    import mlx.core as mx
+    w = target_tensor(tix, tcfg, n)
+    with mx.stream(mx.cpu):
+        w = w.astype(mx.float32)
+        mx.eval(w)
+    return np.array(w)
+
+
+def target_tensor(tix, tcfg, n):
+    """Module n's teacher weight [E, OUT, IN] as an evaluated mx array in its
+    stored dtype (an affine teacher dequantized), so a caller can take fp32
+    copies one expert chunk at a time instead of the whole module."""
     import mlx.core as mx
     k = n + ".weight"
     if tix.has(k):
@@ -705,10 +720,7 @@ def _target_weight(tix, tcfg, n):
                               group_size=int(q.get("group_size", 64)),
                               bits=int(q.get("bits", 8)))
             mx.eval(w)
-    with mx.stream(mx.cpu):
-        w = w.astype(mx.float32)
-        mx.eval(w)
-    return np.array(w)
+    return w
 
 
 class BaseRows(NamedTuple):
@@ -739,7 +751,7 @@ class BaseRows(NamedTuple):
         return mx.array(full)
 
 
-def base_rows(aix: _Index, n: str, E: int, OUT: int) -> BaseRows:
+def base_rows(aix: TensorIndex, n: str, E: int, OUT: int) -> BaseRows:
     """Module n's shipped codes/scales (BaseRows) for a target of [E, OUT, *]."""
     if not aix.has(n + ".sz_rowmask"):
         return BaseRows(aix.get(n + ".codes"), aix.get(n + ".vq_scales"),
@@ -760,6 +772,15 @@ def unpack_rows(packed: np.ndarray, nsub: int, bits: int) -> np.ndarray:
     p = np.asarray(packed)
     p = p.reshape(-1, 1, p.shape[-1])
     return vq_pack.unpack(p, nsub, bits).reshape(p.shape[0], nsub)
+
+
+def code_rows(codes: np.ndarray, nsub: int, k: int) -> np.ndarray:
+    """Stored code rows (packed uint32 words, or one code per entry; any
+    leading shape) of a K-entry codebook -> int64 code ids [R, nsub]."""
+    c = np.asarray(codes)
+    if c.dtype == np.uint32:
+        return unpack_rows(c, nsub, vq_pack.bits_for_k(k)).astype(np.int64)
+    return c.reshape(-1, nsub).astype(np.int64)
 
 
 def by_expert(live: np.ndarray, blocks: np.ndarray,
@@ -801,7 +822,7 @@ def _method(a, man_sha, man):
                    "which is now printed on the card with its sign, not gated"}
 
 
-def _reselect_module(a, aix: _Index, vqm: dict, n: str,
+def _reselect_module(a, aix: TensorIndex, vqm: dict, n: str,
                      W: np.ndarray) -> tuple[dict, dict]:
     """Re-select module n's codes against target W [E, OUT, IN] (and, with
     --scales recompute, its scales) -> (the tensors replacing its shipped
@@ -835,14 +856,9 @@ def _reselect_module(a, aix: _Index, vqm: dict, n: str,
         Wn[s], cb, b, rows_per_chunk=a.row_chunk * OUT))
     bc = np.array(base.codes)
     R = codes.shape[0]               # E * OUT, or the live rows
-    if base.codes.dtype == mx.uint32:
-        bits = vq_pack.bits_for_k(K)
-        old = unpack_rows(bc, nsub, bits)
-        new_t = vq_pack.pack(codes.reshape(R, 1, nsub), bits).reshape(bc.shape)
-    else:
-        old = bc.reshape(R, nsub)
-        new_t = codes.reshape(bc.shape).astype(bc.dtype)
-    old = old.astype(np.int64)
+    old = code_rows(bc, nsub, K)
+    new_t = (vq_pack.pack(codes.reshape(R, 1, nsub), vq_pack.bits_for_k(K)).reshape(bc.shape)
+             if bc.dtype == np.uint32 else codes.reshape(bc.shape).astype(bc.dtype))
     j_old = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(
         Wn[s], old[s], cb, b)).sum())
     j_new = float(by_expert(base.live, blocks, lambda s, b: blockdiag_error(
@@ -867,7 +883,7 @@ def _assemble(a, mods, parts, report, man_path, man_sha, man):
     import mlx.core as mx
     new = {}
     for n in mods:
-        new.update(mx.load(os.path.join(parts, _fname(n))))
+        new.update(mx.load(os.path.join(parts, module_file(n))))
     with building(a.out, _log, what="apply") as d:
         write_with_tensors(Artifact(a.artifact), d, new)
         write_json(d / "reselect_report.json", report, indent=1)
@@ -897,7 +913,7 @@ def cmd_apply(a):
     cfg = read_json(os.path.join(a.artifact, "config.json"))
     vqm = cfg.get("vq_modules") or cfg.get("text_config", {}).get("vq_modules")
     tcfg = read_json(os.path.join(a.target, "config.json"))
-    aix, tix = _Index(a.artifact), _Index(a.target)
+    aix, tix = TensorIndex(a.artifact), TensorIndex(a.target)
     mods = sorted(man["modules"])
     if a.modules:
         want = set(a.modules.split(","))
@@ -914,8 +930,8 @@ def cmd_apply(a):
     report = {}
     t0 = time.time()
     for i, n in enumerate(mods):
-        part = os.path.join(parts, _fname(n))
-        rep = os.path.join(parts, _fname(n) + ".json")
+        part = os.path.join(parts, module_file(n))
+        rep = os.path.join(parts, module_file(n) + ".json")
         if os.path.exists(part) and os.path.exists(rep):
             report[n] = read_json(rep)
             continue

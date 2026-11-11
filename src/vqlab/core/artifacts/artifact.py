@@ -222,10 +222,19 @@ def merge_maps(sources) -> dict:
     return merged
 
 
-def place(src, dst, copy=False):
-    """Put a shard into an output dir: a symlink, or (copy) an APFS clone
-    with a plain copy as fallback."""
-    if copy:
+def place(src, dst, copy=False, hard=False):
+    """Put a shard into an output dir: a symlink, (copy) an APFS clone with a
+    plain copy as fallback, or (hard) a hard link with a plain copy across
+    volumes. Never over an existing name: that could be a symlink into
+    another artifact, and a copy would write through it."""
+    if os.path.lexists(dst):
+        raise FileExistsError(f"{dst} exists; refusing to place a shard over it")
+    if hard:
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copyfile(src, dst)
+    elif copy:
         if subprocess.run(["cp", "-c", src, str(dst)], capture_output=True).returncode:
             shutil.copy(src, dst)
     else:
@@ -295,7 +304,8 @@ def write_with_tensors(src: Artifact, out, new: dict) -> set[str]:
 
 
 def write_rewritten(src: Artifact, out: str | os.PathLike[str], touched: set[str],
-                    rewrite: Callable[[dict], dict]) -> None:
+                    rewrite: Callable[[dict], dict],
+                    drop: frozenset[str] = frozenset()) -> None:
     """Write a NEW artifact dir `out` from `src`: each shard named in
     `touched` is rewritten as `rewrite(its tensors)`; every other
     .safetensors file (shards and unindexed sidecars such as an MTP head) is
@@ -304,13 +314,14 @@ def write_rewritten(src: Artifact, out: str | os.PathLike[str], touched: set[str
     configs) are real copies, for the caller to amend when the tensors it
     wrote need it. Build records are not carried: the caller writes its
     own. It writes into whatever dir it is given and cleans nothing up:
-    a caller writing an artifact holds that dir in `building`."""
+    a caller writing an artifact holds that dir in `building`. Files named
+    in `drop` are not carried at all."""
     import mlx.core as mx
     out = pathlib.Path(out)
     out.mkdir(parents=True, exist_ok=True)
     for f in sorted(src.dir.iterdir()):
         dst = out / f.name
-        if f.name == "__pycache__" or f.name in RECORDS:
+        if f.name == "__pycache__" or f.name in RECORDS or f.name in drop:
             continue
         if f.is_dir():
             shutil.copytree(f, dst, symlinks=True)

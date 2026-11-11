@@ -146,6 +146,18 @@ def check(artifact, strict=False, stale_revs=None):
         _out("FAIL: no bundled model.py")
         return 1, lines
     bundle = bp.read_text()
+    if cfg.get("vq_stages"):
+        # STAGED (`fit refine write`): the bundle must END with the current
+        # runtime/vq_stage.py and its install line; the rest is checked as
+        # any MoE bundle.
+        from vqlab.core.artifacts import staged_bundle
+        bundle, current = staged_bundle.split(bundle)
+        if not current:
+            _out("FAIL: config declares vq_stages but model.py does not end with the "
+                 "current runtime/vq_stage.py + its install line; rebundle")
+            return 1, lines
+        _out(f"staged: {len(cfg['vq_stages'].get('modules', {}))} module(s) carry "
+             "refinement stages; vq_stage.py is the current text")
 
     if dense:
         vd = (runtime_file("vq_dense.py")).read_text()

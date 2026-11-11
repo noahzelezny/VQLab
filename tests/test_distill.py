@@ -591,6 +591,16 @@ def test_latent_flags_need_vq_latent(tmp_path):
                       str(tmp_path / "run"), "--latent-opt", "sign"])
 
 
+def test_stage_alpha_lr_needs_stage_alpha_and_defaults_with_it(tmp_path):
+    with pytest.raises(SystemExit, match="REFUSED: --stage-alpha-lr sets stage-alpha's lr"):
+        distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
+                      str(tmp_path / "run"), "--stage-alpha-lr", "1e-3"])
+    base = ["train", "--artifact", "a", "--targets", "t", "--out", str(tmp_path / "run")]
+    staged = distill._train_config(distill.parser().parse_args([*base, "--train", "stage-alpha"]))
+    assert staged.stage_alpha_lr == distill.DEFAULT_STAGE_ALPHA_LR
+    assert distill._train_config(distill.parser().parse_args(base)).stage_alpha_lr == 0.0
+
+
 def test_lora_flags_need_a_lora_group_and_no_latent(tmp_path):
     with pytest.raises(SystemExit, match="REFUSED: --lora-rank / --lora-alpha"):
         distill.main(["train", "--artifact", "a", "--targets", "t", "--out",
@@ -1222,3 +1232,16 @@ def test_a_second_run_says_it_was_priced_from_its_sibling(tmp_path, monkeypatch,
                       "--out", str(tmp_path / "elsewhere" / "d"), "--train", "lora-attn",
                       "--steps", "1", "--lora-rank", "2", "--device", "cpu", "--batch-size", "2",
                       "--parity-tokens", "0", "--price-from", str(tmp_path / "runs" / "a")])
+
+
+def test_training_refuses_a_staged_artifact_with_an_older_stage_runtime(staged_artifact,
+                                                                         tmp_path):
+    import shutil
+
+    from vqlab.fit import distill_train
+    stale = tmp_path / "stale"
+    shutil.copytree(staged_artifact, stale, symlinks=True)
+    (stale / "model.py").write_text((stale / "model.py").read_text() + "\n# older\n")
+    cfg = distill_train.TrainConfig(groups=frozenset())
+    with pytest.raises(DistillError, match="rebundle"):
+        distill._init_stage_alphas(None, cfg, stale)

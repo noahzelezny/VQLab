@@ -44,7 +44,8 @@ would train it (codebooks, scales, vq-offsets, codebooks-per-expert,
 vq-latent, lora-experts) is refused by name (`refuse_skipzero`).
 
 TRAINABLE GROUPS (`--train`, Group):
-  codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear)
+  codebooks  VQ codebooks [K, d] (VQLinear, VQSwitchLinear, a staged
+             stack's base codebook: `is_switch`)
   scales     VQ per-group scales (vq_scales)
   vq-offsets a per-group additive offset the VQ format does not carry,
              W = scales*codebook[codes] + offset (affine's scale*q + bias),
@@ -52,7 +53,8 @@ TRAINABLE GROUPS (`--train`, Group):
              base). A PROBE: the runtime kernels do not read it, so a run
              with it exports only MATERIALIZED (`export` writes plain
              weights) and refuses `--stream`.
-  codebooks-per-expert  a PROBE likewise: each VQSwitchLinear's shared
+  codebooks-per-expert  a PROBE likewise (refused on a staged stack, as
+             vq-offsets is: `refuse_staged_probe`): each VQSwitchLinear's shared
              codebook [K, d] untied into a private per-expert stack
              `expert_codebooks` [E, K, d], E identical copies (step 0 is the
              base), each expert decoding through its own; it replaces
@@ -117,6 +119,23 @@ TRAINABLE GROUPS (`--train`, Group):
              embeddings and the lm_head are never wrapped. Export MERGES
              them (`distill_export.merge_lora`); `--tuned` scores them in
              place (`add_lora` on the scorer's model).
+  stage-alpha REFINEMENT-STAGE SCALES of a staged artifact (config
+             `vq_stages`, runtime/vq_stage.py), and nothing else of those
+             modules: a train-only `stage_alpha` per staged module, fp32,
+             ones at step 0 (the base bit for bit), multiplying each stage's
+             OUTPUT. `--stage-alpha scalar` (the default) is one factor per
+             (module, stage), [S], what the stage's folded codebook
+             alpha_k * C carries, so export refolds it into
+             {p}.stage{k}.codebook; `--stage-alpha row` is one per (stage,
+             expert, output row), [S, E, out], which export stores as
+             {p}.stage{k}.row_alpha (the runtime's ROW ALPHA). Stage codes,
+             codebooks, the base and the skeleton stay frozen; a skip-zero
+             base is fine (the stages' outputs are scaled, not its rows).
+             STAGE DROPOUT (`--stage-dropout P`, `stage_dropout`): each step,
+             per staged module, stage k is off with probability P and with
+             it every stage above (states stay nested: a module serves its
+             first n stages), seeded by (seed, step, module path), so the
+             trained factors serve any loaded prefix, not only all-on.
   full-linear every plain (bf16/fp) nn.Linear the LoRA groups would wrap,
              trained whole (a small dense student; Adam priced by the
              memory guard, mem_estimate.adam_param_bytes).
@@ -142,9 +161,11 @@ import contextlib
 import enum
 import functools
 import importlib
+import logging
 import re
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import zlib
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -159,9 +180,11 @@ from vqlab.core.source.topk_cache import topk_kl
 from vqlab.family.registry import DENSE_REMAP, FAMILY
 from vqlab.fit.kmeans import assign_mx
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
-from vqlab.runtime import vq_pack
+from vqlab.runtime import vq_pack, vq_stage
 from vqlab.runtime.vq_dense import _unpack_rows
 from vqlab.util.ranges import parse_ranges
+
+log = logging.getLogger(__name__)
 
 
 class Group(enum.Enum):
@@ -182,6 +205,7 @@ class Group(enum.Enum):
     LORA_SHARED = "lora-shared"
     LORA_EXPERTS = "lora-experts"
     FULL_LINEAR = "full-linear"
+    STAGE_ALPHA = "stage-alpha"
     # a modifier, no parameters of its own: the selected affine groups also
     # take linears at AFFINE_MAX_BITS and above (a probe on an 8-bit base,
     # which DWQ's rule would leave with nothing to train)
@@ -217,6 +241,10 @@ PROBE_PARAMS = (OFFSETS, EXPERT_CODEBOOKS)
 PROBE_GROUPS = frozenset({Group.VQ_OFFSETS, Group.CODEBOOKS_PER_EXPERT})
 # the groups `--codebook-lr` sets the lr of
 CODEBOOK_GROUPS = frozenset({Group.CODEBOOKS, Group.CODEBOOKS_PER_EXPERT})
+# the groups that train a VQ module's own tensors (unfreeze counts the VQ
+# modules they leave untouched)
+VQ_TENSOR_GROUPS = frozenset({Group.CODEBOOKS, Group.SCALES, Group.VQ_OFFSETS,
+                              Group.CODEBOOKS_PER_EXPERT, Group.VQ_LATENT})
 # the low-rank adapter groups (`--lora-rank`, `--lora-alpha`, `--lora-lr`)
 LORA_GROUPS = frozenset({Group.LORA_ATTN, Group.LORA_LINEAR_ATTN, Group.LORA_MLP,
                          Group.LORA_SHARED, Group.LORA_EXPERTS})
@@ -226,7 +254,14 @@ LORA_PARAMS = (LORA_A, LORA_B)
 LORA_BASE = "lora_base"
 # parameters a run trains that are no artifact tensor (export turns each into
 # something the artifact does carry: materialized weights, codes, a merge)
-UNSTORED_PARAMS = (*PROBE_PARAMS, LATENT, *LORA_PARAMS)
+# a staged module's train-only stage factors (`stage-alpha`; export refolds or
+# stores them) and the class runtime/vq_stage.py serves a staged stack as
+STAGE_ALPHA = "stage_alpha"
+STAGED_SWITCH = vq_stage.STAGED_SWITCH
+# a routed VQ expert stack's runtime class; a staged one is one too
+SWITCH = "VQSwitchLinear"
+STAGE_ALPHA_MODES = ("scalar", "row")
+UNSTORED_PARAMS = (*PROBE_PARAMS, LATENT, *LORA_PARAMS, STAGE_ALPHA)
 
 # the runtime entry points that dispatch a Metal kernel; any of them running
 # inside a train step means the graph is not the one being differentiated
@@ -308,15 +343,21 @@ def _affine_selected(name: str, module: nn.Module, groups: frozenset[Group]) -> 
     return group is not None and (group in groups or (Group.AFFINE in groups and not expert))
 
 
+def is_switch(m: nn.Module) -> bool:
+    """A routed VQ expert stack: VQSwitchLinear, or its staged form
+    (runtime/vq_stage.py), which holds the same base tensors."""
+    return type(m).__name__ in (SWITCH, STAGED_SWITCH)
+
+
 def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[str]:
     """The parameter names of `module` at path `name` (its own, not its
     children's) that `groups` make trainable."""
     cls = type(module).__name__
     keys = []
-    if cls in ("VQLinear", "VQSwitchLinear"):
+    if cls == "VQLinear" or is_switch(module):
         if Group.VQ_LATENT in groups and LATENT in module:
             keys.append(LATENT)    # only the modules init_latents gave one
-        per_expert = cls == "VQSwitchLinear" and Group.CODEBOOKS_PER_EXPERT in groups
+        per_expert = is_switch(module) and Group.CODEBOOKS_PER_EXPERT in groups
         if per_expert:
             keys.append(EXPERT_CODEBOOKS)
         elif Group.CODEBOOKS in groups:
@@ -325,6 +366,8 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
             keys.append("vq_scales")
         if Group.VQ_OFFSETS in groups:
             keys.append(OFFSETS)
+        if cls == STAGED_SWITCH and Group.STAGE_ALPHA in groups and module.n_stages:
+            keys.append(STAGE_ALPHA)
     elif cls in ("QuantizedLinear", "QuantizedSwitchLinear") \
             and _affine_selected(name, module, groups):
         keys += ["scales", "biases"]
@@ -343,7 +386,7 @@ def module_keys(name: str, module: nn.Module, groups: frozenset[Group]) -> list[
 # unfreezes; an affine scale/bias is resolved by its module path)
 _KEY_GROUPS = {"codebook": Group.CODEBOOKS, "vq_scales": Group.SCALES,
                OFFSETS: Group.VQ_OFFSETS, EXPERT_CODEBOOKS: Group.CODEBOOKS_PER_EXPERT,
-               LATENT: Group.VQ_LATENT,
+               LATENT: Group.VQ_LATENT, STAGE_ALPHA: Group.STAGE_ALPHA,
                "weight": Group.NORMS}
 
 
@@ -374,17 +417,38 @@ def refuse_skipzero(name: str, module: nn.Module, groups: Iterable[Group]) -> No
                            f"lora-shared, ...)")
 
 
+def refuse_staged_probe(name: str, module: nn.Module, keys: Sequence[str]) -> None:
+    """DistillError when a probe group would train the staged expert stack
+    `module`: a probe run exports MATERIALIZED, decoding the base terms
+    only, so its refinement stages would be dropped."""
+    probe = [k for k in keys if k in (OFFSETS, EXPERT_CODEBOOKS)]
+    if probe and type(module).__name__ == STAGED_SWITCH:
+        raise DistillError(f"{probe[0]} would train the staged expert stack {name}; a probe "
+                           "run is exported materialized, which has no form for refinement "
+                           "stages (probe an unstaged base)")
+
+
 def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
     """Freeze `model`, then unfreeze exactly the selected groups (giving
     each VQ module a zero `vq_offsets` first when VQ_OFFSETS is selected, and
-    each switch module E copies of its codebook when CODEBOOKS_PER_EXPERT is).
+    each switch module E copies of its codebook when CODEBOOKS_PER_EXPERT is,
+    and each staged module scalar stage factors when STAGE_ALPHA is and
+    `init_stage_alpha` gave it none).
     Returns the trainable parameter paths (sorted); raises DistillError if
     none match."""
     model.freeze()
     paths = []
+    vq_groups = groups & VQ_TENSOR_GROUPS
+    vq_mods = untouched = 0
     for name, m in model.named_modules():
         keys = module_keys(name, m, groups)
-        refuse_skipzero(name, m, (key_group(f"{name}.{k}") for k in keys))
+        refuse_staged_probe(name, m, keys)
+        if vq_groups and is_vq_module(m):
+            vq_mods, untouched = vq_mods + 1, untouched + (not keys)
+        refuse_skipzero(name, m, (g for k in keys
+                                  if (g := key_group(f"{name}.{k}")) is not Group.STAGE_ALPHA))
+        if STAGE_ALPHA in keys and STAGE_ALPHA not in m:
+            init_stage_alpha(m, "scalar")
         if OFFSETS in keys and OFFSETS not in m:
             setattr(m, OFFSETS, mx.zeros_like(m.vq_scales))
         if EXPERT_CODEBOOKS in keys and EXPERT_CODEBOOKS not in m:
@@ -393,6 +457,10 @@ def unfreeze(model: nn.Module, groups: frozenset[Group]) -> list[str]:
         if keys:
             m.unfreeze(keys=keys, recurse=False)
             paths += [f"{name}.{k}" if name else k for k in keys]
+    if untouched:
+        log.warning("--train %s trains nothing in %d of %d VQ modules (e.g. no latent "
+                    "outside --latent-layers)", ",".join(sorted(g.value for g in vq_groups)),
+                    untouched, vq_mods)
     if not paths:
         raise DistillError("the selected groups match no parameter in this model")
     inner = [p for p in paths if f".{LORA_BASE}." in p]
@@ -442,7 +510,7 @@ def linear_dims(m: nn.Module) -> tuple[int, int, int]:
     dense one): what an adapter on it is shaped by."""
     cls = type(m).__name__
     if cls.startswith("VQ"):
-        experts = int(m.num_experts) if cls == "VQSwitchLinear" else 0
+        experts = int(m.num_experts) if is_switch(m) else 0
         return experts, int(m.output_dims), int(m.input_dims)
     w = m["weight"]
     if cls.startswith("Quantized"):
@@ -512,6 +580,10 @@ def _adaptable(name: str, m: nn.Module, groups: frozenset[Group]) -> bool:
     group, cls = linear_group(name), type(m).__name__
     if group not in groups:
         return False
+    if cls == STAGED_SWITCH:
+        raise DistillError(f"--train {group.value} would wrap the staged expert stack {name}; "
+                           "a merged LoRA export would orphan its refinement stages (train "
+                           "stage-alpha, or LoRA on an unstaged base)")
     return cls in (_SWITCH_LINEARS if group is Group.LORA_EXPERTS else _DENSE_LINEARS)
 
 
@@ -766,7 +838,7 @@ def module_spec(module: nn.Module) -> VQSpec:
     """A VQ module's `VQSpec`: a dense one's own group size; a switch one's
     from its scales' width (its group_size attribute is the runtime's
     default, not necessarily the fit's)."""
-    if type(module).__name__ == "VQSwitchLinear":
+    if is_switch(module):
         return _vq_spec(module, module.input_dims // int(module.vq_scales.shape[-1]))
     return _vq_spec(module, module.group_size)
 
@@ -945,6 +1017,96 @@ def switch_graph_call(self, x: mx.array, indices: mx.array,
     codebook = self.get(EXPERT_CODEBOOKS, self.codebook)
     y = fn(x, codebook, self.vq_scales, self.codes, sel, mx.array(pairs), *_offsets(self))
     return y.reshape(*indices.shape, 1, spec.out_d)
+
+
+def init_stage_alpha(m: nn.Module, mode: str) -> None:
+    """Give staged module `m` its train-only stage factors, all ones (step
+    0 is the base): [S] under "scalar", [S, E, out] under "row"
+    (STAGE_ALPHA_MODES)."""
+    if mode not in STAGE_ALPHA_MODES:
+        raise DistillError(f"--stage-alpha {mode!r}: one of {', '.join(STAGE_ALPHA_MODES)}")
+    shape = (m.n_stages,) if mode == "scalar" else (m.n_stages, m.num_experts, m.output_dims)
+    setattr(m, STAGE_ALPHA, mx.ones(shape, dtype=mx.float32))
+
+
+def staged_modules(model: nn.Module) -> list[tuple[str, nn.Module]]:
+    """(path, module) of every staged expert stack with stages, by path."""
+    return sorted(((n, m) for n, m in model.named_modules()
+                   if type(m).__name__ == STAGED_SWITCH and m.n_stages), key=lambda t: t[0])
+
+
+def init_stage_alphas(model: nn.Module, mode: str) -> int:
+    """`init_stage_alpha` on every staged module of `model` -> how many;
+    DistillError when the model has none (not a staged artifact)."""
+    mods = staged_modules(model)
+    if not mods:
+        raise DistillError("stage-alpha: this model has no refinement stages "
+                           "(config vq_stages); train a staged artifact")
+    for _, m in mods:
+        init_stage_alpha(m, mode)
+    return len(mods)
+
+
+# a staged module's training-graph state (an instance attribute, never a
+# parameter): how many of its stages the forward serves; absent = all
+_STAGES_ON = "_stages_on"
+
+
+def _stage_rng(seed: int, step: int, path: str) -> np.random.Generator:
+    """The stage-dropout draw of one module at one step, from the run's seed,
+    the step and the module's path alone: any process (in memory, streamed,
+    one pipeline stage) draws the same states for the modules it holds."""
+    return np.random.default_rng([seed, step, zlib.crc32(path.encode())])
+
+
+def stage_dropout_states(paths: Sequence[tuple[str, int]], p: float, seed: int,
+                         step: int) -> dict[str, int]:
+    """Per (module path, its stage count): the stages it serves at `step`
+    under stage dropout `p`. Each stage is drawn off with probability p, and
+    the module serves the stages BELOW its first off one (nested states)."""
+    out = {}
+    for path, n in paths:
+        off = np.flatnonzero(_stage_rng(seed, step, path).random(n) < p)
+        out[path] = int(off[0]) if off.size else n
+    return out
+
+
+@contextlib.contextmanager
+def stages_on(model: nn.Module, states: Mapping[str, int] | int | None) -> Iterator[None]:
+    """While open, each staged module of `model` serves only its first
+    states[path] stages (an int: every module that many, 0 the base alone;
+    None: all), in the training graph (`staged_graph_call`)."""
+    mods = staged_modules(model)
+    try:
+        for path, m in mods:
+            n = states if states is None or isinstance(states, int) else states[path]
+            object.__setattr__(m, _STAGES_ON, n)
+        yield
+    finally:
+        for _, m in mods:
+            object.__setattr__(m, _STAGES_ON, None)
+
+
+def staged_graph_call(self, x: mx.array, indices: mx.array,
+                      sorted_indices: bool = False) -> mx.array:
+    """A staged expert stack in train mode: the base's graph call plus each
+    served stage's (`stages_on`; its own VQSwitchLinear over the base's
+    scales and row table, runtime/vq_stage.py), each stage's output times its
+    stored row alpha and its `stage_alpha` factor, summed in fp32 and
+    rounded once to the input dtype, as the runtime sums them."""
+    y = switch_graph_call(self, x, indices, sorted_indices)
+    alpha = self.get(STAGE_ALPHA)
+    n = getattr(self, _STAGES_ON, None)
+    stages = self._stage_modules()
+    acc = y.astype(mx.float32)
+    for k, st in enumerate(stages[:len(stages) if n is None else n]):
+        t = switch_graph_call(st, x, indices, sorted_indices).astype(mx.float32)
+        ra = self[f"stage{k}"].get(vq_stage.ROW_ALPHA)
+        t = t if ra is None else vq_stage.row_scaled(t, ra, indices)
+        if alpha is not None:
+            t = t * alpha[k] if alpha.ndim == 1 else vq_stage.row_scaled(t, alpha[k], indices)
+        acc = acc + t
+    return acc.astype(y.dtype)
 
 
 def skipzero_expand(table: mx.array, compact: mx.array) -> mx.array:
@@ -1167,7 +1329,7 @@ def latent_source(model: nn.Module, init: LatentInit, teacher: Path | None = Non
     def start(name: str) -> mx.array:
         m = modules[name]
         spec = module_spec(m)
-        switch = type(m).__name__ == "VQSwitchLinear"
+        switch = is_switch(m)
         if init is LatentInit.TEACHER:
             w = teacher_weight(teacher, index, name, spec,
                                int(m.num_experts) if switch else None)
@@ -1265,6 +1427,15 @@ def release_latents(root: nn.Module) -> None:
         bind_codes(m, None)
 
 
+def release_stages(root: nn.Module) -> None:
+    """A streamed layer paged out: each staged module under `root` drops its
+    per-stage modules, which hold the evaluated scales, row table and every
+    stage's codes and codebook (runtime/vq_stage.py), so none stays resident."""
+    for _, m in root.named_modules():
+        if type(m).__name__ == STAGED_SWITCH:
+            m.clear_stage_cache()
+
+
 def reassign_codes(root: nn.Module) -> dict:
     """Every latent module's codes under `root` (the model, or one streamed
     layer) re-chosen from its current latent, scales and codebook
@@ -1313,7 +1484,8 @@ def code_record(total: int, vs_base: int, vs_prev: int) -> dict:
             "changed_vs_prev": vs_prev / max(total, 1)}
 
 
-GRAPH_CALLS = {"VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call}
+GRAPH_CALLS = {"VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call,
+               STAGED_SWITCH: staged_graph_call}
 
 
 def _refuse(name: str):

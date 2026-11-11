@@ -232,11 +232,6 @@ def ship(run, shard_name):
     src.unlink()
 
 
-def stored_bpw(d, k, G):
-    # codes are whole bytes (the M2 trap): uint8 for K<=256 else uint16
-    return (8 if k <= 256 else 16) / d + 16.0 / G
-
-
 def main(argv=None) -> int:
     memory.cap_cache()
     ap = argparse.ArgumentParser()
@@ -439,12 +434,12 @@ def main(argv=None) -> int:
     targets = sorted({n.rsplit(".", 1)[0] for n in base_idx if is_vq_target(run, n)})
 
 
-    geom_str = ", ".join(f"{p}=d{d}k{k} ({stored_bpw(d, k, G):.2f} bpw stored)"
+    geom_str = ", ".join(f"{p}=d{d}k{k} ({codepack.stored_bpw(d, k, G):.2f} bpw stored)"
                          for p, (d, k) in GEOM.items())
     if TAIL_GEOM is not None:
         _d, _k = TAIL_GEOM
         geom_str += (f"  ||  TAIL layers {TAIL_FROM}-{HI}: d{_d}k{_k} "
-                     f"({stored_bpw(_d, _k, G):.2f} bpw stored)")
+                     f"({codepack.stored_bpw(_d, _k, G):.2f} bpw stored)")
     print(f"base {BASE.name}: {len(targets)} expert tensors -> CODES "
           f"(layers {LO}-{HI})  {geom_str}", flush=True)
     if not targets:

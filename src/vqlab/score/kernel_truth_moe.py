@@ -108,6 +108,8 @@ def main(argv=None) -> int:
         from vqlab.family import model_loader as runtime_load
         model, _ = runtime_load.load_for_family(a.family, a.artifact, lazy=True)
         want = tuple(s.strip() for s in a.modules.split(",") if s.strip())
+        from vqlab.core.artifacts.staged_bundle import refuse_staged
+        refuse_staged(model, "kernel-truth-moe")
         pick = [(n, m) for n, m in model.named_modules()
                 if type(m).__name__ == "VQSwitchLinear" and n.endswith(want)]
         if not pick:

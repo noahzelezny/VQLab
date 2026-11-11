@@ -15,7 +15,7 @@ from mlx_lm.models.switch_layers import SwitchLinear
 from vqlab.fit import vq_train
 from vqlab.runtime import vq_pack, vq_switch
 from vqlab.runtime.vq_dense import VQLinear
-from vqlab.selftest import distill_checks
+from vqlab.selftest import distill_checks, stream_check
 from vqlab.selftest import synthetic_model as sm
 
 G = vq_train.Group
@@ -1589,3 +1589,118 @@ def test_skipzero_experts_refuse_latents_and_expert_adapters(tmp_path):
         vq_train.init_latents(sz, vq_train.LatentInit.RECON, defer=True)
     with pytest.raises(vq_train.DistillError, match="--train lora-experts would train"):
         vq_train.add_lora(sz, frozenset({G.LORA_EXPERTS, G.LORA_ATTN}), 4, 8.0, seed=0)
+
+
+# ------------------------------------------------------------ stage-alpha
+def _staged(d, mode=None, moved=False):
+    m = sm.load_bundled(d)
+    return stream_check.with_stage_alpha(m, mode, moved) if mode else m
+
+
+def _graph_logits(m, states=None):
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    with vq_train.train_graph(m, checkpoint_layers=False), vq_train.stages_on(m, states):
+        return np.array(m(ids).astype(mx.float32))
+
+
+@pytest.mark.parametrize("mode", vq_train.STAGE_ALPHA_MODES)
+def test_stage_alpha_gradients_reach_only_the_factors(staged_artifact, mode):
+    m = _staged(staged_artifact, mode)
+    paths = vq_train.unfreeze(m, frozenset({G.STAGE_ALPHA}))
+    mods = vq_train.staged_modules(m)
+    assert paths == sorted(f"{n}.{vq_train.STAGE_ALPHA}" for n, _ in mods) and len(mods) == 6
+    shape = (2,) if mode == "scalar" else (2, mods[0][1].num_experts, mods[0][1].output_dims)
+    assert all(mod[vq_train.STAGE_ALPHA].shape == shape for _, mod in mods)
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+
+    def loss(flat):
+        m.update(tree_unflatten(list(flat.items())))
+        return mx.mean(m(ids).astype(mx.float32) ** 2)
+    with vq_train.train_graph(m, checkpoint_layers=False):
+        g = mx.grad(loss)(dict(tree_flatten(m.trainable_parameters())))
+    assert sorted(g) == paths
+    assert all(float(mx.max(mx.abs(v)).item()) > 0 for v in g.values())
+
+
+def test_untrained_stage_alpha_is_the_staged_model_bit_for_bit(staged_artifact):
+    plain = _graph_logits(_staged(staged_artifact))
+    for mode in vq_train.STAGE_ALPHA_MODES:
+        assert np.array_equal(_graph_logits(_staged(staged_artifact, mode)), plain)
+
+
+def test_stages_off_is_the_base_and_states_are_nested(staged_artifact, tmp_path):
+    base = sm.load_bundled(staged_artifact.parent / "base")
+    m = _staged(staged_artifact, "scalar", moved=True)
+    assert np.array_equal(_graph_logits(m, 0), _graph_logits(base))
+    one, two = _graph_logits(m, 1), _graph_logits(m, 2)
+    assert not np.array_equal(one, _graph_logits(m, 0)) and not np.array_equal(one, two)
+    assert np.array_equal(two, _graph_logits(m))
+    # the state is the block's only: closed, every stage serves again
+    assert all(mod._stages_on is None for _, mod in vq_train.staged_modules(m))
+
+
+@pytest.mark.parametrize("groups", ["vq-offsets", "codebooks-per-expert", "lora-experts"])
+def test_probe_and_expert_lora_groups_refuse_a_staged_stack(staged_artifact, groups):
+    """A probe exports materialized and lora-experts exports merged: neither
+    has a form for refinement stages, so both refuse a staged stack."""
+    m = sm.load_bundled(staged_artifact)
+    g = vq_train.parse_groups(groups)
+    with pytest.raises(vq_train.DistillError, match="staged expert stack"):
+        if groups == "lora-experts":
+            vq_train.add_lora(m, g, 2, 4.0, seed=1)
+        else:
+            vq_train.unfreeze(m, g)
+
+
+@pytest.mark.parametrize("groups", ["codebooks,scales"])
+def test_vq_groups_train_a_staged_module_as_its_switch(staged_artifact, groups):
+    """A staged expert stack is a VQSwitchLinear with stages: the VQ groups
+    unfreeze its base tensors as they would the plain switch's, and its spec
+    is a switch's (group from its scales' width)."""
+    m = sm.load_bundled(staged_artifact)
+    paths = vq_train.unfreeze(m, vq_train.parse_groups(groups))
+    mods = vq_train.staged_modules(m)
+    want = {"codebooks": "codebook", "scales": "vq_scales", "vq-offsets": vq_train.OFFSETS,
+            "codebooks-per-expert": vq_train.EXPERT_CODEBOOKS}
+    for name, mod in mods:
+        assert vq_train.is_switch(mod)
+        assert {f"{name}.{want[g]}" for g in groups.split(",")} <= set(paths)
+        assert vq_train.module_spec(mod).group_size == mod.input_dims // mod.vq_scales.shape[-1]
+        assert vq_train.linear_dims(mod)[0] == mod.num_experts
+    assert not any(".stage" in p for p in paths)
+
+
+def test_unfreeze_logs_vq_modules_a_vq_group_leaves_untouched(staged_artifact, caplog):
+    m = sm.load_bundled(staged_artifact)
+    vq_train.init_stage_alphas(m, "scalar")
+    with caplog.at_level("WARNING", logger=vq_train.__name__):
+        vq_train.unfreeze(m, frozenset({G.STAGE_ALPHA}))
+    assert not caplog.records                   # stage-alpha is no VQ tensor group
+    with caplog.at_level("WARNING", logger=vq_train.__name__), \
+            pytest.raises(vq_train.DistillError):
+        vq_train.unfreeze(m, frozenset({G.VQ_LATENT}))
+    assert "trains nothing in 6 of 6 VQ modules" in caplog.text
+
+
+def test_stage_dropout_states_are_nested_seeded_and_reproducible():
+    mods = [(f"layers.{i}.mlp.switch_mlp.{p}", 4) for i in range(8) for p in sm.PROJS]
+    draw = vq_train.stage_dropout_states
+    a = draw(mods, 0.3, 1234, 7)
+    assert a == draw(mods, 0.3, 1234, 7)                     # reproducible
+    assert a == draw(list(reversed(mods)), 0.3, 1234, 7)     # per module, not by order
+    assert a != draw(mods, 0.3, 1234, 8) and a != draw(mods, 0.3, 1235, 7)
+    assert draw(mods, 0.0, 1, 1) == {p: 4 for p, _ in mods}
+    steps = [draw(mods, 0.3, 1234, s) for s in range(200)]
+    on = np.array([[s[p] for p, _ in mods] for s in steps])
+    assert on.min() == 0 and on.max() == 4
+    # nested: P(serve >= k) = (1 - p)^k
+    for k in range(1, 5):
+        assert abs((on >= k).mean() - 0.7 ** k) < 0.03
+
+
+def test_stage_alpha_refuses_a_model_without_stages():
+    model, _ = sm.tiny_distill_batch(rows=1, seq=8, n_micro=1)
+    with pytest.raises(vq_train.DistillError, match="no refinement stages"):
+        vq_train.init_stage_alphas(model, "scalar")
+    with pytest.raises(vq_train.DistillError, match="--stage-alpha"):
+        vq_train.init_stage_alpha(model, "per-expert")

@@ -279,6 +279,7 @@ class DiskPages:
         lose their last reference and return their memory."""
         self.layers[i].update(tree_unflatten(list(self._reads(i).items())))
         vq_train.release_latents(self.layers[i])
+        vq_train.release_stages(self.layers[i])
         gc.collect()
         mx.clear_cache()
 
