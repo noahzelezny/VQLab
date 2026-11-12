@@ -12,8 +12,11 @@ multipliers with the stored ones. `ple_multiplier_check` does.
 """
 from __future__ import annotations
 
+import importlib
 import pathlib
 import re
+
+import mlx.core as mx
 
 from vqlab.core.artifacts.artifact import Artifact, read_header, text_config
 from vqlab.family import FamilyPlugin, Parity
@@ -106,12 +109,57 @@ def ple_multiplier_check(model_dir, runtime: bool = True) -> list:
     return [(li, s[li], r.get(li)) for li in sorted(s) if s[li] != r.get(li)]
 
 
+def ple_contexts(core, ids: mx.array, chunk: int) -> list[mx.array] | None:
+    """One row's PLE n-gram context per `chunk`: the ctx_len ids
+    immediately before the chunk, EOS-padded at the start of the sequence
+    (None without PLE layers)."""
+    if not core.ple_layers:
+        return None
+    ctx = core.args.ngram_size - 1
+    eos = core.args.eos_token_id
+    eos = eos[0] if isinstance(eos, list) else eos
+    pad = mx.full((ids.shape[0], ctx), eos, ids.dtype)
+    hist = mx.concatenate([pad, ids], axis=1)
+    return [hist[:, s:s + ctx] for s in range(0, ids.shape[1], chunk)]
+
+
+def stage_forward(model, lo: int, hi: int, head: bool, x, tokens):
+    """Layers [lo, hi) of a qwen4_exp model on tokens `x` (lo == 0) or a
+    hidden, uncached, as one Model.__call__ on the text path computes them
+    (FamilyPlugin.stage_forward). The generic sliced re-entry cannot be
+    used: the stack tiles the embedding into `hc` residual streams (a later
+    stage's hidden is [B, S, hc * H], which re-entry would tile again), its
+    PLE layers read the token ids, which a hidden does not carry, and it has
+    no final `norm`: `hyper_connection_mixer` folds the streams back to H,
+    then the head. `tokens` are the batch's ids (`x` itself on the first
+    stage); ValueError if a PLE layer in range has none."""
+    core = model.model
+    arch = importlib.import_module(type(core).__module__)
+    layers = core.layers[lo:hi]
+    if tokens is None and any(layer.ple is not None for layer in layers):
+        raise ValueError(f"qwen4_exp layers [{lo}, {hi}) read the token ids (PLE) "
+                         "and none were given")
+    h = mx.tile(core.embed_tokens(x), (1, 1, core.hc)) if lo == 0 else x
+    mask = arch.create_attention_mask(h, None)
+    conv_mask = arch.create_ssm_mask(h, None)
+    ctx = ple_contexts(core, tokens, tokens.shape[1]) if tokens is not None else None
+    prev_ctx = ctx[0] if ctx else None
+    for layer in layers:
+        h = layer(h, core.rope, mask, conv_mask, None, None, tokens, prev_ctx)
+    if not head:
+        return h
+    out = core.hyper_connection_mixer(h)
+    lm_head = getattr(model, "lm_head", None)
+    return core.embed_tokens.as_linear(out) if lm_head is None else lm_head(out)
+
+
 SPEC = FamilyPlugin(
     name="qwen4_exp",
     model_types=("qwen4_exp",),
     notes="Qwen3.8-Flash-Next; architecture from knurlogic (stock mlx-lm 0.32 has none)",
     reference="Qwen/Qwen3.8-Flash-Next modeling code; the checkpoint's own stored "
               "ple_embedding.layer_multipliers",
+    stage_forward=stage_forward,
     parity=(
         Parity(
             name="ple_hash_multipliers",

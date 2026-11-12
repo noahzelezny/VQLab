@@ -275,3 +275,50 @@ def test_hold_reads_only_the_stages_weights():
 def test_a_pipeline_stage_steps_through_the_scheduled_optimizer_step():
     """One home for the lr schedule: each stage's update is distill_train's."""
     assert P.optimizer_step is distill_train.optimizer_step
+
+
+
+def _floats_trainable(build):
+    """A tiny qwen4_exp with its integer arrays (the PLE hash tables) frozen:
+    a run's groups never select them, and no VJP reaches them."""
+    m = build()
+    for _, mod in m.named_modules():
+        ints = [k for k, v in mod.items()
+                if isinstance(v, mx.array) and not mx.issubdtype(v.dtype, mx.floating)]
+        if ints:
+            mod.freeze(keys=ints, recurse=False)
+    return m
+
+
+def test_qwen4_exp_stages_equal_the_whole_model():
+    """qwen4_exp's own stage forward (family.qwen4_exp.stage_forward): its
+    hidden is hc streams wide, its PLE layers read the token ids and it has
+    no final `norm`, so the generic slice cannot run it. Chained one-layer
+    stages (PLE layers among the later ones) give the whole model's logits,
+    and a PLE stage given no tokens refuses."""
+    from test_stream_score import _tiny_qwen4_factory
+    mx.set_default_device(mx.cpu)
+    model = _tiny_qwen4_factory()[1]()
+    n, path = len(vq_train.decoder_stack(model).layers), vq_train.decoder_path(model)
+    x = mx.array(np.random.default_rng(0).integers(0, sm.DISTILL_VOCAB, (2, 16)), mx.int32)
+    assert P.stage_parity(model, [P.Stage(i, i + 1, n, path) for i in range(n)], x) == 0.0
+    assert P.stage_parity(model, P.stages([2], n, path), x) == 0.0
+    with pytest.raises(vq_train.DistillError, match="token ids"):
+        P.stage_forward(model, P.Stage(2, 3, n, path), mx.zeros((2, 16, 64)))
+
+
+@pytest.mark.xfail(raises=ValueError, strict=True,
+                   reason="knurlogic 0.1.8's qwen4_exp takes its MoE routing and QSA "
+                          "block top-k (argpartition) without stop_gradient, so no "
+                          "backward through the arch runs; remove when it does")
+def test_qwen4_exp_streamed_step_equals_the_whole_step(tmp_path):
+    from test_stream_score import _tiny_artifact, _tiny_qwen4_factory
+
+    from vqlab.selftest import stream_check
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_qwen4_factory()
+    micro = stream_check.hybrid_batch(rows=2, seq=16, n_micro=2)
+    res = stream_check.compare_both(lambda: _floats_trainable(build), micro,
+                                    _tiny_artifact(tmp_path / "m", cfg, weights),
+                                    tmp_path / "pages", 2.0, 1e-3, log=lambda *_: None)
+    assert all(r.exact for r in res.values()), res

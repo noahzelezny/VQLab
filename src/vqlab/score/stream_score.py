@@ -63,6 +63,7 @@ from vqlab.core.source.mem_budget import (
     stream_rows,
 )
 from vqlab.family import model_loader as runtime_load
+from vqlab.family import qwen4_exp
 from vqlab.fit import distill, distill_export
 from vqlab.score import routing
 from vqlab.util.fs import GIB, read_json
@@ -192,7 +193,7 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     with mx.stream(mx.cpu):
         mx.eval(core.embed_tokens.parameters())
     ids = [mx.array([r[:-1]]) for r in rows]
-    prev_ctxs = [_ple_contexts(core, i, C) for i in ids]
+    prev_ctxs = [qwen4_exp.ple_contexts(core, i, C) for i in ids]
     hs = []
     for i in ids:
         h = mx.tile(core.embed_tokens(i), (1, 1, core.hc))
@@ -246,20 +247,6 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     # matmul the size the model is normally run at.
     proj = head if head is not None else core.embed_tokens.as_linear
     yield from row_logits(hs, C, lambda h: proj(mixer(h)))
-
-
-def _ple_contexts(core, ids: mx.array, chunk: int) -> list[mx.array] | None:
-    """One row's PLE n-gram context per `chunk`: the ctx_len ids
-    immediately before the chunk, EOS-padded at the start of the sequence
-    (None without PLE layers)."""
-    if not core.ple_layers:
-        return None
-    ctx = core.args.ngram_size - 1
-    eos = core.args.eos_token_id
-    eos = eos[0] if isinstance(eos, list) else eos
-    pad = mx.full((ids.shape[0], ctx), eos, ids.dtype)
-    hist = mx.concatenate([pad, ids], axis=1)
-    return [hist[:, s:s + ctx] for s in range(0, ids.shape[1], chunk)]
 
 
 def score_glm5_next(model, ids_list, args):

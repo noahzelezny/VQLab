@@ -413,41 +413,47 @@ class Pager:
                        if latent and (coded or not self.pages.resident) else params)
         return out
 
-    def forward(self, st: Stage, keys: list[str], *v: mx.array) -> mx.array:
+    def forward(self, st: Stage, keys: list[str], *v: mx.array,
+                tokens: mx.array | None = None) -> mx.array:
         """Stage `st` on input v[-1] with its params v[:len(keys)] applied
-        (the function every grad transform here differentiates)."""
+        (the function every grad transform here differentiates); `tokens`
+        are the batch's, for an arch whose layers read them."""
         apply_params(self.model, dict(zip(keys, v[:len(keys)], strict=True)),
                      self.dtypes)
-        return stage_forward(self.model, st, v[-1])
+        return stage_forward(self.model, st, v[-1], tokens)
 
-    def stage_fn(self, st: Stage, params: dict[str, mx.array], x: mx.array
+    def stage_fn(self, st: Stage, params: dict[str, mx.array], x: mx.array,
+                 tokens: mx.array | None = None
                  ) -> tuple[list[str], list[mx.array], Callable[..., mx.array]]:
         """(param keys, the differentiated primals: the params, then x unless
         x is the first stage's tokens, and f(primals, x) -> the stage's
         output). x always rides along as a non-differentiated ARGUMENT of
         the grad transform, never a closure (vq_train.traced_forward says
-        why)."""
+        why). `tokens` (integer ids, never differentiated, no graph behind
+        them) are closed over."""
         keys = list(params)
         prim = [params[k] for k in keys] + ([] if st.first else [x])
 
         def f(v: list[mx.array], x: mx.array) -> mx.array:
-            return self.forward(st, keys, *v[:len(keys)], x if st.first else v[-1])
+            return self.forward(st, keys, *v[:len(keys)], x if st.first else v[-1],
+                                tokens=tokens)
         return keys, prim, f
 
-    def traced(self, st: Stage, params: dict[str, mx.array], x: mx.array) -> mx.array:
+    def traced(self, st: Stage, params: dict[str, mx.array], x: mx.array,
+               tokens: mx.array | None = None) -> mx.array:
         """The stage's output computed under the same grad transform the
         backward recomputes it in (vq_train.traced_forward), so the stored
         boundary is the one the recompute reproduces."""
-        _, prim, f = self.stage_fn(st, params, x)
+        _, prim, f = self.stage_fn(st, params, x, tokens)
         return traced_forward(f, prim, x)
 
-    def vjp(self, st: Stage, params: dict[str, mx.array], x: mx.array, ct: mx.array
-            ) -> tuple[list[str], list[mx.array]]:
+    def vjp(self, st: Stage, params: dict[str, mx.array], x: mx.array, ct: mx.array,
+            tokens: mx.array | None = None) -> tuple[list[str], list[mx.array]]:
         """Recompute the stage from x and pull `ct` back -> (param keys,
         gradients of the primals). grad of sum(out * ct) is the vjp at ct
         exactly (its cotangent at out is ones * ct), taken in the same
         transform, with x an argument, as `traced`."""
-        keys, prim, f = self.stage_fn(st, params, x)
+        keys, prim, f = self.stage_fn(st, params, x, tokens)
         if not prim:
             return keys, []
         g = mx.grad(lambda v, x: mx.sum(f(v, x) * ct))(prim, x)
@@ -464,8 +470,9 @@ def _forward_sweep(pager: Pager, tokens: Sequence[mx.array], traced: bool = True
     for i in range(pager.n - 1):
         params, _, _ = pager.page_in(i, log=traced)
         st = pager.stage(i)
-        hs.append([pager.traced(st, params, x) if traced
-                   else stage_forward(pager.model, st, x) for x in hs[-1]])
+        hs.append([pager.traced(st, params, x, t) if traced
+                   else stage_forward(pager.model, st, x, t)
+                   for x, t in zip(hs[-1], tokens, strict=True)])
         mx.eval(hs[-1])
         pager.pages.weights_out(i)
     return hs
@@ -481,17 +488,19 @@ def _last_layer(pager: Pager, hs: list[mx.array], micro: Sequence[Batch],
     keys = list(params)
 
     def loss_fn(p: dict[str, mx.array], h: mx.array, t_idx: mx.array, t_lp: mx.array,
-                lw: mx.array | None):
-        logits = pager.forward(pager.stage(i), keys, *[p[k] for k in keys], h)
+                lw: mx.array | None, tokens: mx.array):
+        logits = pager.forward(pager.stage(i), keys, *[p[k] for k in keys], h,
+                               tokens=tokens)
         return objective(logits, t_idx, t_lp, lw)
     vg = mx.value_and_grad(loss_fn, argnums=(0, 1))
     acc: dict[str, mx.array] = {}
     cts, loss = [], 0.0
-    for h, (_, t_idx, t_lp, lw), w in zip(hs, micro, shares(micro), strict=True):
+    for h, (tokens, t_idx, t_lp, lw), w in zip(hs, micro, shares(micro), strict=True):
         if objective.chunked(h.shape[1]):
-            lv, g, dh = _chunked_last_layer(pager, params, h, t_idx, t_lp, lw, objective)
+            lv, g, dh = _chunked_last_layer(pager, params, h, tokens, t_idx, t_lp, lw,
+                                            objective)
         else:
-            lv, (g, dh) = vg(params, h, t_idx, t_lp, lw)
+            lv, (g, dh) = vg(params, h, t_idx, t_lp, lw, tokens)
         accumulate(acc, g, w)
         mx.eval(dh)
         cts.append(dh)
@@ -501,7 +510,7 @@ def _last_layer(pager: Pager, hs: list[mx.array], micro: Sequence[Batch],
 
 
 def _chunked_last_layer(pager: Pager, params: dict[str, mx.array], h: mx.array,
-                        t_idx: mx.array, t_lp: mx.array, lw: mx.array | None,
+                        tokens: mx.array, t_idx: mx.array, t_lp: mx.array, lw: mx.array | None,
                         objective: Objective
                         ) -> tuple[mx.array, dict[str, mx.array], mx.array]:
     """The last layer's microbatch with the head over position chunks
@@ -511,7 +520,7 @@ def _chunked_last_layer(pager: Pager, params: dict[str, mx.array], h: mx.array,
     i = pager.n - 1
     body_st = Stage(i, i + 1, pager.n, pager.path, head=False)
     head_st = head_stage(pager.n, pager.path)
-    keys, prim, body = pager.stage_fn(body_st, params, h)
+    keys, prim, body = pager.stage_fn(body_st, params, h, tokens)
     hk = [k for k in keys if head_st.owns(k)]
 
     def head(v: list[mx.array], hc: mx.array) -> mx.array:
@@ -535,8 +544,8 @@ def _reverse_sweep(pager: Pager, hs: list[list[mx.array]], cts: list[mx.array],
         st = pager.stage(i)
         acc: dict[str, mx.array] = {}
         nxt = []
-        for x, ct, w in zip(hs[i], cts, weights, strict=True):
-            keys, g = pager.vjp(st, params, x, ct)
+        for x, ct, w, tokens in zip(hs[i], cts, weights, hs[0], strict=True):
+            keys, g = pager.vjp(st, params, x, ct, tokens)
             if not g:
                 continue
             accumulate(acc, dict(zip(keys, g[:len(keys)], strict=True)), w)

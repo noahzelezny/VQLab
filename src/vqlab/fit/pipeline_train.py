@@ -63,6 +63,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from vqlab import family
 from vqlab.core.box import memory
 from vqlab.fit import distill_train, vq_train
 from vqlab.fit.distill_train import (
@@ -205,13 +206,23 @@ def _sliced(model: nn.Module, stage: Stage) -> Iterator[nn.Module]:
         inner.layers, inner.norm = layers, norm
 
 
-def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
+def stage_forward(model: nn.Module, stage: Stage, x: mx.array,
+                  tokens: mx.array | None = None) -> mx.array:
     """Tokens [B, S] (first stage) or hidden [B, S, H] (later) -> this
     stage's output: the hidden at the next cut, or logits on the last.
-    The cache argument is a full-length list of None (no cache, as before):
-    a hybrid arch that picks its masks by absolute layer index (qwen3_5's
-    fa_idx / ssm_idx) indexes it, while the layer loop zips it against the
-    sliced list."""
+    `tokens` are the batch's tokens, which a later stage needs only on an
+    arch whose layers read them (FamilyPlugin.stage_forward: such an
+    arch's own stage, used in place of the slice). The cache argument is a
+    full-length list of None (no cache, as before): a hybrid arch that
+    picks its masks by absolute layer index (qwen3_5's fa_idx / ssm_idx)
+    indexes it, while the layer loop zips it against the sliced list."""
+    own = family.stage_forward(getattr(model, "model_type", None))
+    if own is not None:
+        try:
+            return own(model, stage.lo, stage.hi, stage.last and stage.head, x,
+                       x if stage.first else tokens)
+        except ValueError as e:
+            raise DistillError(str(e)) from e
     cache = [None] * stage.n_layers
     with _sliced(model, stage) as inner:
         if stage.last and stage.head:
@@ -221,8 +232,8 @@ def stage_forward(model: nn.Module, stage: Stage, x: mx.array) -> mx.array:
                 else inner(None, cache=cache, input_embeddings=x))
 
 
-def traced_stage_logits(model: nn.Module, x: mx.array, stage: Stage | None = None
-                        ) -> mx.array:
+def traced_stage_logits(model: nn.Module, x: mx.array, stage: Stage | None = None,
+                        tokens: mx.array | None = None) -> mx.array:
     """The model's logits on tokens `x` one decoder layer at a time, as a
     streamed step's forward sweep computes them: each layer (the last with
     the head) under the gradient transform its recompute runs in
@@ -233,10 +244,11 @@ def traced_stage_logits(model: nn.Module, x: mx.array, stage: Stage | None = Non
     side of the parity gate, which held every layer's graph at once and
     swapped a 128 GB box at 2048 tokens of the 35B. With `stage`, only its
     layers, on its input (tokens on the first stage, else the hidden `x`),
-    to its output (the hidden at its cut, or logits on the last)."""
+    to its output (the hidden at its cut, or logits on the last); `tokens`
+    the batch's, on a later stage of an arch whose layers read them."""
     n, path = len(decoder_stack(model).layers), decoder_path(model)
     flat = dict(tree_flatten(model.trainable_parameters()))
-    h = x
+    h, tokens = x, x if stage is None or stage.first else tokens
     for i in range(stage.lo, stage.hi) if stage else range(n):
         st = Stage(i, i + 1, n, path)
         keys = [k for k in flat if st.owns(k)]
@@ -245,7 +257,7 @@ def traced_stage_logits(model: nn.Module, x: mx.array, stage: Stage | None = Non
         def f(v: list[mx.array], x: mx.array, st=st, keys=keys) -> mx.array:
             if keys:
                 model.update(tree_unflatten(list(zip(keys, v[:len(keys)], strict=True))))
-            return stage_forward(model, st, x if st.first else v[-1])
+            return stage_forward(model, st, x if st.first else v[-1], tokens)
         h = detached(traced_forward(f, prim, h))
     model.update(tree_unflatten(list(flat.items())))   # the values, not the tracers
     return h
@@ -256,7 +268,7 @@ def stage_parity(model: nn.Module, plan: Sequence[Stage], x: mx.array) -> float:
     model on `x`: zero for an arch the split is valid for."""
     h = x
     for st in plan:
-        h = stage_forward(model, st, h)
+        h = stage_forward(model, st, h, x)
     diff = mx.abs(h.astype(mx.float32) - model(x).astype(mx.float32))
     return float(mx.max(diff).item())
 
@@ -495,7 +507,14 @@ def check_pipelined(cfg: TrainConfig) -> None:
 
 
 def stage_of(model: nn.Module, cfg: TrainConfig, rank: int) -> Stage:
-    """This rank's stage of the split at cfg.pipeline_cuts."""
+    """This rank's stage of the split at cfg.pipeline_cuts. Refuses an arch
+    with its own stage forward (FamilyPlugin.stage_forward): the transport shapes a
+    received hidden by the embedding and sends no tokens, and neither holds
+    for one (qwen4_exp's hidden is hc streams wide, its PLE reads ids)."""
+    mt = getattr(model, "model_type", None)
+    if family.stage_forward(mt) is not None:
+        raise DistillError(f"a pipelined run cannot take {mt}: its stage boundary "
+                           "is not an embedding-shaped hidden")
     n = len(decoder_stack(model).layers)
     return stages(cfg.pipeline_cuts, n, decoder_path(model))[rank]
 
