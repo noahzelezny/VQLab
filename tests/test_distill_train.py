@@ -479,7 +479,7 @@ def test_parity_gate_records_the_kl_beside_the_logit_diff():
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
     tokens = np.zeros((2, 64), np.int32)
     rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
-    assert rep["tokens"] == 16 and rep["tol"] == 1e-2 and rep["top_k"] == 8
+    assert rep["tokens"] == 64 and rep["tol"] == 1e-2 and rep["top_k"] == 8
     assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
     assert rep["peak_bytes"] > 0               # parity's own, recorded apart
     assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}
@@ -1054,23 +1054,28 @@ def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estima
 
 def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
-    tokens = np.zeros((1, 64), np.int32)
+    tokens = np.zeros((1, 300), np.int32)
     seen = []
     real = vq_train.parity
     monkeypatch.setattr(vq_train, "parity",
                         lambda m, t, k, a=0, s=0, ml=0: seen.append((t.shape[1], a, s))
                         or real(m, t, k, a, s, ml))
+    past_fused = T.FUSED_DECODE_ROWS + 1
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
     said = []
     rep = T.parity_gate(student, tokens, 4, 1e-2, 8, said.append, cfg)
-    assert seen == [(21, 8, 20)] and rep["tokens"] == 21 and rep["max_rel_diff"] <= 1e-2
-    assert any("parity on 21 tokens, not 4" in m and "attention 8, scan 20, MLP 0" in m
-               for m in said)
+    assert seen == [(past_fused, 8, 20)] and rep["tokens"] == past_fused
+    assert rep["max_rel_diff"] <= 1e-2
+    assert any(f"parity on {past_fused} tokens, not 4" in m
+               and "attention 8, scan 20, MLP 0" in m for m in said)
     T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
                   dataclasses.replace(cfg, attn_chunk=200, scan_chunk=0))
-    assert seen[-1] == (64, 200, 0)                  # capped at the row
+    assert seen[-1] == (201, 200, 0)                 # past the widest chunk
+    T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
+                  dataclasses.replace(cfg, attn_chunk=400, scan_chunk=0))
+    assert seen[-1] == (300, 400, 0)                 # capped at the row
     T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None)
-    assert seen[-1] == (4, 0, 0)
+    assert seen[-1] == (past_fused, 0, 0)
 
 
 def test_a_chunked_mlp_takes_back_its_whole_row_activations_from_the_estimate():
@@ -1146,7 +1151,9 @@ def test_the_parity_forward_is_priced_at_its_raised_tokens():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=1024)
     assert T.parity_tokens(cfg, 16, 4096) == 1025
     assert T.parity_tokens(cfg, 16, 512) == 512
-    assert T.parity_tokens(None, 16, 4096) == 16 and T.parity_tokens(cfg, 0, 4096) == 0
+    assert T.parity_tokens(None, 16, 4096) == T.FUSED_DECODE_ROWS + 1
+    assert T.parity_tokens(None, 16, 40) == 40 and T.parity_tokens(None, 512, 4096) == 512
+    assert T.parity_tokens(cfg, 0, 4096) == 0
     assert T.parity_bytes(GIB, 0, 100) == 0
     got = T.parity_bytes(GIB, 2048, 248320)
     want = (T.memory_estimate(GIB, 2048, "resident")

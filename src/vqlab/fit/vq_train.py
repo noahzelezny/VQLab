@@ -276,6 +276,19 @@ FUSED_ENTRIES = ("_fused", "_prefill", "_dense_fused", "_resolve_kernel", "wdec_
 # body (knurlogic's `from knurlogic.engine.gated_delta import recurrence`)
 RECURRENCE_CALLERS = ("gated_delta_update", "gated_delta")
 RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
+# the Metal scan the runtime runs in eval mode, in the same gated_delta
+# module (mlx-lm defines it; knurlogic's engine imports it): the forward
+# value the training graph takes, so its logits are the runtime's
+RECURRENCE_KERNEL = "gated_delta_kernel"
+# the decay gate the callers compute before the scan, exp(-exp(A) *
+# softplus(a + dt)): nn.softplus is an mx.compile'd function, and a
+# compiled function fed a tracer rounds differently from the runtime's
+# (1 fp32 ulp, measured on mlx 0.32.3), so the graph values it on
+# detached inputs (`kernel_valued`)
+RECURRENCE_GATE = "compute_g"
+# the kernel runs one SIMD group (32 lanes) per value row over Dk; the
+# runtime takes it only when Dk is a whole number of lanes
+KERNEL_LANES = 32
 # full attention's entry, as mlx-lm's arch modules import it from base
 ATTENTION_ENTRY = "scaled_dot_product_attention"
 # mlx-lm's routed-expert sort (switch_layers): its argsort ties and the
@@ -1525,8 +1538,8 @@ def _mlp_classes(model: nn.Module) -> list[type]:
 
 
 def vjp_primals(primals: mx.array | Sequence[mx.array]) -> list[mx.array]:
-    """A custom function's vjp primals as a list: MLX passes a lone primal
-    unwrapped, which is what a block with nothing trainable (a frozen
+    """A custom function's vjp primals (or cotangents) as a list: MLX passes
+    a lone one unwrapped, which is what a block with nothing trainable (a frozen
     decoder layer outside a --latent-layers band, a LoRA-attention run's
     MLP) has, and iterating that array would walk x's rows."""
     return list(primals) if isinstance(primals, (tuple, list)) else [primals]
@@ -1654,11 +1667,13 @@ def eager_layer(cls: type) -> None:
     cls.__call__ = call
 
 
-def _recurrence_namespaces(model: nn.Module) -> list[dict]:
-    """The globals of every gated_delta module the model's own code calls
-    into, found through its classes' __call__ globals rather than by
-    package: a bundle's arch may be registered under another package's
-    name (knurlogic's vendored qwen3_5 is `mlx_lm.models.qwen3_5`)."""
+def _recurrence_scope(model: nn.Module) -> list[dict]:
+    """The globals of every recurrence caller the model's own code reaches
+    (RECURRENCE_CALLERS, through its classes' __call__ globals rather than
+    by package: a bundle's arch may be registered under another package's
+    name, knurlogic's vendored qwen3_5 is `mlx_lm.models.qwen3_5`), and of
+    every gated_delta module a caller defines it in or imports inside its
+    body."""
     found: dict[int, dict] = {}
     for g in {id(g): g for g in (type(m).__call__.__globals__
                                  for _, m in model.named_modules())}.values():
@@ -1668,24 +1683,36 @@ def _recurrence_namespaces(model: nn.Module) -> list[dict]:
                 if mod.endswith("gated_delta") and "." in mod:
                     ns = vars(sys.modules.get(mod) or importlib.import_module(mod))
                     found[id(ns)] = ns
-    return [g for g in found.values() if str(g.get("__name__", "")).endswith("gated_delta")]
+    return list(found.values())
+
+
+def _recurrence_namespaces(model: nn.Module) -> list[dict]:
+    """The gated_delta modules of `_recurrence_scope`: where the scans live."""
+    return [g for g in _recurrence_scope(model)
+            if str(g.get("__name__", "")).endswith("gated_delta")]
 
 
 def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
                  ) -> list[tuple[dict, str, Callable[[Callable], Callable]]]:
     """(namespace, name, wrapper) for every function the training graph
     replaces in the model's code: linear attention's per-token scans by
-    the chunked recurrence (segmented by `scan_chunk`), with `attn_chunk`
+    the chunked recurrence (segmented by `scan_chunk`; valued by the
+    runtime's kernel on the GPU), its decay gate valued off the tracer
+    (RECURRENCE_GATE), with `attn_chunk`
     full attention by its query-chunked form, and mlx-lm's routed-expert
     sort by its deterministic form (`deterministic_gather_sort`). A `scan_chunk`
     on a model with linear attention whose scan it cannot find is refused:
     the flag would silently do nothing."""
-    out = [(g, name, lambda f: chunked_scan(f, scan_chunk))
+    gpu = mx.default_device() == mx.gpu
+    out = [(g, name, lambda f, g=g: chunked_scan(
+                f, scan_chunk, g.get(RECURRENCE_KERNEL) if gpu else None))
            for g in _recurrence_namespaces(model)
            for name in RECURRENCE_OPS if callable(g.get(name))]
     if scan_chunk and not out and _has_linear_attention(model):
         raise DistillError("--scan-chunk: the model has linear attention but no gated-delta "
                            "scan the training graph can segment")
+    out += [(g, RECURRENCE_GATE, lambda f: kernel_valued(f, f))
+            for g in _recurrence_scope(model) if callable(g.get(RECURRENCE_GATE))]
     if attn_chunk:
         out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
                 for g in _attention_namespaces(model)]
@@ -1783,7 +1810,8 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
     return call
 
 
-def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: int = 0
+def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: int = 0,
+                 kernel: Callable[..., tuple[mx.array, mx.array]] | None = None
                  ) -> Callable[..., tuple[mx.array, mx.array]]:
     """`per_token` (gated_delta_ops' signature: q, k [B, T, Hk, Dk], v
     [B, T, Hv, Dv], g, beta [B, T, Hv], state, mask) computed by the
@@ -1792,20 +1820,51 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: i
     throwaway product there, and padding is never scored). Per-Dk gates
     (g [B, T, Hv, Dk]), which the chunked core does not take, and single
     tokens stay on `per_token`. With `segment` (`--scan-chunk`), a longer
-    sequence is scanned a segment at a time (`segmented_scan`)."""
+    sequence is scanned a segment at a time (`segmented_scan`). With
+    `kernel` (the runtime's eval-mode scan, same signature as per_token),
+    the forward VALUE is the kernel's and only the gradient is the chunked
+    recurrence's (`kernel_valued`): the two are one function in different
+    fp32 summation orders, ~1 bf16 ulp apart per layer, and a 64-layer
+    hybrid (Qwen3.8-27B) amplifies that to a 3-15% logit gap, as large as
+    the runtime's own kernel-vs-ops gap, so the parity gate could not tell
+    a graph bug from it."""
     def scan(q, k, v, g, beta, state=None, mask=None):
         if g.shape != beta.shape or q.shape[1] == 1:
             return per_token(q, k, v, g, beta, state, mask)
         if state is None:
             b, _, _, dk = q.shape
             state = mx.zeros((b, *v.shape[-2:], dk), dtype=mx.float32)
-        lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
-        if 0 < segment < q.shape[1]:
-            y, s = segmented_scan(q, k, v, lg, beta, state, mask, segment)
-        else:
-            y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
-        return y.astype(q.dtype), s
+
+        def chunked(q, k, v, g, beta, state):
+            lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
+            if 0 < segment < q.shape[1]:
+                y, s = segmented_scan(q, k, v, lg, beta, state, mask, segment)
+            else:
+                y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
+            return y.astype(q.dtype), s
+        if kernel is None or k.shape[-1] % KERNEL_LANES:
+            return chunked(q, k, v, g, beta, state)
+        return kernel_valued(lambda *a: kernel(*a, mask), chunked)(q, k, v, g, beta, state)
     return scan
+
+
+def kernel_valued(value: Callable[..., tuple[mx.array, ...]],
+                  differentiable: Callable[..., tuple[mx.array, ...]]
+                  ) -> Callable[..., tuple[mx.array, ...]]:
+    """One custom function whose outputs are `value`'s and whose vjp is
+    `differentiable`'s, recomputed from the primals: the same function
+    computed two ways, the runtime's value and a differentiable graph's
+    gradient. `value` runs on `detached` copies of the primals, so it
+    computes exactly what it computes outside a gradient transform (a
+    kernel with no vjp; an mx.compile'd function, which rounds differently
+    when fed a tracer). One output or a tuple of them."""
+    fn = mx.custom_function(lambda *a: value(*map(detached, a)))
+
+    @fn.vjp
+    def _backward(primals, cotangents, _outputs):
+        _, grads = mx.vjp(differentiable, vjp_primals(primals), vjp_primals(cotangents))
+        return tuple(grads)
+    return fn
 
 
 def scan_segment(segment: int) -> int:
@@ -1881,7 +1940,8 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
                 attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
-    the chunked recurrence instead (over segments of `scan_chunk`
+    the chunked recurrence instead, valued by the runtime's Metal scan on
+    the GPU (`chunked_scan`; over segments of `scan_chunk`
     positions when set, `segmented_scan`), full attention runs over query chunks of
     `attn_chunk` when set (`chunked_attention`), each layer's MLP / MoE
     block over position chunks of `mlp_chunk` when set (`chunked_mlp`),
