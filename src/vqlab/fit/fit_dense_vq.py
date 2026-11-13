@@ -27,6 +27,7 @@ import mlx.core as mx
 
 from vqlab.core.source import fit_store as fitstore
 from vqlab.family.registry import DENSE_FAMILIES
+from vqlab.fit.recipe import fit_dense_init, fitter_recipe
 from vqlab.fit.kmeans import assign_mx as assign
 from vqlab.records import provenance
 from vqlab.records.provenance import write_build_record
@@ -221,15 +222,16 @@ def main(argv=None) -> int:
     cfg = read_json(SRC / "config.json")
     cfg["vq_modules"] = vq_modules
     write_json(OUT / "config.json", cfg, indent=1)
+    # The fitter settings in the shared recipe vocabulary (fit/recipe.py), so
+    # geo-build --pool can tell whether a fit-dense fit is its recipe.
+    fitter = fitter_recipe(
+        init=fit_dense_init(args.init_cap), lloyd_iters=args.iters,
+        sample_groups="all", group=G, alternation_rounds=0, scales="max-abs",
+        seed=args.seed, rng="mx.random, process-global")
     # BUILD RECORD (docs/PROVENANCE.md). Last write, so it hashes the final bytes.
     write_build_record(
         OUT, tool="fit-dense", script=__file__, ap=ap, args=args,
-        method={"init": "kmeans++", "init_cap": args.init_cap,
-                "lloyd_iters": args.iters, "sample": "all rows",
-                "scales": "max-abs per group", "alternation": False,
-                "tail_weight_pow": 0.0,
-                "seed": args.seed if args.seed >= 0 else "unseeded",
-                "k": K, "dim": D, "group": G,
+        method={**fitter, "k": K, "dim": D,
                 "mean_relerr": round(sum(report) / len(report), 6),
                 "worst_relerr": round(max(report), 6)},
         inputs=[("source", SRC)],
@@ -239,10 +241,7 @@ def main(argv=None) -> int:
     _teacher = fitstore.teacher_slug(SRC)
     _recipe = {"origin": "fit", "tool": "fit-dense", "run_id": os.environ.get("VQLAB_RUN_ID"),
                "commit": provenance.code_state()["commit"],
-               "fitter": {"init": "kmeans++", "init_cap": args.init_cap,
-                          "lloyd_iters": args.iters, "alternation": False,
-                          "scales": "max-abs per group",
-                          "seed": args.seed if args.seed >= 0 else "unseeded"}}
+               "fitter": fitter}
     for _m in vq_modules:
         fitstore.put(OUT / "model-00001-of-00001.safetensors", _m, args.family,
                      _teacher, recipe=_recipe)

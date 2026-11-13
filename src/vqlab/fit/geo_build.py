@@ -11,8 +11,12 @@ of the 2026-09 geometry campaign (docs/GEOMETRY-CAMPAIGN.md).
         --family qwen4_exp --geomap map.json --out <dir> [--reuse DIR ...]
 
 GEOMAP is {module_name: {"dim": d, "k": K}}. Module names are runtime names
-(e.g. model.layers.30.mlp.switch_mlp.gate_proj); the teacher key is derived
-per family from families.FAMILY.
+(e.g. model.layers.30.mlp.switch_mlp.gate_proj, or a dense family's
+language_model.model.layers.3.mlp.gate_proj); the teacher key is derived per
+family from families.FAMILY. MoE and dense families build alike: a dense
+module is one expert (E=1), its teacher weight is read as [1, OUT, IN], and
+its tensors are written back [OUT, *] into the config's `vq_linear` map, the
+layout runtime/dense_shim.py builds its VQLinear from.
 
 THREE THINGS THIS ENFORCES, each of which cost a real run to learn:
 
@@ -20,10 +24,15 @@ THREE THINGS THIS ENFORCES, each of which cost a real run to learn:
    row, so a geometry whose nsub is not a multiple of 32 silently pads. The
    shipped Flash-2.1 carried 46 such modules and 1.69 GB of literal zero
    words (F96/F97). A ragged (d, K) is REFUSED here with the arithmetic in
-   the message, not discovered later by an audit.
+   the message, not discovered later by an audit -- for every geomap
+   module, refit or reused, against the IN the base ships it at.
 2. **pack_bits in config.** The loader derives the codes shape from
    `pack_bits`; omitting it on a changed module makes the artifact fail to
-   load with a shape error that names the wrong cause.
+   load with a shape error that names the wrong cause. A dense module that
+   geo-build writes has its codes in core/artifacts/codepack.py's layout
+   whatever their origin (refit, reused, pooled): packed unless
+   byte-aligned, so the modules it writes never hold one geometry in two
+   layouts (modules it does not touch keep their shipped bytes).
 3. **A fit is named for its MODULE AND ITS GEOMETRY** (`<module>.d4-K256.
    safetensors`). Naming it after the module alone let two rungs' different
    geometries share one filename with different bytes, which makes an archive
@@ -35,7 +44,11 @@ THREE THINGS THIS ENFORCES, each of which cost a real run to learn:
    which a fit from ANOTHER MODEL at the same geometry also satisfies -- the
    2026-09-15 Flash pool holds 240 such d4-K2048 parts. The shipped artifact
    carries every module at its old geometry, and (experts, out) survive a
-   change of K or d, so its codes give a free exact identity check.
+   change of K or d, so its codes (or, for a module shipped affine, its
+   weight) give a free exact identity check. A dense family's store fits
+   are keyed and filed under the dense fitter's source spelling
+   (registry.dense_fitter_names); a reused one is re-keyed to the runtime
+   name in its safetensors header, bytes untouched.
 
 Fit recipe: k-means++ init, Lloyd, then scale<->codebook alternation with
 per-group least-squares scales (F80/F81 — the max-abs scale heuristic was
@@ -47,18 +60,21 @@ import argparse
 import glob
 import math
 import os
+import pathlib
 import shutil
 import time
 
 import numpy as np
 import mlx.core as mx
 
-from vqlab.family.registry import FAMILY
+from vqlab.core.artifacts import codepack
+from vqlab.family.registry import FAMILY, dense_families, dense_fitter_names
 from vqlab.records import provenance
+from vqlab.fit.recipe import fitter_recipe, recipe_diff, recipe_matches
 from vqlab.core.source import fit_store as fitstore
 from vqlab.util.log import make_log
 # Packing is the shipped runtime's (runtime/vq_pack.py): one packer.
-from vqlab.runtime.vq_pack import pack, words_per_row
+from vqlab.runtime.vq_pack import bits_for_k, pack, unpack, words_per_row
 # k-means lives in fit/kmeans.py (one home); fit_additive.py reads these
 # private names through this module.
 from vqlab.fit.kmeans import (
@@ -140,8 +156,66 @@ def check_exact(name: str, IN: int, D: int, K: int) -> int:
     return nsub
 
 
+def store_names(module: str, family: str) -> list[str]:
+    """The names a fit of runtime module `module` may be keyed under: its own,
+    then `family`'s dense fitter spelling (registry.dense_fitter_names)."""
+    return [module, *(n for n in dense_fitter_names(module, family) if n != module)]
+
+
+def store_name(module: str, family: str) -> str:
+    """The name the fit store files `module`'s fit under: the dense fitter's
+    source spelling for a dense family (so geo-build and fit-dense fits of one
+    module sit in one place), the runtime name otherwise."""
+    return store_names(module, family)[-1]
+
+
+def shipped_in(module: str, cfg: dict, a_index: dict) -> int:
+    """IN of `module` as the base artifact ships it: its VQ entry's `in`, else
+    (a module shipped affine, the restore case) its affine weight's uint32
+    width times 32 over its quantization bits, else a float weight's last
+    axis. Never read off codes, whose packed width hides a ragged tail."""
+    for key in ("vq_modules", "vq_linear"):
+        ent = (cfg.get(key) or {}).get(module)
+        if ent and "in" in ent:
+            return int(ent["in"])
+    if module + ".weight" not in a_index:
+        raise SystemExit(f"FAIL: {module} ships neither a VQ entry with `in` nor "
+                         "a weight; its input width is unknown")
+    h = a_index[module + ".weight"][1]
+    cols = int(h["shape"][-1])
+    if h["dtype"] != "U32":
+        return cols
+    q = cfg.get("quantization") or {}
+    bits = (q.get(module) or {}).get("bits", q.get("bits"))
+    if not bits:
+        raise SystemExit(f"FAIL: {module} ships a packed affine weight but the "
+                         "config's quantization gives no bits for it; its input "
+                         "width is unknown")
+    return cols * 32 // int(bits)
+
+
+def dense_codes(codes: mx.array, k: int, dim: int, in_: int) -> mx.array:
+    """A dense module's codes in the one packing rule's layout
+    (core/artifacts/codepack.py, as pack-dense writes): packed uint32 unless
+    byte-aligned, where raw uint8/uint16 is kept (FINDINGS II). Converts
+    either way, at the input's rank; codes already in the layout come back as
+    they are."""
+    nsub = in_ // dim
+    packed, pb = codes.dtype == mx.uint32, codepack.pack_bits_for(k, nsub)
+    if packed == bool(pb):
+        return codes                     # already in the layout
+    c3 = codes if codes.ndim == 3 else codes[None]
+    if packed:                           # byte-aligned: back to raw codes
+        out = mx.array(unpack(np.array(c3), nsub, bits_for_k(k)))
+    else:
+        out = codepack.pack_codes("dense module", c3, k)[0]
+    return out if codes.ndim == 3 else out[0]
+
+
 def teacher_weight(teacher: str, index: dict, family: str, name: str) -> mx.array:
-    """[E, OUT, IN] fp32 from the bf16 teacher, per the family's key map."""
+    """[E, OUT, IN] fp32 from the bf16 teacher, per the family's key map. A
+    dense family's 2-D [OUT, IN] weight comes back as [1, OUT, IN]: the
+    layout fit_module and the store's dense fits share."""
     spec = FAMILY[family]
     li = name.split("layers.")[1].split(".")[0]
     proj = name.rsplit(".", 1)[1]
@@ -155,17 +229,25 @@ def teacher_weight(teacher: str, index: dict, family: str, name: str) -> mx.arra
     # they stay bound to the GPU stream, and the eval below -- however it is
     # wrapped -- still pays the read inside a command buffer. That is a
     # watchdog kill, and it only shows up once the teacher is slow enough to
-    # exceed the timeout: these same reads passed for months with the bf16
-    # teacher on the SSD and died the first time it was read off the archive
-    # HDD (GPU Timeout in teacher_weight, 2026-09-16).
+    # exceed the timeout: these same reads passed for months from fast local
+    # storage and died the first time the teacher sat on slower storage (GPU
+    # Timeout in teacher_weight, 2026-09-16).
     with mx.stream(mx.cpu):
         W = mx.load(os.path.join(teacher, index[key]))[key]
+        if W.ndim == 2:
+            W = W[None]
         if half is not None:
             h = W.shape[1] // 2
             W = W[:, :h, :] if half == 0 else W[:, h:, :]
         W = W.astype(mx.float32)
         mx.eval(W)
     return W
+
+
+def _at_rank(t: mx.array, ndim: int) -> mx.array:
+    """A part tensor at the rank the artifact writes: parts are [E, OUT, *], a
+    dense artifact's codes and scales are [OUT, *] (build_dense.spliced)."""
+    return t[0] if t.ndim == 3 and ndim == 2 else t
 
 
 def fit_module(W, D, K, rng, tail_pow=0.0, plain=False):
@@ -228,18 +310,8 @@ def fit_module(W, D, K, rng, tail_pow=0.0, plain=False):
             mx.array(scales.reshape(E_, OUT_, NGRP).astype(np.float16)))
 
 
-# Fitter settings that change WHAT a fit is. A pooled fit must match the
-# build on every one; seed and rng only pick a stochastic twin.
-RECIPE_KEYS = ("init", "lloyd_iters", "sample_groups", "group", "alternation",
-               "alternation_rounds", "scales", "tail_weight_pow", "tail_weight_from")
-
-
-def recipe_matches(fit_recipe, method):
-    f = (fit_recipe or {}).get("fitter") or {}
-    return bool(f) and all(f.get(k) == method.get(k) for k in RECIPE_KEYS)
-
-
-def _pool_dir(geo, family, teacher, parts, method=None, allow_unknown=False):
+def _pool_dir(geo, family, teacher, parts, method=None, allow_unknown=False,
+              allow_other=False, strict=False):
     """Stage matching store fits as a --reuse dir: symlinks named the way the
     reuse loop expects, plus an origins.json carrying each fit's recipe.
 
@@ -247,28 +319,42 @@ def _pool_dir(geo, family, teacher, parts, method=None, allow_unknown=False):
     (RECIPE_KEYS): a tail-weighted or plain-Lloyd fit filed under the same
     d4-K256 key must never be pooled into a build of the other recipe
     (2026-09-26, the 397B E112 arms). Fits with no recorded recipe are
-    skipped unless allow_unknown. Among twins, prefer the build's own seed,
-    then the earliest filed: deterministic, so a rerun picks the same fit."""
+    skipped unless allow_unknown. A module whose only same-geometry fits
+    were made by ANOTHER recipe is refit, loudly: each is logged with the
+    keys its recipe differs on and returned, for the build record. With
+    allow_other those fits are pooled instead (their recipe in the ledger);
+    with strict such a module is refused. Among twins, prefer the build's
+    own recipe, then its seed, then the earliest filed: deterministic, so a
+    rerun picks the same fit.
+
+    Returns (pool dir, {module: {fit_id: [differing RECIPE_KEYS]}} for the
+    modules refit on recipe)."""
     pool = os.path.join(parts, "_pool")
     os.makedirs(pool, exist_ok=True)
-    origins, picked = {}, 0
+    origins, picked, other = {}, 0, {}
     for root in fitstore.roots():
         recs = fitstore.read_index(root)
         for n, g in geo.items():
             want = part_name(n, g["dim"], g["k"])
             if want in origins:
                 continue
+            names = store_names(n, family)
             cands = [r for r in recs.values()
-                     if r["module"] == n and r["teacher"] == teacher
+                     if r["module"] in names and r["teacher"] == teacher
                      and r["family"] == family and r["d"] == int(g["dim"])
                      and r["K"] == int(g["k"])]
             if method is not None:
-                cands = [r for r in cands if recipe_matches(r.get("recipe"), method)
-                         or (allow_unknown and not r.get("recipe"))]
+                ok = [r for r in cands if recipe_matches(r.get("recipe"), method)
+                      or (allow_unknown and not r.get("recipe"))]
+                foreign = [r for r in cands if r.get("recipe") and r not in ok]
+                if not ok and foreign and not allow_other:
+                    other[n] = foreign
+                cands = ok or (foreign if allow_other else [])
             if not cands:
                 continue
             seed = (method or {}).get("seed")
             best = min(cands, key=lambda r: (
+                method is not None and not recipe_matches(r.get("recipe"), method),
                 not r.get("recipe"),
                 ((r.get("recipe") or {}).get("fitter") or {}).get("seed") != seed,
                 r.get("filed") or "~", r["fit_id"]))
@@ -281,24 +367,38 @@ def _pool_dir(geo, family, teacher, parts, method=None, allow_unknown=False):
                              "store": str(root), "recipe": best.get("recipe"),
                              "twins": len(cands)}
             picked += 1
+    refit = {n: {r["fit_id"]: recipe_diff(r["recipe"], method)
+                 for r in sorted(rs, key=lambda r: r["fit_id"])}
+             for n, rs in sorted(other.items())
+             if part_name(n, geo[n]["dim"], geo[n]["k"]) not in origins}
+    lines = [f"  {n}: stored fit {fid} differs on {', '.join(keys)}"
+             for n, fits in refit.items() for fid, keys in fits.items()]
+    if refit and strict:
+        raise SystemExit(
+            f"REFUSED --pool-strict: {len(refit)} module(s) have a stored fit at "
+            "this geometry only by another recipe:\n" + "\n".join(lines) +
+            "\nPass --pool-other-recipe to pool them, or drop --pool-strict to "
+            "refit them by this build's recipe.")
+    if refit:
+        _log(f"pool: REFITTING {len(refit)} module(s) whose only stored fits are "
+             "another recipe's (--pool-other-recipe pools them):")
+        for line in lines:
+            _log(line)
     write_json(os.path.join(pool, "origins.json"), origins, indent=1)
     _log(f"pool: {picked}/{len(geo)} modules have a stored fit for {teacher}")
-    return pool
+    return pool, refit
 
 
 def _method(a):
     """The fitter settings a refit here actually used -- including the ones
     that are module constants, not flags, so no record depends on reading
     this file at the right commit to know them."""
-    return {"init": "kmeans++ (pool 2^18)", "lloyd_iters": ITERS_LLOYD,
-            "sample_groups": NFITG, "group": GSZ,
-            "alternation": not a.plain_lloyd,
-            "alternation_rounds": 0 if a.plain_lloyd else ITERS_ALT,
-            "scales": "max-abs" if a.plain_lloyd else "least-squares (F80/F81)",
-            "tail_weight_pow": a.tail_weight_pow,
-            "tail_weight_from": a.tail_weight_from,
-            "seed": a.seed if a.seed >= 0 else "unseeded",
-            "rng": "numpy default_rng, one stream across modules"}
+    return fitter_recipe(
+        init="kmeans++ (pool 2^18)", lloyd_iters=ITERS_LLOYD, sample_groups=NFITG,
+        group=GSZ, alternation_rounds=0 if a.plain_lloyd else ITERS_ALT,
+        scales="max-abs" if a.plain_lloyd else "least-squares (F80/F81)",
+        tail_weight_pow=a.tail_weight_pow, tail_weight_from=a.tail_weight_from,
+        seed=a.seed, rng="numpy default_rng, one stream across modules")
 
 
 def main():
@@ -321,6 +421,14 @@ def main():
                     help="with --pool: also reuse store fits whose recipe was never "
                          "recorded (pre-record fits). Off by default: an unknown "
                          "recipe may not be this build's")
+    ap.add_argument("--pool-other-recipe", action="store_true",
+                    help="with --pool: also reuse store fits made by ANOTHER recipe "
+                         "(e.g. fit-dense's) when no fit of this build's recipe "
+                         "exists; the fit's recipe is recorded. Without it such a "
+                         "module is refit, and logged and recorded as such")
+    ap.add_argument("--pool-strict", action="store_true",
+                    help="with --pool: refuse instead of refitting a module whose "
+                         "only stored fits are another recipe's")
     ap.add_argument("--memory-limit-gb", type=int, default=40)
     ap.add_argument("--seed", type=int, default=1234,
                     help="RNG seed. Default 1234, the lab-wide default, so an "
@@ -346,6 +454,9 @@ def main():
                          "names it")
     ap.add_argument("--preflight-module", help="with --preflight: this geomap module")
     a = ap.parse_args()
+    for flag in ("pool_strict", "pool_other_recipe", "pool_unknown_recipe"):
+        if getattr(a, flag) and not a.pool:
+            ap.error(f"--{flag.replace('_', '-')} needs --pool")
     from vqlab import config as _cfg
     _cfg.require_free(a.out, sum(os.path.getsize(f) for f in glob.glob(
         os.path.join(a.artifact, "*.safetensors"))), "geo-build")
@@ -368,15 +479,12 @@ def main():
             raise SystemExit(f"--preflight-module {pick!r} is not in the geomap")
         geo = {pick: geo[pick]}
         _log(f"PREFLIGHT: first module only ({next(iter(geo), None)})")
-    parts = a.parts or (a.out.rstrip("/") + "_parts")
-    os.makedirs(parts, exist_ok=True)
-
     t_index = Artifact(a.teacher).index
-    a_index = {}
+    a_index = {}            # tensor -> (real shard path, its header entry)
     for f in sorted(glob.glob(os.path.join(a.artifact, "*" + EXT))):
         rp = os.path.realpath(f)
-        for k in mx.load(rp):
-            a_index[k] = rp
+        for k, v in fitstore.read_header(rp)[0].items():
+            a_index[k] = (rp, v)
     # A geomap name the artifact does not carry (a typo, another family's
     # spelling) would be fit from the teacher and then never swapped in.
     have = {k.rsplit(".", 1)[0] for k in a_index}
@@ -384,6 +492,15 @@ def main():
     if absent:
         raise SystemExit(f"REFUSED: {len(absent)} geomap module(s) are not in "
                          f"{a.artifact}, e.g. {absent[:3]}")
+    # Ragged geometries are refused up front for EVERY module, refit or
+    # reused (F97): a reused part's codes cannot be trusted to say IN.
+    base_cfg = read_json(pathlib.Path(a.artifact) / "config.json")
+    ins = {n: shipped_in(n, base_cfg, a_index) for n in geo}
+    for n, g in geo.items():
+        check_exact(n, ins[n], int(g["dim"]), int(g["k"]))
+    # created only once every refusal above has passed: none leaves a dir
+    parts = a.parts or (a.out.rstrip("/") + "_parts")
+    os.makedirs(parts, exist_ok=True)
 
     # ---- reuse: verified by CODEBOOK SHAPE *and* MODULE SHAPE ----
     # The codebook shape only pins (K, d). It does NOT pin the module the fit
@@ -406,9 +523,13 @@ def main():
         write_json(origins_path, origins, indent=1)
 
     teacher = fitstore.teacher_slug(a.teacher)
+    pool_refit = {}         # module -> the other-recipe store fits it was refit beside
     if a.pool:
-        a.reuse.append(_pool_dir(geo, a.family, teacher, parts, method=_method(a),
-                                 allow_unknown=a.pool_unknown_recipe))
+        pool, pool_refit = _pool_dir(geo, a.family, teacher, parts, method=_method(a),
+                                     allow_unknown=a.pool_unknown_recipe,
+                                     allow_other=a.pool_other_recipe,
+                                     strict=a.pool_strict)
+        a.reuse.append(pool)
 
     reused = 0
     rejected = []
@@ -418,29 +539,48 @@ def main():
             if n not in geo:
                 continue
             want = part_name(n, geo[n]["dim"], geo[n]["k"])
-            if os.path.exists(os.path.join(parts, want)):
+            dst = os.path.join(parts, want)
+            if os.path.exists(dst):
                 continue
             # A geometry-stamped name that disagrees is the wrong fit: skip it
             # without paying the load. Legacy unstamped parts fall through to
             # the shape check, which is why that check stays.
             if fd is not None and (fd, fk) != (geo[n]["dim"], geo[n]["k"]):
                 continue
-            part = mx.load(f)
-            cb = part.get(n + ".codebook")
-            if cb is None or tuple(cb.shape) != (geo[n]["k"], geo[n]["dim"]):
+            # Shapes come from the safetensors headers: nothing is loaded.
+            h, base = fitstore.read_header(f, metadata=True)
+            # a dense store fit is keyed by the fitter's source spelling
+            key = next((m for m in store_names(n, a.family) if m + ".codebook" in h), n)
+            cb = h.get(key + ".codebook")
+            if cb is None or tuple(cb["shape"]) != (geo[n]["k"], geo[n]["dim"]):
                 continue
-            codes = part.get(n + ".codes")
-            shipped = a_index.get(n + ".codes")
+            codes = h.get(key + ".codes")
+            # a module shipped affine (the restore case) is identified by its
+            # weight, whose leading axes are the same (experts, out)
+            shipped = a_index.get(n + ".codes") or a_index.get(n + ".weight")
             if codes is None or shipped is None:
                 rejected.append((os.path.basename(f), "no codes to compare"))
                 continue
-            want_eo = tuple(mx.load(shipped)[n + ".codes"].shape[:2])
-            got_eo = tuple(codes.shape[:2])
+            want_eo = fitstore.experts_out(shipped[1]["shape"])
+            got_eo = fitstore.experts_out(codes["shape"])
             if got_eo != want_eo:
                 rejected.append((os.path.basename(f),
                                  f"codes {got_eo} != shipped {want_eo}"))
                 continue
-            shutil.copy(f, os.path.join(parts, want))
+            if key == n:
+                shutil.copy(f, dst)
+            else:
+                # Re-key under the runtime name by rewriting the header only:
+                # the tensor bytes and metadata are copied as stored, with no
+                # MLX read (a lazy load forced inside a GPU save is the
+                # watchdog / silent-zero hazard teacher_weight documents).
+                extra = sorted(k for k in h if k != "__metadata__"
+                               and k not in {key + s for s in fitstore.VQ_SUFFIXES})
+                if extra:
+                    raise SystemExit(
+                        f"FAIL: {f} holds keys outside {key}'s VQ triple, e.g. "
+                        f"{extra[0]}; a re-keyed fit would drop them")
+                fitstore.extract(f, h, base, key, dst, as_module=n)
             # The reused part's OWN recipe is whatever its source dir recorded;
             # carry that forward rather than letting it pass as a fit here.
             src_orig = {}
@@ -495,7 +635,8 @@ def main():
         _note(os.path.basename(part), rec)
         # File it in the fit store the moment it exists: a fit is the
         # expensive thing, and the store is what makes it findable later.
-        stored = fitstore.put(part, n, a.family, teacher, recipe=rec)
+        stored = fitstore.put(part, n, a.family, teacher, recipe=rec,
+                              store_as=store_name(n, a.family))
         _log(f"    stored {stored['fit_id']} -> {stored['location']}")
         mx.clear_cache()
         done += 1
@@ -503,9 +644,19 @@ def main():
              f"{f' tailw{P:g}' if P else ''} [{time.time()-t0:.0f}s]")
 
     # ---- assemble: shipped bytes + refit parts + config ----
+    dense = a.family in dense_families()
+    # Materialized on the CPU stream at load (FINDINGS IV.1): a lazy read
+    # forced inside save_safetensors is paid in a GPU command buffer.
     new = {}
-    for f in glob.glob(os.path.join(parts, "*" + EXT)):
-        new.update(mx.load(f))
+    with mx.stream(mx.cpu):
+        for f in glob.glob(os.path.join(parts, "*" + EXT)):
+            new.update(mx.load(f))
+        mx.eval(list(new.values()))
+        if dense:                # one layout per geometry (codepack's rule)
+            for n, g in geo.items():
+                new[n + ".codes"] = dense_codes(new[n + ".codes"], int(g["k"]),
+                                                int(g["dim"]), ins[n])
+            mx.eval(list(new.values()))
     os.makedirs(a.out, exist_ok=True)
     for f in glob.glob(os.path.join(a.artifact, "*")):
         b = os.path.basename(f)
@@ -515,7 +666,10 @@ def main():
         shutil.copy(os.path.realpath(f), os.path.join(a.out, b))
     cfg_path = os.path.join(a.out, "config.json")
     cfg = read_json(cfg_path)
-    vm = cfg.get("vq_modules") or cfg.get("vq_linear") or {}
+    # the dense runtime (dense_shim) reads vq_linear; the MoE one vq_modules
+    vm_key = next((k for k in ("vq_modules", "vq_linear") if cfg.get(k)),
+                  "vq_linear" if dense else "vq_modules")
+    vm = cfg.setdefault(vm_key, {})
     for n, g in geo.items():
         # A module ABSENT from vq_modules is the RESTORE case: it shipped
         # unquantized (affine) and is being given a VQ fit for the first
@@ -524,31 +678,31 @@ def main():
         # build died after doing all the work. Derive the entry from the
         # tensors actually being written; every field is a shape, so there
         # is nothing to guess.
+        # A dense module's entry has the same fields with experts=1: the
+        # shipped dense artifacts' vq_linear entries are exactly that, and
+        # dense_shim builds its VQLinear from out/in/k/dim/group/pack_bits.
+        # A SWAPPED module's shape fields are re-derived the same way: its
+        # group in particular is the written scales', not the shipped value.
+        # IN is the shipped module's (shipped_in), never read off codes.
+        c_, sc_ = new[n + ".codes"], new[n + ".vq_scales"]
+        E_, OUT_ = fitstore.experts_out(c_.shape)
+        IN_ = ins[n]
+        shape = {"experts": E_, "out": OUT_, "in": IN_,
+                 "group": IN_ // int(sc_.shape[-1])}
         if n not in vm:
-            c_ = new[n + ".codes"]
-            sc_ = new[n + ".vq_scales"]
-            E_, OUT_ = int(c_.shape[0]), int(c_.shape[1])
-            if c_.dtype == mx.uint32:
-                bits_ = int(math.ceil(math.log2(int(g["k"]))))
-                nsub_ = int(c_.shape[2]) // bits_ * 32
-            else:
-                nsub_ = int(c_.shape[2])
-            IN_ = nsub_ * int(g["dim"])
-            vm[n] = {"experts": E_, "out": OUT_, "in": IN_,
-                     "group": IN_ // int(sc_.shape[2])}
-            _log(f"  RESTORED {n}: was not in vq_modules "
-                 f"(experts={E_} out={OUT_} in={IN_} "
-                 f"group={vm[n]['group']})")
+            vm[n] = dict(shape)
+            _log(f"  RESTORED {n}: was not in {vm_key} "
+                 f"(experts={E_} out={OUT_} in={IN_} group={shape['group']})")
         ent = vm[n]
-        ent["dim"], ent["k"] = int(g["dim"]), int(g["k"])
+        ent.update(shape, dim=int(g["dim"]), k=int(g["k"]))
         # pack_bits must describe the BYTES, not the geometry: the loader
         # derives the codes shape from it. Fits made here are packed uint32,
         # but a part harvested from a shipped rung may carry that rung's raw
         # uint8 codes (every shipped d2-K256 module does) -- stamping
         # pack_bits on those makes the runtime expect (.., IN/d*bits/32)
-        # words and refuse the (.., IN/d) bytes it gets.
-        codes = new[n + ".codes"]
-        if codes.dtype == mx.uint32:
+        # words and refuse the (.., IN/d) bytes it gets. (A dense module's
+        # codes were brought to codepack's layout above.)
+        if c_.dtype == mx.uint32:
             ent["pack_bits"] = int(math.ceil(math.log2(int(g["k"]))))
         else:
             ent.pop("pack_bits", None)
@@ -612,25 +766,32 @@ def main():
     wm_out = {k: v for k, v in a_wm.items() if k not in drop}
     for f in sorted(glob.glob(os.path.join(a.artifact, "*" + EXT))):
         rp, b = os.path.realpath(f), os.path.basename(f)
-        tens = mx.load(rp)
-        hit = [k for k in tens if k in new]
+        keys = fitstore.read_header(rp)[0]
+        hit = [k for k in keys if k in new]
         adds = add_to.get(b, [])
-        dels = [k for k in tens if k in drop]
+        dels = [k for k in keys if k in drop]
         dst = os.path.join(a.out, b)
         if os.path.lexists(dst):
             os.remove(dst)
         if not hit and not adds and not dels:
             os.symlink(rp, dst)          # unchanged shard: shipped bytes, no copy
             continue
-        out = {}
-        for k, v in tens.items():
-            if k in drop:
-                continue
-            out[k] = new[k] if k in new else v
-            swapped += k in new
-        for k in adds:
-            out[k] = new[k]
-            wm_out[k] = b
+        # FINDINGS IV.1, as for the parts: every op whose result is saved --
+        # the kept tensors' reads and the rank slices of new ones -- is
+        # created on the CPU stream and evaluated there. Tensors replaced or
+        # dropped are never read.
+        with mx.stream(mx.cpu):
+            tens = mx.load(rp)
+            out = {}
+            for k, v in tens.items():
+                if k in drop:
+                    continue
+                out[k] = _at_rank(new[k], len(keys[k]["shape"])) if k in new else v
+                swapped += k in new
+            for k in adds:               # a dense family writes [OUT, *]
+                out[k] = _at_rank(new[k], 2 if dense else 3)
+                wm_out[k] = b
+            mx.eval(list(out.values()))
         mx.save_safetensors(dst, out)
         del tens, out
         mx.clear_cache()
@@ -645,6 +806,8 @@ def main():
         fn = part_name(n, geo[n]["dim"], geo[n]["k"])
         modules[n] = {"dim": int(geo[n]["dim"]), "k": int(geo[n]["k"]),
                       "restored": n in restored,
+                      **({"refit_beside_other_recipe": pool_refit[n]}
+                         if n in pool_refit else {}),
                       **origins.get(fn, {"origin": "resume",
                                          "note": "checkpoint predates origin ledger"})}
     provenance.write_build_record(
@@ -657,7 +820,7 @@ def main():
                    if not os.path.islink(p)})
     _log(f"ASSEMBLE-DONE: {swapped} tensors swapped, "
          f"{sum(len(v) for v in add_to.values())} tensors added, {len(drop)} dropped "
-         f"-> {a.out} (config pack_bits updated)")
+         f"-> {a.out} ({vm_key} entries rewritten from the written tensors)")
 
 
 if __name__ == "__main__":

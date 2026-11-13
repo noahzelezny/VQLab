@@ -191,6 +191,34 @@ DENSE_REMAP = {
 }
 
 
+def dense_families() -> frozenset:
+    """Every dense family: the checked-in ones the Recipe page builds
+    (recipe_families("dense")) and the dense data entries, which register
+    only with the dense fitter (DENSE_FAMILIES). The one answer to "is this
+    family dense" for the fitters and geo-build."""
+    return recipe_families("dense") | frozenset(DENSE_FAMILIES)
+
+
+def dense_fitter_names(module: str, family: str | None) -> list[str]:
+    """`family`'s FITTER spelling (DENSE_REMAP) of the base module name
+    `module` -- every dense family's when `family` is None (a caller that
+    holds no family, the distill path) -- sorted; empty for a family that is
+    not dense (dense_families()) or when no base template matches.
+    The dense fitter files fits under the source checkpoint's names, so a
+    tool holding the base name finds the teacher tensor and the stored fit
+    here."""
+    dense = dense_families()
+    fams = dense if family is None else {family} & dense
+    remaps = [DENSE_REMAP[f] for f in sorted(fams) if f in DENSE_REMAP]
+    names = set()
+    for src, base in remaps:
+        m = re.fullmatch(re.escape(base).replace(r"\{li\}", r"(?P<li>\d+)")
+                         .replace(r"\{key\}", r"(?P<key>\w+)"), module)
+        if m:
+            names.add(src.format(**m.groupdict()))
+    return sorted(names)
+
+
 # ---------------------------------------------------------------- data entries
 # A new family is DATA, not a code change: drop an entry.json into a
 # families folder and every tool that reads this registry sees it. That is

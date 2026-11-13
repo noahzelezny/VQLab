@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -653,3 +654,377 @@ def test_a_ple_fit_that_names_no_tensor_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="name no tensor"):
         splice_ple.main(["--artifact", str(d), "--ple-fit", str(fit)])
     assert (d / "model.safetensors.index.json").read_bytes() == before
+
+
+# --------------------------------------------------------- geo-build, dense
+DMOD = "language_model.model.layers.0.mlp.{p}"          # runtime (artifact) name
+DSRC = "model.language_model.layers.0.mlp.{p}"          # teacher / dense fitter name
+DO, DI = 64, 128                                        # d4 -> nsub 32, packs exactly
+
+
+@pytest.fixture(scope="module")
+def dense_fx(tmp_path_factory):
+    """A one-layer qwen3_8_dense artifact: 2-D [OUT, *] VQ tensors at d4-K16
+    (unpacked uint8, as build_dense writes K<=256), and a 2-D bf16 teacher."""
+    r = np.random.default_rng(1234)
+    root = tmp_path_factory.mktemp("dense")
+    teacher = root / "teacher"
+    teacher.mkdir()
+    tt = {DSRC.format(p=p) + ".weight": r.standard_normal((DO, DI)).astype(np.float32) * .05
+          for p in ("gate_proj", "up_proj", "down_proj")}
+    _save_bf16(teacher / "t.safetensors", tt)
+    (teacher / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tt, "t.safetensors")}))
+    (teacher / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    tens, vm = {}, {}
+    for p in ("gate_proj", "up_proj"):
+        m = DMOD.format(p=p)
+        tens[m + ".codes"] = r.integers(0, 16, (DO, DI // 4)).astype(np.uint8)
+        tens[m + ".codebook"] = r.standard_normal((16, 4)).astype(np.float16)
+        tens[m + ".vq_scales"] = (r.random((DO, DI // G)) + .1).astype(np.float16)
+        vm[m] = {"experts": 1, "out": DO, "in": DI, "k": 16, "dim": 4, "group": G}
+    dm = DMOD.format(p="down_proj")           # shipped affine: the restore case
+    tens[dm + ".weight"] = r.integers(0, 2**31, (DO, DI * 4 // 32)).astype(np.uint32)
+    tens[dm + ".scales"] = np.ones((DO, DI // 64), np.float16)
+    tens[dm + ".biases"] = np.zeros((DO, DI // 64), np.float16)
+    tens["language_model.model.norm.weight"] = np.ones(8, np.float16)
+    _art(root / "art", {"model-00001.safetensors": tens},
+         {"model_type": "qwen3_5", "vq_linear": vm,
+          "quantization": {"group_size": 64, "bits": 4, dm: {"group_size": 64, "bits": 4}}})
+    return {"root": root, "teacher": teacher, "art": root / "art"}
+
+
+def _geo_dense(dense_fx, p, out, *extra, k=32):
+    """Run geo-build on one dense module at d4-K`k`; its written tensors and
+    vq_linear entry."""
+    import mlx.core as mx
+
+    from vqlab.core.artifacts.artifact import Artifact
+    gm = dense_fx["root"] / f"geomap-{p}-{out.name}.json"
+    gm.write_text(json.dumps({DMOD.format(p=p): {"dim": 4, "k": k}}))
+    cli("geo-build", "--artifact", dense_fx["art"], "--teacher", dense_fx["teacher"],
+        "--family", "qwen3_8_dense", "--geomap", gm, "--out", out, *extra)
+    idx, m = Artifact.open(out).index, DMOD.format(p=p)
+    t = {s: mx.load(str(out / idx[m + s]))[m + s] for s in (".codes", ".codebook", ".vq_scales")}
+    return t, json.loads((out / "config.json").read_text())["vq_linear"][m]
+
+
+def test_geo_build_dense_fit(dense_fx):
+    """A dense module refit from its 2-D teacher weight lands in the shipped
+    2-D layout, packed, with pack_bits and E=1 in its vq_linear entry."""
+    import mlx.core as mx
+    t, ent = _geo_dense(dense_fx, "gate_proj", dense_fx["root"] / "geo-fit")
+    assert t[".codes"].shape == (DO, 32 * 5 // 32) and t[".codes"].dtype == mx.uint32
+    assert t[".codebook"].shape == (32, 4)
+    assert t[".vq_scales"].shape == (DO, DI // G)
+    assert ent == {"experts": 1, "out": DO, "in": DI, "k": 32, "dim": 4, "group": G,
+                   "pack_bits": 5}
+
+
+def test_geo_build_dense_pool(dense_fx):
+    """A store fit filed the dense fitter's way -- source-spelled keys, [1, OUT,
+    *] unpacked codes -- is pooled for the runtime name and written in the
+    shipped 2-D layout: scales and codebook byte-exact, and its raw K32 codes
+    packed (codepack's rule), with pack_bits."""
+    import mlx.core as mx
+
+    from vqlab.core.source import fit_store
+    from vqlab.runtime.vq_pack import unpack
+    r = np.random.default_rng(7)
+    src = DSRC.format(p="up_proj")
+    fit = {src + ".codes": r.integers(0, 32, (1, DO, DI // 4)).astype(np.uint8),
+           src + ".codebook": r.standard_normal((32, 4)).astype(np.float16),
+           src + ".vq_scales": (r.random((1, DO, DI // G)) + .1).astype(np.float16)}
+    part = dense_fx["root"] / "store-fit.safetensors"
+    _save(part, fit)
+    fit_store.put(part, src, "qwen3_8_dense", fit_store.teacher_slug(dense_fx["teacher"]))
+    t, ent = _geo_dense(dense_fx, "up_proj", dense_fx["root"] / "geo-pool",
+                        "--pool", "--pool-unknown-recipe")
+    assert np.array_equal(np.array(t[".vq_scales"]), fit[src + ".vq_scales"][0])
+    assert np.array_equal(np.array(t[".codebook"]), fit[src + ".codebook"])
+    assert t[".codes"].dtype == mx.uint32 and ent["pack_bits"] == 5
+    assert np.array_equal(unpack(np.array(t[".codes"])[None], DI // 4, 5)[0],
+                          fit[src + ".codes"][0])
+    assert (ent["experts"], ent["out"], ent["in"], ent["k"], ent["dim"]) == (1, DO, DI, 32, 4)
+
+
+def test_geo_build_dense_restore(dense_fx):
+    """A dense module that shipped affine and is given a VQ fit: its affine
+    tensors go, its VQ tensors land 2-D in the host shard, it leaves the
+    quantization map, and its vq_linear entry carries the schema the dense
+    runtime builds a VQLinear from (as the shipped dense artifacts do)."""
+    import mlx.core as mx
+
+    from vqlab.core.artifacts.artifact import Artifact
+    out = dense_fx["root"] / "geo-restore"
+    t, ent = _geo_dense(dense_fx, "down_proj", out)
+    dm = DMOD.format(p="down_proj")
+    assert t[".codes"].shape == (DO, 5) and t[".codes"].dtype == mx.uint32
+    assert t[".vq_scales"].shape == (DO, DI // G)
+    assert ent == {"experts": 1, "out": DO, "in": DI, "k": 32, "dim": 4, "group": G,
+                   "pack_bits": 5}
+    assert not any(k.startswith(dm + ".") and k.split(".")[-1] in ("weight", "scales", "biases")
+                   for k in Artifact.open(out).index)
+    assert dm not in json.loads((out / "config.json").read_text())["quantization"]
+
+
+def _reuse_dir(dense_fx, name, extra=None):
+    """A --reuse dir holding one source-spelled dense fit of up_proj at d4-K32,
+    with safetensors metadata, plus any `extra` tensors."""
+    import mlx.core as mx
+
+    from vqlab.fit.geo_build import part_name
+    r = np.random.default_rng(11)
+    src = DSRC.format(p="up_proj")
+    fit = {src + ".codes": mx.array(r.integers(0, 32, (1, DO, DI // 4)).astype(np.uint8)),
+           src + ".codebook": mx.array(r.standard_normal((32, 4)).astype(np.float16)),
+           src + ".vq_scales": mx.array((r.random((1, DO, DI // G)) + .1).astype(np.float16)),
+           **(extra or {})}
+    d = dense_fx["root"] / name
+    d.mkdir()
+    mx.save_safetensors(str(d / part_name(DMOD.format(p="up_proj"), 4, 32)), fit,
+                        metadata={"fitter": "test"})
+    return d
+
+
+def test_geo_build_dense_reuse_rekey_keeps_metadata(dense_fx):
+    """A source-spelled reused fit is re-keyed to the runtime name with its
+    safetensors metadata carried over."""
+    import mlx.core as mx
+    d = _reuse_dir(dense_fx, "reuse-meta")
+    _geo_dense(dense_fx, "up_proj", dense_fx["root"] / "geo-reuse", "--reuse", d)
+    part = dense_fx["root"] / "geo-reuse_parts" / next(d.iterdir()).name
+    tens, meta = mx.load(str(part), return_metadata=True)
+    assert meta.get("fitter") == "test"
+    assert all(k.startswith(DMOD.format(p="up_proj") + ".") for k in tens)
+
+
+def test_geo_build_dense_reuse_refuses_extra_keys(dense_fx):
+    """A reused fit holding keys outside the module is refused, not trimmed."""
+    import mlx.core as mx
+    d = _reuse_dir(dense_fx, "reuse-extra", {"stray.tensor": mx.zeros((2,), mx.float16)})
+    gm = dense_fx["root"] / "geomap-extra.json"
+    gm.write_text(json.dumps({DMOD.format(p="up_proj"): {"dim": 4, "k": 32}}))
+    p = cli("geo-build", "--artifact", dense_fx["art"], "--teacher", dense_fx["teacher"],
+            "--family", "qwen3_8_dense", "--geomap", gm, "--out",
+            dense_fx["root"] / "geo-extra", "--reuse", d, ok=False)
+    assert p.returncode != 0 and "outside" in p.stdout + p.stderr
+
+
+def _file_fit(dense_fx, p, k, recipe, seed):
+    """File a source-spelled dense fit of `p` at d4-K`k` with `recipe`."""
+    from vqlab.core.source import fit_store
+    r = np.random.default_rng(seed)
+    src = DSRC.format(p=p)
+    code_t = np.uint16 if k > 256 else np.uint8
+    fit = {src + ".codes": r.integers(0, k, (1, DO, DI // 4)).astype(code_t),
+           src + ".codebook": r.standard_normal((k, 4)).astype(np.float16),
+           src + ".vq_scales": (r.random((1, DO, DI // G)) + .1).astype(np.float16)}
+    part = dense_fx["root"] / f"store-{p}-K{k}-{seed}.safetensors"
+    _save(part, fit)
+    fit_store.put(part, src, "qwen3_8_dense", fit_store.teacher_slug(dense_fx["teacher"]),
+                  recipe=recipe)
+    return fit
+
+
+def _fit_dense_recipe():
+    """The recipe fit-dense files a fit with (its defaults)."""
+    from vqlab.fit.recipe import fitter_recipe
+    return {"origin": "fit", "tool": "fit-dense",
+            "fitter": fitter_recipe(init="kmeans++ (cap 200000)", lloyd_iters=10,
+                                    sample_groups="all", group=G, alternation_rounds=0,
+                                    scales="max-abs", seed=1234,
+                                    rng="mx.random, process-global")}
+
+
+def test_geo_build_dense_pool_refits_beside_a_fit_dense_recipe_loudly(dense_fx):
+    """A fit filed with fit-dense's recipe is not this build's: --pool refits
+    the module, logs it with the keys the recipes differ on and records that
+    in the build record; --pool-strict refuses; --pool-other-recipe pools it
+    (K512: raw uint16 codes, packed on assembly) with its recipe recorded."""
+    import mlx.core as mx
+
+    from vqlab.runtime.vq_pack import unpack
+    src, mod = DSRC.format(p="up_proj"), DMOD.format(p="up_proj")
+    fit = _file_fit(dense_fx, "up_proj", 512, _fit_dense_recipe(), 3)
+    gm = dense_fx["root"] / "geomap-fitdense.json"
+    gm.write_text(json.dumps({mod: {"dim": 4, "k": 512}}))
+    args = ("geo-build", "--artifact", dense_fx["art"], "--teacher", dense_fx["teacher"],
+            "--family", "qwen3_8_dense", "--geomap", gm, "--pool")
+    # the default refit runs last: it files its own fit, which a later build
+    # would pool
+    p = cli(*args, "--pool-strict", "--out", dense_fx["root"] / "geo-fd-strict", ok=False)
+    assert p.returncode != 0 and "--pool-other-recipe" in p.stdout + p.stderr
+    out = dense_fx["root"] / "geo-fd"
+    t, ent = _geo_dense(dense_fx, "up_proj", out, "--pool", "--pool-other-recipe", k=512)
+    assert t[".codes"].dtype == mx.uint32 and ent["pack_bits"] == 9
+    assert np.array_equal(unpack(np.array(t[".codes"])[None], DI // 4, 9)[0],
+                          fit[src + ".codes"][0])
+    pooled = json.loads((out / "vqlab_provenance.json").read_text())["modules"][mod]
+    assert pooled["origin"] == "reuse"
+    assert pooled["source_origin"]["recipe"]["tool"] == "fit-dense"
+    refit = dense_fx["root"] / "geo-fd-refit"
+    p = cli(*args, "--out", refit)
+    assert "REFITTING 1 module" in p.stdout + p.stderr
+    m = json.loads((refit / "vqlab_provenance.json").read_text())["modules"][mod]
+    assert m["origin"] == "fit"
+    (differs,) = m["refit_beside_other_recipe"].values()      # one fit_id, its keys
+    assert {"sample_groups", "alternation"} <= set(differs)
+
+
+def test_geo_build_dense_k256_refit_stays_raw(dense_fx):
+    """A dense module refit at a byte-aligned K is written raw uint8, without
+    pack_bits, by codepack's rule (FINDINGS II): one geometry, one layout.
+    Its fit is filed under the source spelling, as fit-dense files."""
+    import mlx.core as mx
+
+    from vqlab.core.source import fit_store
+    t, ent = _geo_dense(dense_fx, "gate_proj", dense_fx["root"] / "geo-k256", k=256)
+    assert t[".codes"].dtype == mx.uint8 and t[".codes"].shape == (DO, DI // 4)
+    assert "pack_bits" not in ent and ent["k"] == 256
+    filed = {r["module"] for root in fit_store.roots()
+             for r in fit_store.read_index(root).values() if r["K"] == 256}
+    assert DSRC.format(p="gate_proj") in filed and DMOD.format(p="gate_proj") not in filed
+
+
+def test_geo_build_dense_restore_from_a_2d_reuse_part(dense_fx):
+    """A 2-D [OUT, *] reuse part given to a module that shipped affine is
+    identified by the affine weight's (experts, out) and restored with a
+    full vq_linear entry, its codes packed."""
+    import mlx.core as mx
+
+    from vqlab.fit.geo_build import part_name
+    r = np.random.default_rng(5)
+    dm = DMOD.format(p="down_proj")
+    d = dense_fx["root"] / "reuse-2d"
+    d.mkdir()
+    fit = {dm + ".codes": r.integers(0, 64, (DO, DI // 4)).astype(np.uint8),
+           dm + ".codebook": r.standard_normal((64, 4)).astype(np.float16),
+           dm + ".vq_scales": (r.random((DO, DI // G)) + .1).astype(np.float16)}
+    _save(d / part_name(dm, 4, 64), fit)
+    t, ent = _geo_dense(dense_fx, "down_proj", dense_fx["root"] / "geo-restore-2d",
+                        "--reuse", d, k=64)
+    assert ent == {"experts": 1, "out": DO, "in": DI, "k": 64, "dim": 4, "group": G,
+                   "pack_bits": 6}
+    assert t[".codes"].dtype == mx.uint32 and t[".codes"].shape == (DO, 6)
+    assert np.array_equal(np.array(t[".vq_scales"]), fit[dm + ".vq_scales"])
+
+
+def test_geo_build_dense_output_builds_the_runtime_module(dense_fx, monkeypatch):
+    """Every vq_linear entry geo-build wrote builds the dense runtime's
+    VQLinear the way runtime/dense_shim.py does: its placeholders take the
+    written tensors' shapes and dtypes, and its (prefill-shaped) forward is
+    x @ decode(part)."""
+    import mlx.core as mx
+
+    from vqlab.core.artifacts.artifact import Artifact
+    from vqlab.runtime.vq_dense import VQLinear
+    from vqlab.runtime.vq_pack import unpack
+    outs = [dense_fx["root"] / n for n in ("geo-fit", "geo-pool", "geo-restore",
+                                           "geo-k256", "geo-restore-2d")]
+    if not all(o.is_dir() for o in outs):
+        _geo_dense(dense_fx, "gate_proj", outs[0])
+        _geo_dense(dense_fx, "down_proj", outs[2])
+        _geo_dense(dense_fx, "gate_proj", outs[3], k=256)
+        outs = [outs[0], outs[2], outs[3]]
+    from vqlab.runtime import vq_switch
+    # 128 rows: above every fused-kernel cutoff (vq_dense._fused_max_n), so the
+    # forward takes the decode-matmul path; with the wdec kernel off it is the
+    # graph arm (bit-identical to it, tests/test_vq_wdec.py), which runs on CPU
+    monkeypatch.setattr(vq_switch, "_WDEC_FUSE", False)
+    x = mx.array(np.random.default_rng(2).standard_normal((128, DI)).astype(np.float32))
+    seen = 0
+    for out in outs:
+        if not out.is_dir():
+            continue
+        idx = Artifact.open(out).index
+        for m, e in json.loads((out / "config.json").read_text())["vq_linear"].items():
+            pb = e.get("pack_bits", 0)                     # dense_shim.Model.__init__
+            ct = mx.uint32 if pb else (mx.uint8 if e["k"] <= 256 else mx.uint16)
+            cols = (e["in"] // e["dim"] // 32 * pb) if pb else e["in"] // e["dim"]
+            ph = {".codes": ((e["out"], cols), ct), ".codebook": ((e["k"], e["dim"]), mx.float16),
+                  ".vq_scales": ((e["out"], e["in"] // e["group"]), mx.float16)}
+            t = {s: mx.load(str(out / idx[m + s]))[m + s] for s in ph}
+            for s, (shape, dt) in ph.items():
+                assert (tuple(t[s].shape), t[s].dtype) == (shape, dt), (out.name, m, s)
+            lin = VQLinear(t[".codes"], t[".codebook"], t[".vq_scales"], group_size=e["group"],
+                           pack_bits=pb, in_features=e["in"] if pb else None)
+            c = np.array(t[".codes"])
+            c = unpack(c[None], e["in"] // e["dim"], pb)[0] if pb else c
+            w = (np.array(t[".codebook"], np.float32)[c.astype(np.int64)]
+                 .reshape(e["out"], e["in"] // e["group"], e["group"])
+                 * np.array(t[".vq_scales"], np.float32)[..., None]).reshape(e["out"], e["in"])
+            np.testing.assert_allclose(np.array(lin(x), np.float32), np.array(x) @ w.T,
+                                       rtol=2e-2, atol=2e-2)
+            seen += 1
+    assert seen >= 3
+
+
+def test_geo_build_refuses_a_ragged_reuse(tmp_path):
+    """A reused part at a ragged geometry is refused like a refit would be:
+    IN=192 at d4 is nsub 48, not a multiple of 32. Its packed K16 codes are 8
+    words wide, which read back as IN 256: the wrong in/group a swap wrote
+    before geo-build checked reused modules too."""
+    from vqlab.fit.geo_build import part_name
+    from vqlab.runtime.vq_pack import pack
+    r = np.random.default_rng(3)
+    m, IN = MOD.format(li=0, p="gate_proj"), 192
+    teacher = tmp_path / "teacher"
+    teacher.mkdir()
+    (teacher / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    (teacher / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe"}))
+    shipped = {m + ".codes": r.integers(0, 16, (E, I, IN // 4)).astype(np.uint8),
+               m + ".codebook": r.standard_normal((16, 4)).astype(np.float16),
+               m + ".vq_scales": np.ones((E, I, IN // G), np.float16)}
+    _art(tmp_path / "art", {"model-00001.safetensors": shipped},
+         {"model_type": "qwen3_5_moe", "vq_modules": {
+             m: {"experts": E, "out": I, "in": IN, "k": 16, "dim": 4, "group": G}}})
+    reuse = tmp_path / "reuse"
+    reuse.mkdir()
+    _save(reuse / part_name(m, 4, 16),
+          {m + ".codes": pack(shipped[m + ".codes"].astype(np.uint16), 4),
+           m + ".codebook": shipped[m + ".codebook"], m + ".vq_scales": shipped[m + ".vq_scales"]})
+    gm = tmp_path / "g.json"
+    gm.write_text(json.dumps({m: {"dim": 4, "k": 16}}))
+    p = cli("geo-build", "--artifact", tmp_path / "art", "--teacher", teacher, "--family",
+            "qwen3_5", "--geomap", gm, "--out", tmp_path / "out", "--reuse", reuse, ok=False)
+    assert p.returncode != 0 and "nsub=48" in p.stdout + p.stderr
+    assert not (tmp_path / "out").exists() and not (tmp_path / "out_parts").exists()
+
+
+@pytest.mark.parametrize("flag", ["--pool-strict", "--pool-other-recipe", "--pool-unknown-recipe"])
+def test_geo_build_pool_flags_need_pool(fx, tmp_path, flag):
+    gm = tmp_path / "g.json"
+    gm.write_text(json.dumps({MOD.format(li=0, p="up_proj"): {"dim": 4, "k": 32}}))
+    p = cli("geo-build", "--artifact", fx["vq16"], "--teacher", fx["teacher"], "--family",
+            "qwen3_5", "--geomap", gm, "--out", tmp_path / "geo", flag, ok=False)
+    assert p.returncode == 2 and "needs --pool" in p.stderr
+    assert not (tmp_path / "geo_parts").exists()
+
+
+def test_geo_build_restore_needs_the_affine_bits(dense_fx, tmp_path):
+    """A module shipped as a packed affine weight with no bits in the config
+    is refused by name, not with a TypeError."""
+    art = tmp_path / "art"
+    shutil.copytree(dense_fx["art"], art)
+    cfg = json.loads((art / "config.json").read_text())
+    cfg["quantization"] = {}
+    (art / "config.json").write_text(json.dumps(cfg))
+    dm = DMOD.format(p="down_proj")
+    gm = tmp_path / "g.json"
+    gm.write_text(json.dumps({dm: {"dim": 4, "k": 32}}))
+    p = cli("geo-build", "--artifact", art, "--teacher", dense_fx["teacher"], "--family",
+            "qwen3_8_dense", "--geomap", gm, "--out", tmp_path / "geo", ok=False)
+    assert p.returncode != 0 and dm in p.stdout + p.stderr and "no bits" in p.stdout + p.stderr
+
+
+def test_pack_dense_refuses_a_k_that_is_not_a_power_of_two(tmp_path):
+    m = "language_model.model.layers.0.mlp.gate_proj"
+    _art(tmp_path / "src", {"model.safetensors": {
+        m + ".codes": np.zeros((4, 32), np.uint8), m + ".codebook": np.zeros((48, 4), np.float16),
+        m + ".vq_scales": np.ones((4, 2), np.float16)}},
+        {"model_type": "x", "vq_linear": {m: {"out": 4, "in": 128, "k": 48, "dim": 4,
+                                               "group": 64}}})
+    p = cli("pack-dense", "--src", tmp_path / "src", "--out", tmp_path / "pd", ok=False)
+    _refused(p, "power of two")
+    assert not (tmp_path / "pd").exists()

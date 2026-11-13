@@ -1,6 +1,7 @@
 """core/source/fit_store.py: which profiles the store reads to name a
 teacher and attribute a fit."""
 import json
+import pathlib
 
 from vqlab import config
 from vqlab.core.source import fit_store as fs
@@ -75,3 +76,23 @@ def test_a_profile_written_before_the_rename_still_names_its_teacher(tmp_path, m
     monkeypatch.setattr(config, "families_dir", lambda: user)
     fs._SLUGS.clear()
     assert fs.teacher_slug(t) == "Org--Old"
+
+
+def test_a_store_as_fit_refiles_into_a_second_root(tmp_path):
+    """A fit put() under another name is keyed by that name in the store, the
+    filed record no longer names the part's key, and it re-files byte-exact
+    into a second root (fits file --into another store)."""
+    np = __import__("numpy")
+    from safetensors.numpy import save_file
+    run, src = "lm.layers.2.mlp.gate_proj", "model.layers.2.mlp.gate_proj"
+    part = tmp_path / "part.safetensors"
+    save_file({run + ".codebook": np.ones((16, 4), np.float16),
+               run + ".codes": (np.arange(4 * 8) % 16).astype(np.uint8).reshape(1, 4, 8),
+               run + ".vq_scales": np.ones((1, 4, 1), np.float16)}, str(part))
+    rec = fs.put(part, run, "fam", "Org--T", root=tmp_path / "a", store_as=src)
+    assert rec["module"] == src and "source_module" not in rec
+    h, _ = fs.read_header(rec["location"])
+    assert set(h) == {src + s for s in fs.VQ_SUFFIXES}
+    again = fs.file_fit(tmp_path / "b", rec)
+    assert again["fit_id"] == rec["fit_id"] and again["sha256"] == rec["sha256"]
+    assert pathlib.Path(again["location"]).is_relative_to(tmp_path / "b")
