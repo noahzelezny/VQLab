@@ -481,6 +481,58 @@ def test_chunked_scan_leaves_vector_gates_and_single_tokens_to_ops():
     assert calls == [(2, 9, 4, 8), (2, 1, 4)]
 
 
+def _offset_kernel(q, k, v, g, beta, state, mask=None):
+    """A stand-in for the runtime's Metal scan: ops' value, visibly moved."""
+    y, s = mlx_gd.gated_delta_ops(q, k, v, g, beta, state, mask)
+    return y + 1.0, s
+
+
+def test_a_kernel_scan_takes_the_kernel_value_and_the_chunked_gradient():
+    x = _inputs(70, vector=False, dk=vq_train.KERNEL_LANES)
+    y_k, s_k = _offset_kernel(*x.values())
+    y, s = vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel)(*x.values())
+    assert mx.array_equal(y, y_k) and mx.array_equal(s, s_k)
+
+    def grads(scan):
+        return mx.grad(lambda *a: sum(o.sum() for o in scan(*a)), argnums=tuple(range(6)))(
+            *x.values())
+    want = grads(vq_train.chunked_scan(mlx_gd.gated_delta_ops))
+    got = grads(vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel))
+    for name, w, gr in zip(x, want, got, strict=True):
+        assert mx.allclose(gr, w, rtol=1e-5, atol=1e-6), name
+
+
+def test_a_kernel_scan_leaves_a_dk_the_kernel_cannot_run_to_the_recurrence():
+    x = _inputs(70, vector=False)                       # dk 8: not whole lanes
+    y, _ = vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel)(*x.values())
+    assert mx.array_equal(y, SCAN(*x.values())[0])
+
+
+def test_kernel_valued_values_a_compiled_function_as_outside_a_transform():
+    rng = np.random.default_rng(3)
+    a = mx.array(rng.standard_normal((1, 64, 48)).astype(np.float32))
+    want = nn.softplus(a)
+    seen = {}
+
+    def loss(fn):
+        def f(x):
+            seen["y"] = fn(x)
+            return (seen["y"] * seen["y"]).sum()
+        return mx.grad(f)(a)
+    plain_grad = loss(nn.softplus)
+    grad = loss(vq_train.kernel_valued(nn.softplus, nn.softplus))
+    assert mx.array_equal(seen["y"], want)
+    assert mx.allclose(grad, plain_grad, rtol=1e-6)
+
+
+def test_train_graph_values_the_decay_gate_off_the_tracer_and_restores():
+    gate = mlx_gd.compute_g
+    model = _Wrap(_mlx_lm_linear_attention())
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        assert mlx_gd.compute_g is not gate
+    assert mlx_gd.compute_g is gate
+
+
 class _Wrap(nn.Module):
     def __init__(self, layer):
         super().__init__()
