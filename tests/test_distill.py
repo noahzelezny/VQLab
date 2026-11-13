@@ -1068,11 +1068,12 @@ def test_a_bucketed_train_run_through_the_command(tmp_path, monkeypatch):
             "--eval-every", "4", "--no-canary-stop"]
     assert distill.main(argv) == 0
     # each bucket's step tokens priced, then the parity forward's (raised
-    # past the runtime's fused-decode rows, capped at the 32-token row)
+    # past the runtime's fused gates, capped at the 32-token row: the fused arm)
     assert seen == [8 * 4, 32 * 1, 32]
     assert canary == [(1, 8)]          # the valid canary at the canary batch (1 row)
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     assert rec["data"]["sizes"] == [8, 32] and rec["data"]["rows_per_step"] == [4, 1]
+    assert rec["parity"]["arm"] == distill_train.PARITY_ARM_FUSED
     state = json.loads((run / distill_train.STATE).read_text())
     assert len(state["canary"][0][1]) == 1 and state["done"]
     with pytest.raises(SystemExit, match="clip"):
@@ -1166,6 +1167,7 @@ def test_parity_only_records_the_gate_under_each_chunk_flag(tmp_path, monkeypatc
     assert [p.name for p in run.iterdir()] == [distill_train.RUN_JSON]
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     assert rec["config"]["no_save"] is True and rec["parity"]["tokens"] == 16  # the row
+    assert rec["parity"]["arm"] == distill_train.PARITY_ARM_FUSED
     assert rec["parity"]["max_rel_diff"] <= rec["parity"]["tol"]
     with pytest.raises(SystemExit, match="no params to resume"):
         distill.main(argv)

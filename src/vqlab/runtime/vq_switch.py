@@ -4409,6 +4409,15 @@ _GEMMSEG_CVEC = os.environ.get("VQ_GEMMSEG_CVEC", "1") == "1"
 # partial (no per-element half round of s*v). NUMERICS CHANGE. RTILE=32,
 # PIPE off; SKIPZERO row tables supported (F206). Default ON.
 _GEMMSEG_ACCS = os.environ.get("VQ_GEMMSEG_ACCS", "1") == "1"
+
+
+def fused_max_pairs():
+    """The most (token, expert) pairs a VQSwitchLinear runs its fused kernel
+    at: the short-prompt cutoff only where gemmseg2 runs with ACCS (walk
+    accuracy); elsewhere the legacy cutoff, so no module loses accuracy (F205)."""
+    if _GEMMSEG_ACCS and _GEMMSEG_RTILE == 32 and not _GEMMSEG_PIPE:
+        return VQ_FUSED_MAX_N
+    return max(VQ_FUSED_MAX_N, _LEGACY_FUSED_MAX_N)
 # threadgroup tile bytes at RTILE=32, tracked so cb_dev/fits arithmetic
 # follows the flags (F51's rule: budget follows every byte change).
 _TILES_R32 = (2 if _GEMMSEG_DSTORE else 3) * 4096
@@ -5308,11 +5317,7 @@ class VQSwitchLinear(nn.Module):
             xf = xf.astype(mx.float16)
         pb = self.pack_bits
         rt = self["row_table"] if self.skipzero else None
-        # Short-prompt cutoff only where gemmseg2 runs with ACCS (walk accuracy);
-        # elsewhere keep the legacy cutoff so no module loses accuracy (F205).
-        max_n = (VQ_FUSED_MAX_N if (_GEMMSEG_ACCS and _GEMMSEG_RTILE == 32
-                                    and not _GEMMSEG_PIPE)
-                 else max(VQ_FUSED_MAX_N, _LEGACY_FUSED_MAX_N))
+        max_n = fused_max_pairs()
         # Packed d=2 now has its own fused kernel (vq_fused_packed{bits}_d2,
         # 2026-08-19, verified against vq_pack.unpack numpy reference); the
         # old force-to-_prefill workaround is gone. _fused still raises

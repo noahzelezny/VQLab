@@ -475,6 +475,16 @@ def test_memory_estimate_scales_activations_by_shape_not_bytes():
     assert act(half) * 2 == pytest.approx(act(), abs=4)
 
 
+def test_the_fused_gates_count_a_moe_students_expert_pairs(monkeypatch):
+    from vqlab.runtime import vq_dense, vq_switch
+    monkeypatch.setattr(vq_dense, "fused_max_rows", lambda: 96)
+    monkeypatch.setattr(vq_switch, "fused_max_pairs", lambda: 4096)
+    assert T.fused_tokens() == 96 and T.fused_tokens(8) == 512
+    assert T.fused_tokens(64) == 96                  # the dense gate is the wider
+    assert T.parity_tokens(None, 16, 4096, 8) == 513  # 513 x 8 pairs > 4096
+    assert T.expert_top_k({"num_hidden_layers": 2}) == 0
+
+
 def test_parity_gate_records_the_kl_beside_the_logit_diff():
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
     tokens = np.zeros((2, 64), np.int32)
@@ -482,6 +492,7 @@ def test_parity_gate_records_the_kl_beside_the_logit_diff():
     assert rep["tokens"] == 64 and rep["tol"] == 1e-2 and rep["top_k"] == 8
     assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
     assert rep["peak_bytes"] > 0               # parity's own, recorded apart
+    assert rep["arm"] == T.PARITY_ARM_FUSED    # 64 tokens do not clear the fused gates
     assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}
 
 
@@ -1060,11 +1071,12 @@ def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
     monkeypatch.setattr(vq_train, "parity",
                         lambda m, t, k, a=0, s=0, ml=0: seen.append((t.shape[1], a, s))
                         or real(m, t, k, a, s, ml))
-    past_fused = T.FUSED_DECODE_ROWS + 1
+    past_fused = T.fused_tokens() + 1
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
     said = []
     rep = T.parity_gate(student, tokens, 4, 1e-2, 8, said.append, cfg)
     assert seen == [(past_fused, 8, 20)] and rep["tokens"] == past_fused
+    assert rep["arm"] == T.PARITY_ARM_GRAPH
     assert rep["max_rel_diff"] <= 1e-2
     assert any(f"parity on {past_fused} tokens, not 4" in m
                and "attention 8, scan 20, MLP 0" in m for m in said)
@@ -1151,7 +1163,7 @@ def test_the_parity_forward_is_priced_at_its_raised_tokens():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=1024)
     assert T.parity_tokens(cfg, 16, 4096) == 1025
     assert T.parity_tokens(cfg, 16, 512) == 512
-    assert T.parity_tokens(None, 16, 4096) == T.FUSED_DECODE_ROWS + 1
+    assert T.parity_tokens(None, 16, 4096) == T.fused_tokens() + 1
     assert T.parity_tokens(None, 16, 40) == 40 and T.parity_tokens(None, 512, 4096) == 512
     assert T.parity_tokens(cfg, 0, 4096) == 0
     assert T.parity_bytes(GIB, 0, 100) == 0

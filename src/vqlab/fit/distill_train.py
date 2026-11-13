@@ -79,7 +79,7 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.core.artifacts.artifact import Artifact, layer_of, text_config
+from vqlab.core.artifacts.artifact import Artifact, layer_of, moe_layout, text_config
 from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
@@ -87,12 +87,7 @@ from vqlab.fit import vq_train
 from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file, rows_for
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
-from vqlab.runtime import vq_pack
-from vqlab.runtime.vq_dense import (
-    _DENSE_FUSED_MAX_N_BY_D,
-    _DENSE_FUSED_MAX_N_PACKED,
-    _DENSE_FUSED_MAX_N_PLAIN,
-)
+from vqlab.runtime import vq_dense, vq_pack, vq_switch
 from vqlab.util.fs import GIB, read_json, write_json_atomic, write_text_atomic
 from vqlab.util.hashing import sha256_file
 
@@ -2155,25 +2150,44 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
         del stored
 
 
-# the most rows (tokens of a one-row batch) a dense VQLinear runs its fused
-# decode kernel at, over every geometry's gate in vq_dense and its
-# VQ_DENSE_FUSED_MAX_N override. The training graph models the decode+GEMM
-# arm, which no step's N ever leaves; the fused kernel rounds differently
+# The training graph models the decode+GEMM arm of every VQ module, which no
+# step's N ever leaves. The runtime's fused kernels round differently
 # (vq_dense: never bit-identical), ~1 bf16 ulp per projection, which 64
-# layers of Qwen3.8-27B amplified to 2.8e-2 of max |logit| at 16 tokens
-FUSED_DECODE_ROWS = max(_DENSE_FUSED_MAX_N_PACKED, _DENSE_FUSED_MAX_N_PLAIN,
-                        *_DENSE_FUSED_MAX_N_BY_D.values())
+# layers of Qwen3.8-27B amplified to 2.8e-2 of max |logit| at 16 tokens. A
+# dense VQLinear fuses up to vq_dense.fused_max_rows() rows; a VQSwitchLinear
+# while tokens x top_k pairs stay within vq_switch.fused_max_pairs(). Both
+# are read at gate time, so their env overrides count.
+PARITY_ARM_FUSED = "fused-decode"
+PARITY_ARM_GRAPH = "decode-gemm"
 
 
-def parity_tokens(cfg: TrainConfig | None, n_tokens: int, row: int) -> int:
+def expert_top_k(config: dict) -> int:
+    """The experts a token routes to under an artifact's config.json (0: dense)."""
+    layout = moe_layout(config)
+    return layout.top_k if layout else 0
+
+
+def fused_tokens(expert_top_k: int = 0) -> int:
+    """The most tokens of a one-row batch at which some VQ module of the
+    student still runs a fused kernel: the dense gate, and for a MoE
+    student (`expert_top_k` > 0) the expert gate over (token, expert) pairs."""
+    rows = vq_dense.fused_max_rows()
+    if expert_top_k:
+        rows = max(rows, vq_switch.fused_max_pairs() // expert_top_k)
+    return rows
+
+
+def parity_tokens(cfg: TrainConfig | None, n_tokens: int, row: int,
+                  expert_top_k: int = 0) -> int:
     """The tokens the parity gate compares: `n_tokens` (0: none), raised past
-    the runtime's fused-decode rows (FUSED_DECODE_ROWS) so the runtime runs
-    the arm the graph models, and past the run's widest attention / scan /
-    MLP chunk so the chunked path is exercised, never past the row."""
+    the runtime's fused gates (`fused_tokens`) so the runtime runs the arm
+    the graph models, and past the run's widest attention / scan / MLP
+    chunk so the chunked path is exercised, never past the row."""
     if n_tokens <= 0:
         return 0
     widest = max(cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else 0
-    return min(row, max(n_tokens, FUSED_DECODE_ROWS + 1, widest + 1 if widest else 0))
+    return min(row, max(n_tokens, fused_tokens(expert_top_k) + 1,
+                        widest + 1 if widest else 0))
 
 
 def parity_bytes(artifact_bytes: int, tokens: int, vocab: int, shape: float = 1.0,
@@ -2200,33 +2214,43 @@ PARITY_SLICE_COPIES = 4
 
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
                 top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None,
-                measure: Callable[..., dict] | None = None) -> dict:
+                measure: Callable[..., dict] | None = None,
+                expert_top_k: int = 0) -> dict:
     """vq_train.parity on the first n_tokens of the first row, its KL over
     the targets' `top_k`; refuse above tol (the max |diff| relative to max
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
     records a skip, for a CPU run where the runtime's Metal kernels cannot
-    execute. n_tokens is raised past the runtime's fused-decode rows, and
+    execute. n_tokens is raised past the runtime's fused gates (`fused_tokens`), and
     under `cfg`'s attention, scan or MLP chunking (the graph runs chunked)
     past the larger chunk, as far as the row goes (`parity_tokens`), so
     the paths a step runs are what is compared; the chunked head
     (loss_chunk) changes the loss's arithmetic, not the logits, so it does
     not enter (check_chunked covers it). `measure` takes vq_train.parity's
     place, with its arguments after the model (a pipelined run's,
-    pipeline_train.parity, chained through its stages)."""
+    pipeline_train.parity, chained through its stages). `expert_top_k` is
+    a MoE student's routed experts per token (`expert_top_k`). A row too
+    short to clear the fused gates compares the fused arm, not the graph's:
+    the record's "arm" says which arm the number is for."""
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
     attn, scan, mlp = (cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else (0, 0, 0)
-    n = parity_tokens(cfg, n_tokens, tokens.shape[1])
+    n = parity_tokens(cfg, n_tokens, tokens.shape[1], expert_top_k)
+    fused = fused_tokens(expert_top_k)
     if n > n_tokens:
-        log(f"parity on {n} tokens, not {n_tokens}: past the runtime's fused-decode rows "
-            f"({FUSED_DECODE_ROWS}) and the widest chunk (attention {attn}, scan {scan}, "
+        log(f"parity on {n} tokens, not {n_tokens}: past the runtime's fused gates "
+            f"({fused} tokens) and the widest chunk (attention {attn}, scan {scan}, "
             f"MLP {mlp}), up to the row's {tokens.shape[1]}")
+    arm = PARITY_ARM_FUSED if n <= fused else PARITY_ARM_GRAPH
+    if arm == PARITY_ARM_FUSED:
+        log(f"parity on the FUSED arm: the row's {tokens.shape[1]} tokens do not clear the "
+            f"runtime's fused gates ({fused} tokens), so the runtime does not run the arm "
+            f"the training graph models")
     mx.reset_peak_memory()
     rep = (measure or functools.partial(vq_train.parity, model))(tokens[:1, :n], top_k,
                                                                   attn, scan, mlp)
     # its own peak, apart from the step's (_take_step resets before it measures)
-    rep.update(tol=tol, peak_bytes=int(mx.get_peak_memory()))
+    rep.update(tol=tol, arm=arm, peak_bytes=int(mx.get_peak_memory()))
     mx.reset_peak_memory()
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
