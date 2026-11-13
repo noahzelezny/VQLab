@@ -458,7 +458,7 @@ def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) 
         # pin, and the box may be reserved since the launch checked
         try:
             _check_pin(state)
-        except SystemExit as e:
+        except (SystemExit, RuntimeError) as e:     # vcs.git: no longer a worktree
             return _end_early(qdir, state, "failed", str(e), alert=True, rc=4)
         why = resv.refusal("here", bool(state.get("reservation_override")))
         if why:

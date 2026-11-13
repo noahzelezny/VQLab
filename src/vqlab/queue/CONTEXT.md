@@ -25,8 +25,9 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   then alerts. `waiting_on` (only while the runner lives) and `note` show in
   `queue status`, MCP `queue_status` and Jobs; the ETA is unknown while waiting.
 - `after.py` — a queue's `after`: `resolve` (dirs or names; a name is the
-  newest full run), `pin` (once, at launch; refuses a name that had already
-  ended), `cycle`, `wait`. What fails a wait, exactly: an upstream whose
+  newest full run; a dir must be absolute and is stored resolved), `pin`
+  (once, at launch; refuses a name that had already ended, and a dir that
+  ended other than passed), `cycle`, `wait` (a stop ends it within a second). What fails a wait, exactly: an upstream whose
   `live_status` is failed/stopped/deferred/died; a cycle through upstreams'
   `waiting_on`; an upstream `created` with no live runner for
   CREATED_GRACE_S; an upstream whose state.json is gone; an upstream on
@@ -72,7 +73,7 @@ steps/NN-name/{cmd,stdout,stderr,verdict.json}, tree/ while running).
 - `after.py`: a queue's `after`: resolve it once, then wait until its upstreams pass or cannot
 - `eta.py`: ETAs for `queue status` / MCP queue_status, from the data
 - `files.py`: queue files on disk: where queues live, state.json, creating one
-- `remote.py`: `queue run --on BOX`: launch or resume on another box after checking every path reads there; stop it there
+- `remote.py`: `queue run --on BOX`: launch or resume on another box after checking every path reads there; stop it there; `status_on` asks it how it judges a queue
 - `report.py`: `queue status | list | wait`: read queue state, never change it
 - `reserve.py`: `lab reserve`: who has a box until when, visible to every box
 - `runner.py`: `lab queue`: run a list of steps from pinned code, under the GPU lease, failing loudly; a memory pause (exit 75) backs off and relaunches without spending a retry, and a pause or failure runs the `[alerts] command`

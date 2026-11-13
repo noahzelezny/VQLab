@@ -63,7 +63,10 @@ def remote_paths(q, file, b, name, preflight=False) -> list[str]:
     existing ancestor of each output."""
     out = [str(pathlib.Path(file).resolve()), b["repo"], b["config"],
            str(pathlib.Path(b["queue_dir"]).parent)]
-    out += [_config.expand(a, box=name) for a in q.get("after", []) if "/" in a]
+    # a path entry is probed like a step input: absolute only (steps.validate
+    # refuses a relative one; the ssh login dir is not the launch cwd)
+    out += [p for p in (_config.expand(a, box=name) for a in q.get("after", []))
+            if p.startswith("/")]
     made: set[str] = set()
     for st in q["steps"]:
         arglists, step_outs = [st.get("args", [])], []

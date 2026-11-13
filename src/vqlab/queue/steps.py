@@ -98,6 +98,8 @@ def _after_problems(q) -> list[str]:
     after = q.get("after", [])
     if not (isinstance(after, list) and all(isinstance(a, str) and a for a in after)):
         errs.append("after must be a list of queue dirs or queue names")
+    elif any("/" in a and not _config.expand(a).startswith("/") for a in after):
+        errs.append("after: a queue dir must be an absolute path (a name needs no slash)")
     t = q.get("after_timeout_s")
     if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0):
         errs.append("after_timeout_s must be a positive number of seconds (absent: unbounded)")

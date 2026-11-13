@@ -29,6 +29,7 @@ from vqlab.queue.files import load_state, queue_dirs
 
 POLL_S = 30.0                 # how often a waiting queue re-reads its upstreams' state.json
 CREATED_GRACE_S = 600.0       # `created` with no live runner this long: it never started
+STOP_SLICE_S = 1.0           # longest a stopped wait sleeps on
 REMOTE_CHECK_S = 600.0        # how often an upstream on another box is checked over ssh
 ENDED = (*report.TERMINAL, "died")                # passed included
 FAILED = tuple(e for e in ENDED if e != "passed")
@@ -45,7 +46,7 @@ def resolve(entries: list[str], exclude: pathlib.Path | None = None
     exclude = exclude.resolve() if exclude else None
     for e in entries:
         if "/" in e:
-            d = pathlib.Path(_config.expand(e))
+            d = pathlib.Path(_config.expand(e)).resolve()    # a detached runner has another cwd
             hits = [d] if (d / "state.json").is_file() and d.resolve() != exclude else []
         else:
             hits = [p for p in queue_dirs() if p.resolve() != exclude and _full_run_named(p, e)]
@@ -70,7 +71,7 @@ def pin(qdir: pathlib.Path, state: dict, entries: list[str]) -> list[str]:
     status, created), printing each; the problems that refuse the queue. A
     NAME whose newest run had already ended is refused: it is last night's
     run, a typo, or an upstream not created yet. Name its dir to wait on a
-    finished run on purpose."""
+    PASSED run on purpose; a dir that already ended otherwise is refused."""
     found, probs = resolve(entries, exclude=qdir)
     recs = []
     for e, d in found:
@@ -84,6 +85,8 @@ def pin(qdir: pathlib.Path, state: dict, entries: list[str]) -> list[str]:
         if "/" not in e and st in ENDED:
             probs.append(f"after: {e} -> {d.name} had already ended ({st}) when this queue "
                          "was launched; give its dir to wait on a finished run")
+        elif st in FAILED:      # by path too: it can only fail on the first poll
+            probs.append(f"after: {d} already ended {st}; it can never pass")
     # kept only when it stands: a refused queue resumed must resolve, and refuse, again
     if probs:
         state.pop("after_resolved", None)
@@ -170,5 +173,15 @@ def wait(qdir: pathlib.Path, dirs: list[pathlib.Path], stop: Callable[[], bool],
             return []
         if timeout_s and now - t0 > timeout_s:
             return [f"after: still waiting after after_timeout_s={timeout_s:.0f}"]
-        time.sleep(POLL_S)
+        _nap(POLL_S, stop)
     return None
+
+
+def _nap(seconds: float, stop: Callable[[], bool]) -> None:
+    """Sleep `seconds` in slices of at most STOP_SLICE_S, ending early once
+    `stop()`, so `queue stop` ends a wait within a second."""
+    end = time.time() + seconds
+    while True:
+        time.sleep(min(max(end - time.time(), 0.0), STOP_SLICE_S))
+        if stop() or time.time() >= end:
+            return

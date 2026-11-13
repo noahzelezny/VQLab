@@ -286,9 +286,11 @@ def test_a_reservation_made_during_the_wait_defers_before_the_lease(chain, monke
     assert chain.events == [("alert", "REFUSED: reserved")]
 
 
-def test_a_died_upstream_fails_the_queue_loudly(chain):
-    # by path: by name, an upstream already dead at launch is refused there
-    me = chain.make({"status": "running", "pid": 2**22 + 12345}, after_=[str(chain.up)])
+def test_a_died_upstream_fails_the_queue_loudly(chain, monkeypatch):
+    # alive at launch (one dead already is refused there), its runner dies mid-wait
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+        json.dumps({"name": "a", "status": "running", "pid": 2**22 + 12345, "steps": []})))
     assert runner.run(me) == 4
     assert _state(me)["note"] == "after: 1-a ended died"
     assert chain.events == [("alert", "after: 1-a ended died")]
@@ -340,3 +342,18 @@ def test_the_pin_is_checked_again_after_the_wait(chain, monkeypatch):
     assert runner.run(me) == 4 and len(seen) == 2
     assert _state(me)["note"].startswith("installed vqlab changed")
     assert chain.events == [("alert", "installed vqlab changed since the queue was created")]
+
+
+def test_a_tree_gone_during_the_wait_fails_with_an_alert(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    seen = []
+
+    def check(state):
+        seen.append(1)
+        if len(seen) > 1:
+            raise RuntimeError("git rev-parse HEAD failed: not a git repository")
+    monkeypatch.setattr(runner, "_check_pin", check)
+    assert runner.run(me) == 4
+    s = _state(me)
+    assert s["status"] == "failed" and "pid" not in s and "not a git repository" in s["note"]
+    assert chain.events and chain.events[0][0] == "alert"

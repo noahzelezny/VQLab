@@ -95,3 +95,10 @@ def test_after_must_be_a_list_of_names():
         assert steps.validate({"steps": [dict(st)], "after_timeout_s": bad}) == [
             "after_timeout_s must be a positive number of seconds (absent: unbounded)"]
     assert steps.validate({"steps": [dict(st)], "after_timeout_s": 3600}) == []
+
+
+def test_an_after_dir_must_be_absolute():
+    st = {"name": "s", "cmd": "smoke", "args": ["--n", "1"], "preflight": {"skip": "x"}}
+    assert steps.validate({"steps": [dict(st)], "after": ["q/1-a"]}) == [
+        "after: a queue dir must be an absolute path (a name needs no slash)"]
+    assert steps.validate({"steps": [dict(st)], "after": ["/q/1-a", "night-a"]}) == []

@@ -202,6 +202,9 @@ def test_remote_paths_skip_inputs_an_earlier_step_writes(cfg):
     paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
     assert out not in paths and f"{out}/sub" not in paths
     assert str(cfg) in paths                  # the outputs' nearest existing ancestor
+    q["after"] = ["/shared/q/1-a", "night-a"]           # a name is not a path
+    paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
+    assert "/shared/q/1-a" in paths and "night-a" not in paths
 
 
 def test_status_on_reads_the_status_line_queue_wait_prints_there(cfg, monkeypatch):

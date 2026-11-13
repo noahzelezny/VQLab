@@ -95,3 +95,30 @@ def test_a_refused_pin_keeps_no_resolution(qroot):
     _q(qroot, "1-a", name="a", status="running", pid=os.getpid())
     state = {"after_resolved": [{"dir": "stale"}]}
     assert after.pin(qroot / "2-b", state, ["a", "typo"]) and "after_resolved" not in state
+
+
+def test_a_path_entry_is_stored_absolute(qroot, monkeypatch):
+    up = _q(qroot, "1-a", status="running", pid=os.getpid())
+    monkeypatch.chdir(qroot)
+    assert after.resolve(["./1-a"]) == ([("./1-a", up.resolve())], [])
+
+
+def test_a_path_to_a_run_that_already_failed_is_refused(qroot):
+    ok = _q(qroot, "1-a", status="passed")
+    bad = _q(qroot, "2-a", status="stopped")
+    assert after.pin(qroot / "3-b", {}, [str(ok)]) == []
+    assert after.pin(qroot / "3-b", {}, [str(bad)]) == [f"after: {bad} already ended stopped; "
+                                                         "it can never pass"]
+
+
+def test_a_stop_ends_the_poll_sleep_at_once(qroot, monkeypatch):
+    up = _q(qroot, "1-a", status="running", pid=os.getpid())
+    monkeypatch.setattr(after, "POLL_S", 3600.0)
+    naps, calls = [], []
+
+    def stop():
+        calls.append(1)
+        return len(calls) > 1          # true once the first poll has napped one slice
+    monkeypatch.setattr(after.time, "sleep", naps.append)
+    assert after.wait(qroot / "2-b", [up], stop) is None
+    assert naps == [after.STOP_SLICE_S]
