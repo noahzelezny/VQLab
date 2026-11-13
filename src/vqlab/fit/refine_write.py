@@ -69,10 +69,14 @@ import numpy as np
 from vqlab import config
 from vqlab.core.artifacts import staged_bundle
 from vqlab.core.artifacts.artifact import (
+    VQ_CODEBOOK,
+    VQ_CODES,
     Artifact,
     layer_of,
     place,
     read_header,
+    stage_key,
+    stage_module,
     write_index,
     write_rewritten,
 )
@@ -93,7 +97,8 @@ BOOKS_SHARD = "model-refine-books-{:05d}.safetensors"     # its codebook (+ row 
 # ...as `fit refine mask --copy-legacy` writes them from an earlier layout
 COPIED_SHARDS = ("model-refine-copied-codes-{:05d}.safetensors",
                  "model-refine-copied-book-{:05d}.safetensors")
-CODES, CODEBOOK = "codes", "codebook"
+# a stage unit holds the VQ leaves codes + codebook, never vq_scales (its scale is derived)
+CODES, CODEBOOK = VQ_CODES, VQ_CODEBOOK
 CODE_TENSORS = (CODES,)
 BOOK_TENSORS = (CODEBOOK,)
 UNIT_TENSORS = (*CODE_TENSORS, *BOOK_TENSORS)
@@ -104,11 +109,6 @@ _STAGE_KEY = re.compile(r"\.stage\d+\.(" + "|".join((*UNIT_TENSORS, ROW_ALPHA)) 
 def codebook_tag(k: int, dim: int) -> str:
     """A universal codebook's name in config `vq_stages.codebooks`."""
     return f"d{dim}k{k}"
-
-
-def stage_key(module: str, s: int, tensor: str) -> str:
-    """Name of unit (module, stage s)'s `tensor` (a UNIT_TENSORS or ROW_ALPHA)."""
-    return f"{module}.stage{s}.{tensor}"
 
 
 def is_stage_key(key: str) -> bool:
@@ -141,7 +141,7 @@ def unit_parts(module: str, s: int) -> tuple[str, str]:
 def legacy_part(module: str, s: int) -> str:
     """Unit (module, stage s)'s single part file of the earlier layout (both
     tensors in one file), which a resume refuses."""
-    return reselect.module_file(f"{module}.stage{s}")
+    return reselect.module_file(stage_module(module, s))
 
 
 @dataclass(frozen=True)

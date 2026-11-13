@@ -42,7 +42,7 @@ from dataclasses import asdict
 from vqlab import api
 
 api.where_is(name="397B")                        # deterministic lookup, a dict
-api.artifact_size(path=art)                      # text / +tower / +MTP, from headers
+api.artifact_size(path=art)                      # text / +tower / +MTP and bpw, from headers
 asdict(api.gate(check="bundle", artifact=art))   # GateResult(ok, status, failures, report)
 h = api.score(kind="kl-ladder", opts={"cache": cache, "rung": [ref, art]})
 api.run_status(run_id=h.run_id)["status"]        # never blocks; poll

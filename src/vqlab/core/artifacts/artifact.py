@@ -36,9 +36,33 @@ MAPS = ("vq_modules", "quantization", "vq_skipzero")
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
+# The tensor leaves of a VQ module: ONE home. A fitted module's triple
+# (fit-store parts, artifacts), a refinement stage's two (codes and its own
+# codebook, no scales: refine_write), and a skip-zero module's four, which
+# replace codes and vq_scales (skipzero/skipzero_load.py keeps its own literal
+# copy because it is spliced verbatim into artifacts; a test pins the two equal).
+VQ_CODES, VQ_CODEBOOK, VQ_SCALES = "codes", "codebook", "vq_scales"
+VQ_TRIPLE = (VQ_CODEBOOK, VQ_CODES, VQ_SCALES)
+SZ_LEAVES = ("sz_shape", "sz_rowmask", "sz_codes", "sz_scales")
+VQ_LEAVES = (*VQ_TRIPLE, *SZ_LEAVES)       # what only a VQ module holds
+
+
 def module_of(key: str) -> str:
     """'a.b.gate_proj.codes' -> 'a.b.gate_proj'."""
     return key.rsplit(".", 1)[0]
+
+
+def stage_module(module: str, s: int) -> str:
+    """The module refinement stage s of `module` stores its tensors under:
+    the staged format's one spelling (fit/refine_write writes it), here so
+    readers below fit (artifact_size) name stages the way the writer does."""
+    return f"{module}.stage{s}"
+
+
+def stage_key(module: str, s: int, tensor: str) -> str:
+    """Name of refinement unit (module, stage s)'s `tensor` (fit/refine_write's
+    UNIT_TENSORS or ROW_ALPHA)."""
+    return f"{stage_module(module, s)}.{tensor}"
 
 
 def layer_of(key: str) -> int:
@@ -72,6 +96,15 @@ def read_header(path, *, with_base: bool = False, metadata: bool = False):
     if not metadata:
         h.pop("__metadata__", None)
     return (h, 8 + n) if with_base else h
+
+
+def read_tensor_bytes(path, header: dict, base: int, key: str) -> bytes:
+    """One tensor's raw data bytes, given its file's (header, base) from
+    `read_header(with_base=True)`."""
+    a, b = header[key]["data_offsets"]
+    with pathlib.Path(path).open("rb") as fh:
+        fh.seek(base + a)
+        return fh.read(b - a)
 
 
 class StoredLinear(NamedTuple):
@@ -120,6 +153,34 @@ class Artifact:
         """Every VQ module -> its config entry, dense (`vq_linear`) and switch
         (`vq_modules`) alike."""
         return {**self.map("vq_linear"), **self.map("vq_modules")}
+
+    @property
+    def stage_modules(self) -> dict[str, str]:
+        """Every refinement stage's module (config `vq_stages`: a module with
+        `stages: n` serves stages 0..n-1) -> the base module it refines."""
+        mods = (self.config.get("vq_stages") or {}).get("modules") or {}
+        return {stage_module(m, s): m for m, e in mods.items() for s in range(int(e["stages"]))}
+
+    def int_tensor(self, key: str) -> list[int]:
+        """A small integer tensor's values (a skip-zero `sz_shape`), read from
+        its shard without MLX."""
+        import numpy as np
+        path = self.dir / self.index[key]
+        h, base = read_header(path, with_base=True)
+        raw = read_tensor_bytes(path, h, base, key)
+        return np.frombuffer(raw, np.dtype(SAFETENSORS_DTYPES[h[key]["dtype"]])).tolist()
+
+    @property
+    def vq_tables(self) -> dict[str, tuple[int, int]]:
+        """Every VQ-coded embedding table -> its ORIGINAL (rows, cols): a
+        dense build's `vq_embed` entries ({rows, in}) and the `vq_ple`
+        n-gram shards (one geometry block, the shapes under `shapes`). The
+        codes tensor's shape is the coded one (Flash PLE: [rows, 55] packed
+        bytes for a [rows, 160] table), never the weight count."""
+        out = {m: (int(e["rows"]), int(e["in"])) for m, e in self.map("vq_embed").items()}
+        ple = self.config.get("vq_ple") or {}
+        out.update({m: (int(s[0]), int(s[1])) for m, s in (ple.get("shapes") or {}).items()})
+        return out
 
     @cached_property
     def shards(self) -> list:
@@ -363,7 +424,8 @@ TOWER_PREFIXES = ("model.visual.", "visual.", "vision_tower.", "vision_model.",
                   "model.aligner.", "embed_vision.", "model.embed_vision.",
                   "image_", "model.image_")
 TOWER_SUFFIXES = (".bias_vl",)
-MTP_PREFIXES = ("block.", "fc.", "mtp.", "model.mtp.")
+# (the 397B's indexed head also has top-level norm_e./norm_h./norm_out.)
+MTP_PREFIXES = ("block.", "fc.", "mtp.", "model.mtp.", "norm_e.", "norm_h.", "norm_out.")
 MTP_SEGMENTS = ("mtp", "nextn")
 
 

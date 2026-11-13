@@ -454,6 +454,10 @@ def test_size_fix_index(fx, tmp_path):
     ("model.layers.7.ffn.gate.bias_vl", "tower"),               # image routing bias
     ("block.mlp.switch_mlp.up_proj.weight", "mtp"),             # 397B indexed head
     ("fc.weight", "mtp"),
+    ("norm_e.weight", "mtp"),                                   # 397B indexed head
+    ("norm_h.weight", "mtp"),                                   # 397B indexed head
+    ("norm_out.weight", "mtp"),                                 # 397B indexed head
+    ("model.norm.weight", "text"),
     ("mtp.0.attn.wq_a.weight", "mtp"),                          # DeepSeek source
     ("language_model.mtp.layers.0.mlp.gate.weight", "mtp"),     # native runtime layout
 ])

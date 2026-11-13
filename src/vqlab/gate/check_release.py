@@ -215,6 +215,24 @@ def _knurlogic_smoke(args, A) -> list[str]:
     return probs
 
 
+def name_warning(path) -> str | None:
+    """Why `path`'s name and its whole-model bpw disagree, None when they
+    agree or the name carries no bpw (a scratch build is not checked).
+
+    A rung's name carries its whole-model text bpw to one decimal
+    (maintainer, 2026-11-13), but most published names predate that rule
+    and stay until a re-release, so check-release WARNS with this, never
+    fails."""
+    from vqlab.core.artifacts.artifact_size import name_check
+    try:
+        named, got, state = name_check(path)
+    except (ValueError, KeyError) as e:   # the gate must report, not crash
+        return f"name bpw check could not count the weights: {e}"
+    if named is None or state == "ok":
+        return None
+    return f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -724,6 +742,9 @@ def main(argv=None) -> int:
         print(f"WARNING: local junk in the folder ({', '.join(_junk)}); keep it off the Hub: "
               "hf upload ... --exclude '.DS_Store' --exclude '._*' "
               "--exclude '__pycache__/*' --exclude '*.pyc'")
+
+    if (_nw := name_warning(A)) is not None:
+        print(f"WARNING: {_nw}")
 
     # Resolve the deferred processor-config finding now that the smoke has (or
     # has not) demonstrated that this artifact can actually serve.

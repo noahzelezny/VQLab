@@ -35,8 +35,9 @@ import sys
 
 import mlx.core as mx
 
-from vqlab.core.artifacts.artifact import Artifact, tensor_class, write_index
+from vqlab.core.artifacts.artifact import VQ_TRIPLE, Artifact, tensor_class, write_index
 from vqlab.util.fs import GIB, write_json
+
 
 def _text(key):
     """A text-model tensor: the skeleton is every text tensor that is not an
@@ -46,7 +47,7 @@ def _text(key):
     DeepSeek (`model.layers.*`) artifact: reskeleton then copied the VQ
     build unchanged and reported success (caught 2026-10-03)."""
     return tensor_class(key) == "text"
-VQ_SUFFIX = (".codes", ".codebook", ".vq_scales")
+VQ_SUFFIX = tuple(f".{leaf}" for leaf in VQ_TRIPLE)
 AFF_SUFFIX = (".weight", ".scales", ".biases")
 SHARD = 5 * GIB
 

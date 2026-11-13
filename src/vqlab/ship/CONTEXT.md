@@ -6,7 +6,7 @@ A gated artifact.
 ## Process
 `vqlab publish` (a HUMAN action, gated on check-release; the MCP server does not expose it), `serve` (OpenAI-compatible, with MTP drafting; `serve.install_serving()` patches the mlx-lm server, alias `install`).
 
-Release text: `card.py` (`vqlab card`: the model card filled from config.json, the KL JSON via `card_tables.render`, `sizes()` and the build record via `records/provenance.records`; stdout unless `--out`), `card_checks.py` (its refusals: a KL fingerprint mismatch -- a later sidecar with no text tensors is allowed and named by `text_match` -- mixed builds, or artifacts changed during the run), `card_tables.py` (`vqlab card-tables`), `size.py` (`vqlab size`: text / +tower / +MTP; `--check-index`/`--fix-index` use `core/artifact_size.index_total_size`). The spelling lint is `gate/spelling.py` (check-release runs it).
+Release text: `card.py` (`vqlab card`: the model card filled from config.json, the KL JSON via `card_tables.render`, `sizes()` and the build record via `records/provenance.records`; stdout unless `--out`), `card_checks.py` (its refusals: a KL fingerprint mismatch -- a later sidecar with no text tensors is allowed and named by `text_match` -- mixed builds, or artifacts changed during the run), `card_tables.py` (`vqlab card-tables`), `size.py` (`vqlab size`: text / +tower / +MTP; `--check-index`/`--fix-index` use `core/artifact_size.index_total_size`; the whole-model and VQ-surface bpw lines and `--name-check` use `text_bpw`/`name_check`, which check-release runs as a warning). The spelling lint is `gate/spelling.py` (check-release runs it).
 
 ## Outputs
 A Hub revision, or a running server.
@@ -24,4 +24,4 @@ A Hub revision, or a running server.
 - `publish.py`: `ship publish`: upload to the Hub, refusing if the release gate fails (a human action)
 - `release_prep.py`: `ship release-prep`: everything before an upload, ending in the upload line
 - `serve.py`: `ship serve`: an OpenAI-compatible API with MTP drafting
-- `size.py`: `ship size`: an artifact's size three ways, from its own headers
+- `size.py`: `ship size`: an artifact's size three ways and its whole-model / VQ-surface bpw, from its own headers; `--name-check` against the directory name

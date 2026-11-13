@@ -310,24 +310,15 @@ def artifact_info(*, path: str) -> JSONDict:
 
 def artifact_size(*, path: str) -> JSONDict:
     """An artifact's bytes three ways (text / +tower / +MTP) and the full
-    download, from its own headers, plus whether the index's
-    metadata.total_size matches the shards (``index``). Same numbers as
-    ``vqlab size``."""
+    download, from its own headers, whether the index's metadata.total_size
+    matches the shards (``index``), and its whole-model and VQ-surface bpw
+    (``bpw_error`` when they cannot be counted). The same dict as
+    ``vqlab size --json`` (core.artifacts.artifact_size.size_report)."""
     _need(path=path)
     if not Path(path).is_dir():
         raise ApiError("NOT_FOUND", f"no artifact directory at {path}")
-    from vqlab.core.artifacts.artifact import sizes
-    from vqlab.core.artifacts.artifact_size import index_total_size
-    s = dict(_call(sizes, path))
-    s["mtp_total"] = s["mtp"] + s["mtp_sidecar"]
-    s["text_plus_tower"] = s["text"] + s["tower"]
-    s["text_plus_tower_plus_mtp"] = s["text"] + s["tower"] + s["mtp_total"]
-    try:
-        have, want, state = index_total_size(path)
-        s["index"] = {"total_size": have, "tensor_bytes": want, "state": state}
-    except (OSError, ValueError, KeyError):
-        s["index"] = None          # an unindexed (single-shard) artifact
-    return s
+    from vqlab.core.artifacts.artifact_size import size_report
+    return dict(_call(size_report, path))
 
 
 # --------------------------------------------------------------------------- #

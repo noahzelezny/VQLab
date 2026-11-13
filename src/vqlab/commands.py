@@ -130,7 +130,7 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('slice', 'vqlab.build.slice_teacher', 'slice_teacher.py', 'build', False, True,
        'a small REAL slice of any teacher (--layers 0-3: those layers + embeddings/norm/head, config adjusted) for preflighting a writer in minutes'),
     _C('size', 'vqlab.ship.size', 'size.py', 'ship', False, True,
-       "an artifact's size three ways (text / +tower / +MTP) and the full download, from its headers"),
+       "an artifact's size three ways (text / +tower / +MTP), the full download, and its whole-model and VQ-surface bpw, from its headers; --name-check holds the bpw against the directory name"),
     _C('teacher-prep', 'vqlab.build.teacher_prep', 'teacher_prep.py', 'build', False, True,
        'official release -> exact MLX teacher: cache guard, F8_E8M0 relabel, disk preflight, sanitize-stream'),
     _C('graft-extras', 'vqlab.build.graft_extras', 'graft_extras.py', 'build', False, True,

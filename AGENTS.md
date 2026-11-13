@@ -150,7 +150,10 @@ recorded verbatim). `publish` is not exposed; it is a human's action.
 * **Version vocabulary:** v1 = first codebooks; v2 = mixed codebooks
   (measured per-layer allocation); a distilled (gradient-tuned) build is a
   separate VQCD repo, `<model>-VQCD-<bpw>bpw`, with its own v1/v2. Artifacts
-  never carry campaign letters.
+  never carry campaign letters. The `<bpw>` in a name is the WHOLE-MODEL
+  text bpw to one decimal (all text tensor bytes x 8 / all text weights at
+  their original shapes; maintainer, 2026-11-13): `vqlab size --name-check`
+  computes it, and check-release warns when a name is off.
 
 ## The law book — `docs/FINDINGS.md`
 
