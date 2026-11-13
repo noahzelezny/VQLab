@@ -1854,4 +1854,63 @@ def test_graph_swaps_value_every_decay_gate_off_the_tracer():
     assert {"compute_g"} <= names
     vendored = {n for g, n, _ in vq_train._graph_swaps(model, 0)
                 if g.get("__name__") == "fake_vendor.glm5_next"}
-    assert vendored == {"compute_g_safe", "mx"}        # glm5's lower-bounded gate too
+    assert vendored == {"compute_g_safe"}   # glm5's gate; no index op, so no mx swap
+
+
+def test_kernel_valued_binds_a_non_array_argument():
+    """glm5's compute_g_safe(A_log, a, dt_bias, lower_bound) takes a float
+    bound: only the arrays are primals, value and gradient as unwrapped."""
+    from test_glm5_next_parity import L  # noqa: F401  (installs the arch)
+    gd = importlib.import_module("mlx_lm.models.glm5_next._mlx_vlm.models.gated_delta")
+    rng = np.random.default_rng(4)
+    A, a, dt = (mx.array(rng.standard_normal(s).astype(np.float32)) for s in ((4,), (2, 3, 4),
+                                                                              (4,)))
+    wrapped = vq_train.kernel_valued(gd.compute_g_safe, gd.compute_g_safe)
+    assert mx.array_equal(wrapped(A, a, dt, -5.0), gd.compute_g_safe(A, a, dt, -5.0))
+
+    def grads(fn):
+        return mx.grad(lambda A, a, dt: fn(A, a, dt, -5.0).sum(), argnums=(0, 1, 2))(A, a, dt)
+    for got, want in zip(grads(wrapped), grads(gd.compute_g_safe), strict=True):
+        assert mx.allclose(got, want, rtol=1e-5, atol=1e-7)
+
+
+def test_a_tiny_glm5_next_runs_forward_under_train_graph():
+    from test_glm5_next_parity import _model
+    with mx.stream(mx.cpu):
+        lm, _ = _model()
+        ids = mx.array([[1, 2, 3, 4, 5, 6]])
+        want = lm(ids).logits
+        with vq_train.train_graph(lm, checkpoint_layers=False):
+            got = lm(ids).logits
+        assert got.shape == want.shape and mx.allclose(got, want, rtol=1e-4, atol=1e-4).item()
+
+
+def test_index_stopped_mx_goes_only_where_code_reads_an_index_op():
+    import types
+    mod = types.ModuleType("fake_vendor.no_index")
+    exec("import mlx.core as mx\nfrom mlx import nn\n"
+         "class Plain(nn.Module):\n    def __call__(self, x):\n        return mx.exp(x)\n",
+         vars(mod))
+    assert not vq_train._names_index_ops(vars(mod))
+    assert any(vq_train._names_index_ops(g) for g in vq_train.class_globals(
+        vq_train.model_classes(sm.tiny_hybrid_moe_lm())))    # its router's argpartition
+    assert not any(n == "mx" for _, n, _ in vq_train._graph_swaps(mod.Plain(), 0))
+
+
+def test_two_models_of_one_arch_share_the_swaps_and_the_last_restores():
+    from mlx_lm.models import switch_layers
+    a, b = sm.tiny_hybrid_moe_lm(), sm.tiny_hybrid_moe_lm(seed=1)
+    sort, cls = switch_layers._gather_sort, vq_train._layer_classes(a)[0]
+    call = cls.__dict__.get("__call__")
+    with vq_train.train_graph(a):
+        inside = cls.__dict__["__call__"]
+        with vq_train.train_graph(b):
+            assert cls.__dict__["__call__"] is inside
+        assert cls.__dict__["__call__"] is inside      # b's close kept a's swaps
+        assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
+        with (pytest.raises(vq_train.DistillError, match="other chunking"),
+              vq_train.train_graph(b, attn_chunk=4)):
+            pass
+        assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
+    assert switch_layers._gather_sort is sort and cls.__dict__.get("__call__") is call
+    assert not vq_train._HELD

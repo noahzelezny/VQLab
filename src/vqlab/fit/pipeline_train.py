@@ -313,6 +313,13 @@ class MxLink:
         return mx.distributed.all_sum(mine, group=self.group).tolist()
 
 
+def agreed_tokens(link: Link) -> Callable[[int], int]:
+    """A parity gate's `agree`: every rank's token count -> the largest, so
+    the chained forward runs one length on every stage (each rank reads its
+    own modules' gates, which can differ)."""
+    return lambda n: int(max(link.gather(float(n))))
+
+
 # ------------------------------------------------------------------ step
 def stage_grads(model: nn.Module, stage: Stage, rank: int, link: Link,
                 params: dict[str, mx.array], dtypes: dict, micro: Sequence[Batch],

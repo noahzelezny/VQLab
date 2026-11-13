@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections.abc import Callable
 
 import mlx.core as mx
+from mlx import nn
 
 from vqlab.core.artifacts.artifact import Artifact, read_header, text_config
 from vqlab.family import FamilyPlugin, Parity, StageNeedsTokens
@@ -128,7 +130,7 @@ def embed(core, ids: mx.array) -> mx.array:
     return mx.tile(core.embed_tokens(ids), (1, 1, core.hc))
 
 
-def head(model):
+def head(model: nn.Module) -> tuple[Callable[[mx.array], mx.array], nn.Module]:
     """(projection, owner): the output projection after
     `hyper_connection_mixer`, lm_head or the tied embedding as a linear
     (Model builds no lm_head when tied), and the module that holds its
@@ -139,7 +141,8 @@ def head(model):
     return lm_head, lm_head
 
 
-def stage_forward(model, lo: int, hi: int, with_head: bool, x, tokens):
+def stage_forward(model: nn.Module, lo: int, hi: int, with_head: bool, x: mx.array,
+                  tokens: mx.array | None) -> mx.array:
     """Layers [lo, hi) of a qwen4_exp model on tokens `x` (lo == 0) or a
     hidden, uncached, as one Model.__call__ on the text path computes them
     (FamilyPlugin.stage_forward). The generic sliced re-entry cannot be

@@ -694,7 +694,7 @@ def cmd_train(a) -> int:
                                "vocabulary (a different tokenizer?)")
         rec["parity"] = distill_train.parity_gate(model, heads[0].tokens, a.parity_tokens,
                                                   a.parity_tol, heads[0].meta["top_k"], _log,
-                                                  cfg, routed=distill_train.routed_experts(
+                                                  cfg, routed=distill_train.experts_per_token(
                                                       art.config))
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
@@ -868,7 +868,7 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
     gate = distill_train.parity_gate(
         model, heads[0].tokens, a.parity_tokens, a.parity_tol, heads[0].meta["top_k"], _log,
         cfg, functools.partial(pipeline_train.parity, model, stage, rank, link),
-        distill_train.routed_experts(art.config))
+        distill_train.experts_per_token(art.config), pipeline_train.agreed_tokens(link))
     if new:
         distill_train.check_exportable(artifact, flat, rec["trainable"])
         if max(h.max_index() for h in heads) >= vocab_size(art.config):
@@ -1620,7 +1620,9 @@ def _train_args(r: argparse.ArgumentParser) -> None:
                         "(FINDINGS IV.1; opt-in per family)")
     r.add_argument("--parity-tokens", type=int, default=16,
                    help="tokens for the graph-vs-runtime logit check (0: skip, e.g. on "
-                        "CPU; a pipelined run needs 0)")
+                        "CPU), raised past the student's own fused-kernel gates and the "
+                        "widest chunk, up to the row; run.json's parity.arms names the "
+                        "runtime arm each VQ module ran")
     r.add_argument("--parity-tol", type=float, default=1e-2,
                    help="max |logit diff| / max |logit| allowed")
     r.add_argument("--device", choices=["gpu", "cpu"], default="gpu")

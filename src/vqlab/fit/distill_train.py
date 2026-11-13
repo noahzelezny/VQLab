@@ -59,6 +59,7 @@ stays small: rewriting a growing list at every checkpoint is quadratic).
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import enum
@@ -2154,13 +2155,16 @@ def check_exportable(artifact: Path, params: dict, paths: Iterable[str]) -> None
 # step's N ever leaves. The runtime's fused kernels round differently
 # (vq_dense: never bit-identical), ~1 bf16 ulp per projection, which 64
 # layers of Qwen3.8-27B amplified to 2.8e-2 of max |logit| at 16 tokens.
-# The gates are the student's own runtime's (vq_train.fused_gates over its
-# runtime_namespaces): a bundle bakes its own defaults, a pin sets flags.
-PARITY_ARM_FUSED = "fused-decode"
-PARITY_ARM_GRAPH = "decode-gemm"
+# The gates and arms are the student's own runtime's (vq_train.module_tokens,
+# module_arm): a bundle bakes its own defaults, a pin sets flags. Above its
+# gate a dense VQLinear runs decode-gemm, the graph's arm; a VQSwitchLinear
+# by default runs gemmseg2 (or a requantized gather under VQ_PREFILL_EXPAND),
+# which the graph does not model, so a MoE parity there compares the graph
+# with gemmseg2 and the record says so.
+PARITY_ARM_MIXED = "mixed"
 
 
-def routed_experts(config: dict) -> int:
+def experts_per_token(config: dict) -> int:
     """The experts a token routes to under an artifact's config.json (0: dense)."""
     layout = moe_layout(config)
     return layout.top_k if layout else 0
@@ -2171,7 +2175,7 @@ def priced_fused_tokens(config: dict) -> int:
     repo's runtime at its widest (the legacy MoE cutoff whatever the
     flags), so a bundle of an older vintage is not under-priced."""
     gates = vq_train.fused_gates((vars(vq_dense), vars(vq_switch)), flags=False)
-    return gates.tokens(routed_experts(config))
+    return gates.tokens(experts_per_token(config))
 
 
 def parity_tokens(cfg: TrainConfig | None, n_tokens: int, row: int,
@@ -2213,7 +2217,7 @@ PARITY_SLICE_COPIES = 4
 def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
                 top_k: int, log: Callable[..., None], cfg: TrainConfig | None = None,
                 measure: Callable[..., dict] | None = None,
-                routed: int = 0) -> dict:
+                routed: int = 0, agree: Callable[[int], int] | None = None) -> dict:
     """vq_train.parity on the first n_tokens of the first row, its KL over
     the targets' `top_k`; refuse above tol (the max |diff| relative to max
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
@@ -2226,30 +2230,41 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     (loss_chunk) changes the loss's arithmetic, not the logits, so it does
     not enter (check_chunked covers it). `measure` takes vq_train.parity's
     place, with its arguments after the model (a pipelined run's,
-    pipeline_train.parity, chained through its stages). `routed` is a MoE
-    student's routed experts per token (`routed_experts`). A row too
-    short to clear the fused gates compares the fused arm, not the graph's:
-    the record's "arm" says which arm the number is for."""
+    pipeline_train.parity, chained through its stages), and `agree` makes
+    every rank's token count one (the max over the ranks) before it runs.
+    `routed` is a MoE student's routed experts per token
+    (`experts_per_token`). The record's "arms" counts the VQ modules by the
+    arm their own runtime runs at those tokens (vq_train.module_arm) and
+    "arm" names it when it is one arm (`mixed` otherwise): a row too short
+    to clear the fused gates compares a fused arm, and a MoE student above
+    its gate compares gemmseg2 (or expand-*), not the graph's decode-gemm.
+    The tolerance gates whichever arm ran; a number off the graph's arm is
+    logged as such, so it is not read as graph-against-graph."""
     if n_tokens <= 0:
         log("parity check SKIPPED (--parity-tokens 0): the runtime forward was not compared")
         return {"skipped": True}
     attn, scan, mlp = (cfg.attn_chunk, cfg.scan_chunk, cfg.mlp_chunk) if cfg else (0, 0, 0)
-    fused = vq_train.fused_gates(vq_train.runtime_namespaces(model)).tokens(routed)
+    vq = [m for _, m in model.named_modules() if vq_train.is_vq_module(m)]
+    fused = max((vq_train.module_tokens(m, routed) for m in vq), default=0)
     n = parity_tokens(cfg, n_tokens, tokens.shape[1], fused)
+    if agree is not None:
+        n = agree(n)
     if n > n_tokens:
         log(f"parity on {n} tokens, not {n_tokens}: past the runtime's fused gates "
             f"({fused} tokens) and the widest chunk (attention {attn}, scan {scan}, "
             f"MLP {mlp}), up to the row's {tokens.shape[1]}")
-    arm = PARITY_ARM_FUSED if n <= fused else PARITY_ARM_GRAPH
-    if arm == PARITY_ARM_FUSED:
-        log(f"parity on the FUSED arm: the row's {tokens.shape[1]} tokens do not clear the "
-            f"runtime's fused gates ({fused} tokens), so the runtime does not run the arm "
-            f"the training graph models")
+    arms = dict(collections.Counter(vq_train.module_arm(m, n, routed) for m in vq))
+    arm = next(iter(arms)) if len(arms) == 1 else (
+        PARITY_ARM_MIXED if arms else vq_train.ARM_GRAPH)
+    if set(arms) - {vq_train.ARM_GRAPH}:
+        log(f"parity is NOT graph against graph on every module: at {n} tokens the runtime "
+            f"runs {arms} (the graph models {vq_train.ARM_GRAPH}); --parity-tol {tol} gates "
+            f"the logits against those arms")
     mx.reset_peak_memory()
     rep = (measure or functools.partial(vq_train.parity, model))(tokens[:1, :n], top_k,
                                                                   attn, scan, mlp)
     # its own peak, apart from the step's (_take_step resets before it measures)
-    rep.update(tol=tol, arm=arm, peak_bytes=int(mx.get_peak_memory()))
+    rep.update(tol=tol, arm=arm, arms=arms, peak_bytes=int(mx.get_peak_memory()))
     mx.reset_peak_memory()
     log(f"parity: max |diff| {rep['max_abs_diff']:.4g} ({rep['max_rel_diff']:.2e} of max "
         f"|logit|), top-{top_k} KL {rep['topk_kl_mnats']:.4g} mnats, argmax agreement "
