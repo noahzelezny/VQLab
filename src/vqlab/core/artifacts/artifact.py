@@ -121,6 +121,18 @@ class Artifact:
         (`vq_modules`) alike."""
         return {**self.map("vq_linear"), **self.map("vq_modules")}
 
+    @property
+    def vq_tables(self) -> dict[str, tuple[int, int]]:
+        """Every VQ-coded embedding table -> its ORIGINAL (rows, cols): a
+        dense build's `vq_embed` entries ({rows, in}) and the `vq_ple`
+        n-gram shards (one geometry block, the shapes under `shapes`). The
+        codes tensor's shape is the coded one (Flash PLE: [rows, 55] packed
+        bytes for a [rows, 160] table), never the weight count."""
+        out = {m: (int(e["rows"]), int(e["in"])) for m, e in self.map("vq_embed").items()}
+        ple = self.config.get("vq_ple") or {}
+        out.update({m: (int(s[0]), int(s[1])) for m, s in (ple.get("shapes") or {}).items()})
+        return out
+
     @cached_property
     def shards(self) -> list:
         return sorted(set(self.index.values()))

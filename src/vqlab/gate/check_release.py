@@ -725,6 +725,17 @@ def main(argv=None) -> int:
               "hf upload ... --exclude '.DS_Store' --exclude '._*' "
               "--exclude '__pycache__/*' --exclude '*.pyc'")
 
+    # NAME vs RATE. A rung's name carries its whole-model bpw (maintainer,
+    # 2026-11-13); the 397B's names predate skip-zero and sit 0.3-0.4 above it.
+    # Published names stay until a re-release, so this WARNS, never fails.
+    try:
+        from vqlab.core.artifacts.artifact_size import name_check
+        _named, _got, _nstate = name_check(A)
+        if _nstate != "ok":
+            print(f"WARNING: name bpw {_named} vs whole-model bpw (text) {_got:.2f}: {_nstate}")
+    except Exception as _e:  # the gate must report, not crash
+        print(f"WARNING: name bpw check crashed: {type(_e).__name__}: {_e}")
+
     # Resolve the deferred processor-config finding now that the smoke has (or
     # has not) demonstrated that this artifact can actually serve.
     if _proc_gap:

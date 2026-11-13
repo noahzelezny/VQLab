@@ -11,7 +11,7 @@ stamp fields, and comparisons against its Hugging Face repo.
 
 ## Files
 - `artifact.py`: the one place that knows how an artifact directory is laid out, and `text_config(cfg)`, the one reading of a config.json's language-model block (a VLM's `text_config`, else the config), and `SAFETENSORS_DTYPES` / `mx_dtype`, the one safetensors-dtype -> mx dtype map
-- `artifact_size.py`: an artifact's index total_size checked against its shards' tensor bytes (the library half of `vqlab size`; the command is `ship/size.py`)
+- `artifact_size.py`: an artifact's index total_size checked against its shards' tensor bytes, and `text_bpw` (THE whole-model bpw: text bytes x 8 over text weights at their original shapes, plus the VQ-surface rate; `name_check` holds it against the bpw in the directory name) -- the library half of `vqlab size`; the command is `ship/size.py`
 - `codepack.py`: the one packing decision for MoE expert codes, shared by `vqlab pack` and `fit-moe --pack`
 - `pin_record.py`: the pin record (`vqlab_pin.json`) and the check every scorer runs on it
 - `stamp_fields.py`: what a numerics build stamp holds, and how two are compared and printed

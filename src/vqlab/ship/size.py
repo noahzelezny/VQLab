@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """vqlab size: an artifact's size three ways, from its own headers.
 
-    vqlab size <artifact> [--json]
+    vqlab size <artifact> [--json] [--name-check]
 
 text (the headline every card quotes), + vision tower, + MTP head (indexed
 or sidecar), and the full download. The 397B indexes its MTP head while
 GLM and DeepSeek ship it as a sidecar, so "index total" is not "text".
+Then the whole-model bpw (text bytes x 8 / text weights: what a rung's
+name carries) and the VQ-coded surface's own rate. --name-check compares
+the first against the bpw in the directory name (exit 1 when it is off).
 """
 from __future__ import annotations
 
@@ -14,7 +17,12 @@ import json
 import sys
 
 from vqlab.core.artifacts.artifact import sizes
-from vqlab.core.artifacts.artifact_size import GIB, index_total_size  # noqa: F401  (re-exported)
+from vqlab.core.artifacts.artifact_size import (  # noqa: F401  (index_total_size re-exported)
+    GIB,
+    index_total_size,
+    name_check,
+    text_bpw,
+)
 
 
 def main(argv=None):
@@ -25,9 +33,16 @@ def main(argv=None):
                     help="exit 1 if the index's metadata.total_size is missing or differs from the "
                          "shards' tensor bytes (loaders size and place models by it)")
     ap.add_argument("--fix-index", action="store_true",
-                    help="rewrite metadata.total_size from the shards (the weight_map is unchanged); "
-                         "a shipped artifact then needs its index re-published")
+                    help="rewrite metadata.total_size from the shards (the weight_map is "
+                         "unchanged); a shipped artifact then needs its index re-published")
+    ap.add_argument("--name-check", action="store_true",
+                    help="exit 1 if the whole-model bpw is off the bpw in the directory name "
+                         "by half a step (0.05) or more")
     a = ap.parse_args(argv)
+    if a.name_check:
+        named, got, state = name_check(a.artifact)
+        print(f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}")
+        return 0 if state == "ok" else 1
     if a.check_index or a.fix_index:
         import pathlib
         from vqlab.core.artifacts.artifact import Artifact, write_index
@@ -58,16 +73,23 @@ def main(argv=None):
             return 1                      # a writer that changed nothing
         return 0 if have == want else 1
     s = sizes(a.artifact)
+    r = text_bpw(a.artifact)
+    s.update(text_params=r.text_params, whole_model_bpw=round(r.bpw, 4),
+             vq_params=r.vq_params, vq_bpw=round(r.vq_bpw, 4))
     if a.json:
         print(json.dumps(s, indent=1))
         return 0
     mtp = s["mtp"] + s["mtp_sidecar"]
+    where = (f", sidecar {', '.join(s['mtp_files'])}" if s["mtp_files"]
+             else ", indexed" if s["mtp"] else "")
     print(f"text weights      {s['text'] / GIB:8.2f} GiB")
-    print(f"+ vision tower    {(s['text'] + s['tower']) / GIB:8.2f} GiB   (tower {s['tower'] / GIB:.2f})")
-    print(f"+ MTP head        {(s['text'] + s['tower'] + mtp) / GIB:8.2f} GiB   (head {mtp / GIB:.2f}"
-          + (f", sidecar {', '.join(s['mtp_files'])}" if s["mtp_files"] else ", indexed" if s["mtp"] else "")
-          + ")")
+    print(f"+ vision tower    {(s['text'] + s['tower']) / GIB:8.2f} GiB"
+          f"   (tower {s['tower'] / GIB:.2f})")
+    print(f"+ MTP head        {(s['text'] + s['tower'] + mtp) / GIB:8.2f} GiB"
+          f"   (head {mtp / GIB:.2f}{where})")
     print(f"full download     {s['download'] / GIB:8.2f} GiB")
+    print(f"whole-model bpw (text) {r.bpw:5.2f}   ({r.text_params / 1e9:.2f}B weights)")
+    print(f"VQ-surface bpw         {r.vq_bpw:5.2f}   ({r.vq_params / 1e9:.2f}B weights VQ-coded)")
     return 0
 
 
