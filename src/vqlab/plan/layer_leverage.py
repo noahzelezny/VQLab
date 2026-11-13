@@ -179,13 +179,15 @@ def setup_deepseek_v4(model, ids, args, passes: int) -> Arm:
         lm, passes, lambda blk, c, h: ds4.block_chunks(blk, c, h, ids, args.chunk)))
 
 
-def _depth(t_core, s_core, start_layer: int) -> int:
+def _depth(teacher, student, start_layer: int) -> int:
     """The layer count both models share, refused when they differ or when
-    --start-layer leaves no layer to rank."""
-    n = len(t_core.layers)
-    if len(s_core.layers) != n:
+    --start-layer leaves no layer to rank: read before any setup, so a
+    refused run evaluates no embedding and builds no cache."""
+    n, n_s = (len(getattr(m, "language_model", m).model.layers)
+              for m in (teacher, student))
+    if n_s != n:
         raise SystemExit(f"FAIL: layer count mismatch (teacher {n}, "
-                         f"student {len(s_core.layers)})")
+                         f"student {n_s})")
     if start_layer >= n:
         raise SystemExit(f"FAIL: --start-layer {start_layer} leaves no layer "
                          f"to rank (the model has {n}: 0..{n - 1})")
@@ -198,6 +200,7 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
     teacher/student pair: `setup` is the family's (PROBES); the loop and its
     memory pattern are every family's. start_rel is the drift the first
     ranked layer receives: the embedding's, or 0 after a shared prologue."""
+    n = _depth(teacher, student, args.start_layer)
     rows = []
     ids = mx.array([ids_list[:-1]])
     t_core, h_t, (t_fwd,) = setup(teacher, ids, args, 1)
@@ -210,7 +213,6 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
               f"(rel {start_rel:.2e}) — local numbers are still valid, "
               f"traj numbers include this offset.", flush=True)
 
-    n = _depth(t_core, s_core, args.start_layer)
     for i in range(n):
         t_blk, s_blk = t_core.layers[i], s_core.layers[i]
         # SHARED PROLOGUE (--start-layer): run the front of the network on the
@@ -284,7 +286,7 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
         print(f"  layer {i}/{n-1}  local {local:.4f}  traj {traj:.4f}  "
               f"{time.time()-t0:.1f}s "
               f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
-    return rows, start_rel
+    return rows, round(start_rel, 6)        # rounded as the rows are
 
 
 def top_jump(rows: list[dict], start_rel: float = 0.0, n: int = 8) -> list[int]:
@@ -399,7 +401,7 @@ def main():
     variant = entry.get("variant")
     rec = {"top_jump": top_jump(rows, start_rel), "teacher": a.teacher,
            "student": str(sp), "corpus": a.corpus, "tokens": len(ids) - 1,
-           "start_layer": a.start_layer, "start_rel": round(start_rel, 6),
+           "start_layer": a.start_layer, "start_rel": start_rel,
            "chunk": a.chunk if entry.get("chunked") else None,
            "variant": variant() if variant else None, "layers": rows}
     print(json.dumps({"top_jump": rec["top_jump"],
