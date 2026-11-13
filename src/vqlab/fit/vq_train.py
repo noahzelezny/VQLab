@@ -177,7 +177,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.source import expert_src, topk_cache
 from vqlab.core.source.topk_cache import topk_kl
-from vqlab.family.registry import DENSE_REMAP, FAMILY
+from vqlab.family.registry import FAMILY, dense_fitter_names
 from vqlab.fit.kmeans import assign_mx
 from vqlab.runtime import gated_delta_chunked as gdn_chunked
 from vqlab.runtime import vq_pack, vq_stage
@@ -1249,7 +1249,7 @@ def teacher_key(module: str, index: dict) -> str:
     """The teacher tensor a dense VQ module was fit from: `<module>.weight`,
     or a dense family's fitter spelling of it (`registry.DENSE_REMAP`),
     whichever the teacher holds; DistillError unless exactly one does."""
-    names = _dense_candidates(module)
+    names = {f"{n}.weight" for n in (module, *dense_fitter_names(module, None))}
     found = sorted(n for n in names if n in index)
     if not found:
         raise DistillError(f"{module}: the teacher holds no dense spelling of it "
@@ -1257,17 +1257,6 @@ def teacher_key(module: str, index: dict) -> str:
     if len(found) > 1:
         raise DistillError(f"{module}: the teacher holds {found}, an ambiguous match")
     return found[0]
-
-
-def _dense_candidates(module: str) -> set[str]:
-    """`<module>.weight` and every dense family's fitter spelling of it."""
-    names = {f"{module}.weight"}
-    for src, base in DENSE_REMAP.values():
-        m = re.fullmatch(re.escape(base).replace(r"\{li\}", r"(?P<li>\d+)")
-                         .replace(r"\{key\}", r"(?P<key>\w+)"), module)
-        if m:
-            names.add(src.format(**m.groupdict()) + ".weight")
-    return names
 
 
 # a switch module's path: its decoder layer and projection

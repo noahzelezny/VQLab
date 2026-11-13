@@ -13,8 +13,8 @@ Roots come from `vqlab.config.fit_store` (first = write target). One fit = ONE m
 vq_scales; files that held several modules are split when filed.
 
 Identity. `fit_id` hashes the codebook tensor bytes plus every tensor's
-shape and dtype -- a few KB read per fit, where a full hash of the 524 GB
-archive would take an hour off the HDD. Two stochastic fits of the same
+shape and dtype -- a few KB read per fit, where a full hash of a
+half-terabyte store takes about an hour on slow storage. Two stochastic fits of the same
 module never share a codebook, so this separates them; `sha256` of the full
 file is recorded whenever a fit is written.
 
@@ -176,9 +176,10 @@ def retag(root, old, new, family=None, apply=False):
 
 
 # ------------------------------------------------------------ safetensors I/O
-def read_header(p):
-    """(header, base) of a fit-store part; see artifact.read_header."""
-    return _read_header(p, with_base=True)
+def read_header(p, metadata: bool = False):
+    """(header, base) of a fit-store part; see artifact.read_header. With
+    metadata, the header keeps the file's `__metadata__`."""
+    return _read_header(p, with_base=True, metadata=metadata)
 
 
 def read_tensor_bytes(p, h, base, key):
@@ -205,15 +206,23 @@ def module_name(module: str) -> tuple[int | None, str]:
     return None, module.removesuffix(".weight").rsplit(".", 1)[-1]
 
 
+def experts_out(shape) -> tuple[int, int]:
+    """(experts, out) of a VQ codes or scales shape, or of an affine weight's:
+    an expert stack is [E, OUT, *], a dense module (and a dense table, the
+    n-gram PLE tables) [OUT, *] -- one expert, the axis the dense fitter
+    writes as [1, OUT, *]."""
+    shape = tuple(int(x) for x in shape)
+    return (1, shape[0]) if len(shape) == 2 else shape[:2]
+
+
 def describe(p, h, base, module):
     """Everything provable about one module's fit from its header + codebook."""
     cb, codes, sc = (h[module + s] for s in VQ_SUFFIXES)
     K, d = cb["shape"]
     packed = codes["dtype"] == "U32"
-    # an expert stack is [E, OUT, ...]; a dense table (the n-gram PLE tables)
-    # is [OUT, ...], one "expert". Unpacked codes give IN exactly (one code
-    # per d inputs); packed ones only through the scales' groups.
-    E, OUT = codes["shape"][:2] if len(codes["shape"]) == 3 else (1, codes["shape"][0])
+    # Unpacked codes give IN exactly (one code per d inputs); packed ones
+    # only through the scales' groups.
+    E, OUT = experts_out(codes["shape"])
     IN = codes["shape"][-1] * d if not packed else sc["shape"][-1] * GSZ
     bits = math.ceil(math.log2(K))
     ident = hashlib.sha256()
@@ -351,13 +360,18 @@ def reindex(root):
     return recs
 
 
-def put(part_file, module, family, teacher, recipe=None, root=None):
+def put(part_file, module, family, teacher, recipe=None, root=None, store_as=None):
     """File one module's fit from `part_file` into the store and index it.
-    Called by every fitter right after it saves a fit. Returns the record."""
+    Called by every fitter right after it saves a fit. `store_as` files it
+    under another name than the part keys it by (a dense family's fits are
+    filed under the source checkpoint's spelling, whichever tool made them);
+    the bytes are the part's. Returns the record."""
     root = pathlib.Path(root) if root else roots()[0]
     root.mkdir(parents=True, exist_ok=True)
     h, base = read_header(part_file)
     rec = describe(part_file, h, base, module)
+    if store_as and store_as != module:
+        rec.update(module=store_as, source_module=module)
     rec.update(family=family, teacher=teacher, recipe=recipe,
                source={"file": str(part_file), "run_dir": pathlib.Path(part_file).parent.name,
                        "multi_module": len(modules_in(h)) > 1},
@@ -428,11 +442,17 @@ def file_fit(root, rec, move=False):
     src = pathlib.Path(rec["location"].split("#", 1)[0])
     if not dst.exists():
         h, base = read_header(src)
-        if len(modules_in(h)) == 1 and set(h) == {rec["module"] + s for s in VQ_SUFFIXES}:
+        # a fresh put() names the part's own key; a filed record's file is
+        # keyed as the record (re-filing into another root)
+        src_module = rec.get("source_module", rec["module"])
+        if src_module + ".codebook" not in h:
+            src_module = rec["module"]
+        if src_module == rec["module"] and len(modules_in(h)) == 1 and \
+                set(h) == {rec["module"] + s for s in VQ_SUFFIXES}:
             copy_atomic(src, dst)
         else:
             with atomic_path(dst) as tmp:     # the store is shared between boxes
-                _extract(src, h, base, rec["module"], tmp)
+                extract(src, h, base, src_module, tmp, as_module=rec["module"])
     h2, base2 = read_header(dst)
     again = describe(dst, h2, base2, rec["module"])
     if again["fit_id"] != rec["fit_id"]:
@@ -442,22 +462,29 @@ def file_fit(root, rec, move=False):
     with open(dst, "rb") as f:
         for blk in iter(lambda: f.read(1 << 24), b""):
             full.update(blk)
+    rec = {k: v for k, v in rec.items() if k != "source_module"}   # dst is keyed as rec
     rec = {**rec, "location": str(dst), "sha256": full.hexdigest(),
            "filed": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
     write_text_atomic(rp.with_suffix(".json"), json.dumps(rec, indent=1, sort_keys=True))
     return rec
 
 
-def _extract(src, h, base, module, out):
-    """Byte-exact slice of one module's three tensors into a new file."""
-    keys = [module + s for s in VQ_SUFFIXES]
+def extract(src, h, base, module, out, as_module=None):
+    """Byte-exact slice of one module's three tensors into a new file, keyed
+    `as_module` when given: a rename edits the header, never the tensor
+    bytes, so nothing is evaluated (no lazy read to land on a GPU stream).
+    A `__metadata__` in `h` (read_header(metadata=True)) is carried over."""
+    new = as_module or module
     hdr, off, blobs = {}, 0, []
+    if "__metadata__" in h:
+        hdr["__metadata__"] = h["__metadata__"]
     with open(src, "rb") as f:
-        for k in keys:
+        for s in VQ_SUFFIXES:
+            k = module + s
             a, b = h[k]["data_offsets"]
             f.seek(base + a)
             blobs.append(f.read(b - a))
-            hdr[k] = {"dtype": h[k]["dtype"], "shape": h[k]["shape"],
+            hdr[new + s] = {"dtype": h[k]["dtype"], "shape": h[k]["shape"],
                       "data_offsets": [off, off + (b - a)]}
             off += b - a
     hj = json.dumps(hdr, separators=(",", ":")).encode()

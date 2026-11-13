@@ -109,11 +109,20 @@ def _check_geo_build_pool(ctx):
     check("--pool reuses the stored fit (no refit) and rebuilds byte-identical",
           r3["origin"] == "reuse" and r3["source_origin"]["origin"] == "store"
           and same, f"origin={r3['origin']}")
+    # strict first: the refit below files a tail-weighted fit a rerun would pool
+    p5 = _geo_build(ctx, ctx.tmp / "geo-out5", "--pool", "--pool-strict",
+                    "--tail-weight-pow", "1.0")
+    check("--pool-strict refuses to refit beside a fit of ANOTHER recipe",
+          p5.returncode != 0 and "--pool-strict" in p5.stdout + p5.stderr)
     out4 = ctx.tmp / "geo-out4"
     _geo_build(ctx, out4, "--pool", "--tail-weight-pow", "1.0")
     r4 = read_json(out4 / "vqlab_provenance.json")["modules"][g["module"]]
-    check("--pool never reuses a fit of ANOTHER recipe (plain fit, tail-weighted build)",
+    check("--pool never reuses a fit of ANOTHER recipe: it refits (plain fit, tail-weighted build)",
           r4["origin"] == "fit", f"origin={r4['origin']}")
+    beside = r4.get("refit_beside_other_recipe") or {}
+    check("...and records the refit beside it, with the keys the recipes differ on",
+          bool(beside) and all("tail_weight_pow" in keys for keys in beside.values()),
+          f"recorded={beside}")
 
 
 def _check_lineage_and_verify(ctx):

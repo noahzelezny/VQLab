@@ -105,7 +105,7 @@ def check_additive(ctx):
     mx.set_default_device(mx.cpu)
     try:
         from vqlab.fit import fit_additive as _av
-        from vqlab.fit import geo_build as _gb
+        from vqlab.fit import recipe as _recipe
         _W = mx.array(_np2.random.default_rng(0).standard_normal((2, 32, 256)).astype(_np2.float32))
         with contextlib.redirect_stdout(io.StringIO()):
             _cb, _codes, _sc, (_C1, _C2, _I, _J) = _av.fit_module_additive(
@@ -115,7 +115,7 @@ def check_additive(ctx):
                   _np2.array(_cb)[_I * 8 + _J].view(_np2.uint16),
                   (_C1[_I] + _C2[_J]).astype(_np2.float16).view(_np2.uint16)))
         check("fit-additive's recipe says additive and carries every RECIPE_KEY (never pooled as k-means)",
-              _av.method()["init"].startswith("additive") and set(_gb.RECIPE_KEYS) <= set(_av.method()))
+              _av.method()["init"].startswith("additive") and set(_recipe.RECIPE_KEYS) <= set(_av.method()))
     finally:
         mx.set_default_device(_dev)
 

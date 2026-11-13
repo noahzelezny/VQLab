@@ -18,7 +18,7 @@ import shutil
 import mlx.core as mx
 import numpy as np
 
-from vqlab.runtime import vq_pack
+from vqlab.core.artifacts import codepack
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.core.artifacts.artifact import (
     Artifact,
@@ -27,11 +27,11 @@ from vqlab.core.artifacts.artifact import (
     write_index,
 )
 
-def _packs(meta):
-    """Would the loop below pack this module? (decided from config alone)"""
-    return (not meta.get("pack_bits") and (meta["in"] // meta["dim"]) % 32 == 0
-            and int(meta["k"] - 1).bit_length() % 8 != 0)
-
+def _pack_bits(meta: dict) -> int:
+    """The width the loop below packs this module to (0: left as is), decided
+    from its config entry by codepack.pack_bits_for, the one packing rule."""
+    return 0 if meta.get("pack_bits") else codepack.pack_bits_for(
+        meta["k"], meta["in"] // meta["dim"])
 
 
 def main(argv=None) -> int:
@@ -46,7 +46,12 @@ def main(argv=None) -> int:
 
 
 
-    if not any(_packs(m) for m in list(vq_l.values()) + list(vq_e.values())):
+    odd = sorted(m for m, e in {**vq_l, **vq_e}.items() if e["k"] & (e["k"] - 1))
+    if odd:
+        raise SystemExit(f"REFUSED: {len(odd)} module(s) in {SRC} have a K that is not a "
+                         f"power of two (e.g. {odd[0]}); the packer stores log2(K)-bit "
+                         "codes. Nothing written")
+    if not any(_pack_bits(m) for m in list(vq_l.values()) + list(vq_e.values())):
         raise SystemExit(f"REFUSED: nothing in {SRC} to pack (no vq_linear/vq_embed module, "
                          "or every one is already packed, byte-aligned or NSUB-unaligned); "
                          "nothing written")
@@ -76,18 +81,15 @@ def main(argv=None) -> int:
             meta = vq_l.get(m) or vq_e.get(m)
             if meta.get("pack_bits"):
                 continue                      # already packed: never pack twice
-            K = meta["k"]
-            bits = int(K - 1).bit_length()
             nsub = meta["in"] // meta["dim"]
             if nsub % 32:
                 print(f"  SKIP {m}: NSUB={nsub} not %32");  skipped += 1
                 continue
-            if bits % 8 == 0:
-                # byte-aligned: packing saves zero bytes and costs bit-field
-                # extraction at decode (E70-era finding on the 397B). Copy through.
+            # byte-aligned codes are copied through (codepack's rules)
+            packed, bits = codepack.pack_codes(m, np.array(data[k])[None], meta["k"])
+            if not bits:
                 continue
-            codes = np.array(data[k]).astype(np.uint16)
-            data[k] = mx.array(vq_pack.pack(codes[None], bits)[0])
+            data[k] = packed[0]
             meta["pack_bits"] = bits
             packed_n += 1
         shard_no += 1

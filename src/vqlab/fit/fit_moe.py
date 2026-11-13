@@ -48,6 +48,7 @@ import mlx.core as mx
 
 from vqlab import _layout
 from vqlab.family.registry import FAMILY  # shared registry (family/registry.py)
+from vqlab.fit.recipe import fitter_recipe
 from vqlab.core.source import expert_src  # shared source-layout loader (incl. unfused)
 from vqlab.core.artifacts import codepack  # --pack: the same packing rule as `vqlab pack`
 from vqlab.core.artifacts.artifact import Artifact, read_header
@@ -361,14 +362,16 @@ def main(argv=None) -> int:
     # Records (docs/PROVENANCE.md): every fit is filed in the fit store with this
     # recipe, and the artifact gets a build record at the end.
     TEACHER = fitstore.teacher_slug(SRC)
-    METHOD = {"init": args.init, "lloyd_iters": args.iters, "sample_rows": args.sample,
-              "scales": "max-abs per group", "alternation": False, "group": args.group,
-              "tail_weight_pow": args.tail_weight_pow,
-              "tail_weight_from": args.tail_weight_from,
+    # The fitter settings in the shared recipe vocabulary (fit/recipe.py), so
+    # geo-build --pool can tell whether a fit-moe fit is its recipe.
+    METHOD = {**fitter_recipe(init=args.init, lloyd_iters=args.iters,
+                              sample_rows=args.sample, group=args.group,
+                              alternation_rounds=0, scales="max-abs", seed=args.seed,
+                              rng="mx.random", tail_weight_pow=args.tail_weight_pow,
+                              tail_weight_from=args.tail_weight_from),
               "tail_from": args.tail_from, "tail_geom": args.tail_geom,
               "geom": args.geom, "dim": args.dim, "k": args.k,
-              "relerr_abort": args.relerr_abort, "max_refit": args.max_refit,
-              "seed": args.seed if args.seed >= 0 else "unseeded", "rng": "mx.random"}
+              "relerr_abort": args.relerr_abort, "max_refit": args.max_refit}
     RECIPE = {"origin": "fit", "tool": "fit-moe", "run_id": os.environ.get("VQLAB_RUN_ID"),
               "commit": provenance.code_state()["commit"], "fitter": METHOD}
     SHIP = pathlib.Path(args.ship_to) if args.ship_to else None

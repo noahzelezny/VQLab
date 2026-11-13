@@ -43,6 +43,7 @@ import mlx.core as mx
 
 from vqlab.fit import geo_build as gb  # reuse the helpers; never copy them
 from vqlab.fit.geo_build import GSZ, NFITG, ITERS_LLOYD, _assign, _kmeanspp, _lloyd, pack
+from vqlab.fit.recipe import fitter_recipe
 from vqlab.util.fs import GIB, read_json, write_json
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.core.box import memory
@@ -146,17 +147,16 @@ def fit_module_additive(W, D, K1, K2, rng, rounds=ROUNDS, return_parts=False):
 
 
 def method(k1=128, k2=128, rounds=ROUNDS, seed=1234):
-    """Recipe dict under geo-build's RECIPE_KEYS (plus additive specifics)."""
-    return {"init": f"additive {k1}x{k2}: residual kmeans++ (pool 2^18) + Lloyd, "
-                    f"expanded to K{k1 * k2}",
-            "lloyd_iters": ITERS_LLOYD, "sample_groups": NFITG, "group": GSZ,
-            "alternation": True, "alternation_rounds": rounds,
-            "scales": "least-squares (F80/F81)",
-            "tail_weight_pow": 0.0, "tail_weight_from": 0,
+    """Recipe dict in the shared vocabulary (fit/recipe.py) plus additive
+    specifics; its init says "additive", so it never matches a k-means build."""
+    return {**fitter_recipe(
+                init=f"additive {k1}x{k2}: residual kmeans++ (pool 2^18) + Lloyd, "
+                     f"expanded to K{k1 * k2}",
+                lloyd_iters=ITERS_LLOYD, sample_groups=NFITG, group=GSZ,
+                alternation_rounds=rounds, scales="least-squares (F80/F81)", seed=seed,
+                rng="numpy default_rng, one stream across modules"),
             "additive": {"k1": k1, "k2": k2, "beam": BEAM,
-                         "assign": f"joint: top-{BEAM} C1 x all C2, exact error"},
-            "seed": seed if seed >= 0 else "unseeded",
-            "rng": "numpy default_rng, one stream across modules"}
+                         "assign": f"joint: top-{BEAM} C1 x all C2, exact error"}}
 
 
 def main():
