@@ -99,6 +99,11 @@ def status(qdir) -> int:
     eta = queue_eta.queue_eta(qdir, queues_dir())
     print(f"{s['name']}  {s['status']}{' (runner alive)' if alive else ''}  "
           f"@ {s['commit'][:10]}  {qdir}")
+    if s.get("waiting_on"):
+        names = ", ".join(pathlib.Path(w).name for w in s["waiting_on"])
+        print(f"  waiting on: {names} (no GPU lease held)")
+    if s.get("note"):
+        print(f"  {s['note']}")
     if s.get("reservation_override"):
         print(f"  ran over a reservation: {s['reservation_override']}")
     for i, r in enumerate(s["steps"]):
@@ -112,10 +117,11 @@ def status(qdir) -> int:
     return 0
 
 
-def wait(qdirs, timeout=None, poll=15.0) -> int:
+def wait(qdirs, timeout=None, poll=15.0, stop=None) -> int:
     """Block until every queue reaches a terminal state. A runner that died
     mid-queue is terminal too. Exit 0 only if every queue passed; 4 if any
-    failed/stopped/deferred/died; 2 on timeout."""
+    failed/stopped/deferred/died; 2 on timeout; 1 once `stop()` is true (a
+    runner waiting on its `after` queues was told to stop)."""
     qdirs = [pathlib.Path(q) for q in qdirs] or [latest()]
     t0, seen = time.time(), {}
     while True:
@@ -129,6 +135,8 @@ def wait(qdirs, timeout=None, poll=15.0) -> int:
                 seen[q] = st
         if all(v in TERMINAL + ("died",) for v in states.values()):
             return 0 if all(v == "passed" for v in states.values()) else 4
+        if stop is not None and stop():
+            return 1
         if timeout and time.time() - t0 > timeout:
             print(f"timed out after {timeout} s", flush=True)
             return 2

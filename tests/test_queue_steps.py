@@ -77,3 +77,17 @@ def test_a_train_preflight_names_its_real_out(tmp_path, monkeypatch):
 def test_paths_under_linux_mount_and_home_roots_are_pathlike():
     text = 'a = "/mnt/store/x.json"; b = "/home/u/run"'
     assert steps._PATHLIKE.findall(text) == ["/mnt/store/x.json", "/home/u/run"]
+
+
+def test_earlier_output_is_the_longest_output_a_path_lies_under():
+    outs = {"/V/build", "/V/build/pin"}
+    assert steps.earlier_output("/V/build/pin/config.json", outs) == "/V/build/pin"
+    assert steps.earlier_output("/V/build", outs) == "/V/build"
+    assert steps.earlier_output("/V/buildx", outs) is None
+
+
+def test_after_must_be_a_list_of_names():
+    st = {"name": "s", "cmd": "smoke", "args": ["--n", "1"], "preflight": {"skip": "x"}}
+    assert steps.validate({"steps": [dict(st)], "after": ["night-a", "/q/1-b"]}) == []
+    assert steps.validate({"steps": [dict(st)], "after": "night-a"}) == [
+        "after must be a list of queue dirs or queue names"]

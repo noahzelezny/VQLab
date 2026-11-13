@@ -18,6 +18,10 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   that held its pid (in-process or by `lab thermal-guard`, both in
   `core/box/thermal`'s pause log) are left out, logged, and recorded as the
   step's `thermal_pause_s`; a pause still in progress at the deadline (`thermal.held_now`) keeps it waiting. The credit is by pid: `cmd` steps get it, a `script` step whose vqlab runs in a child times out on wall time.
+  A queue's `after` (queue dirs or names, `files.resolve_after`) holds the
+  runner, claimed but without the GPU lease, until those queues pass
+  (`report.wait`, the same judgement as `queue wait`); any other end fails it
+  with a `note`. `waiting_on` and `note` show in `queue status` and Jobs.
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:
@@ -29,7 +33,8 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
 - `report.py` — `status` (with ETA), `list_queues`, `wait` (judged from
   state.json; a dead runner is terminal).
 - `remote.py` — `queue run --on BOX` (a box NAME or its hostname):
-  reservation, remote path READ check over ssh, fast-forward the box's clone,
+  reservation, remote path READ check over ssh (an input an earlier step
+  writes is not probed: `steps.earlier_output`, the rule preflight chains by), fast-forward the box's clone,
   launch detached there; `resume_on` resumes a queue dir there the same way
   (`--on BOX --resume QDIR`); `stop_on` stops such a queue over the same ssh path.
 - `eta.py` — ETAs from progress lines or past runs of the same step.

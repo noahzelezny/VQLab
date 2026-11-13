@@ -193,6 +193,16 @@ def test_run_on_refuses_before_launch(cfg, monkeypatch):
 
 
 
+def test_remote_paths_skip_inputs_an_earlier_step_writes(cfg):
+    out = str(cfg / "o" / "build")
+    q = {"steps": [{"name": "build", "cmd": "geo-build", "args": ["--out", out]},
+                   {"name": "pin", "cmd": "pin", "args": [out, "--out", str(cfg / "o" / "pin")]},
+                   {"name": "ls", "cmd": "kl-ladder", "args": ["--rung", f"r={out}/sub"]}]}
+    paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
+    assert out not in paths and f"{out}/sub" not in paths
+    assert str(cfg) in paths                  # the outputs' nearest existing ancestor
+
+
 def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):
     d = cfg / "q-boxb" / "night"
     d.mkdir(parents=True)

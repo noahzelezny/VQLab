@@ -107,3 +107,9 @@ def test_a_host_reservation_matches_in_any_case(tmp_path, monkeypatch):
     reserve.reserve(config.short_host().swapcase(), "someone", "+1h")
     assert reserve.get_by_host()["for"] == "someone"
     assert reserve.refusal("here") is not None
+
+
+def test_wait_returns_1_once_told_to_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(rq, "pid_cmdline", lambda pid: "python -m vqlab.cli queue run x")
+    d = _q(tmp_path, "r", "running", pid=os.getpid())
+    assert rq.wait([d], poll=0.01, stop=lambda: True) == 1

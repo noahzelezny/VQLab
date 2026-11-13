@@ -187,3 +187,42 @@ def test_a_step_held_by_a_pause_in_progress_does_not_time_out(monkeypatch):
     monkeypatch.setattr(runner.thermal, "held_now", lambda pid: checks.append(pid) or True)
     assert runner._wait_active(Proc(), 50, 0.0) == 0
     assert checks and set(checks) == {4242}
+
+
+def _after_case(tmp_path, monkeypatch, status):
+    monkeypatch.setenv("VQLAB_QUEUE_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "AFTER_POLL_S", 0.01)
+    alerted = []
+    monkeypatch.setattr(runner.alerts, "alert", lambda *a: alerted.append(a))
+    first = tmp_path / "1-a"
+    first.mkdir()
+    (first / "state.json").write_text(json.dumps({"name": "a", "status": status, "steps": []}))
+    me = tmp_path / "2-b"
+    me.mkdir()
+    state = {"name": "b", "status": "created", "steps": []}
+    return me, state, alerted
+
+
+def test_after_a_passed_queue_goes_on_and_clears_the_wait(tmp_path, monkeypatch):
+    me, state, alerted = _after_case(tmp_path, monkeypatch, "passed")
+    assert runner._wait_after(me, state, ["a"]) is None
+    assert state["status"] == "running" and state["pid"] == os.getpid()
+    assert "waiting_on" not in state and not alerted
+
+
+def test_after_a_failed_queue_fails_loudly(tmp_path, monkeypatch):
+    me, state, alerted = _after_case(tmp_path, monkeypatch, "failed")
+    assert runner._wait_after(me, state, ["a"]) == 4
+    saved = json.loads((me / "state.json").read_text())
+    assert saved["status"] == "failed" and "1-a ended failed" in saved["note"]
+    assert "pid" not in saved and alerted
+
+
+def test_after_a_stop_while_waiting_is_resumable(tmp_path, monkeypatch):
+    me, state, _ = _after_case(tmp_path, monkeypatch, "running")
+    (tmp_path / "1-a" / "state.json").write_text(json.dumps(
+        {"name": "a", "status": "running", "pid": os.getpid(), "steps": []}))
+    monkeypatch.setattr(runner.report, "pid_cmdline", lambda pid: "vqlab.cli queue run x")
+    monkeypatch.setitem(runner._stop, "flag", True)
+    assert runner._wait_after(me, state, ["a"]) == 1
+    assert json.loads((me / "state.json").read_text())["status"] == "stopped"

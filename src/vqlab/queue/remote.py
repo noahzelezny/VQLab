@@ -56,25 +56,31 @@ print(json.dumps([probe(p) for p in json.loads(sys.argv[1])]))
 
 def remote_paths(q, file, b, name, preflight=False) -> list[str]:
     """Every absolute path a queue names, as the box `name` will see it:
-    the queue file, the clone, config and queue dir, each step's input paths
-    and the nearest existing ancestor of each output."""
+    the queue file, the clone, config and queue dir, the queue dirs its
+    `after` names by path, each step's input paths (but not one an EARLIER
+    step writes, `steps.earlier_output`: it cannot exist yet) and the nearest
+    existing ancestor of each output."""
     out = [str(pathlib.Path(file).resolve()), b["repo"], b["config"],
            str(pathlib.Path(b["queue_dir"]).parent)]
+    out += [_config.expand(a, box=name) for a in q.get("after", []) if "/" in a]
+    made: set[str] = set()
     for st in q["steps"]:
-        arglists = [st.get("args", [])]
+        arglists, step_outs = [st.get("args", [])], []
         pf = st.get("preflight") or {}
         if preflight and "args" in pf:
             arglists.append(pf["args"])
         for args in arglists:
             ins, outs = _steps.path_args([_config.expand(str(a), box=name) for a in args],
                                         st.get("cmd"))
-            out += [p for p in ins if p.startswith("/")]
+            out += [p for p in ins if p.startswith("/") and _steps.earlier_output(p, made) is None]
+            step_outs += [o.rstrip("/") for o in outs]
             for o in outs:
                 if o.startswith("/"):
                     a = pathlib.Path(o).parent
                     while not a.exists() and a != a.parent:
                         a = a.parent
                     out.append(str(a))
+        made.update(step_outs)
     return list(dict.fromkeys(out))
 
 
