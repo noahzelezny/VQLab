@@ -11,6 +11,11 @@ Per layer, two numbers:
   traj_rel   ||h_s - h_t|| / ||h_t|| after layer i    (accumulated drift;
              a JUMP between consecutive layers marks a high-leverage layer)
 
+The headline ranking is `top_jump` (the JUMP in traj_rel). local_rel stays
+in each row as isolation damage, NOT a ranking signal: downstream layers
+launder isolated damage, and ranking by it lost to the jump on every corpus
+(F95).
+
 This is a RANKING instrument for allocation decisions (which layers earn
 bigger K), not a quality score: hidden-state norms are not output KL, and
 the verdict on any mixed build is still the referee + KL scorer.
@@ -271,6 +276,16 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args) -> list[di
     return rows
 
 
+def top_jump(rows: list[dict], n: int = 8) -> list[int]:
+    """The ranking: layers by the JUMP in traj_rel (traj_rel[k] -
+    traj_rel[k-1]; the first ranked layer against 0, since both arms enter
+    it with the same hidden state), largest first, top n. Never local_rel:
+    isolation damage is anti-signal for allocation (F95)."""
+    prev = [0.0] + [r["traj_rel"] for r in rows[:-1]]
+    jumps = [(r["traj_rel"] - p, r["layer"]) for r, p in zip(rows, prev, strict=True)]
+    return [layer for _, layer in sorted(jumps, key=lambda j: -j[0])[:n]]
+
+
 # model_type -> the family's setup and its runtime_load family. glm5_next:
 # loop validated on a tiny resident pair (see docstring). qwen3_5,
 # qwen3_5_moe, deepseek_v4: on tiny random models an identical student reads
@@ -360,11 +375,10 @@ def main():
         ids = [bos] + ids[: a.tokens]
 
     rows = walk(entry["setup"], teacher, student, ids, a)
-    ranked = sorted(rows, key=lambda r: -r["local_rel"])
-    rec = {"teacher": a.teacher, "student": str(sp), "corpus": a.corpus,
-           "tokens": len(ids) - 1, "start_layer": a.start_layer, "chunk": a.chunk,
-           "layers": rows, "top_local": [r["layer"] for r in ranked[:8]]}
-    print(json.dumps({"top_local": rec["top_local"],
+    rec = {"top_jump": top_jump(rows), "teacher": a.teacher, "student": str(sp),
+           "corpus": a.corpus, "tokens": len(ids) - 1, "start_layer": a.start_layer,
+           "chunk": a.chunk, "layers": rows}
+    print(json.dumps({"top_jump": rec["top_jump"],
                       "final_traj_rel": rows[-1]["traj_rel"]}), flush=True)
     if a.out:
         pathlib.Path(a.out).write_text(json.dumps(rec, indent=1))

@@ -61,6 +61,14 @@ def test_a_perturbed_layer_shows_its_jump_there(mt):
         assert [i for i, v in enumerate(local) if v > 0] == [k]
         assert all(v == 0.0 for v in traj[:k])
         assert traj[k] > 1e-3
+        assert layer_leverage.top_jump(rows)[0] == k
+
+
+def test_top_jump_ranks_by_the_rise_in_traj_rel_not_local_rel():
+    rows = [{"layer": 2, "local_rel": 0.9, "traj_rel": 0.05},   # first ranked: vs 0
+            {"layer": 3, "local_rel": 0.1, "traj_rel": 0.30},
+            {"layer": 4, "local_rel": 0.8, "traj_rel": 0.32}]
+    assert layer_leverage.top_jump(rows) == [3, 2, 4]
 
 
 def test_every_shipped_family_has_a_probe():
