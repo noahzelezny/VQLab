@@ -39,8 +39,8 @@ FIT = {
 def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     """Streamed deepseek_v4 scorer (DeepSeek-V4-Flash). Rule 5: see SCORERS.
 
-    LINE-MIRRORED against mlx_lm.models.deepseek_v4 (DeepseekV4Model.__call__
-    / Model.__call__), in the reference's order:
+    Follows the loaded mlx_lm.models.deepseek_v4 (knurlogic's copy;
+    DeepseekV4Model.__call__ / Model.__call__), in the reference's order:
       - embed_tokens, then BROADCAST h to (B, S, hc_mult, D) + mx.contiguous
         (hyper-connection bookend #1; the hc mixing itself lives inside each
         block's hc_attn / hc_ffn).
@@ -49,7 +49,13 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
         own ids slice -- a hidden-state-only loop would silently mis-route
         those layers.
       - after the stack: model.hc_head(h) (bookend #2: collapses hc), THEN
-        model.norm, then lm_head (never tied on this family).
+        model.norm, then the arch module's own head_logits (lm_head in
+        float32, weight and input, as the reference's ParallelHead; never
+        tied on this family), resolved from type(core).__module__ (III.13:
+        score with the copy that loaded). A bf16 lm_head applied and then
+        cast to float32 is not that head: on a tiny bf16 model it moved the
+        logits by up to 0.0055 with the trunk bit-identical, so this head
+        moves every deepseek_v4 number published before it.
     CHUNKED with each layer's own DeepseekV4Cache: the attention keeps a
     sliding window plus compressed / indexed long-range state, so the metric
     is chunk-dependent and must be measured the way generation computes it.
@@ -62,12 +68,23 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     compressor's and indexer's pooled state, so it computes exactly its
     one-row walk. The MTP stages are dropped in sanitize and never run.
 
-    Validated (rule 5) streamed vs a direct resident forward that walks the
-    same chunks with one shared cache list: bitwise at 2048 and 12288.
+    Proven (rule 5, tests/test_stream_score.py) on a tiny random model,
+    fp32 and bf16, at chunks 4, 5 and 8: one row's streamed walk equals
+    Model.__call__ over the same chunks with one cache list exactly, and
+    rows in one pass equal each row alone. The earlier "bitwise at 2048
+    and 12288" was measured with the bf16-then-cast head on both sides,
+    so it did not cover the head.
     """
+    import importlib
+
     from vqlab.core.source.mem_budget import row_logits, stream_rows
     lm = getattr(model, "language_model", model)
     core = lm.model
+    head_logits = getattr(importlib.import_module(type(core).__module__), "head_logits", None)
+    if head_logits is None:
+        raise SystemExit(f"FAIL: head_logits not found in {type(core).__module__}: the "
+                         "runtime's float32 head moved; update score_deepseek_v4 against "
+                         "the resolved module before scoring.")
     apply_variant(core)
     C = max(1, int(getattr(args, "chunk", 512) or 512))
     with mx.stream(mx.cpu):
@@ -89,7 +106,7 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     with mx.stream(mx.cpu):
         mx.eval(core.hc_head.parameters(), core.norm.parameters(),
                 lm.lm_head.parameters())
-    yield from row_logits(hs, C, lambda h: lm.lm_head(core.norm(core.hc_head(h))))
+    yield from row_logits(hs, C, lambda h: head_logits(lm.lm_head, core.norm(core.hc_head(h))))
 
 
 def embed(core, ids: mx.array) -> mx.array:

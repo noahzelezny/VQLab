@@ -930,6 +930,30 @@ def test_vendored_one_row_is_the_resident_chunked_forward(mt, chunk):
     assert np.array_equal(np.array(streamed), np.array(direct))
 
 
+@pytest.mark.parametrize("chunk", CHUNKS)
+def test_deepseek_v4_bf16_one_row_is_the_resident_chunked_forward(chunk):
+    """In bf16 the scorer's head is the model's own float32 head_logits,
+    not a bf16 lm_head cast up: exactly Model.__call__ over the same
+    chunks (a cast head differed by up to 0.0055 with the trunk equal)."""
+    from vqlab.family.deepseek_v4 import apply_variant
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_vendored_factory("deepseek_v4")
+
+    def bf16():
+        m = build()
+        m.set_dtype(mx.bfloat16)
+        return m
+    row = ROWS[3]
+    (streamed,) = stream_score.SCORERS["deepseek_v4"]["fn"](bf16(), [row], _args(chunk))
+    m = bf16()
+    apply_variant(m.model)
+    cache = m.make_cache()
+    ids = mx.array([row[:-1]])
+    direct = mx.concatenate([m(ids[:, s:s + chunk], cache=cache)[0].astype(mx.float32)
+                             for s in range(0, ids.shape[1], chunk)], axis=0)
+    assert np.array_equal(np.array(streamed), np.array(direct))
+
+
 @pytest.mark.parametrize("mt", VENDORED)
 def test_vendored_rows_from_with_check_rows_equals_one_row_passes(tmp_path, monkeypatch, mt):
     """--check-rows on glm5_next / deepseek_v4: the check passes and stamps
