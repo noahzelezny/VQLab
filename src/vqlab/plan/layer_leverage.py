@@ -53,6 +53,7 @@ from vqlab.core.box import memory
 from vqlab.core.source.mem_budget import eval_params_budgeted, qwen3_5_chunks
 from vqlab.family import deepseek_v4 as ds4
 from vqlab.family import model_loader as runtime_load
+from vqlab.plan import leverage_rank
 from vqlab.util.fs import GIB, read_json
 
 
@@ -178,6 +179,19 @@ def setup_deepseek_v4(model, ids, args, passes: int) -> Arm:
         lm, passes, lambda blk, c, h: ds4.block_chunks(blk, c, h, ids, args.chunk)))
 
 
+def _depth(t_core, s_core, start_layer: int) -> int:
+    """The layer count both models share, refused when they differ or when
+    --start-layer leaves no layer to rank."""
+    n = len(t_core.layers)
+    if len(s_core.layers) != n:
+        raise SystemExit(f"FAIL: layer count mismatch (teacher {n}, "
+                         f"student {len(s_core.layers)})")
+    if start_layer >= n:
+        raise SystemExit(f"FAIL: --start-layer {start_layer} leaves no layer "
+                         f"to rank (the model has {n}: 0..{n - 1})")
+    return n
+
+
 def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
          ) -> tuple[list[dict], float]:
     """(per-layer local_rel / traj_rel rows, start_rel) for one
@@ -196,10 +210,7 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
               f"(rel {start_rel:.2e}) — local numbers are still valid, "
               f"traj numbers include this offset.", flush=True)
 
-    n = len(t_core.layers)
-    if len(s_core.layers) != n:
-        raise SystemExit(f"FAIL: layer count mismatch (teacher {n}, "
-                         f"student {len(s_core.layers)})")
+    n = _depth(t_core, s_core, args.start_layer)
     for i in range(n):
         t_blk, s_blk = t_core.layers[i], s_core.layers[i]
         # SHARED PROLOGUE (--start-layer): run the front of the network on the
@@ -277,13 +288,11 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
 
 
 def top_jump(rows: list[dict], start_rel: float = 0.0, n: int = 8) -> list[int]:
-    """The ranking: layers by the JUMP in traj_rel (traj_rel[k] -
-    traj_rel[k-1]; the first ranked layer against start_rel, the drift it
-    received, so embedding drift is not charged to it), largest first, top n.
-    Never local_rel: isolation damage is anti-signal for allocation (F95)."""
-    prev = [start_rel] + [r["traj_rel"] for r in rows[:-1]]
-    jumps = [(r["traj_rel"] - p, r["layer"]) for r, p in zip(rows, prev, strict=True)]
-    return [layer for _, layer in sorted(jumps, key=lambda j: -j[0])[:n]]
+    """The headline ranking, top n: leverage_rank's rule (the JUMP in
+    traj_rel, the first ranked layer against start_rel), the one alloc-sweep
+    orders by."""
+    return leverage_rank.ranked(
+        leverage_rank.jumps({"layers": rows, "start_rel": start_rel}))[:n]
 
 
 # model_type -> the family's setup and its runtime_load family; "chunked":

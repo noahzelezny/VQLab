@@ -23,6 +23,7 @@ A recipe or geomap for `fit/`, and printed cost/value curves.
 - `family_profile.py`: `plan family-profile`: size up a teacher from its headers, before any fit
 - `init_sweep.py`: `plan probe-init`: on what fraction of tensors does ++ seeding sell the tail?
 - `layer_leverage.py`: `plan layer-leverage`: which layers' quantization damage matters most; one `setup` per family in PROBES (qwen4_exp, glm5_next, qwen3_5, qwen3_5_moe, deepseek_v4) over one shared walk; the cached families run at `--chunk` through the scorers' chunk loops (`mem_budget.qwen3_5_chunks`, `family/deepseek_v4.block_chunks`)
+- `leverage_rank.py`: the ranking rule (the JUMP in traj_rel, the first layer against the record's `start_rel`), mlx-free; layer-leverage's `top_jump` and alloc-sweep's `rank_layers` both order through it
 - `mtp_probe_qwen35.py`: `plan mtp-probe35`: MTP acceptance probe for qwen3_5 / qwen3_5_moe
 - `mtp_probe_qwen4_exp.py`: `plan mtp-probe`: MTP acceptance probe for qwen4_exp
 - `preflight_disk.py`: `plan preflight-disk`: refuse a build whose output volume lacks the space

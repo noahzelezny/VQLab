@@ -3,13 +3,15 @@ qwen3_5_moe, deepseek_v4, glm5_next, qwen4_exp): tiny random models, CPU.
 A student identical to its teacher drifts nowhere; a student with one
 perturbed layer shows local damage at that layer alone and its trajectory
 jumps there."""
+import json
+
 import mlx.core as mx
 import mlx.utils
 import pytest
 from test_stream_score import _tiny_factory, _tiny_qwen4_factory, _tiny_vendored_factory
 
 from vqlab.family import plugins
-from vqlab.plan import layer_leverage
+from vqlab.plan import alloc_sweep, layer_leverage
 
 FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4", "glm5_next", "qwen4_exp"]
 IDS = list(range(3, 24))          # 20 positions: five chunks of 4
@@ -81,6 +83,26 @@ def test_top_jump_measures_the_first_layer_against_the_embedding_drift():
     rows = [{"layer": 0, "local_rel": 0.0, "traj_rel": 0.21},
             {"layer": 1, "local_rel": 0.0, "traj_rel": 0.30}]
     assert layer_leverage.top_jump(rows, start_rel=0.2) == [1, 0]
+
+
+def test_alloc_sweep_orders_layers_as_the_headline_does(tmp_path):
+    rows = [{"layer": 0, "local_rel": 0.5, "traj_rel": 0.21},
+            {"layer": 1, "local_rel": 0.0, "traj_rel": 0.30},
+            {"layer": 2, "local_rel": 0.1, "traj_rel": 0.32}]
+    path = tmp_path / "probe.json"
+    path.write_text(json.dumps({"layers": rows, "start_rel": 0.2}))
+    order, _ = alloc_sweep.rank_layers([str(path)])
+    assert order == layer_leverage.top_jump(rows, start_rel=0.2) == [1, 2, 0]
+
+
+def test_a_start_layer_past_the_last_layer_is_refused():
+    mx.set_default_device(mx.cpu)
+    build = _builder("qwen3_5")
+    args = _args()
+    args.start_layer = len(_layers(build()))
+    with pytest.raises(SystemExit, match="leaves no layer to rank"):
+        layer_leverage.walk(layer_leverage.PROBES["qwen3_5"]["setup"], build(), build(),
+                            IDS, args)
 
 
 # gemma4 is a shipped family plugin with no layer-leverage probe yet (no

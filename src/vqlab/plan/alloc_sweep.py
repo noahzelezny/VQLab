@@ -50,6 +50,7 @@ import subprocess
 import sys
 
 from vqlab import _layout
+from vqlab.plan import leverage_rank
 from vqlab.util.fs import read_json, write_json
 
 REF = str(_layout.PKG / "score" / "referee")
@@ -58,16 +59,14 @@ GSZ = 64
 
 
 def rank_layers(paths):
-    """Average the drift-JUMP ranking across one or more leverage maps."""
+    """Average the drift-JUMP ranking (leverage_rank.jumps, the rule
+    layer-leverage's top_jump uses) across one or more leverage maps."""
     acc = {}
     for p in paths:
-        r = read_json(p)
-        rows = r.get("layers", r) if isinstance(r, dict) else r
-        tr = {x["layer"]: x["traj_rel"] for x in rows}
-        for L in tr:
-            acc.setdefault(L, []).append(tr[L] - tr.get(L - 1, 0.0))
+        for L, j in leverage_rank.jumps(read_json(p)).items():
+            acc.setdefault(L, []).append(j)
     mean = {L: sum(v) / len(v) for L, v in acc.items()}
-    return [L for L, _ in sorted(mean.items(), key=lambda kv: -kv[1])], mean
+    return leverage_rank.ranked(mean), mean
 
 
 def module_bytes(E, OUT, IN, d, K):
