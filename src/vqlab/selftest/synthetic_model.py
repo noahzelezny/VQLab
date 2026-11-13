@@ -257,16 +257,27 @@ def tiny_moe_lm(seed: int = 0, layers: int = 3):
 def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
                         pack_bits: int = 0):
     """A copy of the MoE `teacher` whose expert stacks are VQSwitchLinear fits
-    of its weights (one shared codebook per stack, fit_dense_vq.fit_tensor
-    over the experts' rows; codes packed at `pack_bits` when given) ->
-    (student, its config's vq_modules entries)."""
-    from vqlab.fit.fit_dense_vq import fit_tensor
-    from vqlab.runtime import vq_pack
-    from vqlab.runtime.vq_switch import VQSwitchLinear
+    of its weights (`vq_switch_stacks`) -> (student, its config's vq_modules
+    entries)."""
     student = tiny_moe_lm(layers=len(teacher.model.layers))
     student.update(teacher.parameters())
+    return student, vq_switch_stacks(student, k, dim, group, pack_bits)
+
+
+def vq_switch_stacks(model, k: int = 16, dim: int = 2, group: int = 32,
+                     pack_bits: int = 0) -> dict:
+    """Replace, in place, every decoder layer's routed expert stacks
+    (`mlp.switch_mlp.<proj>`) by VQSwitchLinear fits of their weights (one
+    shared codebook per stack, fit_dense_vq.fit_tensor over the experts'
+    rows; codes packed at `pack_bits` when given) -> the config's
+    vq_modules entries, keyed by parameter path."""
+    from vqlab.fit.fit_dense_vq import fit_tensor
+    from vqlab.fit.vq_train import decoder_path, decoder_stack
+    from vqlab.runtime import vq_pack
+    from vqlab.runtime.vq_switch import VQSwitchLinear
+    prefix = decoder_path(model)
     entries = {}
-    for li, layer in enumerate(student.model.layers):
+    for li, layer in enumerate(decoder_stack(model).layers):
         for proj in PROJS:
             w = getattr(layer.mlp.switch_mlp, proj).weight
             e, out_d, in_d = w.shape
@@ -277,11 +288,11 @@ def tiny_vq_moe_student(teacher, k: int = 16, dim: int = 2, group: int = 32,
             setattr(layer.mlp.switch_mlp, proj, VQSwitchLinear(
                 stored, cb, scales.reshape(e, out_d, -1), group_size=group,
                 pack_bits=pack_bits, in_features=in_d if pack_bits else None))
-            entries[f"model.layers.{li}.mlp.switch_mlp.{proj}"] = {
+            entries[f"{prefix}.layers.{li}.mlp.switch_mlp.{proj}"] = {
                 "experts": e, "out": out_d, "in": in_d, "k": k, "dim": dim, "group": group,
                 "pack_bits": pack_bits}
-    mx.eval(student.parameters())
-    return student, entries
+    mx.eval(model.parameters())
+    return entries
 
 
 def tiny_hybrid_moe_lm(seed: int = 0, layers: int = 2, materialize: bool = True,

@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections.abc import Callable
+
+import mlx.core as mx
+from mlx import nn
 
 from vqlab.core.artifacts.artifact import Artifact, read_header, text_config
-from vqlab.family import FamilyPlugin, Parity
+from vqlab.family import FamilyPlugin, Parity, StageNeedsTokens
 from vqlab.util.fs import read_json
 
 _KEY = re.compile(r"^model\.layers\.(\d+)\.ple\.ple_embedding\.layer_multipliers$")
@@ -106,12 +110,73 @@ def ple_multiplier_check(model_dir, runtime: bool = True) -> list:
     return [(li, s[li], r.get(li)) for li in sorted(s) if s[li] != r.get(li)]
 
 
+def ple_contexts(core, ids: mx.array, chunk: int) -> list[mx.array] | None:
+    """One row's PLE n-gram context per `chunk`: the ctx_len ids
+    immediately before the chunk, EOS-padded at the start of the sequence
+    (None without PLE layers)."""
+    if not core.ple_layers:
+        return None
+    ctx = core.args.ngram_size - 1
+    eos = core.args.eos_token_id
+    eos = eos[0] if isinstance(eos, list) else eos
+    pad = mx.full((ids.shape[0], ctx), eos, ids.dtype)
+    hist = mx.concatenate([pad, ids], axis=1)
+    return [hist[:, s:s + ctx] for s in range(0, ids.shape[1], chunk)]
+
+
+def embed(core, ids: mx.array) -> mx.array:
+    """Token ids [B, S] -> the stack's input [B, S, hc * H]: the embedding
+    tiled into the `hc` hyper-connection residual streams."""
+    return mx.tile(core.embed_tokens(ids), (1, 1, core.hc))
+
+
+def head(model: nn.Module) -> tuple[Callable[[mx.array], mx.array], nn.Module]:
+    """(projection, owner): the output projection after
+    `hyper_connection_mixer`, lm_head or the tied embedding as a linear
+    (Model builds no lm_head when tied), and the module that holds its
+    weights."""
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        return model.model.embed_tokens.as_linear, model.model.embed_tokens
+    return lm_head, lm_head
+
+
+def stage_forward(model: nn.Module, lo: int, hi: int, with_head: bool, x: mx.array,
+                  tokens: mx.array | None) -> mx.array:
+    """Layers [lo, hi) of a qwen4_exp model on tokens `x` (lo == 0) or a
+    hidden, uncached, as one Model.__call__ on the text path computes them
+    (FamilyPlugin.stage_forward). The generic sliced re-entry cannot be
+    used: the stack tiles the embedding into `hc` residual streams (a later
+    stage's hidden is [B, S, hc * H], which re-entry would tile again), its
+    PLE layers read the token ids, which a hidden does not carry, and it has
+    no final `norm`: `hyper_connection_mixer` folds the streams back to H,
+    then the head. `tokens` are the batch's ids (`x` itself on the first
+    stage); StageNeedsTokens if a PLE layer in range has none."""
+    core = model.model
+    arch = type(core).__call__.__globals__
+    layers = core.layers[lo:hi]
+    if tokens is None and any(layer.ple is not None for layer in layers):
+        raise StageNeedsTokens(f"qwen4_exp layers [{lo}, {hi}) read the token ids (PLE) "
+                         "and none were given")
+    h = embed(core, x) if lo == 0 else x
+    mask = arch["create_attention_mask"](h, None)
+    conv_mask = arch["create_ssm_mask"](h, None)
+    ctx = ple_contexts(core, tokens, tokens.shape[1]) if tokens is not None else None
+    prev_ctx = ctx[0] if ctx else None
+    for layer in layers:
+        h = layer(h, core.rope, mask, conv_mask, None, None, tokens, prev_ctx)
+    if not with_head:
+        return h
+    return head(model)[0](core.hyper_connection_mixer(h))
+
+
 SPEC = FamilyPlugin(
     name="qwen4_exp",
     model_types=("qwen4_exp",),
     notes="Qwen3.8-Flash-Next; architecture from knurlogic (stock mlx-lm 0.32 has none)",
     reference="Qwen/Qwen3.8-Flash-Next modeling code; the checkpoint's own stored "
               "ple_embedding.layer_multipliers",
+    stage_forward=stage_forward,
     parity=(
         Parity(
             name="ple_hash_multipliers",

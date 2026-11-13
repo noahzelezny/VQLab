@@ -481,6 +481,58 @@ def test_chunked_scan_leaves_vector_gates_and_single_tokens_to_ops():
     assert calls == [(2, 9, 4, 8), (2, 1, 4)]
 
 
+def _offset_kernel(q, k, v, g, beta, state, mask=None):
+    """A stand-in for the runtime's Metal scan: ops' value, visibly moved."""
+    y, s = mlx_gd.gated_delta_ops(q, k, v, g, beta, state, mask)
+    return y + 1.0, s
+
+
+def test_a_kernel_scan_takes_the_kernel_value_and_the_chunked_gradient():
+    x = _inputs(70, vector=False, dk=vq_train.KERNEL_LANES)
+    y_k, s_k = _offset_kernel(*x.values())
+    y, s = vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel)(*x.values())
+    assert mx.array_equal(y, y_k) and mx.array_equal(s, s_k)
+
+    def grads(scan):
+        return mx.grad(lambda *a: sum(o.sum() for o in scan(*a)), argnums=tuple(range(6)))(
+            *x.values())
+    want = grads(vq_train.chunked_scan(mlx_gd.gated_delta_ops))
+    got = grads(vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel))
+    for name, w, gr in zip(x, want, got, strict=True):
+        assert mx.allclose(gr, w, rtol=1e-5, atol=1e-6), name
+
+
+def test_a_kernel_scan_leaves_a_dk_the_kernel_cannot_run_to_the_recurrence():
+    x = _inputs(70, vector=False)                       # dk 8: not whole lanes
+    y, _ = vq_train.chunked_scan(mlx_gd.gated_delta_ops, kernel=_offset_kernel)(*x.values())
+    assert mx.array_equal(y, SCAN(*x.values())[0])
+
+
+def test_kernel_valued_values_a_compiled_function_as_outside_a_transform():
+    rng = np.random.default_rng(3)
+    a = mx.array(rng.standard_normal((1, 64, 48)).astype(np.float32))
+    want = nn.softplus(a)
+    seen = {}
+
+    def loss(fn):
+        def f(x):
+            seen["y"] = fn(x)
+            return (seen["y"] * seen["y"]).sum()
+        return mx.grad(f)(a)
+    plain_grad = loss(nn.softplus)
+    grad = loss(vq_train.kernel_valued(nn.softplus, nn.softplus))
+    assert mx.array_equal(seen["y"], want)
+    assert mx.allclose(grad, plain_grad, rtol=1e-6)
+
+
+def test_train_graph_values_the_decay_gate_off_the_tracer_and_restores():
+    gate = mlx_gd.compute_g
+    model = _Wrap(_mlx_lm_linear_attention())
+    with vq_train.train_graph(model, checkpoint_layers=False):
+        assert mlx_gd.compute_g is not gate
+    assert mlx_gd.compute_g is gate
+
+
 class _Wrap(nn.Module):
     def __init__(self, layer):
         super().__init__()
@@ -1190,7 +1242,7 @@ def test_a_failed_swap_restores_what_train_graph_had_swapped(monkeypatch):
 
     def half(model, a, s):
         swaps = real(model, a, s)
-        return [*swaps, (spaces[0], "no_such_entry", lambda f: f)]     # KeyError mid-swap
+        return [*swaps, (spaces[0], "no_such_entry", lambda f: f, None)]     # KeyError mid-swap
     monkeypatch.setattr(vq_train, "_graph_swaps", half)
     with pytest.raises(KeyError), vq_train.train_graph(model, attn_chunk=8):
         pass
@@ -1764,3 +1816,226 @@ def test_teacher_tensor_unfused_stack_by_absolute_paths(tmp_path):
     gapped = {k: v for k, v in idx.items() if ".experts.1." not in k}
     with pytest.raises(vq_train.DistillError, match="do not read"):
         vq_train.teacher_tensor("/nonexistent-root", gapped, SWITCH, True)
+
+
+# ------------------------------------- the temporary index stop (qwen4_exp)
+def test_index_stopped_mx_stops_only_the_index_ops():
+    stopped = vq_train.IndexStoppedMx()
+    assert stopped.add is mx.add and stopped.float32 is mx.float32
+    x = mx.array(np.random.default_rng(0).standard_normal((3, 8)).astype(np.float32))
+    assert mx.array_equal(stopped.argpartition(x, 4, axis=-1),
+                          mx.argpartition(x, 4, axis=-1))
+
+    def top(x):
+        kept = stopped.argpartition(-x, 2, axis=-1)[:, :2]
+        return mx.take_along_axis(x, kept, -1).sum()
+    assert mx.grad(top)(x).sum().item() == 6.0       # one per kept entry, three rows
+
+
+def test_train_graph_swaps_the_arch_mx_and_restores_it():
+    model = sm.tiny_hybrid_moe_lm()
+    g = type(model).__call__.__globals__
+    with vq_train.train_graph(model):
+        assert isinstance(g["mx"], vq_train.IndexStoppedMx)
+    assert g["mx"] is mx
+
+
+@pytest.mark.xfail(strict=True, raises=ValueError,
+                   reason="knurlogic's qwen4_exp takes its MoE routing and QSA block "
+                   "top-k without stop_gradient; when this passes, drop IndexStoppedMx")
+def test_qwen4_exp_still_needs_the_index_stop():
+    from test_stream_score import _tiny_qwen4_factory
+    _, build, _ = _tiny_qwen4_factory()
+    model = build()
+    ids = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+
+    def loss(params):
+        model.update(params)
+        return model(ids).astype(mx.float32).sum()
+    mx.eval(mx.grad(loss)(model.trainable_parameters()))
+
+
+# ------------------------------------------ which kernel values the scan
+_CALLER_SRC = """
+import mlx.core as mx
+from mlx import nn
+
+def gated_delta_kernel(*a):
+    raise AssertionError("never called here")
+
+def compute_g_safe(A_log, a, dt_bias, lower_bound):
+    return a
+
+
+def gated_delta_update(q):
+    from mlx_lm.models.gated_delta import gated_delta_ops
+    return gated_delta_ops
+
+class Caller(nn.Module):
+    def __call__(self, x):
+        return gated_delta_update(x)
+"""
+
+
+def _vendored_caller():
+    """A model whose arch module vendors its own Metal scan and calls
+    mlx-lm's gated_delta inside its body, as glm5_next does knurlogic's
+    engine (`recurrence(..., metal=gated_delta_kernel)`)."""
+    import types
+    mod = types.ModuleType("fake_vendor.glm5_next")
+    exec(_CALLER_SRC, vars(mod))
+    return mod, mod.Caller()
+
+
+def test_the_scan_is_valued_by_the_callers_own_kernel_where_it_vendors_one():
+    mod, model = _vendored_caller()
+    (ns, kernel), = vq_train._recurrence_namespaces(model)
+    assert ns is vars(mlx_gd) and kernel is mod.gated_delta_kernel
+    plain = vq_train._recurrence_namespaces(_Wrap(_mlx_lm_linear_attention()))
+    assert all(k is ns.get(vq_train.RECURRENCE_KERNEL) for ns, k in plain)
+    assert any(ns is vars(mlx_gd) for ns, _ in plain)
+
+
+@pytest.mark.parametrize("metal", [True, False])
+def test_graph_swaps_hand_the_scan_its_kernel_only_on_metal(monkeypatch, metal):
+    seen = []
+    monkeypatch.setattr(vq_train, "_metal_gpu", lambda: metal)
+    monkeypatch.setattr(vq_train, "chunked_scan", lambda f, seg, k: seen.append(k))
+    for g, name, wrap, _ in vq_train._graph_swaps(_Wrap(_mlx_lm_linear_attention()), 0):
+        if name in vq_train.RECURRENCE_OPS:
+            wrap(g[name])
+    want = mlx_gd.gated_delta_kernel if metal else None
+    assert seen and all(k is want for k in seen)
+
+
+def test_graph_swaps_value_every_decay_gate_off_the_tracer():
+    _, model = _vendored_caller()
+    names = {n for g, n, _, _ in vq_train._graph_swaps(model, 0) if g is vars(mlx_gd)}
+    assert {"compute_g"} <= names
+    vendored = {n for g, n, _, _ in vq_train._graph_swaps(model, 0)
+                if g.get("__name__") == "fake_vendor.glm5_next"}
+    assert vendored == {"compute_g_safe"}   # glm5's gate; no index op, so no mx swap
+
+
+def test_kernel_valued_binds_a_non_array_argument():
+    """glm5's compute_g_safe(A_log, a, dt_bias, lower_bound) takes a float
+    bound: only the arrays are primals, value and gradient as unwrapped."""
+    from test_glm5_next_parity import L  # noqa: F401  (installs the arch)
+    gd = importlib.import_module("mlx_lm.models.glm5_next._mlx_vlm.models.gated_delta")
+    rng = np.random.default_rng(4)
+    A, a, dt = (mx.array(rng.standard_normal(s).astype(np.float32)) for s in ((4,), (2, 3, 4),
+                                                                              (4,)))
+    wrapped = vq_train.kernel_valued(gd.compute_g_safe, gd.compute_g_safe)
+    assert mx.array_equal(wrapped(A, a, dt, -5.0), gd.compute_g_safe(A, a, dt, -5.0))
+
+    def grads(fn):
+        return mx.grad(lambda A, a, dt: fn(A, a, dt, -5.0).sum(), argnums=(0, 1, 2))(A, a, dt)
+    for got, want in zip(grads(wrapped), grads(gd.compute_g_safe), strict=True):
+        assert mx.allclose(got, want, rtol=1e-5, atol=1e-7)
+
+
+def test_a_tiny_glm5_next_runs_forward_under_train_graph():
+    from test_glm5_next_parity import _model
+    with mx.stream(mx.cpu):
+        lm, _ = _model()
+        ids = mx.array([[1, 2, 3, 4, 5, 6]])
+        want = lm(ids).logits
+        with vq_train.train_graph(lm, checkpoint_layers=False):
+            got = lm(ids).logits
+        assert got.shape == want.shape and mx.allclose(got, want, rtol=1e-4, atol=1e-4).item()
+
+
+def test_index_stopped_mx_goes_only_where_code_reads_an_index_op():
+    import types
+    mod = types.ModuleType("fake_vendor.no_index")
+    exec("import mlx.core as mx\nfrom mlx import nn\n"
+         "class Plain(nn.Module):\n    def __call__(self, x):\n        return mx.exp(x)\n",
+         vars(mod))
+    assert not vq_train._names_index_ops(vars(mod))
+    assert any(vq_train._names_index_ops(g) for g in vq_train.class_globals(
+        vq_train.model_classes(sm.tiny_hybrid_moe_lm())))    # its router's argpartition
+    assert not any(n == "mx" for _, n, _, _ in vq_train._graph_swaps(mod.Plain(), 0))
+
+
+def test_two_models_of_one_arch_share_the_swaps_and_the_last_restores():
+    from mlx_lm.models import switch_layers
+    a, b = sm.tiny_hybrid_moe_lm(), sm.tiny_hybrid_moe_lm(seed=1)
+    sort, cls = switch_layers._gather_sort, vq_train._layer_classes(a)[0]
+    call = cls.__dict__.get("__call__")
+    with vq_train.train_graph(a):
+        inside = cls.__dict__["__call__"]
+        with vq_train.train_graph(b):
+            assert cls.__dict__["__call__"] is inside
+        assert cls.__dict__["__call__"] is inside      # b's close kept a's swaps
+        assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
+        with (pytest.raises(vq_train.DistillError, match="other chunking"),
+              vq_train.train_graph(b, attn_chunk=4)):
+            pass
+        assert switch_layers._gather_sort is vq_train.deterministic_gather_sort
+    assert switch_layers._gather_sort is sort and cls.__dict__.get("__call__") is call
+    assert not vq_train._HELD
+
+
+_KERNEL_CALLER_SRC = """
+from mlx_lm.models.gated_delta import gated_delta_ops
+
+def gated_delta_kernel(q, k, v, g, beta, state, mask=None):
+    y, s = gated_delta_ops(q, k, v, g, beta, state, mask)
+    return y + 1.0, s
+
+def gated_delta_update(q, k, v, g, beta, state):
+    return gated_delta_kernel(q, k, v, g, beta, state)
+"""
+
+
+def test_a_caller_that_runs_its_kernel_in_training_differentiates_on_metal(monkeypatch):
+    """glm5_next's gated_delta_update calls its kernel whatever the mode; on a
+    Metal GPU the graph swaps that kernel for one valued by it whose gradient
+    is the chunked recurrence's (CPU-simulated: the kernel is ops + 1)."""
+    import types
+    mod = types.ModuleType("fake_vendor.kernel_caller")
+    exec(_KERNEL_CALLER_SRC, vars(mod))
+    model = _Wrap(_mlx_lm_linear_attention())
+    monkeypatch.setattr(vq_train, "_recurrence_scope",
+                        lambda _m: {id(vars(mod)): (vars(mod), mod.gated_delta_kernel)})
+    for metal in (False, True):
+        monkeypatch.setattr(vq_train, "_metal_gpu", lambda m=metal: m)
+        swaps = [(g, w) for g, n, w, _ in vq_train._graph_swaps(model, 0)
+                 if n == vq_train.RECURRENCE_KERNEL]
+        assert len(swaps) == metal
+    (_, wrap), = swaps
+    kern = wrap(mod.gated_delta_kernel)
+    x = _inputs(70, vector=False, dk=vq_train.KERNEL_LANES)
+    assert mx.array_equal(kern(*x.values())[0], mod.gated_delta_kernel(*x.values())[0])
+
+    def grads(scan):
+        return mx.grad(lambda *a: sum(o.sum() for o in scan(*a)), argnums=tuple(range(6)))(
+            *x.values())
+    for w, gr in zip(grads(vq_train.chunked_scan(mlx_gd.gated_delta_ops)), grads(kern),
+                     strict=True):
+        assert mx.allclose(gr, w, rtol=1e-5, atol=1e-6)
+
+
+def test_a_numpy_index_op_does_not_take_the_mx_swap():
+    import types
+    mod = types.ModuleType("fake_vendor.np_sort")
+    exec("import mlx.core as mx\nimport numpy as np\nfrom mlx import nn\n"
+         "class Sorts(nn.Module):\n    def __call__(self, x):\n"
+         "        return mx.array(np.argsort(np.array(x)))\n", vars(mod))
+    assert not vq_train._names_index_ops(vars(mod))
+    exec("def top(x):\n    return mx.argpartition(x, 1)\n", vars(mod))
+    assert vq_train._names_index_ops(vars(mod))
+
+
+def test_hold_refuses_a_double_swap_and_another_kernel_on_a_shared_name():
+    ns = {"f": "orig"}
+    key = vq_train._hold(ns, "f", lambda _f: "wrapped", ((), "kernel-a"), opener=1)
+    with pytest.raises(vq_train.DistillError, match="twice in one open"):
+        vq_train._hold(ns, "f", lambda _f: "again", ((), "kernel-a"), opener=1)
+    with pytest.raises(vq_train.DistillError, match="another kernel"):
+        vq_train._hold(ns, "f", lambda _f: "other", ((), "kernel-b"), opener=2)
+    assert vq_train._hold(ns, "f", lambda _f: "joined", ((), "kernel-a"), opener=2) == key
+    vq_train._release(key, 1)
+    assert ns["f"] == "wrapped"
+    vq_train._release(key, 2)
+    assert ns["f"] == "orig" and key not in vq_train._HELD

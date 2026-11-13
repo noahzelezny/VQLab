@@ -30,6 +30,11 @@ import pathlib
 from typing import Callable, Optional
 
 
+class StageNeedsTokens(Exception):
+    """A family's stage forward (FamilyPlugin.stage_forward) was handed a
+    hidden without the batch's token ids, and a layer in its range reads them."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Parity:
     """One behaviour of the family's REFERENCE inference code that VQLab's
@@ -66,6 +71,11 @@ class FamilyPlugin:
     # module-name suffixes the body keeps full precision: a router error
     # changes which experts run, not just how precisely they run
     keep_fp: tuple = ("mlp.gate",)
+    # stage_forward(model, lo, hi, head, x, tokens) -> layers [lo, hi) of the
+    # decoder (embedding first when lo == 0, final norm and head after when
+    # `head`) on tokens / hidden `x`: for an arch the trainer's generic
+    # slice-and-re-enter stage (fit.pipeline_train.stage_forward) does not hold for
+    stage_forward: Callable | None = None
 
 
 _CACHE: dict = {}
@@ -103,6 +113,12 @@ def tokenizer_hook(model_type: str) -> Optional[Callable[[str], None]]:
         if model_type in (p.model_types or (p.name,)) and p.tokenizer_register:
             return p.tokenizer_register
     return None
+
+
+def stage_forward(model_type: str | None) -> Callable | None:
+    """The family's own stage forward (FamilyPlugin.stage_forward), else None."""
+    p = get(model_type) if model_type else None
+    return p.stage_forward if p else None
 
 
 def get(name: str) -> Optional[FamilyPlugin]:

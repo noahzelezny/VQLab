@@ -7,7 +7,7 @@ from typing import ClassVar
 import pytest
 
 from vqlab.commands import resolve, selftest_route
-from vqlab.fit import distill, selfgen
+from vqlab.fit import distill, selfgen, vq_train
 from vqlab.fit.vq_train import DistillError
 
 
@@ -1071,11 +1071,15 @@ def test_a_bucketed_train_run_through_the_command(tmp_path, monkeypatch):
             "--device", "cpu", "--parity-tokens", "4", "--batch-size", "4",
             "--eval-every", "4", "--no-canary-stop"]
     assert distill.main(argv) == 0
-    # each bucket's step tokens priced, then the parity forward's
-    assert seen == [8 * 4, 32 * 1, 4]
+    # each bucket's step tokens priced, then the parity forward's (priced
+    # past the widest fused gate any runtime bakes, capped at the 32-token row)
+    assert seen == [8 * 4, 32 * 1, 32]
     assert canary == [(1, 8)]          # the valid canary at the canary batch (1 row)
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
     assert rec["data"]["sizes"] == [8, 32] and rec["data"]["rows_per_step"] == [4, 1]
+    # no VQ module in this student: no fused gate, the graph's arm at 4 tokens
+    assert rec["parity"]["tokens"] == 4
+    assert rec["parity"]["arm"] == vq_train.ARM_GRAPH
     state = json.loads((run / distill_train.STATE).read_text())
     assert len(state["canary"][0][1]) == 1 and state["done"]
     with pytest.raises(SystemExit, match="clip"):
@@ -1168,7 +1172,9 @@ def test_parity_only_records_the_gate_under_each_chunk_flag(tmp_path, monkeypatc
     assert distill.main(argv) == 0
     assert [p.name for p in run.iterdir()] == [distill_train.RUN_JSON]
     rec = json.loads((run / distill_train.RUN_JSON).read_text())
+    # past the chunk; a LoRA-only student has no VQ module, so no fused gate
     assert rec["config"]["no_save"] is True and rec["parity"]["tokens"] == 7
+    assert rec["parity"]["arm"] == vq_train.ARM_GRAPH
     assert rec["parity"]["max_rel_diff"] <= rec["parity"]["tol"]
     with pytest.raises(SystemExit, match="no params to resume"):
         distill.main(argv)

@@ -475,13 +475,95 @@ def test_memory_estimate_scales_activations_by_shape_not_bytes():
     assert act(half) * 2 == pytest.approx(act(), abs=4)
 
 
+def test_the_fused_gates_count_a_moe_students_expert_pairs():
+    gates = vq_train.FusedGates(rows=96, pairs=4096)
+    assert gates.tokens() == 96 and gates.tokens(8) == 512
+    assert gates.tokens(64) == 96                     # the dense gate is the wider
+    assert T.parity_tokens(None, 16, 4096, gates.tokens(8)) == 513  # 513 x 8 > 4096
+    assert T.experts_per_token({"num_hidden_layers": 2}) == 0
+
+
+def _bundle_ns(**consts):
+    """A bundle's spliced runtime globals: its own baked gate constants."""
+    return {"VQ_FUSED_MAX_N": 512, "_LEGACY_FUSED_MAX_N": 4096, "_GEMMSEG_RTILE": 32,
+            "_GEMMSEG_PIPE": False, "_GEMMSEG_ACCS": True, **consts}
+
+
+def test_the_gate_reader_takes_a_bundles_own_constants():
+    assert vq_train.fused_gates([_bundle_ns()]).pairs == 512     # ACCS: short cutoff
+    assert vq_train.fused_gates([_bundle_ns(_GEMMSEG_ACCS=False)]).pairs == 4096
+    assert vq_train.fused_gates([_bundle_ns(_GEMMSEG_PIPE=True)]).pairs == 4096
+    assert vq_train.fused_gates([_bundle_ns()], flags=False).pairs == 4096
+    older = {"_DENSE_FUSED_MAX_N_PACKED": 96, "_DENSE_FUSED_MAX_N_PLAIN": 12}
+    assert vq_train.fused_gates([older]) == vq_train.FusedGates(96, 0)
+    gate = {"_fused_max_n": lambda pb, d: {2: 72, 4: 32}.get(d, 96) if pb else 12,
+            "_DENSE_FUSED_MAX_N_BY_D": {2: 72, 4: 32}}
+    assert vq_train.fused_gates([gate]).rows == 96
+
+
+def test_the_gate_reader_agrees_with_the_in_repo_runtime():
+    """The reader against the runtime's own gates: every dense geometry's
+    _fused_max_n, and vq_switch's dispatch at the reader's pair count."""
+    from vqlab.runtime import vq_dense, vq_switch
+    gates = vq_train.fused_gates([vars(vq_dense), vars(vq_switch)])
+    widest = max(vq_dense._fused_max_n(pb, d) for pb in (0, 1)
+                 for d in (0, *vq_dense._DENSE_FUSED_MAX_N_BY_D))
+    assert gates.rows == widest
+    switch, *_ = sm.tiny_vq_switch()
+
+    class Fused(Exception):
+        pass
+
+    def fused(*_a, **_kw):
+        raise Fused
+
+    def dispatches_fused(pairs):
+        x = mx.zeros((pairs, 1, 1, switch.input_dims), mx.float16)
+        idx = mx.zeros((pairs, 1), mx.uint32)
+        try:
+            switch(x, idx)
+        except Fused:
+            return True
+        except Exception:      # any later path is not the fused one
+            return False
+        return False
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(vq_switch, "_fused", fused)
+        mp.setattr(vq_switch, "_PREFILL_EXPAND", "")
+        assert dispatches_fused(gates.pairs) and not dispatches_fused(gates.pairs + 1)
+
+
+def test_the_parity_arm_follows_the_students_own_runtime(monkeypatch):
+    """A bundle's VQLinear whose module bakes a wider dense gate: the gate
+    is read from it, not from vqlab.runtime, and the recorded arm says so."""
+    from vqlab.runtime import vq_dense
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    ns = {"_fused_max_n": lambda _pb, _d: 400, "_DENSE_FUSED_MAX_N_BY_D": {},
+          "Base": vq_dense.VQLinear}
+    exec("def call(self, x):\n    return Base.__call__(self, x)", ns)
+    bundled = type("VQLinear", (vq_dense.VQLinear,), {"__call__": ns["call"]})
+    for _, m in student.named_modules():
+        if type(m) is vq_dense.VQLinear:
+            m.__class__ = bundled
+    tokens = np.zeros((1, 300), np.int32)
+    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
+    assert rep["tokens"] == 300 and rep["arm"] == vq_train.ARM_FUSED_DENSE
+    ns["_fused_max_n"] = lambda _pb, _d: 200
+    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
+    assert rep["tokens"] == 201 and rep["arm"] == vq_train.ARM_GRAPH
+
+
 def test_parity_gate_records_the_kl_beside_the_logit_diff():
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
     tokens = np.zeros((2, 64), np.int32)
-    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
-    assert rep["tokens"] == 16 and rep["tol"] == 1e-2 and rep["top_k"] == 8
+    rep = T.parity_gate(student, tokens, 8, 1e-2, 8, lambda *a: None)
+    # the tiny student's unpacked VQLinears fuse up to 12 rows: raised to 13
+    assert rep["tokens"] == 13 and rep["tol"] == 1e-2 and rep["top_k"] == 8
     assert rep["topk_kl_mnats"] == 0.0 and rep["max_rel_diff"] == 0.0
     assert rep["peak_bytes"] > 0               # parity's own, recorded apart
+    assert rep["arm"] == vq_train.ARM_GRAPH and set(rep["arms"]) == {vq_train.ARM_GRAPH}
+    short = T.parity_gate(student, tokens[:, :10], 8, 1e-2, 8, lambda *a: None)
+    assert short["tokens"] == 10 and short["arm"] == vq_train.ARM_FUSED_DENSE
     assert T.parity_gate(student, tokens, 0, 1e-2, 8, lambda *a: None) == {"skipped": True}
 
 
@@ -1054,23 +1136,30 @@ def test_a_segmented_scan_takes_back_its_whole_row_intermediates_from_the_estima
 
 def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
     student, _ = sm.tiny_vq_student(sm.tiny_lm())
-    tokens = np.zeros((1, 64), np.int32)
+    tokens = np.zeros((1, 300), np.int32)
     seen = []
     real = vq_train.parity
     monkeypatch.setattr(vq_train, "parity",
                         lambda m, t, k, a=0, s=0, ml=0: seen.append((t.shape[1], a, s))
                         or real(m, t, k, a, s, ml))
+    past_fused = max(vq_train.module_tokens(m, 0) for _, m in student.named_modules()
+                     if vq_train.is_vq_module(m)) + 1
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
     said = []
     rep = T.parity_gate(student, tokens, 4, 1e-2, 8, said.append, cfg)
-    assert seen == [(21, 8, 20)] and rep["tokens"] == 21 and rep["max_rel_diff"] <= 1e-2
-    assert any("parity on 21 tokens, not 4" in m and "attention 8, scan 20, MLP 0" in m
-               for m in said)
+    assert past_fused < 21 and seen == [(21, 8, 20)] and rep["tokens"] == 21
+    assert rep["arm"] == vq_train.ARM_GRAPH
+    assert rep["max_rel_diff"] <= 1e-2
+    assert any("parity on 21 tokens, not 4" in m
+               and "attention 8, scan 20, MLP 0" in m for m in said)
     T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
                   dataclasses.replace(cfg, attn_chunk=200, scan_chunk=0))
-    assert seen[-1] == (64, 200, 0)                  # capped at the row
+    assert seen[-1] == (201, 200, 0)                 # past the widest chunk
+    T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None,
+                  dataclasses.replace(cfg, attn_chunk=400, scan_chunk=0))
+    assert seen[-1] == (300, 400, 0)                 # capped at the row
     T.parity_gate(student, tokens, 4, 1e-2, 8, lambda *a: None)
-    assert seen[-1] == (4, 0, 0)
+    assert seen[-1] == (past_fused, 0, 0)
 
 
 def test_a_chunked_mlp_takes_back_its_whole_row_activations_from_the_estimate():
@@ -1146,7 +1235,11 @@ def test_the_parity_forward_is_priced_at_its_raised_tokens():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=1024)
     assert T.parity_tokens(cfg, 16, 4096) == 1025
     assert T.parity_tokens(cfg, 16, 512) == 512
-    assert T.parity_tokens(None, 16, 4096) == 16 and T.parity_tokens(cfg, 0, 4096) == 0
+    assert T.parity_tokens(None, 16, 4096, 96) == 97
+    assert T.parity_tokens(None, 16, 4096) == 16
+    assert T.parity_tokens(None, 16, 40, 96) == 40
+    assert T.parity_tokens(None, 512, 4096, 96) == 512
+    assert T.parity_tokens(cfg, 0, 4096) == 0
     assert T.parity_bytes(GIB, 0, 100) == 0
     got = T.parity_bytes(GIB, 2048, 248320)
     want = (T.memory_estimate(GIB, 2048, "resident")
@@ -1328,3 +1421,124 @@ def test_a_scheduled_run_resumes_bit_exact(tmp_path):
     T.train(student, tg, const, _cfg(4), [], lambda *_a: None)
     c = mx.load(str(const / T.FINAL))
     assert not all(mx.array_equal(a[k], c[k]).item() for k in a)
+
+
+# ------------------------------------- bundle-style runtimes: gates and arms
+_SWITCH_SRC = """
+from mlx import nn
+
+class VQSwitchLinear(nn.Module):
+    def __init__(self, book, scales, input_dims, pack_bits=0, skipzero=False):
+        super().__init__()
+        self.codebook, self.vq_scales = book, scales
+        self.input_dims, self.pack_bits, self.skipzero = input_dims, pack_bits, skipzero
+
+    def __call__(self, x):
+        return x
+"""
+
+
+def _bundle_switch(skipzero=False, **consts):
+    """A VQSwitchLinear as a bundle's model.py defines it, its module
+    baking `consts` over _bundle_ns's."""
+    ns = _bundle_ns(**consts)
+    exec(_SWITCH_SRC, ns)
+    book, scales = mx.zeros((16, 4)), mx.zeros((4, 8, 2))
+    return ns, ns["VQSwitchLinear"](book, scales, 128, 0, skipzero)
+
+
+@pytest.mark.parametrize(("consts", "arm"), [
+    ({}, vq_train.ARM_GRAPH),                                  # no gemmseg in this vintage
+    ({"gemmseg_fits": lambda *_a: True}, vq_train.ARM_GEMMSEG),
+    ({"gemmseg_fits": lambda *_a: True, "_FUSE_GATHER": False}, vq_train.ARM_GRAPH),
+    ({"gemmseg_fits": lambda *_a: False}, vq_train.ARM_GRAPH),
+    ({"gemmseg_fits": lambda *_a: True, "_PREFILL_EXPAND": "q8"}, "expand-q8"),
+    ({"_PREFILL_EXPAND": "q4"}, "expand-q4"),
+])
+def test_a_switch_modules_arm_is_its_own_runtimes_dispatch(consts, arm):
+    _, m = _bundle_switch(**consts)
+    assert vq_train.module_tokens(m, 8) == 64                  # 512 pairs, ACCS
+    assert vq_train.module_arm(m, 64, 8) == vq_train.ARM_FUSED_WALK
+    assert vq_train.module_arm(m, 65, 8) == arm
+
+
+def test_a_skip_zero_module_on_an_unproven_vintage_keeps_the_legacy_cutoff():
+    _, sz = _bundle_switch(skipzero=True)
+    assert vq_train.module_tokens(sz, 8) == 512                # 4096 pairs: the wide side
+    assert vq_train.module_arm(sz, 64, 8) == vq_train.ARM_FUSED_WALK
+    assert vq_train.module_arm(sz, 65, 8) == vq_train.ARM_VINTAGE  # 520 pairs: either
+    _, sz = _bundle_switch(skipzero=True, _PREFILL_EXPAND="q8")
+    assert vq_train.module_arm(sz, 513, 8) == vq_train.ARM_GRAPH   # expand skips row tables
+
+
+def test_a_skip_zero_module_on_the_newer_vintage_takes_the_short_cutoff():
+    """The F206 runtime (its gemmseg2 source carries the skip-zero ACCS
+    epilogue) fuses a skip-zero module only to VQ_FUSED_MAX_N."""
+    _, sz = _bundle_switch(skipzero=True, _SRC_GEMMSEG2=f"... {vq_train.SZ_ACCS_MARK} ...",
+                           gemmseg_fits=lambda *_a: True)
+    assert vq_train.module_tokens(sz, 8) == 64
+    assert vq_train.module_arm(sz, 65, 8) == vq_train.ARM_GEMMSEG
+    from vqlab.runtime import vq_switch
+    assert vq_train._sz_short_proven(vars(vq_switch))           # today's runtime is it
+
+
+def test_gemmseg1_is_named_under_fused_gemm_1():
+    _, m = _bundle_switch(gemmseg_fits=lambda *_a: True, _FUSED_GEMM_V2=False)
+    assert vq_train.module_arm(m, 65, 8) == vq_train.ARM_GEMMSEG1
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_dense_module_under_its_gate_fuses_only_where_dense_fits(fits):
+    ns = {"_fused_max_n": lambda _pb, _d: 32, "_DENSE_FUSED_MAX_N_BY_D": {},
+          "_resolve_kernel": lambda name: {"dense_fits": lambda *_a: fits}[name]}
+    exec("from mlx import nn\nclass VQLinear(nn.Module):\n    def __call__(self, x):\n"
+         "        return x\n", ns)
+    m = ns["VQLinear"]()
+    m.codebook, m.codes, m.vq_scales = mx.zeros((16, 2)), mx.zeros((8, 32)), mx.zeros((8, 2))
+    m.pack_bits = 0
+    want = vq_train.ARM_FUSED_DENSE if fits else vq_train.ARM_GRAPH
+    assert vq_train.module_arm(m, 32, 0) == want
+    assert vq_train.module_arm(m, 33, 0) == vq_train.ARM_GRAPH
+
+
+def test_a_staged_subclass_reads_its_bases_gates_through_the_mro():
+    ns, _ = _bundle_switch(_GEMMSEG_ACCS=False)
+    stage_ns = {"Base": ns["VQSwitchLinear"]}
+    exec("class VQStagedSwitchLinear(Base):\n    def __call__(self, x):\n        return x\n",
+         stage_ns)
+    m = stage_ns["VQStagedSwitchLinear"](mx.zeros((16, 4)), mx.zeros((4, 8, 2)), 128)
+    assert vq_train.module_tokens(m, 8) == 512
+
+
+def test_a_dense_runtime_without_a_gate_is_refused():
+    ns = {}
+    exec("from mlx import nn\nclass VQLinear(nn.Module):\n    def __call__(self, x):\n"
+         "        return x\n", ns)
+    m = ns["VQLinear"]()
+    m.codebook, m.pack_bits = mx.zeros((16, 2)), 0
+    with pytest.raises(DistillError, match="cannot tell which arm"):
+        vq_train.module_tokens(m, 0)
+
+
+class _Link:
+    """pipeline_train.Link's gather alone: the other rank's value fixed."""
+
+    def __init__(self, other: float) -> None:
+        self.other = other
+
+    def gather(self, value: float) -> list[float]:
+        return [value, self.other]
+
+
+def test_pipelined_ranks_agree_on_the_parity_tokens():
+    from vqlab.fit import pipeline_train
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    tokens = np.zeros((1, 300), np.int32)
+    seen = []
+
+    def measure(t, *_a):
+        seen.append(t.shape[1])
+        return vq_train.parity(student, t, 8)
+    T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None, None, measure,
+                  agree=pipeline_train.agreed_tokens(_Link(250)))
+    assert seen == [250]                                       # the other rank's larger n

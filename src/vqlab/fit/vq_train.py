@@ -158,9 +158,11 @@ loaded yet (`_recurrence_namespaces`: knurlogic's vendored arch reaches
 from __future__ import annotations
 
 import contextlib
+import dis
 import enum
 import functools
 import importlib
+import itertools
 import logging
 import re
 import sys
@@ -269,6 +271,197 @@ FUSED_ENTRIES = ("_fused", "_prefill", "_dense_fused", "_resolve_kernel", "wdec_
                  "_expand_weights", "_decode_chunk", "_gemmseg_prefill")
 
 
+# the runtime's fused gates, by the constants its module bakes: a dense
+# VQLinear's per-geometry row cutoff (or, before it, the packed / plain
+# constants), a VQSwitchLinear's (token, expert) pair cutoff
+DENSE_GATES = ("_fused_max_n", "_DENSE_FUSED_MAX_N_PACKED")
+SWITCH_GATE = "VQ_FUSED_MAX_N"
+# the arm each VQ module runs at a parity forward's N, named by the
+# runtime's own dispatch: the graph models ARM_GRAPH alone
+ARM_FUSED_DENSE = "fused-decode"      # vq_dense's fused kernel (N <= rows)
+ARM_FUSED_WALK = "fused-walk"         # vq_switch's _fused (N <= pairs)
+ARM_GEMMSEG = "gemmseg2"              # vq_switch's _prefill -> _gemmseg_prefill
+ARM_GEMMSEG1 = "gemmseg1"             # the same under VQ_MOE_FUSED_GEMM=1
+ARM_VINTAGE = "fused-walk-or-prefill (vintage)"  # a skip-zero band no constant settles
+ARM_EXPAND = "expand-"                # + VQ_PREFILL_EXPAND's mode: requantized gather
+ARM_GRAPH = "decode-gemm"             # decode the weights, then a GEMM
+
+
+class FusedGates(NamedTuple):
+    """The widest call a runtime still sends to a fused kernel: a dense
+    VQLinear's rows, a VQSwitchLinear's (token, expert) pairs (0: that
+    runtime is absent)."""
+    rows: int
+    pairs: int
+
+    def tokens(self, top_k: int = 0) -> int:
+        """The most tokens of a one-row batch at which some VQ module still
+        runs fused: the dense gate, and for a MoE student (`top_k` routed
+        experts per token) the expert gate over pairs."""
+        return max(self.rows, self.pairs // top_k if top_k else 0)
+
+
+def class_globals(classes: Iterable[type], mro: bool = False) -> list[dict]:
+    """The globals of the code that defines each class's __call__, once
+    each: where a class's own runtime names live (a bundle's model.py, not
+    vqlab.runtime). With `mro`, every class in its MRO that defines one
+    (VQStagedSwitchLinear's call is vq_stage's, its gates vq_switch's)."""
+    found: dict[int, dict] = {}
+    for cls in classes:
+        calls = ([c.__dict__["__call__"] for c in cls.__mro__ if "__call__" in c.__dict__]
+                 if mro else [cls.__call__])
+        for g in (c.__globals__ for c in calls if hasattr(c, "__globals__")):
+            found.setdefault(id(g), g)
+    return list(found.values())
+
+
+def model_classes(model: nn.Module,
+                  keep: Callable[[nn.Module], bool] = lambda _m: True) -> list[type]:
+    """The classes of the model's modules that `keep` keeps, once each."""
+    return list({type(m): None for _, m in model.named_modules() if keep(m)})
+
+
+def _dense_rows(g: Mapping, pack_bits: int, d: int) -> int:
+    """vq_dense's row cutoff for one geometry, by the module's own gate."""
+    gate = g.get("_fused_max_n")
+    if callable(gate):
+        return gate(pack_bits, d)
+    packed = g["_DENSE_FUSED_MAX_N_PACKED"]
+    return packed if pack_bits else g.get("_DENSE_FUSED_MAX_N_PLAIN", packed)
+
+
+# text of gemmseg2's skip-zero ACCS epilogue (its row-table scale lookup),
+# which arrived with the runtime that gave skip-zero modules the short
+# cutoff (F206): a namespace carrying it serves them under the same
+# condition as any module; one without it may be the older vintage, which
+# kept them on the legacy cutoff (`rt is None` in its condition)
+SZ_ACCS_MARK = "rowtbl[(size_t)e * OUT + oc]"
+
+
+def _sz_short_proven(g: Mapping) -> bool:
+    """Whether the runtime in `g` is the vintage whose short cutoff covers
+    skip-zero modules (SZ_ACCS_MARK in one of its kernel sources)."""
+    return any(isinstance(v, str) and SZ_ACCS_MARK in v for v in g.values())
+
+
+def _switch_cutoffs(g: Mapping, skipzero: bool = False, flags: bool = True
+                    ) -> tuple[int, int]:
+    """(pairs it surely fuses up to, pairs it may fuse up to) under
+    vq_switch's cutoff: VQ_FUSED_MAX_N, or the wider legacy cutoff unless
+    gemmseg2 runs with ACCS at RTILE 32 without PIPE (F205). For a skip-zero
+    module on a runtime that does not prove its vintage (`_sz_short_proven`)
+    the two differ: the newer one fuses to VQ_FUSED_MAX_N, the older to the
+    legacy cutoff. `flags` False: the legacy cutoff whatever the flags (a
+    price's bound)."""
+    short_n, legacy = g[SWITCH_GATE], g.get("_LEGACY_FUSED_MAX_N")
+    wide = short_n if legacy is None else max(short_n, legacy)
+    short = (flags and g.get("_GEMMSEG_ACCS", False)
+             and g.get("_GEMMSEG_RTILE") == 32 and not g.get("_GEMMSEG_PIPE", False))
+    if not short:
+        return wide, wide
+    if skipzero and not _sz_short_proven(g):
+        return short_n, wide
+    return short_n, short_n
+
+
+def _switch_pairs(g: Mapping, skipzero: bool = False, flags: bool = True) -> int:
+    """The pairs a token raise must clear: the wide end of `_switch_cutoffs`."""
+    return _switch_cutoffs(g, skipzero, flags)[1]
+
+
+def fused_gates(namespaces: Iterable[Mapping], flags: bool = True) -> FusedGates:
+    """FusedGates at their widest over every geometry the runtime code in
+    `namespaces` serves: the bound a price uses before any model loads
+    (`module_tokens` reads one loaded module's own)."""
+    rows = pairs = 0
+    for g in namespaces:
+        if any(n in g for n in DENSE_GATES):
+            rows = max(rows, *(_dense_rows(g, pb, d) for pb in (0, 1)
+                               for d in (0, *g.get("_DENSE_FUSED_MAX_N_BY_D", {}))))
+        if SWITCH_GATE in g:
+            pairs = max(pairs, _switch_pairs(g, flags=flags))
+    return FusedGates(rows, pairs)
+
+
+def _gate_globals(m: nn.Module, names: Sequence[str]) -> dict:
+    """The first namespace in the module's MRO that bakes one of `names`;
+    refused when none does: a gate the reader cannot see is not 0."""
+    for g in class_globals([type(m)], mro=True):
+        if any(n in g for n in names):
+            return g
+    raise DistillError(f"{type(m).__name__}: its runtime defines none of {', '.join(names)}, "
+                       "so the parity gate cannot tell which arm it runs")
+
+
+def _is_switch(m: nn.Module) -> bool:
+    return type(m).__name__ != "VQLinear"
+
+
+def _skipzero(m: nn.Module) -> bool:
+    return bool(getattr(m, "skipzero", False))
+
+
+def _dense_fits(g: Mapping, m: nn.Module) -> bool:
+    """vq_dense's `dense_fits` for module `m`'s shape, through the namespace's
+    own _resolve_kernel (a bundle's or a sibling vq_switch's); a namespace
+    without one (an older vintage) is taken to fit."""
+    resolve = g.get("_resolve_kernel")
+    if not callable(resolve):
+        return True
+    try:
+        fits = resolve("dense_fits")
+    except ImportError:
+        return True
+    book = m["codebook"]
+    d = int(book.shape[1])
+    IN = getattr(m, "_in_features", None) or int(m["codes"].shape[-1]) * d
+    return bool(fits(int(book.shape[0]), IN, IN // int(m["vq_scales"].shape[-1]), d))
+
+
+def module_tokens(m: nn.Module, top_k: int) -> int:
+    """The most tokens of a one-row batch at which VQ module `m` still runs
+    its fused kernel, by its own runtime's gate (`top_k`: routed experts
+    per token, for an expert stack)."""
+    d = int(m["codebook"].shape[1])
+    if not _is_switch(m):
+        return _dense_rows(_gate_globals(m, DENSE_GATES), m.pack_bits, d)
+    pairs = _switch_pairs(_gate_globals(m, (SWITCH_GATE,)), _skipzero(m))
+    return pairs // max(top_k, 1)
+
+
+def module_arm(m: nn.Module, tokens: int, top_k: int) -> str:
+    """The arm VQ module `m` runs at `tokens` positions of one row, as its
+    own runtime dispatches it. A dense VQLinear: its fused kernel under the
+    gate where `dense_fits`, else decode + GEMM. A VQSwitchLinear: _fused
+    under its cutoff (ARM_VINTAGE in the band a skip-zero module's runtime
+    vintage leaves open, `_switch_cutoffs`); above it _prefill takes a
+    requantized gather under VQ_PREFILL_EXPAND (not skip-zero), else
+    gemmseg2 (gemmseg1 under VQ_MOE_FUSED_GEMM=1) where gemmseg_fits on the
+    fused-gather form, else decode + GEMM."""
+    if not _is_switch(m):
+        g = _gate_globals(m, DENSE_GATES)
+        fused = (tokens <= _dense_rows(g, m.pack_bits, int(m["codebook"].shape[1]))
+                 and _dense_fits(g, m))
+        return ARM_FUSED_DENSE if fused else ARM_GRAPH
+    g = _gate_globals(m, (SWITCH_GATE,))
+    surely, maybe = _switch_cutoffs(g, _skipzero(m))
+    pairs = tokens * max(top_k, 1)
+    if pairs <= surely:
+        return ARM_FUSED_WALK
+    if pairs <= maybe:
+        return ARM_VINTAGE
+    expand = g.get("_PREFILL_EXPAND", "")
+    if expand and not _skipzero(m):
+        return ARM_EXPAND + expand
+    book, IN = m["codebook"], int(m.input_dims)
+    fits = g.get("gemmseg_fits")
+    if g.get("_FUSE_GATHER", True) and callable(fits) and fits(
+            int(book.shape[1]), int(book.shape[0]), IN // int(m["vq_scales"].shape[-1]),
+            m.pack_bits, IN):
+        return ARM_GEMMSEG if g.get("_FUSED_GEMM_V2", True) else ARM_GEMMSEG1
+    return ARM_GRAPH
+
+
 # linear attention's entry into the gated-delta scan, as the arch modules
 # name it (mlx-lm / mlx-vlm gated_delta_update, knurlogic's vendored
 # gated_delta), and the per-token ops paths behind it in the gated_delta
@@ -276,11 +469,38 @@ FUSED_ENTRIES = ("_fused", "_prefill", "_dense_fused", "_resolve_kernel", "wdec_
 # body (knurlogic's `from knurlogic.engine.gated_delta import recurrence`)
 RECURRENCE_CALLERS = ("gated_delta_update", "gated_delta")
 RECURRENCE_OPS = ("gated_delta_ops", "gated_delta_chunked", "ops")
+# the Metal scan the runtime runs in eval mode: the forward value the
+# training graph takes, so its logits are the runtime's. It is the CALLER
+# module's own where it defines one (knurlogic's glm5_next vendors its
+# gated_delta and hands its kernel to engine.gated_delta.recurrence as
+# `metal=`), else the scan module's (mlx-lm's, which knurlogic's engine
+# imports). A per-Dk gate (g [B, T, Hv, Dk]) never reaches it: chunked_scan
+# hands that to per_token, kernel or not. glm5_next calls gated_delta_update
+# without use_kernel=not training, so its runtime takes the kernel in
+# training mode too; the graph swaps the ops below it either way. Parity
+# measured on qwen3_5 / qwen4_exp; glm5_next has had no parity run of its own.
+RECURRENCE_KERNEL = "gated_delta_kernel"
+# the decay gates the callers compute before the scan, exp(-exp(A) *
+# softplus(a + dt)) and glm5's lower-bounded form: each an mx.compile'd
+# function, and a compiled function fed a tracer rounds differently from
+# the runtime's (1 fp32 ulp, measured on mlx 0.32.3), so the graph values
+# them on detached inputs (`kernel_valued`)
+RECURRENCE_GATES = ("compute_g", "compute_g_safe")
+# the kernel runs one SIMD group (32 lanes) per value row over Dk; the
+# runtime (mlx-lm gated_delta_update, knurlogic engine.gated_delta.recurrence)
+# takes it only on a Metal GPU and when Dk is a whole number of lanes
+KERNEL_LANES = 32
 # full attention's entry, as mlx-lm's arch modules import it from base
 ATTENTION_ENTRY = "scaled_dot_product_attention"
 # mlx-lm's routed-expert sort (switch_layers): its argsort ties and the
 # backward of its gather are run-to-run nondeterministic on the GPU
 GATHER_SORT = "_gather_sort"
+# the ops that make integer indices from a float (top-k routing, a block
+# top-k): their gather's VJP refuses an index that is a function of the
+# primals (mlx-lm takes them under stop_gradient; knurlogic 0.1.8's
+# qwen4_exp MoE router and QSA block top-k do not), so the graph reads the
+# arch module's `mx` through `IndexStoppedMx`
+INDEX_OPS = ("argpartition", "argsort", "argmax", "argmin")
 
 
 # a gate that underflowed to 0.0 has log -inf, whose decay ratios are NaN;
@@ -1554,8 +1774,8 @@ def _mlp_classes(model: nn.Module) -> list[type]:
 
 
 def vjp_primals(primals: mx.array | Sequence[mx.array]) -> list[mx.array]:
-    """A custom function's vjp primals as a list: MLX passes a lone primal
-    unwrapped, which is what a block with nothing trainable (a frozen
+    """A custom function's vjp primals (or cotangents) as a list: MLX passes
+    a lone one unwrapped, which is what a block with nothing trainable (a frozen
     decoder layer outside a --latent-layers band, a LoRA-attention run's
     MLP) has, and iterating that array would walk x's rows."""
     return list(primals) if isinstance(primals, (tuple, list)) else [primals]
@@ -1683,46 +1903,132 @@ def eager_layer(cls: type) -> None:
     cls.__call__ = call
 
 
-def _recurrence_namespaces(model: nn.Module) -> list[dict]:
-    """The globals of every gated_delta module the model's own code calls
-    into, found through its classes' __call__ globals rather than by
-    package: a bundle's arch may be registered under another package's
-    name (knurlogic's vendored qwen3_5 is `mlx_lm.models.qwen3_5`)."""
-    found: dict[int, dict] = {}
-    for g in {id(g): g for g in (type(m).__call__.__globals__
-                                 for _, m in model.named_modules())}.values():
+def _recurrence_scope(model: nn.Module) -> dict[int, tuple[dict, Callable | None]]:
+    """{id: (globals, kernel)} for every recurrence caller the model's own
+    code reaches (RECURRENCE_CALLERS, through its classes' __call__ globals
+    rather than by package: a bundle's arch may be registered under another
+    package's name, knurlogic's vendored qwen3_5 is `mlx_lm.models.qwen3_5`)
+    and every gated_delta module a caller defines it in or imports inside
+    its body. `kernel` is the Metal scan the runtime runs there
+    (RECURRENCE_KERNEL): the caller module's own if it defines one, else the
+    scan module's; the first caller to reach a module decides it."""
+    found: dict[int, tuple[dict, Callable | None]] = {}
+    for g in class_globals(model_classes(model)):
         for fn in (g[n] for n in RECURRENCE_CALLERS if hasattr(g.get(n), "__code__")):
-            found[id(fn.__globals__)] = fn.__globals__
+            own = fn.__globals__.get(RECURRENCE_KERNEL)
+            found.setdefault(id(fn.__globals__), (fn.__globals__, own))
             for mod in fn.__code__.co_names:
                 if mod.endswith("gated_delta") and "." in mod:
                     ns = vars(sys.modules.get(mod) or importlib.import_module(mod))
-                    found[id(ns)] = ns
-    return [g for g in found.values() if str(g.get("__name__", "")).endswith("gated_delta")]
+                    found.setdefault(id(ns), (ns, own if callable(own)
+                                              else ns.get(RECURRENCE_KERNEL)))
+    return found
 
 
-def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
-                 ) -> list[tuple[dict, str, Callable[[Callable], Callable]]]:
-    """(namespace, name, wrapper) for every function the training graph
-    replaces in the model's code: linear attention's per-token scans by
-    the chunked recurrence (segmented by `scan_chunk`), with `attn_chunk`
-    full attention by its query-chunked form, and mlx-lm's routed-expert
-    sort by its deterministic form (`deterministic_gather_sort`). A `scan_chunk`
-    on a model with linear attention whose scan it cannot find is refused:
-    the flag would silently do nothing."""
-    out = [(g, name, lambda f: chunked_scan(f, scan_chunk))
-           for g in _recurrence_namespaces(model)
-           for name in RECURRENCE_OPS if callable(g.get(name))]
+def _recurrence_namespaces(model: nn.Module) -> list[tuple[dict, Callable | None]]:
+    """The gated_delta modules of `_recurrence_scope` (where the scans
+    live), each with its kernel."""
+    return [(g, k) for g, k in _recurrence_scope(model).values()
+            if str(g.get("__name__", "")).endswith("gated_delta")]
+
+
+def _metal_gpu() -> bool:
+    """Whether the runtime would take its Metal scan here: a GPU default
+    device on a Metal back end."""
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+# (namespace, name, wrapper, tag): `tag` is what else the wrapper bakes in
+# beyond the run's chunking (the kernel a scan is valued by), so two opens
+# that would wrap one shared name differently are told apart
+Swap = tuple[dict, str, Callable[[Callable], Callable], object]
+
+
+def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0) -> list[Swap]:
+    """Every function the training graph replaces in the model's code:
+    linear attention's per-token scans by the chunked recurrence (segmented
+    by `scan_chunk`; valued on a Metal GPU by the kernel the runtime runs
+    there, `_recurrence_scope`), and on a Metal GPU each caller module's own
+    kernel by the same (a caller that runs it in training mode, glm5_next's
+    gated_delta_update without use_kernel=not training, then differentiates
+    through the chunked recurrence), its decay gates valued off the tracer
+    (RECURRENCE_GATES), with `attn_chunk` full attention by its
+    query-chunked form, mlx-lm's routed-expert sort by its deterministic
+    form (`deterministic_gather_sort`), and, as a TEMPORARY measure, the
+    `mx` of each model class module whose code reads an index op of
+    mlx.core by IndexStoppedMx (knurlogic 0.1.8's qwen4_exp takes its top-k
+    indices without stop_gradient; remove once it does, which
+    test_qwen4_exp_still_needs_the_index_stop flags). A `scan_chunk` on a
+    model with linear attention whose scan it cannot find is refused: the
+    flag would silently do nothing."""
+    gpu = _metal_gpu()
+    out: list[Swap] = [
+        (g, name, lambda f, k=k: chunked_scan(f, scan_chunk, k if gpu else None),
+         k if gpu else None)
+        for g, k in _recurrence_namespaces(model)
+        for name in RECURRENCE_OPS if callable(g.get(name))]
     if scan_chunk and not out and _has_linear_attention(model):
         raise DistillError("--scan-chunk: the model has linear attention but no gated-delta "
                            "scan the training graph can segment")
+    scope = list(_recurrence_scope(model).values())
+    if gpu:
+        out += [(g, RECURRENCE_KERNEL,
+                 lambda kern, ops=g[RECURRENCE_OPS[0]]: chunked_scan(ops, scan_chunk, kern),
+                 g[RECURRENCE_KERNEL])
+                for g, _ in scope
+                if callable(g.get(RECURRENCE_KERNEL)) and callable(g.get(RECURRENCE_OPS[0]))]
+    out += [(g, name, lambda f: kernel_valued(f, f), None)
+            for g, _ in scope for name in RECURRENCE_GATES if callable(g.get(name))]
     if attn_chunk:
-        out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
+        out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk), None)
                 for g in _attention_namespaces(model)]
-    out += [(g, GATHER_SORT, lambda _f: deterministic_gather_sort)
-            for g in {id(g): g for g in (type(m).__call__.__globals__
-                                         for _, m in model.named_modules())}.values()
-            if callable(g.get(GATHER_SORT))]
+    arch = class_globals(model_classes(model))
+    out += [(g, GATHER_SORT, lambda _f: deterministic_gather_sort, None)
+            for g in arch if callable(g.get(GATHER_SORT))]
+    out += [(g, "mx", lambda _f: IndexStoppedMx(), None)
+            for g in arch if g.get("mx") is mx and _names_index_ops(g)]
     return out
+
+
+def _reads_mx_index_op(code, g: Mapping) -> bool:
+    """Whether `code` (or code nested in it) takes an INDEX_OPS attribute
+    straight off a global bound to mlx.core (`mx.argpartition`, not
+    `np.argsort`)."""
+    ins = list(dis.get_instructions(code))
+    if any(a.opname == "LOAD_GLOBAL" and g.get(a.argval) is mx
+           and b.opname in ("LOAD_ATTR", "LOAD_METHOD") and b.argval in INDEX_OPS
+           for a, b in itertools.pairwise(ins)):
+        return True
+    return any(_reads_mx_index_op(c, g) for c in code.co_consts if hasattr(c, "co_code"))
+
+
+def _names_index_ops(g: Mapping) -> bool:
+    """Whether code defined in module `g` (its functions and its classes'
+    methods) reads an index op of mlx.core: the only modules IndexStoppedMx
+    is swapped into."""
+    here = g.get("__name__")
+    fns = [v for v in g.values() if getattr(v, "__globals__", None) is g]
+    fns += [f for c in g.values() if isinstance(c, type) and c.__module__ == here
+            for f in vars(c).values() if getattr(f, "__globals__", None) is g]
+    return any(_reads_mx_index_op(f.__code__, g) for f in fns if hasattr(f, "__code__"))
+
+
+class IndexStoppedMx:
+    """TEMPORARY (until knurlogic's qwen4_exp stops its own top-k indices):
+    mlx.core with every INDEX_OPS result under stop_gradient: the same
+    values (an integer index carries no gradient), so an arch that gathers
+    by a top-k of its own activations differentiates as mlx-lm's do. It
+    holds mlx.core itself: the swap replaces `mx` in every model class's
+    module, this one's included."""
+
+    def __init__(self) -> None:
+        self._mx = mx
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self._mx, name)
+        if name not in INDEX_OPS:
+            return attr
+        return lambda *a, **kw: self._mx.stop_gradient(attr(*a, **kw))
 
 
 def deterministic_gather_sort(x: mx.array, indices: mx.array
@@ -1762,9 +2068,8 @@ def _attention_namespaces(model: nn.Module) -> list[dict]:
     """The globals of every module class on the model whose code calls the
     attention entry by name (mlx-lm's `from .base import
     scaled_dot_product_attention`), once each."""
-    return list({id(g): g for g in (type(m).__call__.__globals__
-                                    for _, m in model.named_modules())
-                 if callable(g.get(ATTENTION_ENTRY))}.values())
+    return [g for g in class_globals(model_classes(model))
+            if callable(g.get(ATTENTION_ENTRY))]
 
 
 def _chunk_mask(mask, p: int, c: int, keys: int):
@@ -1812,7 +2117,8 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
     return call
 
 
-def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: int = 0
+def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: int = 0,
+                 kernel: Callable[..., tuple[mx.array, mx.array]] | None = None
                  ) -> Callable[..., tuple[mx.array, mx.array]]:
     """`per_token` (gated_delta_ops' signature: q, k [B, T, Hk, Dk], v
     [B, T, Hv, Dv], g, beta [B, T, Hv], state, mask) computed by the
@@ -1821,20 +2127,63 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: i
     throwaway product there, and padding is never scored). Per-Dk gates
     (g [B, T, Hv, Dk]), which the chunked core does not take, and single
     tokens stay on `per_token`. With `segment` (`--scan-chunk`), a longer
-    sequence is scanned a segment at a time (`segmented_scan`)."""
+    sequence is scanned a segment at a time (`segmented_scan`). With
+    `kernel` (the runtime's eval-mode scan, same signature as per_token),
+    the forward VALUE is the kernel's and only the gradient is the chunked
+    recurrence's (`kernel_valued`): the two are one function in different
+    fp32 summation orders, ~1 bf16 ulp apart per layer, and a 64-layer
+    hybrid (Qwen3.8-27B) amplifies that to a 3-15% logit gap, as large as
+    the runtime's own kernel-vs-ops gap, so the parity gate could not tell
+    a graph bug from it."""
     def scan(q, k, v, g, beta, state=None, mask=None):
         if g.shape != beta.shape or q.shape[1] == 1:
             return per_token(q, k, v, g, beta, state, mask)
         if state is None:
             b, _, _, dk = q.shape
             state = mx.zeros((b, *v.shape[-2:], dk), dtype=mx.float32)
-        lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
-        if 0 < segment < q.shape[1]:
-            y, s = segmented_scan(q, k, v, lg, beta, state, mask, segment)
-        else:
-            y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
-        return y.astype(q.dtype), s
+
+        def chunked(q, k, v, g, beta, state):
+            lg = mx.log(mx.maximum(g.astype(mx.float32), _GATE_FLOOR))
+            if 0 < segment < q.shape[1]:
+                y, s = segmented_scan(q, k, v, lg, beta, state, mask, segment)
+            else:
+                y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
+            return y.astype(q.dtype), s
+        if kernel is None or k.shape[-1] % KERNEL_LANES:
+            return chunked(q, k, v, g, beta, state)
+        return kernel_valued(lambda *a: kernel(*a, mask), chunked)(q, k, v, g, beta, state)
     return scan
+
+
+def kernel_valued(value: Callable[..., tuple[mx.array, ...]],
+                  differentiable: Callable[..., tuple[mx.array, ...]]
+                  ) -> Callable[..., tuple[mx.array, ...]]:
+    """One function whose outputs are `value`'s and whose vjp is
+    `differentiable`'s, recomputed from the primals: the same function
+    computed two ways, the runtime's value and a differentiable graph's
+    gradient. `value` runs on `detached` copies of the array arguments, so
+    it computes exactly what it computes outside a gradient transform (a
+    kernel with no vjp; an mx.compile'd function, which rounds differently
+    when fed a tracer). Only the array arguments are primals: any other
+    (glm5's compute_g_safe takes a float lower bound) is bound as given.
+    One output or a tuple of them."""
+    def call(*args):
+        slots = [i for i, a in enumerate(args) if isinstance(a, mx.array)]
+
+        def bound(fn, arrays):
+            full = list(args)
+            for i, a in zip(slots, arrays, strict=True):
+                full[i] = a
+            return fn(*full)
+        fn = mx.custom_function(lambda *a: bound(value, [detached(x) for x in a]))
+
+        @fn.vjp
+        def _backward(primals, cotangents, _outputs):
+            _, grads = mx.vjp(lambda *a: bound(differentiable, a), vjp_primals(primals),
+                              vjp_primals(cotangents))
+            return tuple(grads)
+        return fn(*(args[i] for i in slots))
+    return call
 
 
 def scan_segment(segment: int) -> int:
@@ -1903,6 +2252,69 @@ def segmented_scan(q: mx.array, k: mx.array, v: mx.array, lg: mx.array, beta: mx
 
 
 _OPEN: set[int] = set()     # models with a train_graph block open
+# (id(owner), name) -> [owner, original, the opens holding it (model ids),
+# what the wrapper was made under (the run's chunking and the swap's tag)]:
+# two models of one arch share its modules and classes, so a swap is made by
+# the first open, kept while any open holds it, restored by the last
+_HELD: dict[tuple[int, str], list] = {}
+_INHERITED = object()       # a class attribute it did not define (restored by deleting)
+
+
+def _own(owner: dict | type, name: str) -> object:
+    """owner's own `name`: a module's global, or what a class itself defines."""
+    return owner[name] if isinstance(owner, dict) else owner.__dict__.get(name, _INHERITED)
+
+
+def _put(owner: dict | type, name: str, value: object) -> None:
+    if isinstance(owner, dict):
+        owner[name] = value
+    elif value is _INHERITED:
+        delattr(owner, name)
+    else:
+        setattr(owner, name, value)
+
+
+def _hold(owner: dict | type, name: str, make: Callable[[object], object],
+          config: tuple, opener: int) -> tuple[int, str]:
+    """Swap owner's `name` for make(original), or join the swap another
+    open made under the same `config`. Refused: an open joining a swap it
+    already holds (one name swapped twice), and one under another config
+    (the first open's wrapper, its chunking or its kernel, would serve this
+    model silently)."""
+    key = (id(owner), name)
+    if key in _HELD:
+        held = _HELD[key]
+        if opener in held[2]:
+            raise DistillError(f"train_graph swapped {name} twice in one open")
+        if held[3] != config:
+            raise DistillError(f"train_graph is open on another model sharing {name} "
+                               f"under other chunking or another kernel ({held[3]} here, "
+                               f"{config} asked); close it first")
+        held[2].add(opener)
+        return key
+    orig = _own(owner, name)
+    _put(owner, name, make(orig if orig is not _INHERITED else getattr(owner, name)))
+    _HELD[key] = [owner, orig, {opener}, config]
+    return key
+
+
+def _release(key: tuple[int, str], opener: int) -> None:
+    """One open lets go of a swap; the last restores the original."""
+    held = _HELD[key]
+    held[2].discard(opener)
+    if held[2]:
+        return
+    _put(held[0], key[1], held[1])
+    del _HELD[key]
+
+
+def _eager(cls: type) -> Callable:
+    """`eager_layer`'s call for `cls`, without leaving it set."""
+    was = _own(cls, "__call__")
+    eager_layer(cls)
+    call = cls.__dict__["__call__"]
+    _put(cls, "__call__", was)
+    return call
 
 
 @contextlib.contextmanager
@@ -1910,7 +2322,8 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
                 attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
-    the chunked recurrence instead (over segments of `scan_chunk`
+    the chunked recurrence instead, valued by the runtime's Metal scan on
+    the GPU (`chunked_scan`; over segments of `scan_chunk`
     positions when set, `segmented_scan`), full attention runs over query chunks of
     `attn_chunk` when set (`chunked_attention`), each layer's MLP / MoE
     block over position chunks of `mlp_chunk` when set (`chunked_mlp`),
@@ -1923,45 +2336,43 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
     of the code that defines them: a bundle's runtime is its own module
     (loaded from model.py, not always registered in sys.modules), not
     vqlab.runtime. Not re-entrant: a nested block on the same model would
-    wrap the graph calls twice and restore them out of order, so it is
-    refused."""
+    wrap the graph calls twice, so it is refused. Blocks on two models of
+    one arch share its swaps (`_hold`): the first makes them, the last
+    restores them, and one under other chunking is refused."""
     if id(model) in _OPEN:
         raise DistillError("train_graph is already open on this model")
-    classes = {type(m) for _, m in model.named_modules() if type(m).__name__ in GRAPH_CALLS}
-    calls, entries = [], []
+    classes = model_classes(model, is_vq_module)
+    config = (checkpoint_layers, attn_chunk, scan_chunk, mlp_chunk)
+    held: list[tuple[int, str]] = []
     was_training = model.training
     _OPEN.add(id(model))
     try:
-        # inside the try: a swap that fails part-way restores those made
-        for g in {id(c.__call__.__globals__): c.__call__.__globals__
-                  for c in classes}.values():
+        # inside the try, one at a time: a swap that fails part-way
+        # releases those made
+        def take(owner: dict | type, name: str, make: Callable[[object], object],
+                 tag: object = None) -> None:
+            held.append(_hold(owner, name, make, (config, tag), id(model)))
+        for g in class_globals(classes, mro=True):
             for name in FUSED_ENTRIES:
                 if name in g:
-                    entries.append((g, name, g[name]))
-                    g[name] = _refuse(name)
-        for g, name, swap in _graph_swaps(model, attn_chunk, scan_chunk):
-            entries.append((g, name, g[name]))
-            g[name] = swap(g[name])
+                    take(g, name, lambda _f, n=name: _refuse(n))
+        for g, name, swap, tag in _graph_swaps(model, attn_chunk, scan_chunk):
+            take(g, name, swap, tag)
         model.train(True)
         for cls in classes:
-            calls.append((cls, cls.__call__))
-            cls.__call__ = GRAPH_CALLS[cls.__name__]
+            take(cls, "__call__", lambda _f, c=cls: GRAPH_CALLS[c.__name__])
         mlps = _mlp_classes(model) if mlp_chunk else []
         if mlp_chunk and not mlps:
             raise DistillError("--mlp-chunk: no decoder layer has an `mlp` block to chunk")
         for cls in mlps:
-            calls.append((cls, cls.__call__))
-            cls.__call__ = chunked_mlp(cls, mlp_chunk)
+            take(cls, "__call__", lambda _f, c=cls: chunked_mlp(c, mlp_chunk))
         for cls in _layer_classes(model) if checkpoint_layers else []:
-            calls.append((cls, cls.__call__))
-            eager_layer(cls)
+            take(cls, "__call__", lambda _f, c=cls: _eager(c))
         yield
     finally:
         _OPEN.discard(id(model))
-        for cls, call in reversed(calls):
-            cls.__call__ = call
-        for g, name, val in reversed(entries):
-            g[name] = val
+        for key in reversed(held):
+            _release(key, id(model))
         model.train(was_training)
 
 
