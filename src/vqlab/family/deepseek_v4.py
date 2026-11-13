@@ -68,7 +68,7 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     from vqlab.core.source.mem_budget import row_logits, stream_rows
     lm = getattr(model, "language_model", model)
     core = lm.model
-    _apply_variant(core)
+    apply_variant(core)
     C = max(1, int(getattr(args, "chunk", 512) or 512))
     with mx.stream(mx.cpu):
         mx.eval(core.embed_tokens.parameters())
@@ -122,7 +122,7 @@ def _variant():
     return None if os.environ.get("VQLAB_DS4_SHARED_CLAMP") == "0" else "shared-clamp"
 
 
-def _apply_variant(core):
+def apply_variant(core):
     if _variant() == "shared-clamp":
         lim = float(getattr(core.args, "swiglu_limit", 10.0) or 10.0)
         n = 0
@@ -157,7 +157,7 @@ PARITY = (
            "MoE.shared_experts = Expert(..., swiglu_limit=args.swiglu_limit) (model.py:682): "
            "the SHARED expert clamps like the routed ones",
            "mlx-lm builds shared_experts with swiglu_limit=0.0 (UNCLAMPED, F195); the scorer's "
-           "default variant sets it to swiglu_limit (_apply_variant). Serving through stock "
+           "default variant sets it to swiglu_limit (apply_variant). Serving through stock "
            "mlx-lm is still unclamped",
            "tests/test_ds4_shared_clamp.py::test_plugin_applies_and_stamps",
            probe="shared"),

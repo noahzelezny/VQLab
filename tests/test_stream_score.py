@@ -918,8 +918,8 @@ def test_vendored_one_row_is_the_resident_chunked_forward(mt, chunk):
     (streamed,) = stream_score.SCORERS[mt]["fn"](build(), [row], _args(chunk))
     m = build()
     if mt == "deepseek_v4":
-        from vqlab.family.deepseek_v4 import _apply_variant
-        _apply_variant(m.model)                    # the scorer's numerics variant
+        from vqlab.family.deepseek_v4 import apply_variant
+        apply_variant(m.model)                    # the scorer's numerics variant
 
     def logits(out):
         return getattr(out, "logits", out)[0].astype(mx.float32)

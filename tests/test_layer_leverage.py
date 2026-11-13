@@ -1,21 +1,25 @@
-"""layer-leverage on qwen3_5 (dense, vision-wrapped), qwen3_5_moe and
-deepseek_v4: tiny random models, CPU. A student identical to its teacher
-drifts nowhere; a student with one perturbed layer shows local damage at
-that layer alone and its trajectory jumps there."""
+"""layer-leverage on every probed family (qwen3_5 dense and vision-wrapped,
+qwen3_5_moe, deepseek_v4, glm5_next, qwen4_exp): tiny random models, CPU.
+A student identical to its teacher drifts nowhere; a student with one
+perturbed layer shows local damage at that layer alone and its trajectory
+jumps there."""
 import mlx.core as mx
 import mlx.utils
 import pytest
-from test_stream_score import _tiny_factory, _tiny_vendored_factory
+from test_stream_score import _tiny_factory, _tiny_qwen4_factory, _tiny_vendored_factory
 
+from vqlab.family import plugins
 from vqlab.plan import layer_leverage
 
-FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4"]
+FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4", "glm5_next", "qwen4_exp"]
 IDS = list(range(3, 24))          # 20 positions: five chunks of 4
 
 
 def _builder(mt):
-    if mt == "deepseek_v4":
+    if mt in ("deepseek_v4", "glm5_next"):
         return _tiny_vendored_factory(mt)[1]
+    if mt == "qwen4_exp":
+        return _tiny_qwen4_factory()[1]
     return _tiny_factory(moe=mt == "qwen3_5_moe")[1]
 
 
@@ -25,8 +29,10 @@ def _args():
 
 def _walk(mt, student):
     build = _builder(mt)
-    return layer_leverage.walk(layer_leverage.PROBES[mt]["setup"], build(),
-                               student(build), IDS, _args())
+    rows, start_rel = layer_leverage.walk(layer_leverage.PROBES[mt]["setup"], build(),
+                                          student(build), IDS, _args())
+    assert start_rel == 0.0               # embeddings are never perturbed here
+    return rows
 
 
 def _layers(m):
@@ -71,5 +77,17 @@ def test_top_jump_ranks_by_the_rise_in_traj_rel_not_local_rel():
     assert layer_leverage.top_jump(rows) == [3, 2, 4]
 
 
-def test_every_shipped_family_has_a_probe():
-    assert set(FAMILIES) | {"qwen4_exp", "glm5_next"} <= set(layer_leverage.PROBES)
+def test_top_jump_measures_the_first_layer_against_the_embedding_drift():
+    rows = [{"layer": 0, "local_rel": 0.0, "traj_rel": 0.21},
+            {"layer": 1, "local_rel": 0.0, "traj_rel": 0.30}]
+    assert layer_leverage.top_jump(rows, start_rel=0.2) == [1, 0]
+
+
+# gemma4 is a shipped family plugin with no layer-leverage probe yet (no
+# streamed walk written for it); every other plugin's model types have one.
+UNPROBED = {"gemma4", "gemma4_text"}
+
+
+def test_every_family_plugin_but_the_named_exclusions_has_a_probe():
+    types = {mt for p in plugins().values() for mt in p.model_types}
+    assert types - UNPROBED == set(layer_leverage.PROBES) == set(FAMILIES)

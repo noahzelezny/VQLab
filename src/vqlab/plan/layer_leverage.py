@@ -116,10 +116,7 @@ def setup_qwen4_exp(model, ids, _args, passes: int) -> Arm:
     """Mirrors stream_score.score_qwen4_exp's forward exactly (same layer
     signature, same hc tiling, ids/prev_ctx fed so the PLE path runs)."""
     from mlx_lm.models.qwen4_exp import create_attention_mask, create_ssm_mask
-    core = model.model
-    with mx.stream(mx.cpu):
-        mx.eval(core.embed_tokens.parameters())
-    h = core.embed_tokens(ids)
+    _, core, h = _embedded(model, ids)
     mask = create_attention_mask(h, None)
     lin = [i for i, l in enumerate(core.layers)
            if l.layer_type == "linear_attention"]
@@ -176,15 +173,17 @@ def setup_deepseek_v4(model, ids, args, passes: int) -> Arm:
     after the stack), each block chunked over its own DeepseekV4Cache with
     the chunk's token ids (the hash-routed layers read them)."""
     lm, core, h = _embedded(model, ids, ds4.embed)
-    ds4._apply_variant(core)
+    ds4.apply_variant(core)
     return Arm(core, h, _cached(
         lm, passes, lambda blk, c, h: ds4.block_chunks(blk, c, h, ids, args.chunk)))
 
 
-def walk(setup: Callable[..., Arm], teacher, student, ids_list, args) -> list[dict]:
-    """Per-layer local_rel / traj_rel rows for one teacher/student pair:
-    `setup` is the family's (PROBES); the loop and its memory pattern are
-    every family's."""
+def walk(setup: Callable[..., Arm], teacher, student, ids_list, args
+         ) -> tuple[list[dict], float]:
+    """(per-layer local_rel / traj_rel rows, start_rel) for one
+    teacher/student pair: `setup` is the family's (PROBES); the loop and its
+    memory pattern are every family's. start_rel is the drift the first
+    ranked layer receives: the embedding's, or 0 after a shared prologue."""
     rows = []
     ids = mx.array([ids_list[:-1]])
     t_core, h_t, (t_fwd,) = setup(teacher, ids, args, 1)
@@ -227,6 +226,7 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args) -> list[di
             h_s = s_traj_fwd(s_blk, i, h_s)     # same forward as the ranked path
             mx.eval(h_s)
             h_t = h_s                           # both arms share the front
+            start_rel = 0.0
             t_core.layers[i] = None
             s_core.layers[i] = None
             del t_blk, s_blk
@@ -273,20 +273,22 @@ def walk(setup: Callable[..., Arm], teacher, student, ids_list, args) -> list[di
         print(f"  layer {i}/{n-1}  local {local:.4f}  traj {traj:.4f}  "
               f"{time.time()-t0:.1f}s "
               f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
-    return rows
+    return rows, start_rel
 
 
-def top_jump(rows: list[dict], n: int = 8) -> list[int]:
+def top_jump(rows: list[dict], start_rel: float = 0.0, n: int = 8) -> list[int]:
     """The ranking: layers by the JUMP in traj_rel (traj_rel[k] -
-    traj_rel[k-1]; the first ranked layer against 0, since both arms enter
-    it with the same hidden state), largest first, top n. Never local_rel:
-    isolation damage is anti-signal for allocation (F95)."""
-    prev = [0.0] + [r["traj_rel"] for r in rows[:-1]]
+    traj_rel[k-1]; the first ranked layer against start_rel, the drift it
+    received, so embedding drift is not charged to it), largest first, top n.
+    Never local_rel: isolation damage is anti-signal for allocation (F95)."""
+    prev = [start_rel] + [r["traj_rel"] for r in rows[:-1]]
     jumps = [(r["traj_rel"] - p, r["layer"]) for r, p in zip(rows, prev, strict=True)]
     return [layer for _, layer in sorted(jumps, key=lambda j: -j[0])[:n]]
 
 
-# model_type -> the family's setup and its runtime_load family. glm5_next:
+# model_type -> the family's setup and its runtime_load family; "chunked":
+# its forward runs at --chunk (the others run each layer whole, unchunked);
+# "variant": the scorer's numerics variant, stamped into the record. glm5_next:
 # loop validated on a tiny resident pair (see docstring). qwen3_5,
 # qwen3_5_moe, deepseek_v4: on tiny random models an identical student reads
 # zero at every layer and a perturbed layer shows its jump there
@@ -294,10 +296,18 @@ def top_jump(rows: list[dict], n: int = 8) -> list[int]:
 PROBES = {
     "qwen4_exp": {"setup": setup_qwen4_exp, "family": "qwen4_exp"},
     "glm5_next": {"setup": setup_glm5_next, "family": "glm5_next"},
-    "qwen3_5": {"setup": setup_qwen3_5, "family": "qwen3_5"},
-    "qwen3_5_moe": {"setup": setup_qwen3_5, "family": "qwen3_5"},
-    "deepseek_v4": {"setup": setup_deepseek_v4, "family": "deepseek_v4"},
+    "qwen3_5": {"setup": setup_qwen3_5, "family": "qwen3_5", "chunked": True},
+    "qwen3_5_moe": {"setup": setup_qwen3_5, "family": "qwen3_5", "chunked": True},
+    "deepseek_v4": {"setup": setup_deepseek_v4, "family": "deepseek_v4",
+                    "chunked": True, "variant": ds4.SPEC.scorer["variant"]},
 }
+
+
+def _positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {n}")
+    return n
 
 
 def main():
@@ -321,11 +331,13 @@ def main():
                          "qwen4_exp layer 1 holds 96 GiB of PLE n-gram "
                          "tables in 0.75 GiB shards, which no eager eval "
                          "fits and which a forward only GATHERS from.")
-    ap.add_argument("--chunk", type=int, default=512,
+    ap.add_argument("--chunk", type=_positive, default=512,
                     help="positions per forward piece on the families whose "
                          "layers keep a cache (qwen3_5, qwen3_5_moe, "
                          "deepseek_v4): their forward is chunk-dependent, so "
-                         "it runs as the KL scorer does (stream-score --chunk)")
+                         "it runs as the KL scorer does (stream-score --chunk). "
+                         "qwen4_exp and glm5_next run each layer whole and "
+                         "ignore it; their record stamps chunk null")
     ap.add_argument("--out", default=None, help="write per-layer JSON here")
     a = ap.parse_args()
 
@@ -374,10 +386,13 @@ def main():
     if bos is not None and (not ids or ids[0] != bos):
         ids = [bos] + ids[: a.tokens]
 
-    rows = walk(entry["setup"], teacher, student, ids, a)
-    rec = {"top_jump": top_jump(rows), "teacher": a.teacher, "student": str(sp),
-           "corpus": a.corpus, "tokens": len(ids) - 1, "start_layer": a.start_layer,
-           "chunk": a.chunk, "layers": rows}
+    rows, start_rel = walk(entry["setup"], teacher, student, ids, a)
+    variant = entry.get("variant")
+    rec = {"top_jump": top_jump(rows, start_rel), "teacher": a.teacher,
+           "student": str(sp), "corpus": a.corpus, "tokens": len(ids) - 1,
+           "start_layer": a.start_layer, "start_rel": round(start_rel, 6),
+           "chunk": a.chunk if entry.get("chunked") else None,
+           "variant": variant() if variant else None, "layers": rows}
     print(json.dumps({"top_jump": rec["top_jump"],
                       "final_traj_rel": rows[-1]["traj_rel"]}), flush=True)
     if a.out:

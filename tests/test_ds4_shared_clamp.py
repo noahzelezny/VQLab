@@ -26,8 +26,8 @@ def test_plugin_applies_and_stamps(monkeypatch):
     core = types.SimpleNamespace(args=types.SimpleNamespace(swiglu_limit=10.0),
                                  layers=[types.SimpleNamespace(ffn=types.SimpleNamespace(shared_experts=sh))])
     monkeypatch.setenv("VQLAB_DS4_SHARED_CLAMP", "0")
-    P._apply_variant(core)
+    P.apply_variant(core)
     assert sh.swiglu_limit == 0.0 and P._variant() is None
     monkeypatch.delenv("VQLAB_DS4_SHARED_CLAMP", raising=False)
-    P._apply_variant(core)
+    P.apply_variant(core)
     assert sh.swiglu_limit == 10.0 and P._variant() == "shared-clamp"

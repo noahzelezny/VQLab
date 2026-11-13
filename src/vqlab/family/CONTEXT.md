@@ -23,7 +23,7 @@ A family name or a checkpoint's `model_type`; the checked-in `families/<family>/
 - `registry.py`: the model-family registry: the single source of truth for every family
 - `model_loader.py`: which library (mlx_lm / mlx_vlm) loads a family's models; `vocab_size` of a loaded model (its text vocab, a VLM wrapper's text_config included)
 - `version_stamp.py`: the numerics build a number was computed under, and the check that two match
-- `deepseek_v4.py`: DeepSeek-V4-Flash as one plugin (fit layout, streamed scorer, tokenizer hook)
+- `deepseek_v4.py`: DeepSeek-V4-Flash as one plugin (fit layout, streamed scorer, tokenizer hook); `embed` / `block_chunks` / `apply_variant` are the scorer's stack input, chunked block call and numerics variant, shared with `layer-leverage`
 - `gemma4.py`: gemma4: the reference behaviours VQLab checks
 - `glm5_next.py`: glm5_next (GLM-5.3-Flash): the reference behaviours VQLab checks
 - `qwen3_5.py`: qwen3_5 / qwen3_5_moe: the reference behaviours VQLab checks
