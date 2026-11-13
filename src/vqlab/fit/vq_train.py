@@ -712,6 +712,12 @@ class VQSpec(NamedTuple):
     group_size: int
     pack_bits: int
 
+    @classmethod
+    def from_entry(cls, entry: dict) -> VQSpec:
+        """A `vq_linear` / `vq_modules` config entry's spec."""
+        return cls(int(entry["in"]), int(entry["out"]), int(entry["dim"]),
+                   int(entry["group"]), int(entry.get("pack_bits") or 0))
+
 
 def _codes_rows(codes: mx.array, spec: VQSpec) -> mx.array:
     """Stored code rows [R, *] -> one code per subvector [R, in_d/dim]."""
@@ -1243,17 +1249,25 @@ def teacher_key(module: str, index: dict) -> str:
     """The teacher tensor a dense VQ module was fit from: `<module>.weight`,
     or a dense family's fitter spelling of it (`registry.DENSE_REMAP`),
     whichever the teacher holds; DistillError unless exactly one does."""
+    names = _dense_candidates(module)
+    found = sorted(n for n in names if n in index)
+    if not found:
+        raise DistillError(f"{module}: the teacher holds no dense spelling of it "
+                           f"(looked for {sorted(names)})")
+    if len(found) > 1:
+        raise DistillError(f"{module}: the teacher holds {found}, an ambiguous match")
+    return found[0]
+
+
+def _dense_candidates(module: str) -> set[str]:
+    """`<module>.weight` and every dense family's fitter spelling of it."""
     names = {f"{module}.weight"}
     for src, base in DENSE_REMAP.values():
         m = re.fullmatch(re.escape(base).replace(r"\{li\}", r"(?P<li>\d+)")
                          .replace(r"\{key\}", r"(?P<key>\w+)"), module)
         if m:
             names.add(src.format(**m.groupdict()) + ".weight")
-    found = sorted(n for n in names if n in index)
-    if len(found) != 1:
-        raise DistillError(f"{module}: the teacher holds {found or 'none'} of {sorted(names)}; "
-                           f"give --latent-init recon")
-    return found[0]
+    return names
 
 
 # a switch module's path: its decoder layer and projection
@@ -1285,7 +1299,7 @@ def teacher_experts(module: str, index: dict) -> tuple[int, str, dict]:
             layouts.setdefault((src, half), fam)
     if len(layouts) != 1:
         raise DistillError(f"{module}: the teacher matches {len(layouts) or 'no'} expert "
-                           f"layouts; give --latent-init recon")
+                           "layouts")
     return li, proj, next(iter(layouts.values()))
 
 
@@ -1297,19 +1311,45 @@ def teacher_weight(teacher: Path, index: dict, module: str, spec: VQSpec,
     CPU stream with the eval inside (FINDINGS IV.1). It must have the
     module's shape."""
     want = (spec.out_d, spec.in_d) if experts is None else (experts, spec.out_d, spec.in_d)
+    try:
+        key, w = teacher_tensor(teacher, index, module, switch=experts is not None)
+    except DistillError as e:       # resolution only: the shape check below has no such hint
+        raise DistillError(f"{e}; give --latent-init recon") from e
     with mx.stream(mx.cpu):
-        if experts is None:
-            key = teacher_key(module, index)
-            w = mx.load(str(Path(teacher) / index[key]))[key]
-        else:
-            li, proj, fam = teacher_experts(module, index)
-            key = fam["src_key"]
-            w = expert_src.load_expert_stack(teacher, index, fam, li, proj)
         w = w.astype(mx.float32)
         mx.eval(w)
     if tuple(w.shape) != want:
         raise DistillError(f"{key} is {tuple(w.shape)}, {module} is {want}")
     return w
+
+
+def teacher_tensor(teacher: Path | str, index: Mapping, module: str,
+                   switch: bool) -> tuple[str, mx.array]:
+    """(key, the teacher's weight for `module` in its stored dtype, evaluated
+    on the CPU stream), for the tools that read a teacher by an artifact's
+    module name (distill's latent start, reselect / refine / lowrank-probe
+    through `reselect.target_tensor`): a dense module by `teacher_key`
+    (`<module>.weight` or a `registry.DENSE_REMAP` spelling), a switch
+    module's [E, out, in] stack by `teacher_experts` (its `<module>.weight`
+    or a `registry.FAMILY` layout) through the fitters' loader (expert_src).
+    geo-build and fit-additive read theirs by family name instead
+    (`geo_build.teacher_weight`). `index` maps keys to shard paths
+    (relative to `teacher`, or absolute). DistillError when it does not
+    resolve, an unfused stack with missing or gapped experts included."""
+    with mx.stream(mx.cpu):
+        if not switch:
+            key = teacher_key(module, index)
+            w = mx.load(str(Path(teacher) / index[key]))[key]
+        else:
+            li, proj, fam = teacher_experts(module, index)
+            key = fam["src_key"]
+            try:
+                w = expert_src.load_expert_stack(teacher, index, fam, li, proj)
+            except (KeyError, ValueError) as e:
+                raise DistillError(f"{module}: the teacher's {key} experts do not "
+                                   f"read ({e})") from e
+        mx.eval(w)
+    return key, w
 
 
 def is_vq_module(m: nn.Module) -> bool:

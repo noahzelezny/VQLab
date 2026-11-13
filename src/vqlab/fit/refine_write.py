@@ -175,24 +175,28 @@ def fold(alpha: float, cb: np.ndarray, dtype: mx.Dtype) -> mx.array:
 
 
 class ModuleData:
-    """One module's teacher and base, read once, served per chunk as fp32 rows."""
+    """One module's teacher and base, read once, served per chunk as fp32 rows.
+    A dense module (experts 1, or none) is a one-expert stack."""
 
     def __init__(self, aix: reselect.TensorIndex, tix: reselect.TensorIndex, tcfg: dict,
                  name: str, geo: dict) -> None:
         self.name, self.group = name, int(geo.get("group", 64))
-        E, OUT, IN = int(geo["experts"]), int(geo["out"]), int(geo["in"])
+        E, OUT, IN = int(geo.get("experts") or 1), int(geo["out"]), int(geo["in"])
         self.inp = IN
         self.base = reselect.base_rows(aix, name, E, OUT)
         book = aix.get(name + ".codebook")
         self.dtype = book.dtype
-        self.codebook = np.array(book.astype(mx.float32))
-        self.teacher = reselect.target_tensor(tix, tcfg, name)
+        teacher = reselect.target_tensor(tix, tcfg, name, switch=E > 1)
+        # every op created on the CPU stream: binding is set at creation (FINDINGS IV)
+        with mx.stream(mx.cpu):
+            self.codebook = np.array(book.astype(mx.float32))
+            self.teacher = teacher[None] if teacher.ndim == 2 else teacher
+            w = self.base.codes.shape[-1]
+            self.codes = self.base.codes.reshape(-1, w)
+            self.scales = self.base.scales.reshape(-1, IN // self.group)
         if tuple(self.teacher.shape) != (E, OUT, IN):
             raise refine.RefineError(f"{name}: teacher {self.teacher.shape} != "
                                      f"{(E, OUT, IN)} of the base")
-        w = self.base.codes.shape[-1]
-        self.codes = self.base.codes.reshape(-1, w)
-        self.scales = self.base.scales.reshape(-1, IN // self.group)
 
     def rows(self, c: Chunk) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(teacher, decoded base, base scales [r, groups, 1]) of chunk c, fp32."""

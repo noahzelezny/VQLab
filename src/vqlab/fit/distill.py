@@ -1150,7 +1150,7 @@ def _latent_sizes(art, layers: frozenset[int] | None) -> tuple[distill_train.Run
     by_layer: dict = {}
     code_count = 0
     coded = []
-    for name, e in {**art.map("vq_linear"), **art.map("vq_modules")}.items():
+    for name, e in art.vq_entries.items():
         li = layer_of(name)
         if layers is not None and li not in layers:
             continue

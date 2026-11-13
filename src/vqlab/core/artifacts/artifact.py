@@ -115,6 +115,12 @@ class Artifact:
     def vq_modules(self) -> set:
         return set(self.map("vq_modules"))
 
+    @property
+    def vq_entries(self) -> dict:
+        """Every VQ module -> its config entry, dense (`vq_linear`) and switch
+        (`vq_modules`) alike."""
+        return {**self.map("vq_linear"), **self.map("vq_modules")}
+
     @cached_property
     def shards(self) -> list:
         return sorted(set(self.index.values()))
@@ -161,7 +167,7 @@ class Artifact:
         weight (all of the module's but a bias); None when it is no linear."""
         keys = self.modules.get(module, [])
         stored = sorted(k for k in keys if not k.endswith(".bias"))
-        e = {**self.map("vq_linear"), **self.map("vq_modules")}.get(module)
+        e = self.vq_entries.get(module)
         if e:
             return StoredLinear("vq", (int(e.get("experts", 0)), int(e["out"]), int(e["in"])),
                                 stored)

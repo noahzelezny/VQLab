@@ -347,3 +347,28 @@ def test_shard_by_shard_load_serves_the_stages_or_refuses(built):
         missing = by_shard([f for f in shards if f != pattern.format(0)])
         with pytest.raises(RuntimeError, match="never loaded"):
             missing(ids)
+
+
+def test_module_data_takes_a_dense_module_as_one_expert(tmp_path):
+    """A dense VQ linear (experts 1, [out, in] teacher) reads as a one-expert
+    stack: one chunk, its teacher rows and exact decode."""
+    from vqlab.fit import reselect
+    rng = np.random.default_rng(0)
+    name, out_d, in_d, k, dim, group = "m.layers.0.mlp.up_proj", 4, 8, 16, 2, 4
+    codes = rng.integers(0, k, (out_d, in_d // dim)).astype(np.uint16)
+    book = rng.standard_normal((k, dim)).astype(np.float32)
+    scales = rng.uniform(0.5, 1.5, (out_d, in_d // group)).astype(np.float32)
+    teacher = rng.standard_normal((out_d, in_d)).astype(np.float32)
+    for d, t in ((tmp_path / "a", {f"{name}.codes": codes, f"{name}.codebook": book,
+                                   f"{name}.vq_scales": scales}),
+                 (tmp_path / "t", {f"{name}.weight": teacher})):
+        d.mkdir()
+        mx.save_safetensors(str(d / "model.safetensors"), {k_: mx.array(v) for k_, v in t.items()})
+    data = refine_write.ModuleData(reselect.TensorIndex(str(tmp_path / "a")),
+                                   reselect.TensorIndex(str(tmp_path / "t")), {}, name,
+                                   {"experts": 1, "out": out_d, "in": in_d, "group": group})
+    (c,) = refine_write.chunks(data.base.live, 1)
+    t, b, _ = data.rows(c)
+    np.testing.assert_array_equal(t, teacher)
+    want = (book[codes.astype(np.int64)].reshape(out_d, -1, group) * scales[..., None])
+    np.testing.assert_allclose(b, want.reshape(out_d, in_d), atol=1e-6)
