@@ -173,9 +173,13 @@ def hidden_bytes_per_token(cfg: dict) -> int:
 def row_ids_bytes_per_token(cfg: dict) -> int:
     """Bytes a streamed row's token ids hold per position through the
     whole layer walk: qwen4_exp's PLE layers read each row's ids and its
-    n-gram history at every PLE layer (PLE_ID_COPIES int32 arrays); a
-    family without PLE layers embeds its ids once and holds none."""
-    return PLE_ID_COPIES * TOKEN_ID_BYTES if text_config(cfg).get("ple_layer_ids") else 0
+    n-gram history at every PLE layer (PLE_ID_COPIES int32 arrays),
+    deepseek_v4's hash-routed layers (`num_hash_layers`) its ids alone; a
+    family that reads ids only at the embedding holds none."""
+    t = text_config(cfg)
+    if t.get("ple_layer_ids"):
+        return PLE_ID_COPIES * TOKEN_ID_BYTES
+    return TOKEN_ID_BYTES if t.get("num_hash_layers") else 0
 
 
 def full_attention_layers(cfg: dict) -> int:

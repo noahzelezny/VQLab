@@ -4,9 +4,11 @@ Fit layout (official FP4 release read natively), the streamed KL/ppl scorer
 (rule-5 validated), and the tokenizer registration check-release needs until
 transformers registers model_type deepseek_v4 (huggingface/transformers#45616).
 Moved here from family/registry.py, score/stream_score.py and
-gate/check_release.py on 2026-10-02; the scorer body is unchanged.
+gate/check_release.py on 2026-10-02; the scorer since takes several rows a pass.
 """
 from __future__ import annotations
+
+from collections.abc import Iterator
 
 import mlx.core as mx
 
@@ -34,7 +36,7 @@ FIT = {
 }
 
 
-def score_deepseek_v4(model, ids_list, args):
+def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     """Streamed deepseek_v4 scorer (DeepSeek-V4-Flash). Rule 5: see SCORERS.
 
     LINE-MIRRORED against mlx_lm.models.deepseek_v4 (DeepseekV4Model.__call__
@@ -53,44 +55,45 @@ def score_deepseek_v4(model, ids_list, args):
     is chunk-dependent and must be measured the way generation computes it.
     hc_head and norm are per-position, so applying them per chunk is exact.
 
+    SEVERAL ROWS PER PASS, as stream_score.score_qwen3_5_moe
+    (mem_budget.stream_rows / row_logits): each row keeps its own ids (the
+    hash layers' routing reads them) and its own make_cache() list, one
+    DeepseekV4Cache per layer holding the sliding window and the
+    compressor's and indexer's pooled state, so it computes exactly its
+    one-row walk. The MTP stages are dropped in sanitize and never run.
+
     Validated (rule 5) streamed vs a direct resident forward that walks the
     same chunks with one shared cache list: bitwise at 2048 and 12288.
     """
+    from vqlab.core.source.mem_budget import row_logits, stream_rows
     lm = getattr(model, "language_model", model)
     core = lm.model
     _apply_variant(core)
-    ids = mx.array([ids_list[:-1]])
-    S = ids.shape[1]
     C = max(1, int(getattr(args, "chunk", 512) or 512))
     with mx.stream(mx.cpu):
         mx.eval(core.embed_tokens.parameters())
-    h = core.embed_tokens(ids)
-    h = mx.contiguous(mx.broadcast_to(
-        h[:, :, None, :], (*h.shape[:2], core.args.hc_mult, h.shape[-1])))
-    mx.eval(h)
+    ids = [mx.array([r[:-1]]) for r in rows]
+    hs = []
+    for i in ids:
+        h = core.embed_tokens(i)
+        h = mx.contiguous(mx.broadcast_to(
+            h[:, :, None, :], (*h.shape[:2], core.args.hc_mult, h.shape[-1])))
+        mx.eval(h)
+        hs.append(h)
+    caches = [lm.make_cache() for _ in rows]   # before any layer is dropped
 
-    caches = lm.make_cache()               # before any layer is dropped
+    def forward(blk, c, h, r):
+        S = h.shape[1]
+        return [blk(h[:, s0:min(s0 + C, S)], c, ids[r][:, s0:min(s0 + C, S)])
+                for s0 in range(0, S, C)]
 
-    def forward(blk, c, h):
-        parts = []
-        for s0 in range(0, S, C):
-            e0 = min(s0 + C, S)
-            parts.append(blk(h[:, s0:e0], c, ids[:, s0:e0]))
-        return parts
-
-    from vqlab.core.source.mem_budget import stream_layers
-    h = stream_layers(core, caches, h, getattr(args, "lazy_over_gb", 8.0),
-                      forward, getattr(args, "memory_check", None))
+    hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
+                     forward, getattr(args, "memory_check", None))
 
     with mx.stream(mx.cpu):
         mx.eval(core.hc_head.parameters(), core.norm.parameters(),
                 lm.lm_head.parameters())
-    lg = []
-    for s0 in range(0, S, C):
-        o = core.norm(core.hc_head(h[:, s0:min(s0 + C, S)]))
-        lg.append(lm.lm_head(o).astype(mx.float32)[0])
-        mx.eval(lg[-1])
-    return mx.concatenate(lg, axis=0) if len(lg) > 1 else lg[0]
+    yield from row_logits(hs, C, lambda h: lm.lm_head(core.norm(core.hc_head(h))))
 
 
 def _variant():
@@ -236,9 +239,10 @@ def act_stats(model_dir, corpora, tokens, args):
             core = getattr(model, "language_model", model).model
             lim = float(getattr(core.args, "swiglu_limit", 10.0) or 10.0)
             counters["shared"], counters["routed"] = ClampCounter(lim), ClampCounter(lim)
-            score_deepseek_v4(model, ids, types.SimpleNamespace(
-                chunk=getattr(args, "chunk", 512),
-                lazy_over_gb=getattr(args, "lazy_over_gb", 16.0)))
+            for _ in score_deepseek_v4(model, [ids], types.SimpleNamespace(
+                    chunk=getattr(args, "chunk", 512),
+                    lazy_over_gb=getattr(args, "lazy_over_gb", 16.0))):
+                pass                              # the counters are the result
             for probe, c in counters.items():
                 yield {"corpus": name, "tokens": len(ids) - 1, "probe": probe,
                        "variant": _variant(), **c.result()}
@@ -259,8 +263,13 @@ SPEC = FamilyPlugin(
     # identical (max|d| 0.0) at 2048 and 12288 tokens. Scope: 4 of 43 layers,
     # real weights; the rest of the stack is the same block class.
     # cpu_stream_load: the converted teacher's blocks are ~3.5 GiB.
+    # multi_row: a tiny random deepseek_v4 (hash-routed and score-routed
+    # layers, compressor and indexer attention past the sliding window)
+    # scores each row identically in one pass and alone
+    # (tests/test_stream_score.py).
     scorer={"fn": score_deepseek_v4, "family": "deepseek_v4",
-            "validated": True, "cpu_stream_load": True, "variant": _variant},
+            "validated": True, "cpu_stream_load": True, "variant": _variant,
+            "multi_row": True},
     tokenizer_register=_register_tokenizer,
     reference=REFERENCE,
     parity=PARITY,
