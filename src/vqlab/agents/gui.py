@@ -223,7 +223,8 @@ def queues_snapshot(n=40):
                     and qfiles.full_run_started(d, started),
                     "created": s.get("created"), "host": s.get("host"), "commit": s.get("commit"),
                     "source": s.get("source"),
-                    "waiting_on": [pathlib.Path(w).name for w in s.get("waiting_on", [])],
+                    "waiting_on": [pathlib.Path(w).name for w in s.get("waiting_on", [])
+                                   if live],
                     "note": s.get("note"),
                     "steps": [dict({k: r.get(k) for k in ("name", "status", "seconds", "started", "finished",
                                                           "rc", "attempts", "reasons", "warnings")},

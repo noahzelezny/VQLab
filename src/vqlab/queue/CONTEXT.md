@@ -18,10 +18,21 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   that held its pid (in-process or by `lab thermal-guard`, both in
   `core/box/thermal`'s pause log) are left out, logged, and recorded as the
   step's `thermal_pause_s`; a pause still in progress at the deadline (`thermal.held_now`) keeps it waiting. The credit is by pid: `cmd` steps get it, a `script` step whose vqlab runs in a child times out on wall time.
-  A queue's `after` (queue dirs or names, `files.resolve_after`) holds the
-  runner, claimed but without the GPU lease, until those queues pass
-  (`report.wait`, the same judgement as `queue wait`); any other end fails it
-  with a `note`. `waiting_on` and `note` show in `queue status` and Jobs.
+  A runner claims its queue (status running) before it waits on anything.
+  A queue's `after` is resolved at launch (`_pin_after`, before `--detach`)
+  into state's `after_resolved`, then waited on without the GPU lease
+  (`after.wait`); the reservation is re-checked after it, and a deferral
+  then alerts. `waiting_on` (only while the runner lives) and `note` show in
+  `queue status`, MCP `queue_status` and Jobs; the ETA is unknown while waiting.
+- `after.py` — a queue's `after`: `resolve` (dirs or names; a name is the
+  newest full run), `pin` (once, at launch; refuses a name that had already
+  ended), `cycle`, `wait`. What fails a wait, exactly: an upstream whose
+  `live_status` is failed/stopped/deferred/died; a cycle through upstreams'
+  `waiting_on`; an upstream `created` with no live runner for
+  CREATED_GRACE_S; an upstream on another box whose `queue wait` there
+  (`remote.status_on`, every REMOTE_CHECK_S) reports it ended; the queue's
+  `after_timeout_s`. NOT detected: an unreachable box's dead runner (printed,
+  then bounded only by `after_timeout_s`).
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:
@@ -36,7 +47,8 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   reservation, remote path READ check over ssh (an input an earlier step
   writes is not probed: `steps.earlier_output`, the rule preflight chains by), fast-forward the box's clone,
   launch detached there; `resume_on` resumes a queue dir there the same way
-  (`--on BOX --resume QDIR`); `stop_on` stops such a queue over the same ssh path.
+  (`--on BOX --resume QDIR`); `stop_on` stops such a queue over the same ssh path,
+  and `status_on` asks that box's `queue wait` how it judges one (after.py).
 - `eta.py` — ETAs from progress lines or past runs of the same step.
 - `reserve.py` — `vqlab reserve`: who has a box until when; `queue run`
   refuses a box reserved for someone else.
@@ -53,6 +65,7 @@ steps/NN-name/{cmd,stdout,stderr,verdict.json}, tree/ while running).
   (tests/test_queue_package.py). Always `vqlab.queue.<module>`.
 
 ## Files
+- `after.py`: a queue's `after`: resolve it once, then wait until its upstreams pass or cannot
 - `eta.py`: ETAs for `queue status` / MCP queue_status, from the data
 - `files.py`: queue files on disk: where queues live, state.json, creating one
 - `remote.py`: `queue run --on BOX`: launch or resume on another box after checking every path reads there; stop it there

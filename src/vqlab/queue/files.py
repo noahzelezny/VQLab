@@ -66,37 +66,6 @@ def full_run_started(qdir: pathlib.Path, started: set[str] | None = None) -> boo
     return str((qdir / "queue.json").resolve()) in started
 
 
-def resolve_after(entries: list[str], exclude: pathlib.Path | None = None
-                  ) -> tuple[list[pathlib.Path], list[str]]:
-    """(queue dirs, problems) for a queue's `after`: an entry holding a `/`
-    is a queue dir (`config.expand`ed); any other is a queue NAME, the newest
-    full run (not a preflight) of that name, `exclude` (the waiting queue)
-    left out (a queue never waits on itself). An entry naming no queue dir
-    is a problem, never skipped."""
-    dirs, probs = [], []
-    exclude = exclude.resolve() if exclude else None
-    for e in entries:
-        if "/" in e:
-            d = pathlib.Path(_config.expand(e))
-            found = [d] if (d / "state.json").is_file() and d.resolve() != exclude else []
-        else:
-            found = [p for p in queue_dirs() if p.resolve() != exclude and _full_run_named(p, e)]
-        if found:
-            dirs.append(found[-1])
-        else:
-            probs.append(f"after: {e} names no queue dir "
-                         "(no state.json, or no full run of that name)")
-    return dirs, probs
-
-
-def _full_run_named(qdir: pathlib.Path, name: str) -> bool:
-    try:
-        s = load_state(qdir)
-    except ValueError:
-        return False          # half-written
-    return s.get("name") == name and not s.get("preflight")
-
-
 def latest():
     qs = queue_dirs()
     return qs[-1] if qs else None

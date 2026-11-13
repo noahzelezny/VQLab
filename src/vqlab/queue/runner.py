@@ -76,16 +76,21 @@ an earlier step's real output is pointed at that step's PREFLIGHT output, so
 chained steps (pin <- build) preflight end to end. A `name=path` argument
 (kl-ladder --cache prose=/..., --rung r39=/...) is checked as its path.
 
-AFTER: `"after": [<queue dir> | <queue name>, ...]` makes a campaign one
-command. The runner claims the queue (status running, `waiting_on` in
-state.json) and blocks WITHOUT the GPU lease until every named queue passes
-(`queue wait`'s judgement); one that fails, stops, defers or dies -- or an
-entry naming no queue -- fails this queue loudly with a `note` and an alert.
-A name is the newest full run of that name (a queue started first, then the
-follow-on queue that waits for it). `queue stop` ends the wait and `--resume`
-waits again; preflight ignores `after` (it proves the steps run, not their
-order across queues). With `--on`, an `after` given as a path is checked
-there, and names resolve in that box's (shared) queue dir.
+AFTER: `"after": [<queue dir> | <queue name>, ...]` (optionally
+`"after_timeout_s"`) makes a campaign one command. `queue run` resolves it
+at launch, before `--detach`, printing `after: NAME -> DIR (status, created
+T)` and keeping it in state.json (`after_resolved`); a name is the newest
+full run of that name, and one that had already ended is REFUSED (a typo,
+last night's run, or an upstream not created yet -- give a dir to wait on a
+finished run). A runner claims its queue (status running) before it waits
+on anything, then blocks WITHOUT the GPU lease (`waiting_on`) until every
+upstream passes; what fails it, with a `note` and an alert, is in
+queue/after.py's docstring (an upstream that ended other than passed, a
+cycle, one never started, a runner gone on another box, the timeout). The
+box's reservation is checked again after the wait; a deferral then, or on
+the lease, alerts. `queue stop` ends the wait and `--resume` waits again on
+the same dirs; preflight ignores `after`. With `--on` the queue resolves on
+that box (its shared queue dir), and a path entry is read-checked there.
 
 Module map (untangle step 12, 2026-10-10; was agents/run_queue.py):
   queue/runner.py  this file: the run loop, one step's attempts, the CLI
@@ -93,6 +98,7 @@ Module map (untangle step 12, 2026-10-10; was agents/run_queue.py):
   queue/files.py   queue dirs, state.json, creating (pinning) a queue
   queue/report.py  status / list / wait
   queue/remote.py  --on BOX
+  queue/after.py   a queue's `after`: resolve it, judge its upstreams
 """
 from __future__ import annotations
 
@@ -111,11 +117,11 @@ from vqlab import config as _config
 from vqlab.core.box import alerts, exo, memory, thermal
 from vqlab.core.box import gpu_lease
 from vqlab.gate import knurlogic_link
-from vqlab.queue import report
+from vqlab.queue import after, report
 from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
 from vqlab.queue.files import (cli_launch, create, load_queue, load_state, package_hash,
-                               resolve_after, save_state)
+                               save_state)
 from vqlab.queue.remote import resume_on, run_on, stop_on
 from vqlab.records import step_verdict as sv
 from vqlab.util.clock import now_iso, slug
@@ -366,48 +372,67 @@ def _tidy(qdir, state, done, preflight, keep_preflight):
         save_state(qdir, state)
 
 
-AFTER_POLL_S = 30.0       # how often a queue waiting on its `after` re-reads their state.json
-
-
-def _claim(qdir, state, waiting_on: list[str] | None = None):
-    """Record this process as the queue's live runner (status running), and
-    the `after` queues it is still waiting on, if any."""
+def _claim(qdir, state):
+    """Record this process as the queue's live runner (status running),
+    before it waits on anything (its `after`, the GPU lease), so a queue
+    waiting on it sees a runner; a resumed queue's last `note` goes."""
     state.update(status="running", started=state.get("started") or now_iso(),
                  queue_run_id=os.environ.get("VQLAB_RUN_ID"), pid=os.getpid(),
                  runner_cmd=gpu_lease.pid_cmdline(os.getpid()),
                  host=_config.short_host())
-    if waiting_on:
-        state["waiting_on"] = waiting_on
+    state.pop("note", None)
     save_state(qdir, state)
 
 
-def _wait_after(qdir, state, after) -> int | None:
-    """Block, WITHOUT the GPU lease, until the queues `after` names pass
-    (report.wait); None to go on, else the run's exit code: 4 when one
-    fails, stops, defers, dies or names no queue (the queue fails, loudly),
-    1 when this runner is stopped while waiting (resume waits again)."""
-    dirs, probs = resolve_after(after, exclude=qdir)
-    _claim(qdir, state, waiting_on=[str(d) for d in dirs])
-    if not probs:
-        print(f"queue {state['name']}: waiting on {', '.join(d.name for d in dirs)}", flush=True)
-        rc = report.wait(dirs, poll=AFTER_POLL_S, stop=lambda: _stop["flag"])
-        if rc == 0:
-            for k in ("waiting_on", "note"):
-                state.pop(k, None)
-            save_state(qdir, state)
-            return None
-        ends = {d.name: report.live_status(d, load_state(d)) for d in dirs}
-        probs = ["stopped while waiting on its after queues"] if rc == 1 else [
-            f"after: {n} ended {e}" for n, e in ends.items() if e != "passed"]
-    state.update(status="stopped" if _stop["flag"] else "failed", finished=now_iso(),
-                 note="; ".join(probs))
-    for k in ("pid", "runner_cmd"):
+def _end_early(qdir, state, status: str, note: str, alert: bool, rc: int) -> int:
+    """End a run before its steps (after-wait failed or stopped, lease or
+    reservation deferral): record `status` and why, release the claim,
+    alert when asked; `rc`."""
+    state.update(status=status, note=note, finished=now_iso())
+    for k in ("pid", "runner_cmd", "waiting_on"):
         state.pop(k, None)
     save_state(qdir, state)
-    print(f"queue {state['status']}: {state['note']}", flush=True)
-    if not _stop["flag"]:
-        alerts.alert(state["name"], state["note"])
-    return 1 if _stop["flag"] else 4
+    print(f"queue {status}: {note}", flush=True)
+    if alert:
+        alerts.alert(state["name"], note)
+    return rc
+
+
+def _pin_after(qdir: pathlib.Path) -> None:
+    """At launch: resolve the queue's `after` once (after.pin) and print it;
+    a problem fails the queue and refuses the launch."""
+    state, q = load_state(qdir), load_queue(qdir)
+    if not q.get("after") or state.get("preflight"):
+        return
+    probs = after.pin(qdir, state, q["after"])
+    save_state(qdir, state)
+    if probs:
+        _end_early(qdir, state, "failed", "; ".join(probs), alert=False, rc=4)
+        raise SystemExit("REFUSED, nothing runs:\n  " + "\n  ".join(probs))
+
+
+def _wait_after(qdir, state, q) -> int | None:
+    """Block, WITHOUT the GPU lease, until the queues `after` resolved to
+    pass (after.wait); None to go on, else the run's exit code: 4 when one
+    cannot (failed loudly, with a note and an alert), 1 when this runner is
+    stopped while waiting (`--resume` waits again)."""
+    if "after_resolved" not in state:
+        probs = after.pin(qdir, state, q["after"])
+        if probs:
+            return _end_early(qdir, state, "failed", "; ".join(probs), alert=True, rc=4)
+    dirs = [pathlib.Path(r["dir"]) for r in state["after_resolved"]]
+    state["waiting_on"] = [str(d) for d in dirs]
+    save_state(qdir, state)
+    print(f"queue {state['name']}: waiting on {', '.join(d.name for d in dirs)}", flush=True)
+    probs = after.wait(qdir, dirs, lambda: _stop["flag"], q.get("after_timeout_s"))
+    if probs is None:
+        return _end_early(qdir, state, "stopped", "stopped while waiting on its after queues",
+                          alert=False, rc=1)
+    if probs:
+        return _end_early(qdir, state, "failed", "; ".join(probs), alert=True, rc=4)
+    state.pop("waiting_on", None)
+    save_state(qdir, state)
+    return None
 
 
 def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) -> int:
@@ -420,21 +445,25 @@ def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
     todo = [i for i, r in enumerate(state["steps"]) if r["status"] not in ("pass", "skipped")]
-    if q.get("after") and not preflight:
-        rc = _wait_after(qdir, state, q["after"])
+    _claim(qdir, state)
+    waited = bool(q.get("after")) and not preflight
+    if waited:
+        rc = _wait_after(qdir, state, q)
         if rc is not None:
             return rc
+        # hours may have passed: the box may be reserved since the launch checked
+        why = resv.refusal("here", bool(state.get("reservation_override")))
+        if why:
+            return _end_early(qdir, state, "deferred", why, alert=True, rc=3)
     fd = None
     if any(_steps.needs_gpu(q["steps"][i]) for i in todo):
         fd = gpu_lease.acquire_lease(gpu_lease.lease_path(), f"vqlab:queue:{state['name']}",
                                      os.environ.get("VQLAB_RUN_ID"), wait_s=lease_wait)
         if fd is None:
-            state.update(status="deferred", note=f"GPU lease held for {lease_wait} s; nothing ran")
-            state.pop("pid", None)
-            save_state(qdir, state)
-            print(f"deferred: the GPU lease ({gpu_lease.lease_path()}) stayed held for {lease_wait} s")
-            return 3
-    _claim(qdir, state)
+            # nobody watches a queue that waited on others: say so
+            return _end_early(qdir, state, "deferred",
+                              f"GPU lease ({gpu_lease.lease_path()}) held for {lease_wait} s; "
+                              "nothing ran", alert=waited, rc=3)
     print(f"queue {state['name']} @ {state['commit'][:10]}  ({qdir})"
           + ("  PREFLIGHT" if preflight else ""), flush=True)
     try:
@@ -540,6 +569,8 @@ def _cmd_run(ap, a) -> int:
         raise SystemExit(why)
     held = resv.get("here") or resv.get_by_host()
     qdir = pathlib.Path(a.resume) if a.resume else create(a.file, a.commit, a.allow_dirty, a.preflight)
+    if not a.resume:
+        _pin_after(qdir)
     if a.override_reservation and held and held.get("for") != resv.who():
         _record_override(qdir, held)
     if a.detach:

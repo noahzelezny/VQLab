@@ -122,6 +122,7 @@ def test_override_is_recorded(cfg, monkeypatch):
     qdir = cfg / "qd"
     qdir.mkdir()
     (qdir / "state.json").write_text(json.dumps({"steps": []}))
+    (qdir / "queue.json").write_text(json.dumps({"steps": []}))
     monkeypatch.setattr(runner, "create", lambda *a, **k: qdir)
     monkeypatch.setattr(runner, "run", lambda *a, **k: 0)
     assert runner.main(["run", str(cfg / "q.json"), "--override-reservation"]) == 0
@@ -201,6 +202,20 @@ def test_remote_paths_skip_inputs_an_earlier_step_writes(cfg):
     paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
     assert out not in paths and f"{out}/sub" not in paths
     assert str(cfg) in paths                  # the outputs' nearest existing ancestor
+
+
+def test_status_on_asks_queue_wait_on_the_box_that_ran_it(cfg, monkeypatch):
+    seen, rc = [], {"v": 4}
+    monkeypatch.setattr(rq._config, "box_for_host", lambda host: "boxb" if host == "hb" else None)
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: seen.append(argv) or
+                        subprocess.CompletedProcess(argv, rc["v"], "", ""))
+    assert rq.status_on("hb", "/shared/q/1-a") == "failed"
+    assert seen[0][-2] == "u@boxb" and "queue wait /shared/q/1-a --timeout" in seen[0][-1]
+    rc["v"] = 2
+    assert rq.status_on("hb", "/shared/q/1-a") == "running"
+    rc["v"] = 255                                  # ssh itself failed
+    assert rq.status_on("hb", "/shared/q/1-a") is None
+    assert rq.status_on("unknown", "/shared/q/1-a") is None
 
 
 def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):

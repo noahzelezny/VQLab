@@ -89,9 +89,17 @@ def validate(q) -> list[str]:
         why = _preflight_problem(st)
         if why:
             errs.append(f"{tag}: {why}")
+    return errs + _after_problems(q)
+
+
+def _after_problems(q) -> list[str]:
+    """The queue-level `after` / `after_timeout_s` fields (queue/after.py)."""
+    errs = []
     after = q.get("after", [])
     if not (isinstance(after, list) and all(isinstance(a, str) and a for a in after)):
         errs.append("after must be a list of queue dirs or queue names")
+    if not isinstance(q.get("after_timeout_s", 0), (int, float)):
+        errs.append("after_timeout_s must be a number of seconds")
     return errs
 
 

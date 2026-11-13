@@ -27,14 +27,3 @@ def test_a_half_written_state_is_skipped(tmp_path, monkeypatch):
     _q(tmp_path, "1-broken", "")
     _q(tmp_path, "2-a", json.dumps({"source": "/x/q.json"}))
     assert qf.sources() == {"/x/q.json"}
-
-
-def test_after_resolves_names_to_the_newest_full_run_and_paths_as_given(tmp_path, monkeypatch):
-    monkeypatch.setenv("VQLAB_QUEUE_DIR", str(tmp_path))
-    _q(tmp_path, "1-a", json.dumps({"name": "a"}))
-    new = _q(tmp_path, "2-a", json.dumps({"name": "a"}))
-    _q(tmp_path, "3-a-preflight", json.dumps({"name": "a", "preflight": True}))
-    me = _q(tmp_path, "4-b", json.dumps({"name": "b"}))
-    assert qf.resolve_after(["a", str(new)], exclude=me) == ([new, new], [])
-    dirs, probs = qf.resolve_after(["b", str(me), "nope", str(tmp_path / "gone")], exclude=me)
-    assert dirs == [] and len(probs) == 4     # never waits on itself; a miss is loud

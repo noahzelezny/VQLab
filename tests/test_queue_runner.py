@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+import pytest
+
 from vqlab import config
 from vqlab.queue import report as rq
 from vqlab.queue import runner
@@ -189,40 +191,123 @@ def test_a_step_held_by_a_pause_in_progress_does_not_time_out(monkeypatch):
     assert checks and set(checks) == {4242}
 
 
-def _after_case(tmp_path, monkeypatch, status):
+# ---------------------------------------------------------------- after, through run()
+@pytest.fixture
+def chain(tmp_path, monkeypatch):
+    """A queue `2-b` after `1-a` (state given per test), run() with the pin
+    check, the drain, the tidy, signals, alerts and the GPU lease stubbed; the
+    order things happen in is recorded in `events`."""
     monkeypatch.setenv("VQLAB_QUEUE_DIR", str(tmp_path))
-    monkeypatch.setattr(runner, "AFTER_POLL_S", 0.01)
-    alerted = []
-    monkeypatch.setattr(runner.alerts, "alert", lambda *a: alerted.append(a))
-    first = tmp_path / "1-a"
-    first.mkdir()
-    (first / "state.json").write_text(json.dumps({"name": "a", "status": status, "steps": []}))
+    monkeypatch.setattr(runner.after, "POLL_S", 0.0)
+    monkeypatch.setattr(runner.after.report, "pid_cmdline", lambda pid: "vqlab.cli queue run x")
+    events = []
+    monkeypatch.setattr(runner, "_check_pin", lambda state: None)
+    monkeypatch.setattr(runner, "_tidy", lambda *a: None)
+    monkeypatch.setattr(runner.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(runner.alerts, "alert", lambda name, msg: events.append(("alert", msg)))
+    monkeypatch.setattr(runner.resv, "refusal", lambda box, override=False: None)
+    monkeypatch.setattr(runner.gpu_lease, "acquire_lease",
+                        lambda *a, **k: events.append(("lease",)) or 7)
+    monkeypatch.setattr(runner.gpu_lease, "release_lease", lambda fd: None)
+
+    def drain(qdir, q, state, todo, preflight, force):
+        events.append(("drain",))
+        for i in todo:
+            state["steps"][i]["status"] = "pass"
+        return False
+    monkeypatch.setattr(runner, "_drain", drain)
+    monkeypatch.setitem(runner._stop, "flag", False)
+    up = tmp_path / "1-a"
+    up.mkdir()
     me = tmp_path / "2-b"
     me.mkdir()
-    state = {"name": "b", "status": "created", "steps": []}
-    return me, state, alerted
+
+    def make(up_state, preflight=False, after_=("a",)):
+        (up / "state.json").write_text(json.dumps({"name": "a", "steps": [], **up_state}))
+        (me / "queue.json").write_text(json.dumps({"name": "b", "after": list(after_), "steps": [
+            {"name": "s", "cmd": "kl-ladder"}]}))
+        (me / "state.json").write_text(json.dumps({"name": "b", "status": "created", "commit": "c" * 10,
+                                                   "tree": str(tmp_path), "preflight": preflight,
+                                                   "steps": [{"name": "s", "status": "pending"}]}))
+        return me
+    return argparse.Namespace(up=up, me=me, make=make, events=events)
 
 
-def test_after_a_passed_queue_goes_on_and_clears_the_wait(tmp_path, monkeypatch):
-    me, state, alerted = _after_case(tmp_path, monkeypatch, "passed")
-    assert runner._wait_after(me, state, ["a"]) is None
-    assert state["status"] == "running" and state["pid"] == os.getpid()
-    assert "waiting_on" not in state and not alerted
+def _state(d):
+    return json.loads((d / "state.json").read_text())
 
 
-def test_after_a_failed_queue_fails_loudly(tmp_path, monkeypatch):
-    me, state, alerted = _after_case(tmp_path, monkeypatch, "failed")
-    assert runner._wait_after(me, state, ["a"]) == 4
-    saved = json.loads((me / "state.json").read_text())
-    assert saved["status"] == "failed" and "1-a ended failed" in saved["note"]
-    assert "pid" not in saved and alerted
+def test_preflight_ignores_after(chain):
+    me = chain.make({"status": "running", "pid": os.getpid()}, preflight=True, after_=["nope"])
+    assert runner.run(me) == 0 and chain.events == [("lease",), ("drain",)]
 
 
-def test_after_a_stop_while_waiting_is_resumable(tmp_path, monkeypatch):
-    me, state, _ = _after_case(tmp_path, monkeypatch, "running")
-    (tmp_path / "1-a" / "state.json").write_text(json.dumps(
-        {"name": "a", "status": "running", "pid": os.getpid(), "steps": []}))
-    monkeypatch.setattr(runner.report, "pid_cmdline", lambda pid: "vqlab.cli queue run x")
+def test_the_lease_is_taken_only_after_the_wait(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()})
+
+    def upstream_passes(_s):
+        chain.events.append(("waited",))
+        (chain.up / "state.json").write_text(json.dumps({"name": "a", "status": "passed",
+                                                         "steps": []}))
+    monkeypatch.setattr(runner.after.time, "sleep", upstream_passes)
+    assert runner.run(me) == 0
+    assert chain.events == [("waited",), ("lease",), ("drain",)]
+    assert "waiting_on" not in _state(me)
+    assert _state(me)["after_resolved"][0]["dir"] == str(chain.up)
+
+
+def test_a_stop_while_waiting_resumes_into_the_wait_again(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()})
     monkeypatch.setitem(runner._stop, "flag", True)
-    assert runner._wait_after(me, state, ["a"]) == 1
-    assert json.loads((me / "state.json").read_text())["status"] == "stopped"
+    assert runner.run(me) == 1
+    s = _state(me)
+    assert s["status"] == "stopped" and "waiting_on" not in s and "pid" not in s
+    monkeypatch.setitem(runner._stop, "flag", False)
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+        json.dumps({"name": "a", "status": "passed", "steps": []})))
+    assert runner.run(me) == 0            # resolved once, waited again
+    assert _state(me)["status"] == "passed" and "note" not in _state(me)
+
+
+def test_a_deferral_after_the_wait_alerts(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.gpu_lease, "acquire_lease", lambda *a, **k: None)
+    assert runner.run(me) == 3
+    s = _state(me)
+    assert s["status"] == "deferred" and "pid" not in s
+    assert chain.events and chain.events[0][0] == "alert" and "GPU lease" in chain.events[0][1]
+
+
+def test_a_reservation_made_during_the_wait_defers_before_the_lease(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.resv, "refusal", lambda box, override=False: "REFUSED: reserved")
+    assert runner.run(me) == 3
+    assert _state(me)["note"] == "REFUSED: reserved"
+    assert chain.events == [("alert", "REFUSED: reserved")]
+
+
+def test_a_died_upstream_fails_the_queue_loudly(chain):
+    # by path: by name, an upstream already dead at launch is refused there
+    me = chain.make({"status": "running", "pid": 2**22 + 12345}, after_=[str(chain.up)])
+    assert runner.run(me) == 4
+    assert _state(me)["note"] == "after: 1-a ended died"
+    assert chain.events == [("alert", "after: 1-a ended died")]
+
+
+def test_a_cycle_fails_the_queue(chain):
+    me = chain.make({"status": "running", "pid": os.getpid(),
+                     "waiting_on": [str(chain.me)]})
+    assert runner.run(me) == 4 and "cycle 2-b -> 1-a -> 2-b" in _state(me)["note"]
+
+
+def test_a_foreign_upstream_whose_runner_is_gone_fails(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": 1, "host": "elsewhere-box"})
+    monkeypatch.setattr(runner.after.remote, "status_on", lambda host, qdir: "failed")
+    assert runner.run(me) == 4 and "is gone" in _state(me)["note"]
+
+
+def test_launch_refuses_a_name_that_already_ended(chain):
+    me = chain.make({"status": "passed"})
+    with pytest.raises(SystemExit) as e:
+        runner._pin_after(me)
+    assert "already ended" in str(e.value) and _state(me)["status"] == "failed"

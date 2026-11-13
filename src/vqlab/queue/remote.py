@@ -84,14 +84,26 @@ def remote_paths(q, file, b, name, preflight=False) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+SSH_TIMEOUT_S = 120      # one captured ssh command; a hung mount there must not hang this box
+
+
+def _ssh_capture(b, remote: str) -> subprocess.CompletedProcess | None:
+    """`remote` run over ssh to box `b`, never prompting, output captured;
+    None when it timed out."""
+    try:
+        return subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", b["ssh"],
+                               remote], capture_output=True, text=True, timeout=SSH_TIMEOUT_S,
+                              check=False)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _ssh_probe(name, b, paths):
     """(results, None) from the probe on box `name`, or (None, problem)."""
     cmd = f"{shlex.quote(b['python'])} -c {shlex.quote(_REMOTE_PROBE)} {shlex.quote(json.dumps(paths))}"
-    try:
-        r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", b["ssh"], cmd],
-                           capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired:
-        return None, f"on {name}: the path check timed out after 120 s (a hung mount?)"
+    r = _ssh_capture(b, cmd)
+    if r is None:
+        return None, f"on {name}: the path check timed out after {SSH_TIMEOUT_S} s (a hung mount?)"
     if r.returncode:
         return None, (f"on {name}: could not run the path check over ssh {b['ssh']} "
                       f"(exit {r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
@@ -175,6 +187,28 @@ def stop_on(box, qdir) -> int:
     name, b = _queue_box(box)
     print(f"{name}: stopping {qdir} over ssh {b['ssh']}", flush=True)
     return _ssh(b, f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}")
+
+
+# `queue wait QDIR --timeout ~0` there: its exit status -> the queue's state as that box judges it
+_WAIT_RC = {0: "passed", 2: "running", 4: "failed"}
+
+
+def status_on(host: str | None, qdir: str) -> str | None:
+    """How the box that runs queue `qdir` (the [boxes.NAME] for `host`) judges
+    it, over the ssh path `stop_on` uses -- `queue wait` there sees a dead
+    runner as died, which this box cannot: "passed", "running" or "failed"
+    (failed/stopped/deferred/died); None when that box is not configured or
+    does not answer."""
+    box = _config.box_for_host(host)
+    if box is None:
+        return None
+    try:
+        name, b = _queue_box(box)
+    except SystemExit:
+        return None
+    r = _ssh_capture(b, f"{_remote_cli(name, b)} queue wait {shlex.quote(qdir)} "
+                        "--timeout 0.001 --poll 0")
+    return None if r is None else _WAIT_RC.get(r.returncode)
 
 
 def _launch_box(box, override_reservation) -> tuple[str, dict]:
