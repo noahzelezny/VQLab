@@ -32,10 +32,10 @@ import time
 
 import mlx.core as mx
 
+from vqlab import config
 from vqlab import vq_dense as VD
 
-ART_DEFAULT = os.path.expanduser(
-    "~/.exo/models/TheDrainFlorist--Qwen3.8-27B-VQ-3.9bpw")
+ART_DEFAULT = str(config.models() / "TheDrainFlorist--Qwen3.8-27B-VQ-3.9bpw")
 GiB = float(1 << 30)
 MiB = float(1 << 20)
 

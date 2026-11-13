@@ -415,7 +415,7 @@ the throughput result past ~2000 tokens is measuring the easy case.
   lines, which only stock mlx-lm emits. The patches held for the full hour.
   Throughput was flat: mean 26.76 tok/s, median 26.79, p05 25.18, p95 28.20,
   and first-half to second-half drift of **+0.41%**. Cold start was 522s to
-  page 46 GiB over SMB, which is a storage number, not a serving one.
+  page 46 GiB over a network share, which is a storage number, not a serving one.
 
 - Speedup by rung on Flash-Next, same fixed prompt: **1.58x** at 2.1bpw
   (acceptance 0.77), **1.52x** at 3.2bpw (0.64), **1.65x** at 4.4bpw (0.70).
@@ -467,9 +467,9 @@ instruments disagreeing.
 
 #### The 27B wall-clock, and a problem that is NOT about MTP
 
-The 27B VQ-3.9bpw artifact benchmarks at a **0.43 tok/s baseline** on the M4 ---
+The 27B VQ-3.9bpw artifact benchmarks at a **0.43 tok/s baseline** on the 128 GB box ---
 roughly forty times too slow for a 12 GiB model on that machine. My first
-explanation was SMB contention. That was wrong: a re-measure with the link
+explanation was network-share contention. That was wrong: a re-measure with the link
 quiet reproduced it exactly (0.43 and 0.42 tok/s, 1063s per config both
 times). Reproducible is not contention.
 
@@ -510,7 +510,7 @@ broken.
 
 The 397B head packs to **3.19 GiB** at experts-3-bit / rest-8-bit (from 12.29
 GiB bf16, ratio 0.257); e4q8 is 3.91 GiB. Against the 101 GiB 2.2bpw rung
-that is ~104 GiB resident, which fits the M4's 120 GiB wired limit but is the
+that is ~104 GiB resident, which fits the 128 GB box's 120 GiB wired limit but is the
 one 397B rung that does.
 
 #### The 397B result: the best acceptance we have measured, and no speedup
@@ -571,7 +571,7 @@ The ratio does not climb with residency --- it falls slightly, and it is still
 machine does not produce a 1.49 ratio.
 
 **So this is not a "needs a bigger machine" problem, and clustering the 397B
-across M3+M4 will not fix it.** That is worth knowing before anyone spends a
+across both boxes will not fix it.** That is worth knowing before anyone spends a
 day on exo for this.
 
 **Our VQ path is not the cause either.** The dense-VQ investigation
@@ -604,18 +604,18 @@ that other models do not offer.**
 Both were found by the expert-kernel session, in my measurements.
 
 **A ~0.33 ms `mx.eval` submit floor.** A 4x4 matmul times the same as a real
-kernel on the M3, so any per-call timing near a millisecond was measuring the
+kernel on the 96 GB box, so any per-call timing near a millisecond was measuring the
 harness. This invalidates the MoE per-kernel microbenchmark wholesale (it
 reported 0.30-0.52 ms/call and concluded "latency-bound, not
 bandwidth-bound"); real per-kernel timing needs chained submits. It does NOT
 move the seq2/seq1 numbers below, which are trunk forwards of 46-81 ms:
 floor-correcting them changes Flash-Next by -0.07% and the 397B by +0.20%.
 
-**A 36 GB VLM server resident on the M4 during the 397B runs** --- checked,
+**A 36 GB VLM server resident on the 128 GB box during the 397B runs** --- checked,
 and it changed nothing. The 397B at 2.2bpw is 101 GiB, so with
 `scout_vlm_server` alongside it that was ~137 GB on a 128 GB box, and every
 397B timing here was taken under real memory pressure nobody was accounting
-for. Re-measured on an idle M4 (VLM stopped, exo idle at <300 MB):
+for. Re-measured on an idle 128 GB box (VLM stopped, exo idle at <300 MB):
 
 | | t(1) | t(2) | ratio |
 |---|---|---|---|

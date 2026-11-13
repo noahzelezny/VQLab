@@ -14,8 +14,8 @@ reason is the point of the document.**
 | the exo conda env on the second box (**live**) | 0.31.9 | **none** | **absent** |
 | `~/exo/.venv` (both boxes, **dormant**) | 0.31.9 | present, line 501 | present, 228 lines |
 
-The running process on the M3 is the exo env's `python3.13`;
-the M4's supervised process is the equivalent homebrew conda env. mlx-lm
+The running process on the 96 GB box is the exo env's `python3.13`;
+the 128 GB box's supervised process is the equivalent homebrew conda env. mlx-lm
 0.31.9's `load_model` takes no `trust_remote_code` argument at all and
 executes a config's `model_file` unconditionally, so on the live path the
 bundle loads and **nothing overwrites it**.

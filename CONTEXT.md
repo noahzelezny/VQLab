@@ -66,10 +66,10 @@ Around the pipeline (`ship`, and `lab` for the lab itself): `ship release-prep` 
 | **score stamp** | the `measured` block in every scorer's output | which artifact a number is OF: build-record id, pin, runtime md5/mtime, byte fingerprint, run id | read the score's JSON |
 | **build record** | `<artifact>/vqlab_provenance.json` | how these bytes were made: fitter settings, inputs + lineage, per-module origin, runtime profile, hashes | `vqlab lab provenance <artifact>` |
 | **tamper stamp** | `manifests/` (outside the artifact) | were the shard bytes rewritten? (for artifacts built before build records existed) | `vqlab lab manifest check` |
-| **fit store** | `<store>/fits/<family>/<teacher>/L<layer>/<proj>/d<D>-K<K>/<fit_id>` + `index.jsonl` (HDD archive; `$VQLAB_FIT_STORE`) | every fitted module with its recipe; fitters file into it, `fit geo-build --pool` reuses from it (recipe must match) | `vqlab fit fits list / stats / census / retag` |
+| **fit store** | `<store>/fits/<family>/<teacher>/L<layer>/<proj>/d<D>-K<K>/<fit_id>` + `index.jsonl` (a configured root; `$VQLAB_FIT_STORE`) | every fitted module with its recipe; fitters file into it, `fit geo-build --pool` reuses from it (recipe must match) | `vqlab fit fits list / stats / census / retag` |
 | **artifact registry** | `registry/artifacts.jsonl`, `registry/hub.jsonl` (in git) | every artifact from provable facts (runtime, geometry, size, fingerprint, record id); latest Hub comparison | `vqlab lab registry list / hub` |
 | **queues** | `~/.vqlab/queues/<stamp>-<name>/` | each step's cmd, stdout, stderr, verdict; the pinned commit | `vqlab lab queue status / list` |
-| **box reservations** | `<scratch>/vqlab-reservations.json` (the shared SSD; `$VQLAB_RESERVATIONS`; local fallback `~/.vqlab/reservations.json`) | who has each box until when, and why | `vqlab lab reserve --list`, MCP `gpu_state` |
+| **box reservations** | `<scratch>/vqlab-reservations.json` (shared storage; `$VQLAB_RESERVATIONS`; local fallback `~/.vqlab/reservations.json`) | who has each box until when, and why | `vqlab lab reserve --list`, MCP `gpu_state` |
 | **family data** | `families/<family>/` | `entry.json` (how to read the tensors, no code change) and `teachers/<teacher>/{profile,onboard,teacher_caches}.json` | `vqlab plan family-profile`, `vqlab plan onboard`, MCP `where_is` |
 | **findings** | `lab/FINDINGS-LOG.md` (private; `$VQLAB_FINDINGS_LOG`) | every measured result, F-numbered | MCP `findings_tail`; reserve a number with `next_f_number reserve=true` |
 

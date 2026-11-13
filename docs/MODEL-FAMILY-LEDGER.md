@@ -33,13 +33,13 @@ the findings log; artifacts are not.)
 
 | family | rungs (bpw) | mixed-geo status | ppl data | task-bench data | fit assets | pending |
 |---|---|---|---|---|---|---|
-| GLM-5.3-Flash | 2.7/3.1/3.6 | **v2 mixed** (ladder) | **NONE — never benched** | **NONE — never benched** | full fit ladder on SSD | bench pass is the open gap |
-| Qwen3.5-397B | 2.2/2.4/2.6/3.1 (+3bpw card G) | **2.2 = v2 (d8-K16384 mixed), v1->v2 measured -3.5% prose**; 2.4/2.6/3.1 and card G are FLAT | card-G one-harness table (below) | **V1 artifacts only** (below) | in-artifact + HDD demote fits + bf16 | re-bench v2 artifacts; flagship swap (Noah) |
+| GLM-5.3-Flash | 2.7/3.1/3.6 | **v2 mixed** (ladder) | **NONE — never benched** | **NONE — never benched** | full fit ladder on disk as of 2026-09-13, outside the fit store (which holds 6 d4-K2048 fits; check `vqlab fit fits list`) | bench pass is the open gap |
+| Qwen3.5-397B | 2.2/2.4/2.6/3.1 (+3bpw card G) | **2.2 = v2 (d8-K16384 mixed), v1->v2 measured -3.5% prose**; 2.4/2.6/3.1 and card G are FLAT | card-G one-harness table (below) | **V1 artifacts only** (below) | in-artifact + demote fits in the fit store (`vqlab fit fits list`) + bf16 | re-bench v2 artifacts; flagship swap (Noah) |
 | Qwen3.6-35B | 3.4/3.8/4.6/5.4 | 4.6 mixed (unaudited); rest flat | 3.4 rung, this week (below) | 3.4 rung, this week (below) | in-artifact only + bf16 teacher | geometry ladder never run; alternation candidate (F81) |
 | Qwen3.8-27B (dense) | 3.9/4.5/4.8 | flat (vq_linear schema) | none | none | unaudited | audit before touching |
-| Qwen3.8-Flash-Next | 2.1/3.2/4.4/5.5 | **2.1 = v2 (sweep-derived, 9 promoted layers)**; 3.2/4.4/5.5 hand-set | 2.1 rung v1-vs-v2 at 12k (below) | **one-harness incl 8bit ref** (below) | full fit set on SSD + bf16 teacher | **Flash-2.1 v2 gate-complete, UNPUBLISHED**; other rungs' knees unmeasured |
+| Qwen3.8-Flash-Next | 2.1/3.2/4.4/5.5 | **2.1 = v2 (sweep-derived, 9 promoted layers)**; 3.2/4.4/5.5 hand-set | 2.1 rung v1-vs-v2 at 12k (below) | **one-harness incl 8bit ref** (below) | fit set in the fit store (`vqlab fit fits list`) + bf16 teacher | **Flash-2.1 v2 gate-complete, UNPUBLISHED**; other rungs' knees unmeasured |
 | gemma-4-26b | 6.2 | flat | anomaly-caveated (GEMMA4_PPL_ANOMALY) | struct-experiment rows only (results_crush); shipped rung unbenched | unaudited | none open |
-| gemma-4-e4b PLE | 1 repo | n/a | none | none | PLE fit family on SSD | none open |
+| gemma-4-e4b PLE | 1 repo | n/a | none | none | PLE fit family on disk as of 2026-09-13; none attributed to it in the fit store (check `vqlab fit fits list`) | none open |
 
 ---
 
@@ -48,8 +48,9 @@ the findings log; artifacts are not.)
 2.7bpw: d4 K512×102 + K2048×24 · 3.1: d4 K512×51 + K2048×24 + K8192×51
 · 3.6: d4 K8192×111 + K16384×15.
 **No ppl or task benchmark has ever been run on any GLM VQ rung** (per
-Noah, confirmed: nothing on disk). Fits survive (glm53_vq_fit d4
-K512(+seedB)/K2048/K8192/K16384-partial, d8k16384 — SSD), and the
+Noah, confirmed: nothing on disk). Fits survive on disk as of 2026-09-13 (glm53_vq_fit d4
+K512(+seedB)/K2048/K8192/K16384-partial, d8k16384; outside the fit store,
+check `vqlab fit fits list`), and the
 resident ppl instrument + streaming bench harness both apply directly.
 This is the ledger's largest open gap.
 
@@ -185,8 +186,8 @@ harnesses on this family):
 Codebooks are per-module tensors inside each artifact — mix-and-match
 within a family = copying module tensors (`scratchpad/flash_geo_build.py`,
 GEOMAP-driven; set pack_bits). Nothing is unrecoverable since the bf16
-teachers were archived (HDD `Teacher Models/`: 35B + Flash-Next; 397B
-bf16 on the SSD): missing geometries refit at ~1-5 min/module.
+teachers were archived (under the teachers root: 35B + Flash-Next; 397B
+bf16 under the models root): missing geometries refit at ~1-5 min/module.
 
 ## PPL corpus protocol (house standard — use these, not ad-hoc corpora)
 

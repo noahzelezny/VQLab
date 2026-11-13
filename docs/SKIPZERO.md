@@ -45,11 +45,11 @@ Forked per runtime vintage by exact text patch (the 35B's `walk` vintage; the
 | **Quality, stage 1** — 397B 2.4 full (F175), paired KL, 3 corpora x 12288 | SAME everywhere: prose -0.16 (t=-0.3), code -0.89 (t=-1.5), lit -0.43 (t=-0.5) mnats |
 | Quality, stage 1 — 397B layers 0-4 only (F173) | SAME everywhere |
 | Quality, stage 1 — 35B 3.4 (F176) | **bit-identical**: paired delta exactly 0.000 (path verified exercised) |
-| **Correctness, stage 2** — 35B (F177) and full 397B on the M4 (F178) | **byte-equal to stage 1** on every check: all switch modules at N=1/8/4096/4097 (decode + prefill kernels), in-model outputs, logits, a 9216-token prefill, 32 greedy tokens |
+| **Correctness, stage 2** — 35B (F177) and full 397B on the 128 GB box (F178) | **byte-equal to stage 1** on every check: all switch modules at N=1/8/4096/4097 (decode + prefill kernels), in-model outputs, logits, a 9216-token prefill, 32 greedy tokens |
 | Synthetic stress, stage 2 | 24/24 byte-equal, both vintages, up to ~60% dead rows and N=9000 |
 | **Disk**, 397B 2.4 | 114.2 -> 101.9 GiB (**-12.3 GiB, -10.8%**) |
-| **Resident memory**, 397B 2.4 on the M4 | 107.96 -> 96.02 GiB active (**-11.93 GiB, -11.1%**); load 60 s -> 47 s |
-| Knurlogic M3+M4 pipeline (F178 addendum) | resident and stage 1 give identical 32 greedy tokens + top-20 logprobs; M4 rank -2.25 GiB |
+| **Resident memory**, 397B 2.4 on the 128 GB box | 107.96 -> 96.02 GiB active (**-11.93 GiB, -11.1%**); load 60 s -> 47 s |
+| Knurlogic two-box pipeline (F178 addendum) | resident and stage 1 give identical 32 greedy tokens + top-20 logprobs; 128 GB box's rank -2.25 GiB |
 
 Against the ORIGINAL rung, stage-1 zeroing lets later positions drift (logits
 T512 max 7.97, greedy tokens diverge after a while) — perturbations compounding
@@ -93,7 +93,7 @@ The 397B full-model gate needs a machine that holds it resident (128 GB).
    dead rows save (-0.12 GiB net). Output is identical either way (stage 2 is
    byte-equal, whichever modules are swapped).
 4. A non-leader Knurlogic rank exposes no status endpoint, so per-rank memory
-   on the M3 rank was not read.
+   on the 96 GB box's rank was not read.
 
 ## Distilling a skip-zero base (2026-11-05)
 

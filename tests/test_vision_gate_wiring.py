@@ -233,3 +233,15 @@ def test_text_only_artifacts_are_skipped_not_failed():
         f"vision-smoke must SKIP text-only {text_only.name}, not fail it:\n"
         f"{proc.stdout}\n{proc.stderr}"
     )
+
+
+def test_cluster_arm_refuses_a_pin_without_a_model_id(tmp_path):
+    import argparse
+
+    from vqlab.gate import pin, vision_smoke
+    art = tmp_path / "LAB-pin--Model-VQ"
+    art.mkdir()
+    (art / pin.MARKER).write_text("{}")
+    a = argparse.Namespace(cluster="http://localhost:1", cluster_model=None)
+    with pytest.raises(SystemExit, match="--cluster-model"):
+        vision_smoke._cluster(art, a)

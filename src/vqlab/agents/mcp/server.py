@@ -11,7 +11,8 @@ Design rules (each one paid for):
 
 * ``where_is`` answers deterministically. A model that searches directories
   by hand declared a teacher cache "gone" four times in one night
-  (2026-09-15) while it sat in ``Exo Models/``. This tool walks the lab's
+  (2026-09-15) while it sat under the models root
+  (``vqlab.config.models()``). This tool walks the lab's
   roots and returns the path or NOT_FOUND *with the roots it searched*. It
   cannot editorialize.
 * ``run`` launches ALLOWLISTED ``vqlab`` subcommands only, detached (nohup +

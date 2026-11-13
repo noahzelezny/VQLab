@@ -26,13 +26,13 @@ def lab(tmp_path, monkeypatch):
     art.mkdir(parents=True)
     (art / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "vq": {"d": 4}}))
     (art / "model-00001.safetensors").write_bytes(b"\0" * 4096)
-    cache = root / "Exo Models" / "flashnext_teacher_topk_prose"
+    cache = root / "models" / "flashnext_teacher_topk_prose"
     cache.mkdir(parents=True)
     monkeypatch.setenv("VQLAB_ROOTS", str(root))
     monkeypatch.setenv("VQLAB_RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("VQLAB_GPU_LEASE", str(tmp_path / "gpu.lease"))
     monkeypatch.setenv("VQLAB_LAB_STATE", str(tmp_path / "lab-state.json"))
-    monkeypatch.setenv("VQLAB_HOSTNAME", "studio-m3")
+    monkeypatch.setenv("VQLAB_HOSTNAME", "host-a")
     log = tmp_path / "FINDINGS-LOG.md"
     log.write_text("# log\n\n## F97 (2026-09-14) — packing is exact\n\nbody\n\n## F98 (2026-09-14) — corrects\n\nbody\n")
     monkeypatch.setattr(ops_findings, "FINDINGS_LOG", log)
@@ -189,14 +189,14 @@ def test_call_tool_never_raises():
 
 def test_heavy_run_refused_on_the_manager_box(lab, tmp_path):
     (tmp_path / "lab-state.json").write_text(json.dumps({
-        "fit_host": "m4", "manager_host": "m3", "manager_hostname": "studio-m3",
-        "manager_service": "qwen-moe-m3"}))
+        "fit_host": "boxb", "manager_host": "boxa", "manager_hostname": "host-a",
+        "manager_service": "manager-svc"}))
     with pytest.raises(m.ToolError) as ei:
         m.t_run("geo-build", ["--artifact", str(lab["art"])])
     assert ei.value.code == "LAB_MANAGER_HERE"
-    assert "m4" in ei.value.extra["hint"]
+    assert "boxb" in ei.value.extra["hint"]
     # light commands and the other box are unaffected
     assert m.t_run("price", ["--help"])["run_id"]
-    (tmp_path / "lab-state.json").write_text(json.dumps({"manager_hostname": "m4", "fit_host": "m3"}))
+    (tmp_path / "lab-state.json").write_text(json.dumps({"manager_hostname": "boxb", "fit_host": "boxa"}))
     assert m.t_run("price", ["--help"])["run_id"]
-    assert m.t_gpu_state()["lab_state"]["fit_host"] == "m3"
+    assert m.t_gpu_state()["lab_state"]["fit_host"] == "boxa"

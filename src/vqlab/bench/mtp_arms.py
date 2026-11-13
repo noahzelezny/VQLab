@@ -2,7 +2,7 @@
 """mtp-arms: one pinned, servable arm per draft head, for a head A/B.
 
     vqlab mtp-arms --artifact <VQ trunk> --head q6=<file> --head vq=<file>
-                   [--models-dir ~/.exo/models] [--prefix ab]
+                   [--models-dir DIR] [--prefix ab]
 
 Each arm is a directory of SYMLINKS to the trunk's files (shards, config,
 model.py, tokenizer) plus exactly ONE mtp-head*.safetensors, named
@@ -24,12 +24,14 @@ import os
 import pathlib
 import sys
 
+from vqlab.core.box import knurlogic_client
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vqlab mtp-arms", description=__doc__.split("\n")[0])
     ap.add_argument("--artifact", required=True)
     ap.add_argument("--head", action="append", required=True, help="tag=path to a head file")
-    ap.add_argument("--models-dir", default=os.environ.get("KNURLOGIC_MODELS", "~/.exo/models"))
+    ap.add_argument("--models-dir", default=str(knurlogic_client.models_dir()))
     ap.add_argument("--prefix", default="ab")
     a = ap.parse_args(argv)
     art = pathlib.Path(a.artifact).resolve()

@@ -83,9 +83,9 @@ def check_reselect(ctx):
     # reselect writes only under configured storage, so its fixture runs
     # under scratch and is removed after
     from vqlab import config as _cfg
-    _ssd = _cfg.scratch()
-    if _ssd.is_dir():
-        _rroot = _ssd / "selftest" / ctx.tmp.name
+    _scratch = _cfg.scratch()
+    if _scratch.is_dir():
+        _rroot = _scratch / "selftest" / ctx.tmp.name
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 from vqlab.selftest import reselect_fixture
@@ -95,7 +95,7 @@ def check_reselect(ctx):
         finally:
             shutil.rmtree(_rroot, ignore_errors=True)
     else:
-        print(f"  SKIP  reselect fixture -- scratch {_ssd} does not exist (vqlab.config)")
+        print(f"  SKIP  reselect fixture -- scratch {_scratch} does not exist (vqlab.config)")
 
 
 def check_additive(ctx):

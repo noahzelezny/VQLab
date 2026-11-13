@@ -76,7 +76,7 @@ Per artifact (`../.venv/bin/python` from vqlab; HF token via `HF_HOME`):
 PYTHONPATH=src ../.venv/bin/python -m vqlab.cli bundle --artifact <ARTIFACT_DIR>
 
 # 2. publish (runs check-release gate WITH a generation smoke first; refuses
-#    on any gate failure). Small/mid rungs go single-box on the M3:
+#    on any gate failure). Small/mid rungs go single-box on the 96 GB box:
 PYTHONPATH=src ../.venv/bin/python -m vqlab.cli publish --artifact <ARTIFACT_DIR>
 
 # 3. big rungs that exceed one box (the 397B family, Flash-Next) use a live
@@ -87,7 +87,7 @@ PYTHONPATH=src ../.venv/bin/python -m vqlab.cli publish --artifact <ARTIFACT_DIR
 Notes / gotchas (all incident-born):
 - **README-only prose fixes** upload straight via `hf` and skip the smoke;
   the gate guards RUNTIME, not prose. But a runtime change (this) MUST re-gate.
-- Big-rung loads MUST be node-local, never over SMB (45% after 30 min).
+- Big-rung loads MUST be node-local, never over a network share (45% after 30 min).
   Tar-over-ssh a local copy first (~7 min / 141 GB).
 - The peer-hash check catches byte-different-but-semantically-equal config
   serializations — sync BYTES across nodes.

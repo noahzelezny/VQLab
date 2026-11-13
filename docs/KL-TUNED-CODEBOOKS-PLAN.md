@@ -32,7 +32,7 @@ same slots.
   Gate phase 2 on phase 1 showing a real win first.
 - **Acceptance**: per-rung ppl/KL referee (the v2 release gate, unchanged);
   bit-exact runtime (tables are data, not code). Ship as v2 artifacts.
-- **Compute**: M4 128GB, LoRA-scale. Days of wall clock across the lineup,
+- **Compute**: a 128 GB box, LoRA-scale. Days of wall clock across the lineup,
   not weeks.
 - **Risk**: overfitting the calibration corpus — hold-out referee corpus
   disjoint from tuning corpus, standard.
@@ -110,11 +110,11 @@ per-rung quality referee is mandatory, not optional.
 
 ## TEACHER RETENTION POLICY (Noah, 2026-09-12)
 
-bf16 teacher weights are ARCHIVED on the HDD, not deleted after use —
+bf16 teacher weights are ARCHIVED under the teachers root, not deleted after use —
 supersedes the "rebuildable: redownload" delete-by-default posture in
 quantlab/ARTIFACTS.md for teacher-class artifacts. Home:
 `<teachers>/`. They are read start-to-finish
-once per streaming-teacher run, so HDD bandwidth is fine; they are also
+once per streaming-teacher run, so slow-storage bandwidth is fine; they are also
 the source for any future fit. In flight 2026-09-12: 35B bf16 (72 GB) and
 Flash-Next bf16 (360 GB) re-downloading there (scratchpad/
 teacher_downloads.log).

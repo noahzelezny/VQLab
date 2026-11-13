@@ -111,8 +111,8 @@ def main(argv=None) -> int:
         per_block = COLS // D
         sel = mx.random.randint(0, FIT, (max(1, a.sample // per_block),))
         # materialize the sample on the CPU stream BEFORE any GPU math: the
-        # source is lazy (possibly over SMB), and a GPU kernel waiting on
-        # storage inside a command buffer trips the Metal watchdog (M4,
+        # source is lazy (possibly over a network share), and a GPU kernel waiting on
+        # storage inside a command buffer trips the Metal watchdog (a peer box,
         # 2026-08-28, 3 tensors in).
         with mx.stream(mx.cpu):
             Wsel = W[sel].astype(mx.float32)

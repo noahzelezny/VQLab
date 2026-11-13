@@ -61,7 +61,7 @@ outputs   {file: {bytes, sha256 | head_sha256, symlink_to?}}        ← 3, 5
 Design choices, each with its reason:
 
 * **Inside the artifact, not beside it.** It must travel to the Hub and to
-  the M4's internal copies; an external manifest is exactly what went
+  a peer box's internal copies; an external manifest is exactly what went
   missing (problem 4). The old tamper stamp lives outside because stamping
   must not alter the bytes it describes — the build record avoids that by
   being written once, last, and excluding itself from `outputs`.
@@ -122,7 +122,7 @@ should record the resulting HF commit sha back into the registry.
 | 1 | `provenance.py` writer + `vqlab provenance` (summary / --json / --verify / --lineage) | **done** |
 | 2 | build records in `fit-dense`, `geo-build`, `fit-moe`; geo-build origins ledger | **done** |
 | 2b | per-user run log (`<records>/runs.jsonl`, `vqlab runs`); run id stamped into records | **done** |
-| 2c | fit store: every fit filed with its recipe (`vqlab fits`, `geo-build --pool`); HDD archive migrated | **done** |
+| 2c | fit store: every fit filed with its recipe (`vqlab fits`, `geo-build --pool`); earlier fit archive migrated | **done** |
 | 3 | build records for every other build tool (`pack*`, `build-dense`, `bundle`, `rebundle-dense`, `stream-convert`, `graft`, `splice-ple`, `ple-swap`, `patch-arch`, `vision-layout --fix`, `mtp-*`), written by the CLI on a clean exit; in-place tools AMEND (prior record kept in `vqlab_provenance.history.jsonl`, linked by id) | **done** |
 | 4 | publish ships `vqlab_provenance.json`; paper DRAFT softens "external manifests" | needs Noah (VL4.10) |
 | 5 | `check-release` FAILS a record that no longer verifies; WARNS on no record (the published fleet predates records, VL4.8) | **done** |

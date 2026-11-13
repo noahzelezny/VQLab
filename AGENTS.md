@@ -115,7 +115,7 @@ recorded verbatim). `publish` is not exposed; it is a human's action.
   chunk 512 is N=5120, just over. **chunk <= 409 reaches the fused expert
   kernel.** So the blind spot is fleet-wide, and no published number on any
   artifact describes the kernels that run at generation. For THIS family
-  the fix is available -- the bf16 teacher is on the HDD, so decode-path
+  the fix is available -- the bf16 teacher is under the teachers root, so decode-path
   ABSOLUTE KL is buildable; chunk-384 caches are ~25-30 min. Mind F111:
   the metric is not chunk-invariant, so those numbers are a new harness and
   do not slot into existing card tables.
@@ -284,7 +284,7 @@ nothing -- and rebundle from it, or you publish a runtime nobody scored.
 
 ## Close a campaign's scratch when its finding is written
 
-Storage is not a dumping ground. On 2026-10-03 the SSD hit 14 GiB free with
+Storage is not a dumping ground. On 2026-10-03 the scratch volume hit 14 GiB free with
 3.9 TB of finished campaigns in scratch: every LOO / add-one / sweep arm is a
 whole multi-GB artifact, and nothing ever removed them once the finding was
 recorded. When you write the F-entry, in the same step:

@@ -72,3 +72,8 @@ def test_a_train_preflight_names_its_real_out(tmp_path, monkeypatch):
     assert config.preflight_real_out("/V/elsewhere") is None
     # a real step's env carries none, nor one inherited from the runner's
     assert config.PREFLIGHT_OUTS_ENV not in steps.env(state)
+
+
+def test_paths_under_linux_mount_and_home_roots_are_pathlike():
+    text = 'a = "/mnt/store/x.json"; b = "/home/u/run"'
+    assert steps._PATHLIKE.findall(text) == ["/mnt/store/x.json", "/home/u/run"]

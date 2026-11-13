@@ -13,11 +13,12 @@ import subprocess
 from vqlab import config as _config
 from vqlab.queue import reserve as resv
 from vqlab.queue import steps as _steps
+from vqlab.util.fs import mount_point
 from vqlab.util.vcs import CloneError, clone_at_head
 
 # Runs ON the remote with that box's python: for each path, does it exist,
-# list, and READ? An SMB mount can list directories while every read returns
-# EIO (the M4, 2026-10-03), so one file per path is actually read.
+# list, and READ? A network-share mount can list directories while every read returns
+# EIO (a peer box, 2026-10-03), so one file per path is actually read.
 _REMOTE_PROBE = r"""
 import errno, json, os, sys
 def probe(p):
@@ -51,11 +52,6 @@ def probe(p):
     return r
 print(json.dumps([probe(p) for p in json.loads(sys.argv[1])]))
 """
-
-
-def _mount(path: str):
-    parts = pathlib.PurePosixPath(path).parts
-    return str(pathlib.PurePosixPath(*parts[:3])) if len(parts) >= 3 and parts[1] == "Volumes" else None
 
 
 def remote_paths(q, file, b, name, preflight=False) -> list[str]:
@@ -106,7 +102,7 @@ def remote_check(name, b, paths) -> list[str]:
         return [why]
     probs, said = [], set()
     for x in res:
-        p, m = x["path"], _mount(x["path"])
+        p, m = x["path"], mount_point(x["path"])
         vol = pathlib.PurePosixPath(m).name if m else None
         if not x.get("exists"):
             anc = x.get("ancestor") or "/"

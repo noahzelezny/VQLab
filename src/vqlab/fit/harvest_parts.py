@@ -10,7 +10,7 @@ FOR, and it can be fed back to `geo-build --reuse` instead of refitting from
 the bf16 teacher. That is what makes a same-family v2 rebuild cheap: the
 Flash-5.5 rung is uniform d2-K1024 over all 144 expert modules, which is
 precisely the promotion width a Flash-4.4 v2 wants, and d2 fits appear
-nowhere in the HDD fit pool.
+nowhere in the fit store.
 
 Why this is a separate tool and not a flag on geo-build: the artifact is the
 DIFF BASE there ("keep these shipped bytes"), and a reuse SOURCE is a

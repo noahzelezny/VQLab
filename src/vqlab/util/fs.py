@@ -1,4 +1,5 @@
-"""Filesystem measurements and the lab's small atomic file writes."""
+"""Filesystem measurements, the lab's small atomic file writes, and the
+absolute-path roots that path recognisers share."""
 from __future__ import annotations
 
 import contextlib
@@ -6,11 +7,40 @@ import gzip
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 from collections.abc import Callable, Iterator
 
 GIB = 2**30
+
+# Directories whose children are mount points, on whichever OS the path lives
+# (a remote box's, not this one's): a missing path under one is an unmounted
+# volume, not a missing file. Only <root>/<volume> layouts are recognised, so
+# /media (udisks mounts at /media/<user>/<label>) is not one.
+# A volume mounted AT /mnt itself is reported one level down (/mnt/<first
+# segment> "not mounted"): the hint names the wrong directory, but the
+# missing path is still caught.
+MOUNT_ROOTS: tuple[str, ...] = ("/Volumes", "/mnt")
+# Top-level directories under which an absolute path names a user's storage
+# on any platform: the mount roots, other removable media, home and temp.
+ABS_PATH_ROOTS: tuple[str, ...] = (*MOUNT_ROOTS, "/media", "/Users", "/home", "/tmp")
+
+
+def mount_point(path: str | os.PathLike) -> str | None:
+    """The mount point `path` lies on (MOUNT_ROOTS/<volume>), or None."""
+    p = pathlib.PurePosixPath(path)
+    for root in map(pathlib.PurePosixPath, MOUNT_ROOTS):
+        if p.is_relative_to(root) and len(p.parts) > len(root.parts):
+            return str(root / p.parts[len(root.parts)])
+    return None
+
+
+def roots_pattern(extra: tuple[str, ...] = ()) -> str:
+    """Regex alternation `(?:Volumes|mnt|...)` over ABS_PATH_ROOTS + `extra`,
+    without leading slashes, for path recognisers."""
+    names = dict.fromkeys(r.strip("/") for r in (*ABS_PATH_ROOTS, *extra))
+    return "(?:" + "|".join(map(re.escape, names)) + ")"
 
 
 def dir_bytes(d, suffixes: tuple[str, ...] | None = None, recursive: bool = True) -> int:

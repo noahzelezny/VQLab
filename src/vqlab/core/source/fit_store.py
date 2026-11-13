@@ -13,8 +13,8 @@ Roots come from `vqlab.config.fit_store` (first = write target). One fit = ONE m
 vq_scales; files that held several modules are split when filed.
 
 Identity. `fit_id` hashes the codebook tensor bytes plus every tensor's
-shape and dtype -- a few KB read per fit, where a full hash of the 524 GB
-archive would take an hour off the HDD. Two stochastic fits of the same
+shape and dtype -- a few KB read per fit, where a full hash of the half-terabyte
+store would take an hour off slow storage. Two stochastic fits of the same
 module never share a codebook, so this separates them; `sha256` of the full
 file is recorded whenever a fit is written.
 

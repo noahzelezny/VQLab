@@ -973,7 +973,7 @@ def main(argv=None):
     c = sub.add_parser("calibrate", help="self-generate from the base artifact, bank block Grams")
     c.add_argument("--model", required=True,
                    help="the VQ artifact to generate from and capture (recipe of record: the base artifact itself)")
-    c.add_argument("--out", required=True, help="new Gram-bank dir (under the SSD scratch)")
+    c.add_argument("--out", required=True, help="new Gram-bank dir (under the scratch root)")
     c.add_argument("--tokens", type=int, default=8192, help="calibration tokens (F69: saturates by 8k)")
     c.add_argument("--seed", type=int, default=1234, help="sampling seed; -1 = unseeded")
     c.add_argument("--per-expert", action="store_true",

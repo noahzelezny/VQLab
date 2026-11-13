@@ -86,7 +86,7 @@ with an adaptive `dynamic` mode (see [MTP.md](MTP.md)).
 ### Measured (Qwen3.8-Flash-Next, 6-bit head, greedy, 96 tokens)
 
 > The table below is M3 Ultra. The 2026-08-31 measurements below it are M4
-> Max over SMB — different core counts, bandwidth and thermals, so speedups
+> Max over a network share — different core counts, bandwidth and thermals, so speedups
 > are **not** comparable across the two. Only within-run comparisons are.
 
 | rung   | head  | baseline   | speculative | speedup | acceptance |

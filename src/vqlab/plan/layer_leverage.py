@@ -25,11 +25,11 @@ Known issues, FIXED 2026-08-29 (verified equal-output on a tiny resident
 pair; large-model peak is unmeasured until the next real probe run — per
 the probe-duration rule, treat the improvement as expected, not measured):
   - the three per-layer forwards were eval'd as one batch with both models'
-    layer weights resident (112.3 GiB peak on the 96 GiB M3 vs the 335 GiB
+    layer weights resident (112.3 GiB peak on a 96 GiB box vs the 335 GiB
     teacher) — now evaluated sequentially, teacher layer freed first;
   - models were loaded outside a CPU-stream block, so the lazy shard-read
-    ops were GPU-stream-bound at creation (the IV.1 SMB watchdog class,
-    seen on the M4 ~22:40 08-29) — loads now happen under mx.stream(mx.cpu).
+    ops were GPU-stream-bound at creation (the IV.1 network-share watchdog class,
+    seen on a peer box ~22:40 08-29) — loads now happen under mx.stream(mx.cpu).
 """
 import argparse
 import gc
@@ -149,7 +149,7 @@ def probe_qwen4_exp(teacher, student, ids_list, args):
         # MEMORY (fix 2026-08-29, see docstring known-issues): the original
         # built all three forwards and eval'd them as ONE batch — one command
         # buffer holding three layer graphs' intermediates, with BOTH models'
-        # layer weights resident throughout (112.3 GiB peak on the 96 GiB M3
+        # layer weights resident throughout (112.3 GiB peak on a 96 GiB box
         # against the 335 GiB teacher). Now each forward is eval'd alone, and
         # the teacher's layer weights are released before the student runs.
         # Same ops, same values — only concurrency changes.
@@ -314,7 +314,7 @@ def main():
     # WATCHDOG (fix 2026-08-29): a stream binds at OP-CREATION time, and the
     # lazy shard-read ops are created HERE, inside load_model — not at the
     # per-layer eval. Loading outside a CPU-stream block leaves every weight
-    # read on the GPU stream, where an SMB stall inside a command buffer is
+    # read on the GPU stream, where a network-share stall inside a command buffer is
     # a Metal watchdog kill (IV.1's class; bit fit_ple the same way). The
     # per-layer `with mx.stream(mx.cpu): mx.eval(...)` was never enough on
     # its own — creation is what binds.

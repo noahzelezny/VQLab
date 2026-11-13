@@ -18,8 +18,8 @@ from vqlab.core.artifacts.artifact import tensor_bytes, write_index
 
 def main(argv=None) -> int:
     # Splicing is pure IO: lazy loads must never evaluate on the GPU stream —
-    # over SMB that lands storage reads inside a Metal command buffer and the
-    # watchdog kills it (M4, d8/K4096 assembly, 2026-08-29; fourth instance of
+    # over a network share that lands storage reads inside a Metal command buffer and the
+    # watchdog kills it (a peer box, d8/K4096 assembly, 2026-08-29; fourth instance of
     # the class). The whole script runs on CPU.
     mx.set_default_device(mx.cpu)
 

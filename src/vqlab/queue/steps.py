@@ -18,7 +18,7 @@ from vqlab import commands as _commands
 from vqlab import config as _config
 from vqlab.gate import pin as pinmod
 from vqlab.util.clock import slug
-from vqlab.util.fs import GIB
+from vqlab.util.fs import GIB, roots_pattern
 
 SCORING = {"score", "kl", "kl-ladder", "kl-pair", "tasks", "decode-timeline",
            "decode-ladder", "active-bytes"}
@@ -29,7 +29,7 @@ OUT_FLAGS = {"--out", "--out-dir", "--output", "-o", "--per-pos-dir",
 # ...except where a command READS that flag: kl-pair pairs the per-position
 # arrays two earlier kl-ladder runs wrote, so its --per-pos-dir must exist.
 INPUT_FLAGS = {"kl-pair": {"--per-pos-dir"}}
-_PATHLIKE = re.compile(r"""["'](/(?:Volumes|Users|opt|tmp|private)/[^"'\n]+|(?:src|scripts|research|families)/[^"'\s\n]+)["']""")
+_PATHLIKE = re.compile(r"""["'](/""" + roots_pattern(("/opt", "/private")) + r"""/[^"'\n]+|(?:src|scripts|research|families)/[^"'\s\n]+)["']""")
 GPU_FREE = _commands.mcp_gpu_free()
 PREFLIGHT_MARGIN = 10 << 30        # never take scratch below this (the step itself is sized separately)
 
@@ -51,7 +51,7 @@ def _preflight_problem(st) -> str | None:
     if pf and (pf.get("append") == [] or pf.get("args") == st.get("args")):
         # a "preflight" identical to the real step is a full-size run
         # into scratch (2026-09-27: two stream-converts left 201 GiB in
-        # queue-preflight/ and filled the SSD). Say so explicitly.
+        # queue-preflight/ and filled the scratch volume). Say so explicitly.
         return ("preflight is identical to the real step; give a small "
                 "real version, or {\"full\": \"why\"} to run it full-size "
                 "on purpose, or {\"skip\": \"why\"}")

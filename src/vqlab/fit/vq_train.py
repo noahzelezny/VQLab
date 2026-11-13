@@ -1596,7 +1596,7 @@ def chunked_mlp(cls: type, chunk: int) -> Callable:
     included). Routing is per position, so on the CPU each position's
     output is the whole call's; on the GPU the matmuls pick their kernels
     by row count and the forward moves (an instrument change,
-    fit/CONTEXT.md: the traced chunk forward did not remove the M4's
+    fit/CONTEXT.md: the traced chunk forward did not remove a 128 GB box's
     +2.3e-3 step-1 drift)."""
     fn = cls.__call__
 

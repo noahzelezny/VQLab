@@ -149,7 +149,7 @@ def gpu_command(step, ctx):
             # kl_damage: it streams layers, so the teacher need not fit
             # resident, and it loads on the family's validated path
             # (cpu_stream_load where F120 needs it). kl_damage's resident
-            # load of the 35B teacher off the HDD tripped the GPU watchdog
+            # load of the 35B teacher off slow (spinning) storage tripped the GPU watchdog
             # in 12 s on 2026-09-26.
             return ["stream-score", "--model", str(T), "--corpus", str(_layout.corpus("prose")),
                     "--tokens", "2048", "--chunk", "512", "--save-topk", "64",

@@ -2,21 +2,21 @@
 """vqlab reserve: say who has a box until when, where every box can see it.
 
     vqlab reserve peer --for knurlogic --until +3h [--note "vision bench"]
-    vqlab reserve here --for noah --until 02:30
+    vqlab reserve here --for alice --until 02:30
     vqlab reserve --list                  # active reservations, every box
     vqlab reserve --release [peer|here]   # default: here
 
 WHY (2026-10-03): the GPU lease is per box and says nothing about intent.
-Two sessions negotiated "M4 free?" by message four times in one night. A
+Two sessions negotiated "is the peer box free?" by message four times in one night. A
 reservation is that intent, written down: `queue run` (and `queue run --on
 BOX`) refuses a box reserved for someone else unless --override-reservation,
 which the queue's state.json records; MCP `gpu_state` lists every box's.
 
 WHERE. One JSON file, `<scratch>/vqlab-reservations.json` ($VQLAB_RESERVATIONS
-overrides). Scratch is the shared SSD that every box mounts (one box owns the
-drive, the others reach it over SMB, and `queue run --on` already relies on
+overrides). Scratch is shared storage that every box mounts (one box owns the
+volume, the others reach it over a network share, and `queue run --on` already relies on
 that for its queue dir), so a reservation written on either box is read by
-both. When scratch is not reachable (SSD unmounted), it falls back to
+both. When scratch is not reachable (volume unmounted), it falls back to
 `~/.vqlab/reservations.json` on this host and SAYS so: such a reservation is
 visible only here. Reads merge both files. Expired reservations are ignored
 and pruned on the next write.
@@ -154,7 +154,7 @@ def _locked(p: pathlib.Path):
         fd = os.open(str(p) + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX)
     except OSError:
-        fd = None              # SMB without flock: the atomic replace still holds
+        fd = None              # a network share without flock: the atomic replace still holds
     try:
         yield
     finally:

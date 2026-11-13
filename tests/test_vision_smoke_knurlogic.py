@@ -34,7 +34,7 @@ def test_wait_loading_then_ready():
 
 def test_routes_via_page(tmp_path, monkeypatch):
     cfg = tmp_path / "c.toml"
-    cfg.write_text('[boxes.a]\nmachine = "MacBook Pro"\n')
+    cfg.write_text('[boxes.a]\nmachine = "Mac"\n')
     monkeypatch.setenv("VQLAB_CONFIG", str(cfg))
     art = tmp_path / "mdl"
     art.mkdir()

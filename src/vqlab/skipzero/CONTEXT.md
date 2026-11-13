@@ -71,7 +71,7 @@ resident; dead rows read no code bytes and output exact zeros.
   stress vs EACH vintage's own kernels (u8: the 397B bundle's model.py text,
   exec'd read-only up to its arch shim). `--partial A-B <resident> <stage1>
   [--original <rung>]` = real switch modules of layers A-B, no full model
-  (for the M3, which cannot hold the 397B). `--selftest` = CPU only.
+  (for a box that cannot hold the 397B). `--selftest` = CPU only.
 - Rules: the row table costs 4 B/row. On the 35B the net resident saving is
   only ~0.05 GiB. On the 397B-2.4 it is 12.31 GiB of rows - 0.375 GiB of
   tables = 11.94 GiB net. The 18 down_proj modules save 0.021 GiB of rows but

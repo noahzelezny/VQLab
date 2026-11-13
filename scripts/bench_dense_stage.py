@@ -54,10 +54,10 @@ import time
 
 import mlx.core as mx
 
+from vqlab import config
 from vqlab import vq_switch as V
 
-ART_DEFAULT = os.path.expanduser(
-    "~/.exo/models/TheDrainFlorist--Qwen3.8-27B-VQ-3.9bpw")
+ART_DEFAULT = str(config.models() / "TheDrainFlorist--Qwen3.8-27B-VQ-3.9bpw")
 
 BASE = V._SRC_DENSE_PACKED_D4_TILED
 PACK_BITS = 12
