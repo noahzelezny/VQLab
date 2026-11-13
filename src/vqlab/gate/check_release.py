@@ -215,6 +215,27 @@ def _knurlogic_smoke(args, A) -> list[str]:
     return probs
 
 
+def name_warning(path) -> str | None:
+    """Why `path`'s name and its whole-model bpw disagree, None when they
+    agree or the name carries no bpw (a scratch build is not checked).
+
+    A rung's name carries its whole-model text bpw to one decimal
+    (maintainer, 2026-11-13). Measured that day, 20 of the 23 published
+    bpw-named rungs are off it: 397B -0.28..-0.44 (named before skip-zero),
+    35B -0.10..-0.19, 27B -0.14..-0.19, gemma -0.19, Flash-Next
+    +0.06/+0.14/+0.14/-0.08, GLM +0.06..+0.07; only DeepSeek x2 and the 2B
+    pass. Published names stay until a re-release, so check-release WARNS
+    with this, never fails."""
+    from vqlab.core.artifacts.artifact_size import name_check
+    try:
+        named, got, state = name_check(path)
+    except (ValueError, KeyError) as e:   # the gate must report, not crash
+        return f"name bpw check could not count the weights: {e}"
+    if named is None or state == "ok":
+        return None
+    return f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -725,16 +746,8 @@ def main(argv=None) -> int:
               "hf upload ... --exclude '.DS_Store' --exclude '._*' "
               "--exclude '__pycache__/*' --exclude '*.pyc'")
 
-    # NAME vs RATE. A rung's name carries its whole-model bpw (maintainer,
-    # 2026-11-13); the 397B's names predate skip-zero and sit 0.3-0.4 above it.
-    # Published names stay until a re-release, so this WARNS, never fails.
-    try:
-        from vqlab.core.artifacts.artifact_size import name_check
-        _named, _got, _nstate = name_check(A)
-        if _nstate != "ok":
-            print(f"WARNING: name bpw {_named} vs whole-model bpw (text) {_got:.2f}: {_nstate}")
-    except Exception as _e:  # the gate must report, not crash
-        print(f"WARNING: name bpw check crashed: {type(_e).__name__}: {_e}")
+    if (_nw := name_warning(A)) is not None:
+        print(f"WARNING: {_nw}")
 
     # Resolve the deferred processor-config finding now that the smoke has (or
     # has not) demonstrated that this artifact can actually serve.

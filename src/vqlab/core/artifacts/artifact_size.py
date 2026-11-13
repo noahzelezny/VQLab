@@ -1,5 +1,6 @@
 """An artifact's index total_size checked against its shards' tensor bytes,
-and its whole-model bits per weight.
+its whole-model bits per weight and the name check, and `size_report`, the
+one dict `vqlab size --json` and `api.artifact_size` both return.
 
 The library half of `vqlab size` (the command is ship/size.py). It sits in
 core so `check-release` (gate) can read the same numbers the same way.
@@ -16,6 +17,10 @@ from vqlab.util.fs import GIB
 
 # a packed affine / VQ code word: its shape is not the weight's
 PACKED_DTYPES = ("U32",)
+# the tensors only a VQ module holds (codes U8/U16/U32, packed or not)
+VQ_LEAVES = ("codes", "sz_codes", "codebook", "vq_scales")
+# safetensors dtypes of weights (F16, F32, F8_E4M3, BF16...); integer buffers are not
+FLOAT_DTYPE_PREFIXES = ("F", "BF")
 # a rung's name carries its rate to one decimal (maintainer, 2026-11-13), so a
 # computed figure within half a step of it IS the name
 NAME_BPW_TOLERANCE = 0.05
@@ -59,13 +64,18 @@ class TextBpw(NamedTuple):
 def text_bpw(path) -> TextBpw:
     """Whole-model text bits per weight, from the artifact's own headers:
     every text tensor's stored bytes x 8 over every text weight (tower and
-    MTP head excluded: `tensor_class`). A weight is counted at its ORIGINAL
-    shape whatever stores it: an affine module by its scales x group size,
-    a VQ linear by its config entry's (experts, out, in) -- so a skip-zero
-    rung's dropped dead rows still count -- and a VQ table (PLE n-gram
-    shards, a dense vq_embed) by its `vq_tables` shape; anything else by its
-    own shape. A packed tensor none of those explains raises ValueError
-    rather than being billed as one weight per word."""
+    MTP head excluded: `tensor_class`; GLM's MTP layer is spelled as an
+    ordinary layer and cannot be told apart by name, so it IS counted).
+    A weight is counted at its ORIGINAL shape whatever stores it: an affine
+    module (affine, mxfp4) by its scales x group size, a VQ linear by its
+    config entry's (experts, out, in) -- so a skip-zero rung's dropped dead
+    rows still count -- and a VQ table (PLE n-gram shards, a dense
+    vq_embed) by its `vq_tables` shape. Refinement stages (`vq_stages`) add
+    bytes to their base module's VQ surface and no weights. Any other float
+    tensor counts by its own shape; integer buffers (routing tables, PLE
+    offsets) are bytes but no weights. ValueError for what it cannot count
+    honestly: VQ tensors (or a packed word) no config entry explains, or a
+    VQ entry its own tensors contradict."""
     from vqlab.core.artifacts.artifact import Artifact, tensor_class
     art = Artifact.open(path)
     head = {k: v for s in art.shards for k, v in art.header(s).items()
@@ -73,17 +83,21 @@ def text_bpw(path) -> TextBpw:
 
     def nbytes(keys) -> int:
         return sum(head[k]["data_offsets"][1] - head[k]["data_offsets"][0] for k in keys)
-    tables = art.vq_tables
+    tables, stages = art.vq_tables, art.stage_modules
     params = vq_bytes = vq_params = 0
     counted: set[str] = set()
     for m, names in art.modules.items():
         keys = [k for k in names if k in head]
         lin = art.linear(m) if keys else None
         if lin is not None and lin.kind != "plain":
+            if lin.kind == "vq":
+                _check_vq_entry(art, m, lin.shape)
             experts, out, in_d = lin.shape
             n, stored = max(experts, 1) * out * in_d, lin.stored
         elif keys and m in tables:
             n, stored = math.prod(tables[m]), keys
+        elif keys and m in stages:
+            n, stored = 0, keys
         else:
             continue
         params += n
@@ -91,12 +105,32 @@ def text_bpw(path) -> TextBpw:
         if lin is None or lin.kind == "vq":
             vq_params += n
             vq_bytes += nbytes(stored)
-    for k in head.keys() - counted:
-        if head[k]["dtype"] in PACKED_DTYPES:
-            raise ValueError(f"{k}: a packed {head[k]['dtype']} tensor with no quantization "
-                             "or VQ entry; its weight count is unknown")
-        params += math.prod(head[k]["shape"])
+    for k in sorted(head.keys() - counted):
+        dtype = head[k]["dtype"]
+        if k.rsplit(".", 1)[-1] in VQ_LEAVES or dtype in PACKED_DTYPES:
+            raise ValueError(f"{k}: a {dtype} {'VQ' if dtype not in PACKED_DTYPES else 'packed'} "
+                             "tensor with no VQ or quantization entry; its weight count "
+                             "is unknown")
+        if dtype.startswith(FLOAT_DTYPE_PREFIXES):
+            params += math.prod(head[k]["shape"])
     return TextBpw(nbytes(head), params, vq_bytes, vq_params)
+
+
+def _check_vq_entry(art, module: str, shape: tuple[int, int, int]) -> None:
+    """ValueError when a VQ entry's (experts, out) disagrees with what its
+    tensors store: `vq_scales` [.., out, groups] (leading dim the experts),
+    or a skip-zero module's `sz_shape` [experts, out, ...] (its stored rows
+    are only the live ones, so its scales cannot say)."""
+    experts, out, _ = shape
+    if (sz := f"{module}.sz_shape") in art.index:
+        got = tuple(art.int_tensor(sz)[:2])
+    elif (sc := art.shapes.get(f"{module}.vq_scales")) is not None:
+        got = (sc[0] if len(sc) == 3 else 1, sc[-2])
+    else:
+        return
+    if got != (max(experts, 1), out):
+        raise ValueError(f"{module}: config entry says {max(experts, 1)} x {out} rows, "
+                         f"its tensors store {got[0]} x {got[1]}")
 
 
 def name_bpw(name: str) -> float | None:
@@ -106,10 +140,36 @@ def name_bpw(name: str) -> float | None:
 
 
 def name_check(path) -> tuple[float | None, float, str]:
-    """(named, computed, state) for an artifact's directory name against its
-    whole-model bpw: state "ok", "off by +x.xx" or "no bpw in name"."""
-    named, got = name_bpw(str(path)), text_bpw(path).bpw
+    """(named, computed, state) for an artifact's directory name (`.`
+    resolved) against its whole-model bpw: state "ok", "off by +x.xx" or
+    "no bpw in name"."""
+    named, got = name_bpw(str(pathlib.Path(path).absolute())), text_bpw(path).bpw
     if named is None:
         return None, got, "no bpw in name"
     delta = got - named
     return named, got, ("ok" if abs(delta) < NAME_BPW_TOLERANCE else f"off by {delta:+.2f}")
+
+
+def size_report(path) -> dict:
+    """What `vqlab size --json` and `api.artifact_size` both return: `sizes`
+    (text / tower / MTP / download) with their running totals, the index
+    check (None for an unindexed artifact), and the whole-model and
+    VQ-surface bpw -- or `bpw_error` saying why they cannot be counted."""
+    from vqlab.core.artifacts.artifact import sizes
+    s = dict(sizes(path))
+    s["mtp_total"] = s["mtp"] + s["mtp_sidecar"]
+    s["text_plus_tower"] = s["text"] + s["tower"]
+    s["text_plus_tower_plus_mtp"] = s["text"] + s["tower"] + s["mtp_total"]
+    try:
+        have, want, state = index_total_size(path)
+        s["index"] = {"total_size": have, "tensor_bytes": want, "state": state}
+    except (OSError, ValueError, KeyError):
+        s["index"] = None          # an unindexed (single-shard) artifact
+    try:
+        r = text_bpw(path)
+    except (ValueError, KeyError) as e:
+        s["bpw_error"] = str(e)
+    else:
+        s.update(text_params=r.text_params, whole_model_bpw=round(r.bpw, 4),
+                 vq_params=r.vq_params, vq_bpw=round(r.vq_bpw, 4))
+    return s

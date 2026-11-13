@@ -25,6 +25,13 @@ named result files — nothing reconstructed from memory.
 * **arc6** — orthogonal: the 2026-09-09 runtime republish (all 20 repos).
   A runtime version, not a codebook generation.
 
+**The bpw in a name** is the whole-model text bpw to one decimal: every
+text tensor's bytes x 8 over every text weight counted at its original
+shape (skip-zero dead rows included; tower and MTP head excluded),
+decided 2026-11-13. `vqlab size` prints it beside the VQ-surface rate and
+`vqlab size --name-check` holds a name to it. Names published before then
+stay until a re-release; most are 0.06-0.44 off (check-release warns).
+
 Candidate artifacts carry no private letters — a rung's improved build is
 "<rung> v2", not "R1". (Probe arms inside a campaign may be lettered in
 the findings log; artifacts are not.)

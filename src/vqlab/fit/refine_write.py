@@ -73,6 +73,7 @@ from vqlab.core.artifacts.artifact import (
     layer_of,
     place,
     read_header,
+    stage_key,
     write_index,
     write_rewritten,
 )
@@ -104,11 +105,6 @@ _STAGE_KEY = re.compile(r"\.stage\d+\.(" + "|".join((*UNIT_TENSORS, ROW_ALPHA)) 
 def codebook_tag(k: int, dim: int) -> str:
     """A universal codebook's name in config `vq_stages.codebooks`."""
     return f"d{dim}k{k}"
-
-
-def stage_key(module: str, s: int, tensor: str) -> str:
-    """Name of unit (module, stage s)'s `tensor` (a UNIT_TENSORS or ROW_ALPHA)."""
-    return f"{module}.stage{s}.{tensor}"
 
 
 def is_stage_key(key: str) -> bool:

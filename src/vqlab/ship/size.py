@@ -16,13 +16,45 @@ import argparse
 import json
 import sys
 
-from vqlab.core.artifacts.artifact import sizes
 from vqlab.core.artifacts.artifact_size import (  # noqa: F401  (index_total_size re-exported)
     GIB,
     index_total_size,
     name_check,
-    text_bpw,
+    size_report,
 )
+
+
+def check_index(path: str, fix: bool) -> int:
+    """`--check-index` / `--fix-index`: 0 when the index total_size is right
+    (or was just fixed), 1 when it is wrong (or a fix had nothing to do)."""
+    import pathlib
+    from vqlab.core.artifacts.artifact import Artifact, write_index
+    art = Artifact.open(path)
+    p = pathlib.Path(path) / "model.safetensors.index.json"
+    doc = json.loads(p.read_text())
+    have, want, state = index_total_size(path)
+    print(f"index total_size {have} vs tensor bytes {want}: {state}")
+    if have != want and fix:
+        md = {k: v for k, v in (doc.get("metadata") or {}).items() if k != "total_size"}
+        write_index(art.dir, art.index, total_size=want, metadata=md)
+        print(f"rewrote {p.name} (total_size {want})")
+        from vqlab.records import provenance
+        if (art.dir / provenance.RECORD).exists():
+            # an in-place edit is an AMENDMENT: the prior record goes to
+            # history, and this one says exactly what changed
+            provenance.write_build_record(
+                art.dir, tool="size --fix-index",
+                argv=["size", str(art.dir), "--fix-index"],
+                method={"recorded_by": "size --fix-index",
+                        "note": f"index metadata.total_size {have} -> {want} (tensor bytes); "
+                                "weight_map and every shard unchanged"},
+                full_hash={"model.safetensors.index.json"})
+            print("build record amended (prior record kept in history)")
+        return 0
+    if fix:
+        print(f"--fix-index: {p.name} already correct; nothing rewritten")
+        return 1                      # a writer that changed nothing
+    return 0 if have == want else 1
 
 
 def main(argv=None):
@@ -44,52 +76,26 @@ def main(argv=None):
         print(f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}")
         return 0 if state == "ok" else 1
     if a.check_index or a.fix_index:
-        import pathlib
-        from vqlab.core.artifacts.artifact import Artifact, write_index
-        art = Artifact.open(a.artifact)
-        p = pathlib.Path(a.artifact) / "model.safetensors.index.json"
-        doc = json.loads(p.read_text())
-        have, want, state = index_total_size(a.artifact)
-        print(f"index total_size {have} vs tensor bytes {want}: {state}")
-        if have != want and a.fix_index:
-            md = {k: v for k, v in (doc.get("metadata") or {}).items() if k != "total_size"}
-            write_index(art.dir, art.index, total_size=want, metadata=md)
-            print(f"rewrote {p.name} (total_size {want})")
-            from vqlab.records import provenance
-            if (art.dir / provenance.RECORD).exists():
-                # an in-place edit is an AMENDMENT: the prior record goes to
-                # history, and this one says exactly what changed
-                provenance.write_build_record(
-                    art.dir, tool="size --fix-index",
-                    argv=["size", str(art.dir), "--fix-index"],
-                    method={"recorded_by": "size --fix-index",
-                            "note": f"index metadata.total_size {have} -> {want} (tensor bytes); "
-                                    "weight_map and every shard unchanged"},
-                    full_hash={"model.safetensors.index.json"})
-                print("build record amended (prior record kept in history)")
-            return 0
-        if a.fix_index:
-            print(f"--fix-index: {p.name} already correct; nothing rewritten")
-            return 1                      # a writer that changed nothing
-        return 0 if have == want else 1
-    s = sizes(a.artifact)
-    r = text_bpw(a.artifact)
-    s.update(text_params=r.text_params, whole_model_bpw=round(r.bpw, 4),
-             vq_params=r.vq_params, vq_bpw=round(r.vq_bpw, 4))
+        return check_index(a.artifact, a.fix_index)
+    s = size_report(a.artifact)
     if a.json:
         print(json.dumps(s, indent=1))
         return 0
-    mtp = s["mtp"] + s["mtp_sidecar"]
     where = (f", sidecar {', '.join(s['mtp_files'])}" if s["mtp_files"]
              else ", indexed" if s["mtp"] else "")
     print(f"text weights      {s['text'] / GIB:8.2f} GiB")
-    print(f"+ vision tower    {(s['text'] + s['tower']) / GIB:8.2f} GiB"
+    print(f"+ vision tower    {s['text_plus_tower'] / GIB:8.2f} GiB"
           f"   (tower {s['tower'] / GIB:.2f})")
-    print(f"+ MTP head        {(s['text'] + s['tower'] + mtp) / GIB:8.2f} GiB"
-          f"   (head {mtp / GIB:.2f}{where})")
+    print(f"+ MTP head        {s['text_plus_tower_plus_mtp'] / GIB:8.2f} GiB"
+          f"   (head {s['mtp_total'] / GIB:.2f}{where})")
     print(f"full download     {s['download'] / GIB:8.2f} GiB")
-    print(f"whole-model bpw (text) {r.bpw:5.2f}   ({r.text_params / 1e9:.2f}B weights)")
-    print(f"VQ-surface bpw         {r.vq_bpw:5.2f}   ({r.vq_params / 1e9:.2f}B weights VQ-coded)")
+    if "bpw_error" in s:
+        print(f"bpw unknown: {s['bpw_error']}")
+        return 0
+    print(f"whole-model bpw (text) {s['whole_model_bpw']:5.2f}"
+          f"   ({s['text_params'] / 1e9:.2f}B weights)")
+    print(f"VQ-surface bpw         {s['vq_bpw']:5.2f}"
+          f"   ({s['vq_params'] / 1e9:.2f}B weights VQ-coded)")
     return 0
 
 

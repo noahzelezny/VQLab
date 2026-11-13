@@ -41,6 +41,19 @@ def module_of(key: str) -> str:
     return key.rsplit(".", 1)[0]
 
 
+def stage_module(module: str, s: int) -> str:
+    """The module refinement stage s of `module` stores its tensors under:
+    the staged format's one spelling (fit/refine_write writes it), here so
+    readers below fit (artifact_size) name stages the way the writer does."""
+    return f"{module}.stage{s}"
+
+
+def stage_key(module: str, s: int, tensor: str) -> str:
+    """Name of refinement unit (module, stage s)'s `tensor` (fit/refine_write's
+    UNIT_TENSORS or ROW_ALPHA)."""
+    return f"{stage_module(module, s)}.{tensor}"
+
+
 def layer_of(key: str) -> int:
     """Layer number of a tensor or module name, -1 for top-level tensors."""
     m = _LAYER.search(key)
@@ -120,6 +133,25 @@ class Artifact:
         """Every VQ module -> its config entry, dense (`vq_linear`) and switch
         (`vq_modules`) alike."""
         return {**self.map("vq_linear"), **self.map("vq_modules")}
+
+    @property
+    def stage_modules(self) -> dict[str, str]:
+        """Every refinement stage's module (config `vq_stages`: a module with
+        `stages: n` serves stages 0..n-1) -> the base module it refines."""
+        mods = (self.config.get("vq_stages") or {}).get("modules") or {}
+        return {stage_module(m, s): m for m, e in mods.items() for s in range(int(e["stages"]))}
+
+    def int_tensor(self, key: str) -> list[int]:
+        """A small integer tensor's values (a skip-zero `sz_shape`), read from
+        its shard without MLX."""
+        import numpy as np
+        path = self.dir / self.index[key]
+        h, base = read_header(path, with_base=True)
+        a, b = h[key]["data_offsets"]
+        with path.open("rb") as fh:
+            fh.seek(base + a)
+            raw = fh.read(b - a)
+        return np.frombuffer(raw, np.dtype(SAFETENSORS_DTYPES[h[key]["dtype"]])).tolist()
 
     @property
     def vq_tables(self) -> dict[str, tuple[int, int]]:
@@ -375,7 +407,8 @@ TOWER_PREFIXES = ("model.visual.", "visual.", "vision_tower.", "vision_model.",
                   "model.aligner.", "embed_vision.", "model.embed_vision.",
                   "image_", "model.image_")
 TOWER_SUFFIXES = (".bias_vl",)
-MTP_PREFIXES = ("block.", "fc.", "mtp.", "model.mtp.")
+# 397B: its indexed head's top-level norms (norm_e., norm_h., norm_out.) too
+MTP_PREFIXES = ("block.", "fc.", "mtp.", "model.mtp.", "norm_e.", "norm_h.", "norm_out.")
 MTP_SEGMENTS = ("mtp", "nextn")
 
 
