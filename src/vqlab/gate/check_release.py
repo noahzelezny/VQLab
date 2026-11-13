@@ -220,12 +220,9 @@ def name_warning(path) -> str | None:
     agree or the name carries no bpw (a scratch build is not checked).
 
     A rung's name carries its whole-model text bpw to one decimal
-    (maintainer, 2026-11-13). Measured that day, 20 of the 23 published
-    bpw-named rungs are off it: 397B -0.28..-0.44 (named before skip-zero),
-    35B -0.10..-0.19, 27B -0.14..-0.19, gemma -0.19, Flash-Next
-    +0.06/+0.14/+0.14/-0.08, GLM +0.06..+0.07; only DeepSeek x2 and the 2B
-    pass. Published names stay until a re-release, so check-release WARNS
-    with this, never fails."""
+    (maintainer, 2026-11-13), but most published names predate that rule
+    and stay until a re-release, so check-release WARNS with this, never
+    fails."""
     from vqlab.core.artifacts.artifact_size import name_check
     try:
         named, got, state = name_check(path)

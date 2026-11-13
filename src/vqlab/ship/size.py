@@ -8,7 +8,8 @@ or sidecar), and the full download. The 397B indexes its MTP head while
 GLM and DeepSeek ship it as a sidecar, so "index total" is not "text".
 Then the whole-model bpw (text bytes x 8 / text weights: what a rung's
 name carries) and the VQ-coded surface's own rate. --name-check compares
-the first against the bpw in the directory name (exit 1 when it is off).
+the first against the bpw in the directory name (exit 1 unless it matches;
+not combinable with --json).
 """
 from __future__ import annotations
 
@@ -57,24 +58,36 @@ def check_index(path: str, fix: bool) -> int:
     return 0 if have == want else 1
 
 
+def check_name(path: str) -> int:
+    """`--name-check`: 0 when the name's bpw is the whole-model bpw, else 1
+    (off, no bpw in the name, or "bpw unknown" as plain `vqlab size` says)."""
+    try:
+        named, got, state = name_check(path)
+    except (ValueError, KeyError) as e:
+        print(f"bpw unknown: {e}")
+        return 1
+    print(f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}")
+    return 0 if state == "ok" else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vqlab size", description=__doc__.split("\n")[0])
     ap.add_argument("artifact")
-    ap.add_argument("--json", action="store_true")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true")
     ap.add_argument("--check-index", action="store_true",
                     help="exit 1 if the index's metadata.total_size is missing or differs from the "
                          "shards' tensor bytes (loaders size and place models by it)")
     ap.add_argument("--fix-index", action="store_true",
                     help="rewrite metadata.total_size from the shards (the weight_map is "
                          "unchanged); a shipped artifact then needs its index re-published")
-    ap.add_argument("--name-check", action="store_true",
-                    help="exit 1 if the whole-model bpw is off the bpw in the directory name "
-                         "by half a step (0.05) or more")
+    out.add_argument("--name-check", action="store_true",
+                     help="exit 0 only if the whole-model bpw is within half a step (0.05) of "
+                          "the bpw in the directory name; 1 when it is off, when the name "
+                          "carries no bpw, or when the weights cannot be counted")
     a = ap.parse_args(argv)
     if a.name_check:
-        named, got, state = name_check(a.artifact)
-        print(f"name bpw {named} vs whole-model bpw (text) {got:.2f}: {state}")
-        return 0 if state == "ok" else 1
+        return check_name(a.artifact)
     if a.check_index or a.fix_index:
         return check_index(a.artifact, a.fix_index)
     s = size_report(a.artifact)

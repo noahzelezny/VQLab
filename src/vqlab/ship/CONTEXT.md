@@ -24,4 +24,4 @@ A Hub revision, or a running server.
 - `publish.py`: `ship publish`: upload to the Hub, refusing if the release gate fails (a human action)
 - `release_prep.py`: `ship release-prep`: everything before an upload, ending in the upload line
 - `serve.py`: `ship serve`: an OpenAI-compatible API with MTP drafting
-- `size.py`: `ship size`: an artifact's size three ways, from its own headers
+- `size.py`: `ship size`: an artifact's size three ways and its whole-model / VQ-surface bpw, from its own headers; `--name-check` against the directory name

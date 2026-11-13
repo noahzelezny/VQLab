@@ -40,6 +40,8 @@ import pathlib
 import re
 import struct
 
+# read_tensor_bytes is used here and read by other modules as fit_store's
+from vqlab.core.artifacts.artifact import VQ_TRIPLE, read_tensor_bytes
 from vqlab.core.artifacts.artifact import read_header as _read_header
 from vqlab.core.source.teacher_profiles import profiles_in
 from vqlab.util.fs import atomic_path, copy_atomic, write_text_atomic
@@ -47,7 +49,7 @@ from vqlab.util.geo import geo_key
 
 GSZ = 64
 _MOD_RX = re.compile(r"layers\.(\d+)\..*?([A-Za-z0-9_]+)$")
-VQ_SUFFIXES = (".codebook", ".codes", ".vq_scales")
+VQ_SUFFIXES = tuple(f".{leaf}" for leaf in VQ_TRIPLE)   # (codebook, codes, vq_scales)
 
 
 def roots():
@@ -180,13 +182,6 @@ def read_header(p, metadata: bool = False):
     """(header, base) of a fit-store part; see artifact.read_header. With
     metadata, the header keeps the file's `__metadata__`."""
     return _read_header(p, with_base=True, metadata=metadata)
-
-
-def read_tensor_bytes(p, h, base, key):
-    a, b = h[key]["data_offsets"]
-    with open(p, "rb") as f:
-        f.seek(base + a)
-        return f.read(b - a)
 
 
 def modules_in(h):

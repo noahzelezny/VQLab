@@ -36,6 +36,17 @@ MAPS = ("vq_modules", "quantization", "vq_skipzero")
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
+# The tensor leaves of a VQ module: ONE home. A fitted module's triple
+# (fit-store parts, artifacts), a refinement stage's two (codes and its own
+# codebook, no scales: refine_write), and a skip-zero module's four, which
+# replace codes and vq_scales (skipzero/skipzero_load.py keeps its own literal
+# copy because it is spliced verbatim into artifacts; a test pins the two equal).
+VQ_CODES, VQ_CODEBOOK, VQ_SCALES = "codes", "codebook", "vq_scales"
+VQ_TRIPLE = (VQ_CODEBOOK, VQ_CODES, VQ_SCALES)
+SZ_LEAVES = ("sz_shape", "sz_rowmask", "sz_codes", "sz_scales")
+VQ_LEAVES = (*VQ_TRIPLE, *SZ_LEAVES)       # what only a VQ module holds
+
+
 def module_of(key: str) -> str:
     """'a.b.gate_proj.codes' -> 'a.b.gate_proj'."""
     return key.rsplit(".", 1)[0]
@@ -85,6 +96,15 @@ def read_header(path, *, with_base: bool = False, metadata: bool = False):
     if not metadata:
         h.pop("__metadata__", None)
     return (h, 8 + n) if with_base else h
+
+
+def read_tensor_bytes(path, header: dict, base: int, key: str) -> bytes:
+    """One tensor's raw data bytes, given its file's (header, base) from
+    `read_header(with_base=True)`."""
+    a, b = header[key]["data_offsets"]
+    with pathlib.Path(path).open("rb") as fh:
+        fh.seek(base + a)
+        return fh.read(b - a)
 
 
 class StoredLinear(NamedTuple):
@@ -147,10 +167,7 @@ class Artifact:
         import numpy as np
         path = self.dir / self.index[key]
         h, base = read_header(path, with_base=True)
-        a, b = h[key]["data_offsets"]
-        with path.open("rb") as fh:
-            fh.seek(base + a)
-            raw = fh.read(b - a)
+        raw = read_tensor_bytes(path, h, base, key)
         return np.frombuffer(raw, np.dtype(SAFETENSORS_DTYPES[h[key]["dtype"]])).tolist()
 
     @property
@@ -407,7 +424,7 @@ TOWER_PREFIXES = ("model.visual.", "visual.", "vision_tower.", "vision_model.",
                   "model.aligner.", "embed_vision.", "model.embed_vision.",
                   "image_", "model.image_")
 TOWER_SUFFIXES = (".bias_vl",)
-# 397B: its indexed head's top-level norms (norm_e., norm_h., norm_out.) too
+# (the 397B's indexed head also has top-level norm_e./norm_h./norm_out.)
 MTP_PREFIXES = ("block.", "fc.", "mtp.", "model.mtp.", "norm_e.", "norm_h.", "norm_out.")
 MTP_SEGMENTS = ("mtp", "nextn")
 

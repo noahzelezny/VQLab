@@ -9,7 +9,7 @@ import struct
 import pytest
 
 from vqlab.core.artifacts import artifact_size
-from vqlab.core.artifacts.artifact import tensor_class
+from vqlab.core.artifacts.artifact import SZ_LEAVES
 from vqlab.core.artifacts.artifact_size import (
     TextBpw,
     name_bpw,
@@ -221,6 +221,43 @@ def test_check_release_warns_on_an_off_name_and_skips_a_nameless_one(tmp_path):
     assert name_warning(fake(tmp_path / "scratch", {"w.weight": ("BF16", (4,))})) is None
 
 
-def test_the_397b_mtp_norms_are_mtp():
-    assert {tensor_class(f"{n}.weight") for n in ("norm_e", "norm_h", "norm_out")} == {"mtp"}
-    assert tensor_class("model.norm.weight") == "text"
+
+def test_a_vq_module_with_a_tower_sibling_counts_only_its_text_tensors(tmp_path):
+    """DeepSeek Vision-Exp: a routing gate's bias_vl is the tower's (by
+    suffix) though it sits in a text module."""
+    t, cfg = _vq()
+    t[f"{M}.bias_vl"] = ("BF16", (8,))
+    assert text_bpw(fake(tmp_path / "m", t, cfg)) == text_bpw(fake(tmp_path / "b", *_vq()))
+
+
+def test_a_vq_table_its_scales_contradict_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="1 x 50 rows"):
+        text_bpw(fake(tmp_path / "m", {"e.codes": ("U8", (50, 4)),
+                                       "e.codebook": ("BF16", (16, 2)),
+                                       "e.vq_scales": ("BF16", (40, 1))},
+                      {"vq_embed": {"e": {"rows": 50, "in": 8, "k": 16, "dim": 2,
+                                          "group": 8}}}))
+
+
+def test_name_check_normalises_dotdot_and_keeps_a_symlinked_pin_name(tmp_path):
+    a = fake(tmp_path / "Org--M-VQ-16.0bpw", {"w.weight": ("BF16", (4, 4))})
+    (a / "sub").mkdir()
+    assert name_check(a / "sub" / "..")[2] == "ok"
+    pin = tmp_path / "PIN--M-VQ-3.2bpw"
+    pin.symlink_to(a)
+    assert name_check(pin)[:2] == (3.2, 16.0)
+
+
+def test_name_check_command_reports_bpw_unknown(tmp_path, capsys):
+    a = fake(tmp_path / "Org--M-VQ-3.2bpw", {"x.codes": ("U8", (4, 4))})
+    assert size_cmd.main([str(a), "--name-check"]) == 1
+    assert "bpw unknown: x.codes" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        size_cmd.main([str(a), "--name-check", "--json"])
+    nameless = fake(tmp_path / "scratch", {"w.weight": ("BF16", (4,))})
+    assert size_cmd.main([str(nameless), "--name-check"]) == 1
+
+
+def test_the_spliced_skipzero_shim_spells_the_leaves_as_the_home_does():
+    from vqlab.skipzero import skipzero_load
+    assert skipzero_load.SUFFIXES == SZ_LEAVES

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pathlib
 import re
 from typing import NamedTuple
@@ -17,8 +18,6 @@ from vqlab.util.fs import GIB
 
 # a packed affine / VQ code word: its shape is not the weight's
 PACKED_DTYPES = ("U32",)
-# the tensors only a VQ module holds (codes U8/U16/U32, packed or not)
-VQ_LEAVES = ("codes", "sz_codes", "codebook", "vq_scales")
 # safetensors dtypes of weights (F16, F32, F8_E4M3, BF16...); integer buffers are not
 FLOAT_DTYPE_PREFIXES = ("F", "BF")
 # a rung's name carries its rate to one decimal (maintainer, 2026-11-13), so a
@@ -76,7 +75,7 @@ def text_bpw(path) -> TextBpw:
     offsets) are bytes but no weights. ValueError for what it cannot count
     honestly: VQ tensors (or a packed word) no config entry explains, or a
     VQ entry its own tensors contradict."""
-    from vqlab.core.artifacts.artifact import Artifact, tensor_class
+    from vqlab.core.artifacts.artifact import VQ_LEAVES, Artifact, tensor_class
     art = Artifact.open(path)
     head = {k: v for s in art.shards for k, v in art.header(s).items()
             if k in art.index and tensor_class(k) == "text"}
@@ -91,10 +90,12 @@ def text_bpw(path) -> TextBpw:
         lin = art.linear(m) if keys else None
         if lin is not None and lin.kind != "plain":
             if lin.kind == "vq":
-                _check_vq_entry(art, m, lin.shape)
+                _check_rows(art, m, *lin.shape[:2])
             experts, out, in_d = lin.shape
-            n, stored = max(experts, 1) * out * in_d, lin.stored
+            # a non-text sibling (Vision-Exp's gate.bias_vl) is the tower's
+            n, stored = max(experts, 1) * out * in_d, [k for k in lin.stored if k in head]
         elif keys and m in tables:
+            _check_rows(art, m, 1, tables[m][0])
             n, stored = math.prod(tables[m]), keys
         elif keys and m in stages:
             n, stored = 0, keys
@@ -116,12 +117,12 @@ def text_bpw(path) -> TextBpw:
     return TextBpw(nbytes(head), params, vq_bytes, vq_params)
 
 
-def _check_vq_entry(art, module: str, shape: tuple[int, int, int]) -> None:
-    """ValueError when a VQ entry's (experts, out) disagrees with what its
-    tensors store: `vq_scales` [.., out, groups] (leading dim the experts),
-    or a skip-zero module's `sz_shape` [experts, out, ...] (its stored rows
-    are only the live ones, so its scales cannot say)."""
-    experts, out, _ = shape
+def _check_rows(art, module: str, experts: int, out: int) -> None:
+    """ValueError when a VQ entry's (experts, out) -- a table's (1, rows) --
+    disagrees with what its tensors store: `vq_scales` [.., out, groups]
+    (leading dim the experts), or a skip-zero module's `sz_shape` [experts,
+    out, ...] (its stored rows are only the live ones, so its scales cannot
+    say)."""
     if (sz := f"{module}.sz_shape") in art.index:
         got = tuple(art.int_tensor(sz)[:2])
     elif (sc := art.shapes.get(f"{module}.vq_scales")) is not None:
@@ -140,10 +141,11 @@ def name_bpw(name: str) -> float | None:
 
 
 def name_check(path) -> tuple[float | None, float, str]:
-    """(named, computed, state) for an artifact's directory name (`.`
-    resolved) against its whole-model bpw: state "ok", "off by +x.xx" or
+    """(named, computed, state) for an artifact's directory name (`.` and `..`
+    normalised, a symlinked pin keeps its own name) against its whole-model
+    bpw: state "ok", "off by +x.xx" or
     "no bpw in name"."""
-    named, got = name_bpw(str(pathlib.Path(path).absolute())), text_bpw(path).bpw
+    named, got = name_bpw(os.path.normpath(pathlib.Path(path).absolute())), text_bpw(path).bpw
     if named is None:
         return None, got, "no bpw in name"
     delta = got - named
