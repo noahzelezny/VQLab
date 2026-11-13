@@ -307,10 +307,6 @@ def test_qwen4_exp_stages_equal_the_whole_model():
         P.stage_forward(model, P.Stage(2, 3, n, path), mx.zeros((2, 16, 64)))
 
 
-@pytest.mark.xfail(raises=ValueError, strict=True,
-                   reason="knurlogic 0.1.8's qwen4_exp takes its MoE routing and QSA "
-                          "block top-k (argpartition) without stop_gradient, so no "
-                          "backward through the arch runs; remove when it does")
 def test_qwen4_exp_streamed_step_equals_the_whole_step(tmp_path):
     from test_stream_score import _tiny_artifact, _tiny_qwen4_factory
 

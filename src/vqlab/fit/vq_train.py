@@ -294,6 +294,12 @@ ATTENTION_ENTRY = "scaled_dot_product_attention"
 # mlx-lm's routed-expert sort (switch_layers): its argsort ties and the
 # backward of its gather are run-to-run nondeterministic on the GPU
 GATHER_SORT = "_gather_sort"
+# the ops that make integer indices from a float (top-k routing, a block
+# top-k): their gather's VJP refuses an index that is a function of the
+# primals (mlx-lm takes them under stop_gradient; knurlogic 0.1.8's
+# qwen4_exp MoE router and QSA block top-k do not), so the graph reads the
+# arch module's `mx` through `IndexStoppedMx`
+INDEX_OPS = ("argpartition", "argsort", "argmax", "argmin")
 
 
 # a gate that underflowed to 0.0 has log -inf, whose decay ratios are NaN;
@@ -1716,11 +1722,29 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
     if attn_chunk:
         out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk))
                 for g in _attention_namespaces(model)]
+    arch = {id(g): g for g in (type(m).__call__.__globals__
+                               for _, m in model.named_modules())}.values()
     out += [(g, GATHER_SORT, lambda _f: deterministic_gather_sort)
-            for g in {id(g): g for g in (type(m).__call__.__globals__
-                                         for _, m in model.named_modules())}.values()
-            if callable(g.get(GATHER_SORT))]
+            for g in arch if callable(g.get(GATHER_SORT))]
+    out += [(g, "mx", lambda _f: IndexStoppedMx()) for g in arch if g.get("mx") is mx]
     return out
+
+
+class IndexStoppedMx:
+    """mlx.core with every INDEX_OPS result under stop_gradient: the same
+    values (an integer index carries no gradient), so an arch that gathers
+    by a top-k of its own activations differentiates as mlx-lm's do. It
+    holds mlx.core itself: the swap replaces `mx` in every model class's
+    module, this one's included."""
+
+    def __init__(self) -> None:
+        self._mx = mx
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self._mx, name)
+        if name not in INDEX_OPS:
+            return attr
+        return lambda *a, **kw: self._mx.stop_gradient(attr(*a, **kw))
 
 
 def deterministic_gather_sort(x: mx.array, indices: mx.array

@@ -1067,3 +1067,63 @@ def test_a_stage_alpha_run_that_rounds_away_is_refused(staged_artifact, tmp_path
     assert any(float(mx.max(mx.abs(v - 1)).item()) > 0 for v in _final(run).values())
     with pytest.raises(SystemExit, match="no tuned tensor differs"):
         distill.main(["export", "--run", str(run), "--out", str(tmp_path / "export")])
+
+
+# ------------------------------------------ qwen4_exp (Flash-Next) experts
+def _qwen4_vq_setup(root):
+    """A tiny qwen4_exp VQ student in Flash-Next's layout (routed experts
+    VQSwitchLinear, every other linear that groups by 32 an 8-bit affine
+    QuantizedLinear), saved as an artifact, its float teacher's targets and
+    a fresh-copy factory with codebooks+scales unfrozen."""
+    from mlx import nn
+    from test_stream_score import QWEN4, _tiny_qwen4_factory
+    _, build, _ = _tiny_qwen4_factory()
+
+    def student():
+        m = build()
+        entries = sm.vq_switch_stacks(m, group=4)
+        nn.quantize(m, group_size=32, bits=8, class_predicate=lambda _p, mod: isinstance(
+            mod, nn.Linear) and mod.weight.shape[-1] % 32 == 0)
+        return m, entries
+    m, entries = student()
+    base = sm.save_tiny_moe_artifact(m, entries, root / "base",
+                                     {"model_type": "qwen4_exp", "text_config": QWEN4})
+    rows = np.random.default_rng(7).integers(0, sm.DISTILL_VOCAB, (6, 16)).astype(np.int32)
+    cache = sm.tiny_targets(build(), rows, root / "targets")
+
+    def fresh():
+        s, _ = student()
+        s.load_weights(str(base / "model.safetensors"))
+        vq_train.unfreeze(s, vq_train.DEFAULT_GROUPS)
+        return s
+    return fresh, base, Targets.load(cache)
+
+
+def test_qwen4_exp_trains_its_routed_codebooks_and_scales_only(tmp_path, monkeypatch):
+    """`--train codebooks,scales --stream disk` on a qwen4_exp VQ artifact
+    (Flash-Next: VQ routed experts, frozen 8-bit skeleton) trains exactly
+    the switch_mlp stacks' codebook and vq_scales, as the in-memory loop
+    does; the export changes those tensors and no other, and a scorer's
+    --tuned (apply_tuned) loads the same tensors the export holds."""
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    fresh, base, tg = _qwen4_vq_setup(tmp_path)
+    runs = {m: tmp_path / (m or "memory") for m in ("", "disk")}
+    for m, r in runs.items():
+        _train(fresh, base, tg, tg, r, m, steps=2)
+    got, ref = _final(runs["disk"]), _final(runs[""])
+    stacks = {f"{vq_train.decoder_path(fresh())}.layers.{i}.mlp.switch_mlp.{p}.{k}"
+              for i in range(4) for p in sm.PROJS for k in ("codebook", "vq_scales")}
+    assert set(got) == set(ref) == stacks
+    for k in got:
+        assert np.allclose(np.array(got[k]), np.array(ref[k]), rtol=1e-5, atol=1e-7), k
+    _record(fresh, base, tmp_path, runs["disk"], "disk")
+    out = tmp_path / "export"
+    assert distill.main(["export", "--run", str(runs["disk"]), "--out", str(out)]) == 0
+    was = dict(mx.load(str(base / "model.safetensors")))
+    now = dict(mx.load(str(out / "model.safetensors")))
+    changed = {k for k in was if not mx.array_equal(was[k], now[k]).item()}
+    assert set(now) == set(was) and changed and changed <= stacks
+    model = fresh()
+    distill_export.apply_tuned(model, base, runs["disk"], 0)
+    params = dict(tree_flatten(model.parameters()))
+    assert all(mx.array_equal(params[k], now[k]).item() for k in now)
