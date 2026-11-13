@@ -2223,7 +2223,8 @@ def parity_gate(model: nn.Module, tokens: np.ndarray, n_tokens: int, tol: float,
     |logit|; the KL in mnats is recorded beside it, not gated). n_tokens 0
     records a skip, for a CPU run where the runtime's Metal kernels cannot
     execute. n_tokens is raised past the student's own runtime's fused gates
-    (vq_train.fused_gates over its runtime_namespaces), and
+    (the widest vq_train.module_tokens over its VQ modules, each read from
+    the code defining its class), and
     under `cfg`'s attention, scan or MLP chunking (the graph runs chunked)
     past the larger chunk, as far as the row goes (`parity_tokens`), so
     the paths a step runs are what is compared; the chunked head

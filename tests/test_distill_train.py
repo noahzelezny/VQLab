@@ -1462,11 +1462,43 @@ def test_a_switch_modules_arm_is_its_own_runtimes_dispatch(consts, arm):
     assert vq_train.module_arm(m, 65, 8) == arm
 
 
-def test_a_skip_zero_module_keeps_the_legacy_cutoff():
+def test_a_skip_zero_module_on_an_unproven_vintage_keeps_the_legacy_cutoff():
     _, sz = _bundle_switch(skipzero=True)
     assert vq_train.module_tokens(sz, 8) == 512                # 4096 pairs: the wide side
+    assert vq_train.module_arm(sz, 64, 8) == vq_train.ARM_FUSED_WALK
+    assert vq_train.module_arm(sz, 65, 8) == vq_train.ARM_VINTAGE  # 520 pairs: either
     _, sz = _bundle_switch(skipzero=True, _PREFILL_EXPAND="q8")
     assert vq_train.module_arm(sz, 513, 8) == vq_train.ARM_GRAPH   # expand skips row tables
+
+
+def test_a_skip_zero_module_on_the_newer_vintage_takes_the_short_cutoff():
+    """The F206 runtime (its gemmseg2 source carries the skip-zero ACCS
+    epilogue) fuses a skip-zero module only to VQ_FUSED_MAX_N."""
+    _, sz = _bundle_switch(skipzero=True, _SRC_GEMMSEG2=f"... {vq_train.SZ_ACCS_MARK} ...",
+                           gemmseg_fits=lambda *_a: True)
+    assert vq_train.module_tokens(sz, 8) == 64
+    assert vq_train.module_arm(sz, 65, 8) == vq_train.ARM_GEMMSEG
+    from vqlab.runtime import vq_switch
+    assert vq_train._sz_short_proven(vars(vq_switch))           # today's runtime is it
+
+
+def test_gemmseg1_is_named_under_fused_gemm_1():
+    _, m = _bundle_switch(gemmseg_fits=lambda *_a: True, _FUSED_GEMM_V2=False)
+    assert vq_train.module_arm(m, 65, 8) == vq_train.ARM_GEMMSEG1
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_dense_module_under_its_gate_fuses_only_where_dense_fits(fits):
+    ns = {"_fused_max_n": lambda _pb, _d: 32, "_DENSE_FUSED_MAX_N_BY_D": {},
+          "_resolve_kernel": lambda name: {"dense_fits": lambda *_a: fits}[name]}
+    exec("from mlx import nn\nclass VQLinear(nn.Module):\n    def __call__(self, x):\n"
+         "        return x\n", ns)
+    m = ns["VQLinear"]()
+    m.codebook, m.codes, m.vq_scales = mx.zeros((16, 2)), mx.zeros((8, 32)), mx.zeros((8, 2))
+    m.pack_bits = 0
+    want = vq_train.ARM_FUSED_DENSE if fits else vq_train.ARM_GRAPH
+    assert vq_train.module_arm(m, 32, 0) == want
+    assert vq_train.module_arm(m, 33, 0) == vq_train.ARM_GRAPH
 
 
 def test_a_staged_subclass_reads_its_bases_gates_through_the_mro():
