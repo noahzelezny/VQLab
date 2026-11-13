@@ -102,12 +102,6 @@ def _fused_max_n(pack_bits, d):
     return _DENSE_FUSED_MAX_N_BY_D.get(d, _DENSE_FUSED_MAX_N_PACKED)
 
 
-def fused_max_rows():
-    """The most rows any VQLinear geometry runs its fused kernel at."""
-    return max(_fused_max_n(0, 0), _fused_max_n(1, 0),
-               *(_fused_max_n(1, d) for d in _DENSE_FUSED_MAX_N_BY_D))
-
-
 def _resolve_kernel(name):
     """Find the fused kernel, most-local copy first.
 

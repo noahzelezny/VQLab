@@ -12,7 +12,6 @@ multipliers with the stored ones. `ple_multiplier_check` does.
 """
 from __future__ import annotations
 
-import importlib
 import pathlib
 import re
 
@@ -130,10 +129,14 @@ def embed(core, ids: mx.array) -> mx.array:
 
 
 def head(model):
-    """The output projection after `hyper_connection_mixer`: lm_head, or
-    the tied embedding as a linear (Model builds no lm_head when tied)."""
+    """(projection, owner): the output projection after
+    `hyper_connection_mixer`, lm_head or the tied embedding as a linear
+    (Model builds no lm_head when tied), and the module that holds its
+    weights."""
     lm_head = getattr(model, "lm_head", None)
-    return model.model.embed_tokens.as_linear if lm_head is None else lm_head
+    if lm_head is None:
+        return model.model.embed_tokens.as_linear, model.model.embed_tokens
+    return lm_head, lm_head
 
 
 def stage_forward(model, lo: int, hi: int, with_head: bool, x, tokens):
@@ -147,21 +150,21 @@ def stage_forward(model, lo: int, hi: int, with_head: bool, x, tokens):
     then the head. `tokens` are the batch's ids (`x` itself on the first
     stage); StageNeedsTokens if a PLE layer in range has none."""
     core = model.model
-    arch = importlib.import_module(type(core).__module__)
+    arch = type(core).__call__.__globals__
     layers = core.layers[lo:hi]
     if tokens is None and any(layer.ple is not None for layer in layers):
         raise StageNeedsTokens(f"qwen4_exp layers [{lo}, {hi}) read the token ids (PLE) "
                          "and none were given")
     h = embed(core, x) if lo == 0 else x
-    mask = arch.create_attention_mask(h, None)
-    conv_mask = arch.create_ssm_mask(h, None)
+    mask = arch["create_attention_mask"](h, None)
+    conv_mask = arch["create_ssm_mask"](h, None)
     ctx = ple_contexts(core, tokens, tokens.shape[1]) if tokens is not None else None
     prev_ctx = ctx[0] if ctx else None
     for layer in layers:
         h = layer(h, core.rope, mask, conv_mask, None, None, tokens, prev_ctx)
     if not with_head:
         return h
-    return head(model)(core.hyper_connection_mixer(h))
+    return head(model)[0](core.hyper_connection_mixer(h))
 
 
 SPEC = FamilyPlugin(

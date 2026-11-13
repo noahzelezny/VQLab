@@ -475,14 +475,82 @@ def test_memory_estimate_scales_activations_by_shape_not_bytes():
     assert act(half) * 2 == pytest.approx(act(), abs=4)
 
 
-def test_the_fused_gates_count_a_moe_students_expert_pairs(monkeypatch):
+def test_the_fused_gates_count_a_moe_students_expert_pairs():
+    gates = vq_train.FusedGates(rows=96, pairs=4096)
+    assert gates.tokens() == 96 and gates.tokens(8) == 512
+    assert gates.tokens(64) == 96                     # the dense gate is the wider
+    assert T.parity_tokens(None, 16, 4096, gates.tokens(8)) == 513  # 513 x 8 > 4096
+    assert T.routed_experts({"num_hidden_layers": 2}) == 0
+
+
+def _bundle_ns(**consts):
+    """A bundle's spliced runtime globals: its own baked gate constants."""
+    return {"VQ_FUSED_MAX_N": 512, "_LEGACY_FUSED_MAX_N": 4096, "_GEMMSEG_RTILE": 32,
+            "_GEMMSEG_PIPE": False, "_GEMMSEG_ACCS": True, **consts}
+
+
+def test_the_gate_reader_takes_a_bundles_own_constants():
+    assert vq_train.fused_gates([_bundle_ns()]).pairs == 512     # ACCS: short cutoff
+    assert vq_train.fused_gates([_bundle_ns(_GEMMSEG_ACCS=False)]).pairs == 4096
+    assert vq_train.fused_gates([_bundle_ns(_GEMMSEG_PIPE=True)]).pairs == 4096
+    assert vq_train.fused_gates([_bundle_ns()], flags=False).pairs == 4096
+    older = {"_DENSE_FUSED_MAX_N_PACKED": 96, "_DENSE_FUSED_MAX_N_PLAIN": 12}
+    assert vq_train.fused_gates([older]) == vq_train.FusedGates(96, 0)
+    gate = {"_fused_max_n": lambda pb, d: {2: 72, 4: 32}.get(d, 96) if pb else 12,
+            "_DENSE_FUSED_MAX_N_BY_D": {2: 72, 4: 32}}
+    assert vq_train.fused_gates([gate]).rows == 96
+
+
+def test_the_gate_reader_agrees_with_the_in_repo_runtime():
+    """The reader against the runtime's own gates: every dense geometry's
+    _fused_max_n, and vq_switch's dispatch at the reader's pair count."""
     from vqlab.runtime import vq_dense, vq_switch
-    monkeypatch.setattr(vq_dense, "fused_max_rows", lambda: 96)
-    monkeypatch.setattr(vq_switch, "fused_max_pairs", lambda: 4096)
-    assert T.fused_tokens() == 96 and T.fused_tokens(8) == 512
-    assert T.fused_tokens(64) == 96                  # the dense gate is the wider
-    assert T.parity_tokens(None, 16, 4096, 8) == 513  # 513 x 8 pairs > 4096
-    assert T.expert_top_k({"num_hidden_layers": 2}) == 0
+    gates = vq_train.fused_gates([vars(vq_dense), vars(vq_switch)])
+    widest = max(vq_dense._fused_max_n(pb, d) for pb in (0, 1)
+                 for d in (0, *vq_dense._DENSE_FUSED_MAX_N_BY_D))
+    assert gates.rows == widest
+    switch, *_ = sm.tiny_vq_switch()
+
+    class Fused(Exception):
+        pass
+
+    def fused(*_a, **_kw):
+        raise Fused
+
+    def dispatches_fused(pairs):
+        x = mx.zeros((pairs, 1, 1, switch.input_dims), mx.float16)
+        idx = mx.zeros((pairs, 1), mx.uint32)
+        try:
+            switch(x, idx)
+        except Fused:
+            return True
+        except Exception:      # any later path is not the fused one
+            return False
+        return False
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(vq_switch, "_fused", fused)
+        mp.setattr(vq_switch, "_PREFILL_EXPAND", "")
+        assert dispatches_fused(gates.pairs) and not dispatches_fused(gates.pairs + 1)
+
+
+def test_the_parity_arm_follows_the_students_own_runtime(monkeypatch):
+    """A bundle's VQLinear whose module bakes a wider dense gate: the gate
+    is read from it, not from vqlab.runtime, and the recorded arm says so."""
+    from vqlab.runtime import vq_dense
+    student, _ = sm.tiny_vq_student(sm.tiny_lm())
+    ns = {"_fused_max_n": lambda _pb, _d: 400, "_DENSE_FUSED_MAX_N_BY_D": {},
+          "Base": vq_dense.VQLinear}
+    exec("def call(self, x):\n    return Base.__call__(self, x)", ns)
+    bundled = type("VQLinear", (vq_dense.VQLinear,), {"__call__": ns["call"]})
+    for _, m in student.named_modules():
+        if type(m) is vq_dense.VQLinear:
+            m.__class__ = bundled
+    tokens = np.zeros((1, 300), np.int32)
+    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
+    assert rep["tokens"] == 300 and rep["arm"] == T.PARITY_ARM_FUSED
+    ns["_fused_max_n"] = lambda _pb, _d: 200
+    rep = T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None)
+    assert rep["tokens"] == 201 and rep["arm"] == T.PARITY_ARM_GRAPH
 
 
 def test_parity_gate_records_the_kl_beside_the_logit_diff():
@@ -1071,7 +1139,7 @@ def test_the_parity_gate_runs_the_steps_chunking_past_its_chunk(monkeypatch):
     monkeypatch.setattr(vq_train, "parity",
                         lambda m, t, k, a=0, s=0, ml=0: seen.append((t.shape[1], a, s))
                         or real(m, t, k, a, s, ml))
-    past_fused = T.fused_tokens() + 1
+    past_fused = vq_train.fused_gates(vq_train.runtime_namespaces(student)).tokens() + 1
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=8, scan_chunk=20)
     said = []
     rep = T.parity_gate(student, tokens, 4, 1e-2, 8, said.append, cfg)
@@ -1163,8 +1231,10 @@ def test_the_parity_forward_is_priced_at_its_raised_tokens():
     cfg = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, attn_chunk=1024)
     assert T.parity_tokens(cfg, 16, 4096) == 1025
     assert T.parity_tokens(cfg, 16, 512) == 512
-    assert T.parity_tokens(None, 16, 4096) == T.fused_tokens() + 1
-    assert T.parity_tokens(None, 16, 40) == 40 and T.parity_tokens(None, 512, 4096) == 512
+    assert T.parity_tokens(None, 16, 4096, 96) == 97
+    assert T.parity_tokens(None, 16, 4096) == 16
+    assert T.parity_tokens(None, 16, 40, 96) == 40
+    assert T.parity_tokens(None, 512, 4096, 96) == 512
     assert T.parity_tokens(cfg, 0, 4096) == 0
     assert T.parity_bytes(GIB, 0, 100) == 0
     got = T.parity_bytes(GIB, 2048, 248320)

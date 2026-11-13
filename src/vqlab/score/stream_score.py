@@ -235,10 +235,9 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
                      streamed_tables(getattr(args, "stream_ple", False)))
 
     mixer = core.hyper_connection_mixer
-    proj = qwen4_exp.head(model)
+    proj, owner = qwen4_exp.head(model)
     with mx.stream(mx.cpu):
-        # a tied head is embed_tokens.as_linear: its module is the bound method's owner
-        mx.eval(mixer.parameters(), getattr(proj, "__self__", proj).parameters())
+        mx.eval(mixer.parameters(), owner.parameters())
     # Head in CHUNKS too (mem_budget.row_logits). vocab is 248320 here, so a
     # whole-sequence projection is 9.5 GiB of fp32 logits at 10240 tokens --
     # the largest length-scaling op in the pass, and the resident scorer

@@ -1756,3 +1756,102 @@ def test_stage_alpha_refuses_a_model_without_stages():
         vq_train.init_stage_alphas(model, "scalar")
     with pytest.raises(vq_train.DistillError, match="--stage-alpha"):
         vq_train.init_stage_alpha(model, "per-expert")
+
+
+# ------------------------------------- the temporary index stop (qwen4_exp)
+def test_index_stopped_mx_stops_only_the_index_ops():
+    stopped = vq_train.IndexStoppedMx()
+    assert stopped.add is mx.add and stopped.float32 is mx.float32
+    x = mx.array(np.random.default_rng(0).standard_normal((3, 8)).astype(np.float32))
+    assert mx.array_equal(stopped.argpartition(x, 4, axis=-1),
+                          mx.argpartition(x, 4, axis=-1))
+
+    def top(x):
+        kept = stopped.argpartition(-x, 2, axis=-1)[:, :2]
+        return mx.take_along_axis(x, kept, -1).sum()
+    assert mx.grad(top)(x).sum().item() == 6.0       # one per kept entry, three rows
+
+
+def test_train_graph_swaps_the_arch_mx_and_restores_it():
+    model = sm.tiny_hybrid_moe_lm()
+    g = type(model).__call__.__globals__
+    with vq_train.train_graph(model):
+        assert isinstance(g["mx"], vq_train.IndexStoppedMx)
+    assert g["mx"] is mx
+
+
+@pytest.mark.xfail(strict=True, raises=ValueError,
+                   reason="knurlogic's qwen4_exp takes its MoE routing and QSA block "
+                   "top-k without stop_gradient; when this passes, drop IndexStoppedMx")
+def test_qwen4_exp_still_needs_the_index_stop():
+    from test_stream_score import _tiny_qwen4_factory
+    _, build, _ = _tiny_qwen4_factory()
+    model = build()
+    ids = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+
+    def loss(params):
+        model.update(params)
+        return model(ids).astype(mx.float32).sum()
+    mx.eval(mx.grad(loss)(model.trainable_parameters()))
+
+
+# ------------------------------------------ which kernel values the scan
+_CALLER_SRC = """
+import mlx.core as mx
+from mlx import nn
+
+def gated_delta_kernel(*a):
+    raise AssertionError("never called here")
+
+def compute_g_safe(A_log, a, dt_bias, lower_bound):
+    return a
+
+
+def gated_delta_update(q):
+    from mlx_lm.models.gated_delta import gated_delta_ops
+    return gated_delta_ops
+
+class Caller(nn.Module):
+    def __call__(self, x):
+        return gated_delta_update(x)
+"""
+
+
+def _vendored_caller():
+    """A model whose arch module vendors its own Metal scan and calls
+    mlx-lm's gated_delta inside its body, as glm5_next does knurlogic's
+    engine (`recurrence(..., metal=gated_delta_kernel)`)."""
+    import types
+    mod = types.ModuleType("fake_vendor.glm5_next")
+    exec(_CALLER_SRC, vars(mod))
+    return mod, mod.Caller()
+
+
+def test_the_scan_is_valued_by_the_callers_own_kernel_where_it_vendors_one():
+    mod, model = _vendored_caller()
+    (ns, kernel), = vq_train._recurrence_namespaces(model)
+    assert ns is vars(mlx_gd) and kernel is mod.gated_delta_kernel
+    plain = vq_train._recurrence_namespaces(_Wrap(_mlx_lm_linear_attention()))
+    assert all(k is ns.get(vq_train.RECURRENCE_KERNEL) for ns, k in plain)
+    assert any(ns is vars(mlx_gd) for ns, _ in plain)
+
+
+@pytest.mark.parametrize("metal", [True, False])
+def test_graph_swaps_hand_the_scan_its_kernel_only_on_metal(monkeypatch, metal):
+    seen = []
+    monkeypatch.setattr(vq_train, "_metal_gpu", lambda: metal)
+    monkeypatch.setattr(vq_train, "chunked_scan", lambda f, seg, k: seen.append(k))
+    for g, name, wrap in vq_train._graph_swaps(_Wrap(_mlx_lm_linear_attention()), 0):
+        if name in vq_train.RECURRENCE_OPS:
+            wrap(g[name])
+    want = mlx_gd.gated_delta_kernel if metal else None
+    assert seen and all(k is want for k in seen)
+
+
+def test_graph_swaps_value_every_decay_gate_off_the_tracer():
+    _, model = _vendored_caller()
+    names = {n for g, n, _ in vq_train._graph_swaps(model, 0) if g is vars(mlx_gd)}
+    assert {"compute_g"} <= names
+    vendored = {n for g, n, _ in vq_train._graph_swaps(model, 0)
+                if g.get("__name__") == "fake_vendor.glm5_next"}
+    assert vendored == {"compute_g_safe", "mx"}        # glm5's lower-bounded gate too

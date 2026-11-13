@@ -694,7 +694,7 @@ def cmd_train(a) -> int:
                                "vocabulary (a different tokenizer?)")
         rec["parity"] = distill_train.parity_gate(model, heads[0].tokens, a.parity_tokens,
                                                   a.parity_tol, heads[0].meta["top_k"], _log,
-                                                  cfg, expert_top_k=distill_train.expert_top_k(
+                                                  cfg, routed=distill_train.routed_experts(
                                                       art.config))
         run.mkdir(parents=True, exist_ok=True)
         write_json_atomic(run / distill_train.RUN_JSON, rec)
@@ -760,8 +760,9 @@ def _train_guard(a, cfg: distill_train.TrainConfig, art, tg, sched, canaries: li
             for c in canaries for t in (c.caches if isinstance(c, targets.Bucketed) else (c,))]
     # the parity forward, before the first step (its tokens as the gate raises them)
     est.append(distill_train.parity_bytes(
-        art.size(), distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len,
-                                                distill_train.expert_top_k(art.config)), vocab,
+        art.size(), distill_train.parity_tokens(
+            cfg, a.parity_tokens, tg.seq_len, distill_train.priced_fused_tokens(art.config)),
+        vocab,
         distill_train.activation_scale(art.config), dense))
     return memory.guard(max(est), "this training step", a.force_memory, _log)
 
@@ -777,8 +778,8 @@ def _stage_parity_bytes(a, cfg: distill_train.TrainConfig, art, tg, stage) -> in
     held = sum(weights.get(i, 0) for i in range(stage.lo, stage.hi))
     held += weights.get(-1, 0) if stage.first or stage.last else 0
     return distill_train.parity_bytes(
-        held, distill_train.parity_tokens(cfg, a.parity_tokens, tg.seq_len,
-                                          distill_train.expert_top_k(art.config)),
+        held, distill_train.parity_tokens(
+            cfg, a.parity_tokens, tg.seq_len, distill_train.priced_fused_tokens(art.config)),
         vocab_size(art.config), distill_train.activation_scale(art.config),
         moe_layout(art.config) is None)
 
@@ -867,7 +868,7 @@ def _stage_records(a, cfg: distill_train.TrainConfig, art, plan: list, rank: int
     gate = distill_train.parity_gate(
         model, heads[0].tokens, a.parity_tokens, a.parity_tol, heads[0].meta["top_k"], _log,
         cfg, functools.partial(pipeline_train.parity, model, stage, rank, link),
-        distill_train.expert_top_k(art.config))
+        distill_train.routed_experts(art.config))
     if new:
         distill_train.check_exportable(artifact, flat, rec["trainable"])
         if max(h.max_index() for h in heads) >= vocab_size(art.config):
