@@ -1,6 +1,6 @@
 """Kernel acceptance (E134): device-memory d4 codebook kernels, repo runtime.
 
-Bar (set with the paper + M3 sessions BEFORE the fix existed):
+Bar (set with the paper + the other box's sessions BEFORE the fix existed):
   1. bit-identical to the VERIFIED threadgroup kernels wherever both load
   2. correct vs a reference dequant-matmul where only devcb loads
   3. K256/K2048 unchanged; K4096/K8192 move FAIL -> works

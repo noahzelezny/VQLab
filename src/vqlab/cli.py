@@ -19,11 +19,12 @@ import runpy
 import sys
 from pathlib import Path
 
-PKG = Path(__file__).parent
-
 # The registry is vqlab/commands.py (pure data, shared with the MCP server
 # and the queue).
 from vqlab.commands import COMMANDS, NAMESPACES, SPELLING, resolve, selftest_route
+from vqlab.util.errors import UserError
+
+PKG = Path(__file__).parent
 
 assert sorted(SPELLING) == sorted(COMMANDS) and len(SPELLING) == sum(
     len(subs) for _, subs in NAMESPACES.values()), "every command in exactly one namespace"
@@ -209,6 +210,9 @@ def main() -> int:
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
         raise
+    except UserError as e:          # a refused request: its message, no traceback
+        rc = 1
+        raise SystemExit(f"REFUSED: {e}") from None
     except BaseException as e:
         rc = f"{type(e).__name__}: {str(e)[:200]}"
         raise

@@ -41,7 +41,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
+from vqlab.config import RepoIdError
 from vqlab.ops.errors import LabError
+from vqlab.util.errors import UserError
 
 __all__ = [
     "ApiError", "CommandInfo", "RunHandle", "GateResult", "ToolOutput", "CardResult",
@@ -138,13 +140,18 @@ def to_json(x: Any) -> Any:
 
 def _call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run an internal tool; a SystemExit becomes ApiError (a LabError, which
-    IS ApiError, passes through)."""
+    IS ApiError, passes through); a UserError or config.RepoIdError is
+    INVALID_ARG."""
     try:
         return fn(*args, **kwargs)
+    except RepoIdError as e:
+        raise ApiError("INVALID_ARG", str(e.code)) from None
     except SystemExit as e:
         if e.code in (None, 0):
             raise ApiError("FAILED", f"{getattr(fn, '__name__', fn)} exited early") from None
         raise ApiError("FAILED", str(e.code)) from None
+    except UserError as e:
+        raise ApiError("INVALID_ARG", str(e)) from None
 
 
 def _need(**named: Any) -> None:
@@ -534,7 +541,8 @@ def card(*, artifact: str, kl: Sequence[str], this: str, out: Optional[str] = No
     """Build a model card from the artifact's config, the kl-ladder JSON(s)
     and its build record (``vqlab card``). ``this`` names the KL rung that IS
     the artifact. Returns the text; writes it only to ``out`` when given.
-    ``opts``: base_model, runtime, label, extra, extra_md, license.
+    ``opts``: base_model, repo, owner, runtime, label, extra, extra_md,
+    license.
     In-process, no GPU. releasable=False while TODO blocks or British
     spellings remain."""
     _need(artifact=artifact, this=this)
@@ -551,8 +559,8 @@ def card(*, artifact: str, kl: Sequence[str], this: str, out: Optional[str] = No
         ns = tool.parser().parse_args(argv + _flags(opts))
     except SystemExit:
         raise ApiError("INVALID_ARG", "card options did not parse",
-                       allowed=["base_model", "runtime", "label", "extra",
-                                "extra_md", "license"]) from None
+                       allowed=["base_model", "repo", "owner", "runtime", "label",
+                                "extra", "extra_md", "license"]) from None
     text = _call(tool.build, ns)
     text_spell = spelling.scan(text)
     spell = [{"line": text.count("\n", 0, off) + 1, "word": w, "us": us}

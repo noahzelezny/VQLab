@@ -4,13 +4,13 @@
     vqlab scratch reclaimable [--root DIR ...] [--full] [--json]
 
 Surveys the configured scratch root (`vqlab.config`), or each `--root` (any
-folder, HDD ones too), and prints, per class, what is provably redundant with
+folder), and prints, per class, what is provably redundant with
 its evidence, sizes and a grand total, then the `rm -rf` lines. It never
 deletes anything: deletion is the human's action, and there is no --delete
 flag. Everything else at the top of a root is reported KEPT with the reason,
 so an absence is never silent.
 
-The SSD went from 482 GiB free to 15 GiB in one night because unpacked fits
+The scratch volume went from 482 GiB free to 15 GiB in one night because unpacked fits
 sat beside their packed copies (lab/docs/OPERATOR-NOTES-2026-10-03.md, sec 3),
 and on 2026-10-17 this command found 2 GiB where a manual inventory found
 ~1.1 TiB (lab/docs/STORAGE-INVENTORY-2026-10-17.md). The classes:

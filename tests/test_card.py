@@ -201,3 +201,25 @@ def test_mtp_sidecar_with_unprefixed_keys_is_not_text(tmp_path):
     want = provenance.files_fingerprint([tmp_path / "model.safetensors"])
     mx.save_safetensors(str(tmp_path / "mtp-head-q6.safetensors"), {"block.mlp.down_proj.weight": mx.ones((4,))})
     assert card.text_match(tmp_path, want) == ["mtp-head-q6.safetensors"]
+
+
+def _card(tmp_path, *flags):
+    art = _artifact(tmp_path)
+    j = _kl(tmp_path, art, fp=provenance.shard_fingerprint(art))
+    return C.main(["--artifact", str(art), "--kl", str(j), "--this", "cand", "--draft",
+                   "--base-model", "org/Tiny", "--extra-md", str(_extra(tmp_path, FULL)),
+                   *flags])
+
+
+def test_repo_and_owner_name_the_hub_repo(tmp_path, capsys):
+    assert _card(tmp_path, "--repo", "alice/Other-VQ") == 0
+    assert "hf download alice/Other-VQ" in capsys.readouterr().out
+    (tmp_path / "o").mkdir()
+    assert _card(tmp_path / "o", "--owner", "bob") == 0
+    assert "hf download bob/Tiny-VQ-3.0bpw" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("repo", ["alice", "/M", "alice/", "a/b/c"])
+def test_a_repo_that_is_not_owner_slash_name_refuses(tmp_path, repo):
+    with pytest.raises(C.config.RepoIdError, match="not a Hub repo id"):
+        _card(tmp_path, "--repo", repo)

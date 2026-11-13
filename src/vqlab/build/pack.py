@@ -151,11 +151,11 @@ def main(argv=None) -> int:
         # or NSUB-skipped codes tensor) go into out_data STILL LAZY, so without
         # this the only pending work at mx.save_safetensors is a read of SRC --
         # and it is then paid inside a GPU command buffer. Over a fast local
-        # disk that finishes; over SMB it trips the Metal watchdog and the pack
+        # disk that finishes; over a network share it trips the Metal watchdog and the pack
         # dies at the write step with a GPU Timeout that names the save, not the
-        # read. Measured 2026-08-21: M4 packing the share died on shard 1 (K512)
+        # read. Measured 2026-08-21: a peer box packing over the share died on shard 1 (K512)
         # and shard 5 (K256, where n_packed=0 makes EVERY tensor a lazy
-        # passthrough); same artifacts pack clean on M3's local disk. The eval
+        # passthrough); same artifacts pack clean on the local disk of the box that owns the storage. The eval
         # is LOAD-BEARING -- creation-binding to the CPU stream alone is
         # measured-insufficient. Same family as fit_moe.py's load path.
         with mx.stream(mx.cpu):

@@ -103,7 +103,7 @@ def attention_scores_bytes(cfg: dict, rows: int, seq: int, layers_live: int = 1,
 # 35B-shaped linear-attention layer (Hv 32, Dk = Dv = 128, random weights,
 # no VQ, the CPU) under the training graph, 822 KiB a token whole and 515
 # segmented at 128 (2026-10-25): 307 KiB = ~10 copies. The GPU A/B on the
-# real artifact (M4, VQ-3.4 35B, resident) then measured NO saving at 4096 or
+# real artifact (a 128 GB box, VQ-3.4 35B, resident) then measured NO saving at 4096 or
 # 8192 tokens: a per-segment mx.checkpoint let mlx schedule every segment's
 # recompute at once. With the segments chained (segmented_scan, 2026-11-01)
 # the GPU measured, on a bf16 35B-shaped hybrid layer pair streamed with its

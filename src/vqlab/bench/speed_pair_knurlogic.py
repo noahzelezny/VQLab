@@ -38,6 +38,7 @@ import sys
 import time
 
 from vqlab import _layout
+from vqlab.core.box import knurlogic_client
 from vqlab.core.box.knurlogic_client import (  # noqa: F401  (re-exported)
     BUNDLED, VENDORED, drafting as _drafting, entry as _entry, load as _load, mcp as _mcp, post as _post,
     rank_logs as _rank_logs, ready as _ready, unload as _unload)
@@ -142,8 +143,8 @@ def main(argv=None) -> int:
                                  description=__doc__.split("\n")[0])
     ap.add_argument("arm_a")
     ap.add_argument("arm_b")
-    ap.add_argument("--models-dir", default=os.environ.get("KNURLOGIC_MODELS", "~/.exo/models"),
-                    help="this Mac's Knurlogic models dir; decides per arm whether a bundled "
+    ap.add_argument("--models-dir", default=str(knurlogic_client.models_dir()),
+                    help="this box's Knurlogic models dir; decides per arm whether a bundled "
                          "runtime (model.py) is expected or stock mlx-lm")
     ap.add_argument("--machine", action="append", default=None,
                     help="Knurlogic role (here | peers | all | fit) or page machine "

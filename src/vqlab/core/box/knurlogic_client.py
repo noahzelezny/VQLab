@@ -105,7 +105,7 @@ def drafting(url):
         return None
 
 
-# Refusals for room that a just-unloaded job is still handing back: a Mac
+# Refusals for room that a just-unloaded job is still handing back: the machine
 # frees an unloaded model's memory some time AFTER its job is gone, so a load
 # right behind an unload is refused for memory about to return.
 ROOM_REFUSALS = ("cannot place", "fits on no set")

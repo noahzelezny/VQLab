@@ -441,8 +441,8 @@ def test_the_resident_seed_reproduces_its_measured_rows_with_the_margin():
 
 def test_the_resident_seed_prices_the_dense_2b_above_its_measurement():
     """Qwen3.5-2B VQ-4.6 (1.69 GiB, 2048 x 24, 8 heads, the 35B's
-    vocabulary), resident, measured 10.33 / 20.71 GiB at 4096 / 8192 on the
-    M4: the head's vocabulary term keeps the price above both."""
+    vocabulary), resident, measured 10.33 / 20.71 GiB at 4096 / 8192 on a
+    128 GB box: the head's vocabulary term keeps the price above both."""
     cfg2b = {"hidden_size": 2048, "num_hidden_layers": 24, "num_attention_heads": 8,
              "full_attention_interval": 4}
     res = T.TrainConfig(groups=vq_train.DEFAULT_GROUPS, stream="resident")

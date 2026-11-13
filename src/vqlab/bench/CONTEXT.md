@@ -21,7 +21,7 @@ Printed timings and ratios.
 
 ## Files
 - `active_bytes.py`: `active-bytes`: weight bytes read per decode token, by component
-- `box_quiet.py`: is this Mac quiet enough to time something? (lease, load, GPU power)
+- `box_quiet.py`: is this machine quiet enough to time something? (lease, load, GPU power)
 - `decode_ladder.py`: `decode-ladder`: per-component decode deletion arms with output checksums
 - `decode_timeline.py`: `decode-timeline`: every stage of one decode token, timed, summing to the whole
 - `gdn_chunk_truth.py`: `gdn-chunk-truth`: chunked vs sequential gated-delta scan against fp64

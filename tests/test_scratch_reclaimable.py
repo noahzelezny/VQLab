@@ -214,13 +214,13 @@ def test_preflight_of_finished_queue_listed_running_kept(tmp_path, monkeypatch):
 
 def test_campaigns_are_archive_not_rm(tmp_path, monkeypatch, capsys):
     root = tmp_path / "scratch"
-    (root / "F203-family-m3").mkdir(parents=True)
+    (root / "F203-family-a").mkdir(parents=True)
     (root / "F999-owed").mkdir()
     log = tmp_path / "FINDINGS-LOG.md"
     log.write_text("# log\n\n## F203 (2026-10-07) — rolled flags\n")
     monkeypatch.setenv("VQLAB_FINDINGS_LOG", str(log))
     items, kept = scratch_cmd.campaign_items([root])
-    assert [pathlib.Path(i.path).name for i in items] == ["F203-family-m3"]
+    assert [pathlib.Path(i.path).name for i in items] == ["F203-family-a"]
     assert "line 3" in items[0].evidence
     assert "no entry" in kept[0].reason
     scratch_cmd.main(["reclaimable", "--root", str(root), "--json"])

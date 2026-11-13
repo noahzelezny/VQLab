@@ -211,7 +211,7 @@ CHECK_EVERY_STEPS = 32
 # lives RECYCLE_AFTER_STEPS decode steps, then its live sequences MOVE to a
 # fresh one (each one's own extracted cache, its sampled-but-unfed next
 # token as the prompt), so no slot idles through a drain. A drain instead
-# (F217's first fix) left the M3 at ~64 answer tok/s against a ~150 ceiling.
+# (F217's first fix) left a 96 GB box at ~64 answer tok/s against a ~150 ceiling.
 RECYCLE_AFTER_STEPS = 4096
 PREFILL_BATCH = 8          # mlx-lm BatchGenerator's prefill_batch_size default
 # mlx-lm releases whose BatchGenerator internals `_prefilling` and `_moved`

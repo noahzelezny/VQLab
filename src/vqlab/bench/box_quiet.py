@@ -1,8 +1,8 @@
-"""Is this Mac quiet enough to time something? (structural feedback #5)
+"""Is this machine quiet enough to time something? (structural feedback #5)
 
 Instrument rule III says never time on a contended box, and it was a rule
 nobody's tool enforced: on 2026-10-02 a tensor-split head A/B tracked the
-M3's load average at r = -0.82 (19-21 tok/s at load ~30-35, 29-31 at ~5-7)
+box's load average at r = -0.82 (19-21 tok/s at load ~30-35, 29-31 at ~5-7)
 regardless of the head under test. The CLI now runs this before every timed
 command and refuses a busy box; VQLAB_ALLOW_BUSY=1 overrides, and the state
 is printed either way so it lands in the run log next to the numbers.
@@ -64,7 +64,7 @@ def guard(cmd: str) -> None:
     print(f"[box] {json.dumps({k: s[k] for k in ('load1', 'ncpu', 'busy')})}", flush=True)
     if s["busy"] and os.environ.get("VQLAB_ALLOW_BUSY") != "1":
         raise SystemExit(
-            f"REFUSED: `{cmd}` produces timings and this Mac is busy:\n  - "
+            f"REFUSED: `{cmd}` produces timings and this machine is busy:\n  - "
             + "\n  - ".join(s["busy"])
             + "\nA number measured now describes the contention, not the build (rule III). "
               "Wait, or set VQLAB_ALLOW_BUSY=1 and label the result contended.")

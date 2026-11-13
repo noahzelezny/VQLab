@@ -70,7 +70,7 @@ conclusions only.
    by the E79 retraction]
 
 10. **d4 beats d2 at matched information rate — measured, modest.** Clean
-    pair (E87), both arms fit on M3 from one bf16 source, both outlier-gated
+    pair (E87), both arms fit on the 96 GB box from one bf16 source, both outlier-gated
     before scoring, same instrument: at 2.00 bpw, d4-K256 = KL 210.7 /
     80.05% top-1 vs d2-K16 = 239.9 / 78.43%. **d4 wins by ~12% KL, NOT the
     3.3x that E82's corrupt arm produced (overstated ~25x).** Scope: one
@@ -136,7 +136,7 @@ conclusions only.
     crossover is bracketed 4.5-6.0 ON THE DENSE 27B, and 5.0-6.0 ON THE 35B
     MoE.** Below 4.5 the VQ win is measured on three families. **UPDATED
     2026-08-25:** the original text said "the upper bracket is one model and
-    the MoEs have not been tested there." E141-M4 bracketed the 35B MoE at
+    the MoEs have not been tested there." E141 (128 GB box) bracketed the 35B MoE at
     5.0-6.0 — the same band, both architectures — so this law is no longer
     dense-only. One instrument, all sizes MEASURED PACKED and **PRE-GRAFT
     (text-only)**; LEDGER's 08-24 entry restates every 27B size +0.8582 GiB
@@ -298,7 +298,7 @@ them needs new evidence first, not disk.
    — the cause is not yet known, which is exactly why absolutes are unsafe.
    Excluding a degraded sample is only legitimate when the mode was shown to
    exist independently of which arm produced it. Load time IS cleanly
-   path-dependent (19s local vs 42-60s SMB) and belongs in no card. [E115]
+   path-dependent (19s local vs 42-60s over a network share) and belongs in no card. [E115]
 5. Every new gate must FAIL on a known-bad input AND PASS on a known-good
    before it is trusted. (A gate that always fails is one nobody reads.)
 6. Report nothing predicted as measured. Label ESTIMATE vs MEASURED in every
@@ -325,7 +325,7 @@ them needs new evidence first, not disk.
    answers "was this touched," never "did this change." Compare CONTENT before
    any conclusion rests on it. [E121]
    Corollary on searching: when concluding an input is GONE, say where you
-   looked. Two sessions searched five locations (SSD, HDD, external T7, and
+   looked. Two sessions searched five locations (three storage volumes and
    both boxes' exo caches — the caches existed but were 0 B). "We searched"
    over three locations would have been a weaker claim wearing the same words.
    [E121, E94]
@@ -360,15 +360,15 @@ them needs new evidence first, not disk.
    both, K512 and K256 worse on both), so this is not a general VQ-vs-affine
    property. Seen once, at d2/K256 vs q4, where the two artifacts sit within
    0.03 ppl of each other — a near-lossless regime where small differences can
-   reorder. One inversion is an existence proof, not a rate. The M4's d2/K512
+   reorder. One inversion is an existence proof, not a rate. The 128 GB box's d2/K512
    (same d, same widths, 12.5% more code budget) is the natural test and was
    registered as such BEFORE it finished. Do not generalise until it lands.
    [E124]
 
 6e. **THE SIZE MODEL FOR DENSE 27B ARTIFACTS IS CLOSED.** total = codes +
    0.498 (scales) + 5.129 (non-MLP carry) GiB, where codes = params/d *
-   bits/8. Confirmed on THREE builds across TWO geometries — d4 (M4), d2/K256
-   (M3, predicted 13.594 vs measured 13.596), d2/K512 (M4, `other` = 5.129 to
+   bits/8. Confirmed on THREE builds across TWO geometries — d4 (128 GB box), d2/K256
+   (96 GB box, predicted 13.594 vs measured 13.596), d2/K512 (128 GB box, `other` = 5.129 to
    three decimals) — so it no longer needs a caveat. **But quote the PACKED
    number and assert it:** d2/K512 is 21.565 GiB unpacked and 14.590 packed,
    a 7 GiB difference, so a silently skipped pack turns a band-fitting
@@ -476,7 +476,7 @@ them needs new evidence first, not disk.
    the longer that mistake survives undetected, because absence of the
    failure is exactly what both a real fix and a lucky run look like. The
    zeroed-tensor collapse was chased for two nights as three different
-   diseases (write corruption, a cursed box, SMB) precisely because every
+   diseases (write corruption, a cursed box, a network share) precisely because every
    encounter was met with a change rather than an instrument. Cost of the
    discipline: ~30 minutes of holding a known one-line fix. [E119]
    **Corollary, learned the same night at a cost of 41 minutes: INSTRUMENT
@@ -497,10 +497,10 @@ them needs new evidence first, not disk.
    on a box smaller than the artifact.** The streaming referee scores models
    larger than RAM by design; GENERATION cannot. On 08-21 a publish-readiness
    chain was pointed at a 100.971 GiB and a 143.682 GiB artifact on the 96 GiB
-   M3: the first thrashed (mlx warned "requires 102524 MB", max recommended
+   96 GB box: the first thrashed (mlx warned "requires 102524 MB", max recommended
    86016 MB) and the second drove swap from 0 to 60 GiB of 61 GiB before it
    was stopped. Neither could have produced a verdict. **Current capability:
-   d8 (100.97) smokes on the M4 (128 GiB) only; the 143.682 GiB rung fits
+   d8 (100.97) smokes on the 128 GiB box only; the 143.682 GiB rung fits
    NEITHER box and can only be smoked on the exo pair.** Check artifact bytes
    against box RAM before scheduling a smoke — the rule already existed for
    speed tests ("never on a model larger than RAM", III.4) and was not carried
@@ -640,8 +640,8 @@ them needs new evidence first, not disk.
   strictly less, and `xs[]` shares the budget. **d4 is safe to K2048, d2 to
   K4096.** Measured as an exact boundary, four siblings on one box: K256
   (2,048 B) OK, K2048 (16,384 B) OK, **K4096 (32,768 B) FAIL — ON the cap**,
-  K8192 (65,536 B) FAIL. **CONFIRMED ARCHITECTURAL, not per-device: the M3
-  and M4 fail identically on the same kernel.** d8 was moved to DEVICE memory
+  K8192 (65,536 B) FAIL. **CONFIRMED ARCHITECTURAL, not per-device: an M3 Ultra
+  and an M4 Max fail identically on the same kernel.** d8 was moved to DEVICE memory
   for this reason long ago (vq_switch.py:12-16); d4 was not until 08-22
   (ba0fad5, accepted E135).
   **`XPC_ERROR_CONNECTION_INTERRUPTED` IS HOW METAL REPORTS THIS
@@ -686,7 +686,7 @@ them needs new evidence first, not disk.
   `mx.eval` anywhere in the file and reported four, missing seven — a file
   can eval elsewhere and still leave the load-to-save window open. Correct
   test: has `save_safetensors` AND `mx.load(` AND NOT `mx.stream(mx.cpu)`.
-  Caught by the M4 session re-running it independently.
+  Caught by the other box's session re-running it independently.
 - Never edit a script a running chain has not yet invoked (Python reads at
   invocation). Never `rm -rf` a fit output dir: fits RESUME (and the resume
   check now validates shard completeness, not existence).

@@ -155,3 +155,16 @@ def test_sidecar_writers_never_stamp_the_model_they_read():
     from vqlab import cli
     for c in ("mtp-pack", "mtp-graft"):
         assert "--model" not in cli.BUILD_OUTPUTS[c]
+
+
+def test_a_refused_request_exits_with_its_message_not_a_traceback(seen, monkeypatch):
+    from vqlab.util.errors import UserError
+    ended = []
+
+    def refuse(module, run_name, alter_sys):
+        raise UserError("no Hub owner for 'X'")
+    monkeypatch.setattr(cli.runpy, "run_module", refuse)
+    monkeypatch.setattr(runlog, "end", lambda run, rc: ended.append(rc))
+    with pytest.raises(SystemExit) as e:
+        seen(["card", "--artifact", "X"])
+    assert e.value.code == "REFUSED: no Hub owner for 'X'" and ended == [1]

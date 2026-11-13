@@ -296,7 +296,7 @@ The lab already built the whole stack; it is currently OFF:
 - Knurlogic has the head vendored and a q6 sidecar format:
   `heads/glm5.py` L1-13: "GLM-5.3 (glm5_next) MTP drafting head ... only
   LOADS the packed q6 sidecar (`mtp-head-q6.safetensors`, 889 tensors)".
-- F190's instrument line: "stage 3: vqlab speed-pair-knurlogic M3+M4
+- F190's instrument line: "stage 3: vqlab speed-pair-knurlogic, both boxes
   pipeline tcp, **MTP off**, KNURLOGIC_PREFILL_CHUNK=2048" — the serving
   flag exists and was deliberately off.
 - The absorbed-MLA shim (`runtime/glm5_shim.py`) was built for exactly
@@ -408,8 +408,8 @@ decode keeps the 2-bit VQ path. Zero new kernel code, and the fp16
 variant is plausibly bit-exact vs the fused prefill (the fused kernel
 mma's the same fp16 values). Kept on the list because it attacks the
 one-box prefill ceiling (stage-1 VQ prefill x0.92-0.96, F190) and gives
-the F188 M4-only serving gap a candidate cause, but it is DEMOTED below
-R3-1..R3-4 and needs the M4-only machine mode (~128 GiB free) the
+the F188 single-box (128 GB) serving gap a candidate cause, but it is DEMOTED below
+R3-1..R3-4 and needs the single-128-GB-box machine mode (~128 GiB free) the
 operator described. Revisit after the earlier verdicts.
 
 ### Sequencing (next session)
@@ -437,8 +437,8 @@ per AGENTS.md.
   ideas.** The ledger entry itself flags the flaw. Quoted verbatim from
   `lab/FINDINGS-LOG.md` F188 (2026-09-30):
 
-  > MEASURED:   Knurlogic M4-only 2.7: 98/97 tok/s; same 2.7 split M4+M3
-  > pipeline: 154/154 tok/s; 3.6 split ~69 tok/s. decode-ladder M4 2.7
+  > MEASURED:   Knurlogic 128 GB box alone 2.7: 98/97 tok/s; same 2.7 split across both boxes
+  > pipeline: 154/154 tok/s; 3.6 split ~69 tok/s. decode-ladder 128 GB box 2.7
   > baseline 8.22/8.45 s (249/242 tok/s, drift 2.7%), attention deleted
   > 5.22 s (393 tok/s), shared expert deleted 8.03 s; VQ arm VOID (0.004 s:
   > the stub collapsed the graph, not a timing). Microbench 42 MoE layers x

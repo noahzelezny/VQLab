@@ -189,11 +189,11 @@ register(FamilySpec(
 # a loaded 27B (2026-08-31).
 #
 # ACCEPTANCE, 397B (2026-09-02, q6 sidecar off the bf16 `mtp.*` graft,
-# VQ-2.2bpw trunk, M4, 256 teacher-forced positions, control 0.512):
+# VQ-2.2bpw trunk, a 128 GB box, 256 teacher-forced positions, control 0.512):
 # 0.7227 at the module defaults (fc_order "eh" / h_source "pre_norm"),
 # 0.7344 at eh/post_norm — a 3-token difference, so the default stands.
 # fc_order "he" scores exactly 0.0000, which is what a wrong concat order
-# looks like on this family. Head-alone cost (M3): T=1 4.93 ms, T=2
+# looks like on this family. Head-alone cost (a 96 GB box): T=1 4.93 ms, T=2
 # 5.16 ms. NO end-to-end speedup is banked for the 397B: the trunk's
 # T=2/T=1 verification ratio is unmeasured there, and it is the ratio,
 # not acceptance, that decided GLM's 1.05x.
@@ -219,11 +219,11 @@ for _qwen35_name in ("qwen3_5", "qwen3_5_moe"):
 # draft_cache is vestigial — the head class provides make_draft_cache()
 # (CacheList(main-KV, indexer-KV)); the loop prefers that.
 # cache_semantics="reassign": check_snapshot_semantics returned True
-# against the loaded 2.7bpw trunk (M4, 2026-09-02) — the deltanet slots
+# against the loaded 2.7bpw trunk (a 128 GB box, 2026-09-02) — the deltanet slots
 # reassign (cache[0] = ..., cache[1] = state), so the free snapshot is
 # correct. Measured NOT to be the 1.05x bottleneck (copy and reassign
 # both 19.9 tok/s); it is kept because it is the correct cheap path.
-# ACCEPTANCE (2026-09-02, q6 head, 2.7bpw trunk, M4, 12 prompts x 128
+# ACCEPTANCE (2026-09-02, q6 head, 2.7bpw trunk, a 128 GB box, 12 prompts x 128
 # tokens): pooled 0.8516, range 0.73-0.97. Speedup is NOT banked: the
 # same session measured 1.05x end-to-end (baseline 18.9 -> 19.9 tok/s)
 # — the T=2 verification forward eats the win; see the flash-next

@@ -1415,7 +1415,7 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
 # is overstated (8-bit 35B resident at 4096: 62.9 estimated, 52.8
 # measured). A run's own measured step peak replaces the seed once it has one.
 # The streamed seeds are a THREE-POINT EXACT FIT on one artifact, not a law
-# (2026-10-25, M4, VQ-3.4 35B, 14.49 GiB of shards, --stream resident, no
+# (2026-10-25, a 128 GB box, VQ-3.4 35B, 14.49 GiB of shards, --stream resident, no
 # chunk flags): 27.25 GiB at 4096 tokens, 41.30 at 8192, 58.37 at 12288,
 # fit 16.20 + 2.330e-3 T + 8.97e-8 T^2 GiB; three points fix three
 # coefficients, so nothing here tests the form. Other artifacts, families
@@ -1435,7 +1435,7 @@ ESTIMATE_COEFFS = {           # mode: (fixed x weights, GiB per 1024 tokens at t
 # The head's logits scale with the vocabulary and the boundaries with the
 # shape, so a dense 2B (Qwen3.5-2B VQ-4.6, 1.69 GiB, hidden 2048 x 24 layers,
 # the 35B's vocabulary) is priced at 11.1 / 21.7 GiB at 4096 / 8192 tokens
-# against 10.33 / 20.71 measured on the M4 (the body-only shape scaling
+# against 10.33 / 20.71 measured on a 128 GB box (the body-only shape scaling
 # priced it at 9.54 / 18.74, under); the 8-bit 35B stays over-priced.
 # A dense model's streamed body slope is its own, fitted on the 2B's two
 # measured points (VQ-4.6, resident, 10.33 / 20.71 GiB at 4096 / 8192): with
@@ -1457,7 +1457,7 @@ STREAMED_SCORE_COPIES = 1.505
 # 35B-shaped bf16 attention layer (16 heads, head_dim 256), 2026-11-01:
 # +2.0 GiB from chunk 512 to 1024 at 32768 tokens (2.0 copies), +0.42 GiB
 # at 8192 (1.7); the larger taken. Before bounded_chunks a per-chunk
-# mx.checkpoint held every chunk's scores at once and saved nothing (the M4:
+# mx.checkpoint held every chunk's scores at once and saved nothing (a 128 GB box:
 # 41.37 GiB chunked, 41.31 whole at 8192 on the VQ-3.4 35B resident)
 CHUNKED_SCORE_COPIES = 2.0
 MEASURED_MARGIN = 1.10         # on a run's own measured peak (canaries, fragmentation)

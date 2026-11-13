@@ -70,7 +70,7 @@ def quiet_except_the_server() -> None:
     print(f"[box] load1 {st['load1']} on {st['ncpu']} cores; busy: "
           f"{busy or 'no'}", flush=True)
     if busy and os.environ.get("VQLAB_ALLOW_BUSY") != "1":
-        raise SystemExit("REFUSED: this Mac is busy with more than the server "
+        raise SystemExit("REFUSED: this machine is busy with more than the server "
                          "under test:\n  - " + "\n  - ".join(busy) +
                          "\nWait, or set VQLAB_ALLOW_BUSY=1 and label the "
                          "result contended.")

@@ -437,7 +437,7 @@ loses by 0.077. What this arc TAUGHT, so nobody re-learns it:
   demotion fits re-derive scales from bf16 (demote_fit.py, fit-moe math
   verbatim). Vintage gate: refit-at-shipped-K scored base -0.0037 — in
   family. Whatever ships carries the refit, so no correction is applied.
-- **Archive every fit** (HDD vqlab-fits/, [[fit-archive-convention]]).
+- **Archive every fit** (the fit store, [[fit-archive-convention]]).
   The control rebuild hit 6/6 archived fits and took ~25 min instead of
   2.5 h. Candidates are disposable; fits are not.
 - **Selection-corpus hygiene**: after two greedy rounds on the same
@@ -446,7 +446,7 @@ loses by 0.077. What this arc TAUGHT, so nobody re-learns it:
 
 **Costs, for planning the next family:** 57-row promotion sweep ~2 h
 (65 s/row streaming score at 101 GiB); one demotion fit ~20 min/layer
-(d8 K4096, M4); compose chain = fits + seconds of splice. The bottleneck
+(d8 K4096, 128 GB box); compose chain = fits + seconds of splice. The bottleneck
 is k-means, and it is only paid when the archive misses.
 
 ---

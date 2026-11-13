@@ -18,10 +18,10 @@ Scales are FP16-rounded (matches the M1 kernels exactly; the E35 proxies
 used bf16 — sub-0.1% referee difference, see M1_KERNEL_PLAN M1e).
 
 Designed to run on a second box while the first grinds its own queue:
-  --base     staged LOCAL copy of the shipped artifact (mmap-safe APFS)
-  --src      bf16 source; over SMB use --stage-dir (cp -> mx.load -> evict)
+  --base     staged LOCAL copy of the shipped artifact (local disk: mmap must not stall)
+  --src      bf16 source; over a network share use --stage-dir (cp -> mx.load -> evict)
   --ship-to  after each output shard is written, rsync it to this dir
-             (plain file IO, SMB-safe) and delete the local copy so
+             (plain file IO, network-share-safe) and delete the local copy so
              base(122G) + output(~40G VQ region) never overflows the disk.
 
   vqlab fit-moe --base <affine-skeleton-dir> --vq-layers 0-56 --k 256 \

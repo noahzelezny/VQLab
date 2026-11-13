@@ -10,7 +10,7 @@ order, from:
    default ``~/VQLab``), one visible folder holding ``models/``,
    ``scratch/``, ``fits/`` and ``records/``. bf16 teachers default to the
    models folder (most people keep one); set ``teachers`` to keep them apart,
-   e.g. on a larger external drive. A single-disk
+   e.g. on another volume. A single-disk
    user sets nothing, or just ``lab``; a multi-disk setup overrides any
    location on its own.
 
@@ -57,6 +57,13 @@ nothing runs. Its exit status is ignored; it gets 30 s::
 
     [alerts]
     command = "/path/to/notify.sh"           # e.g. a push notification or a bell
+
+Optional ``[hub]`` table, read by `hub_owner()`: the Hugging Face owner an
+artifact directory without an ``owner--`` prefix publishes under. No
+default; a command that needs it and finds none refuses::
+
+    [hub]
+    owner = "<your-hf-user-or-org>"          # $VQLAB_HUB_OWNER overrides
 """
 from __future__ import annotations
 
@@ -168,9 +175,53 @@ def _file_table(path: str, table: str) -> dict:
         return tomllib.load(f).get(table, {})
 
 
+def hub_owner() -> str | None:
+    """The Hub owner for unprefixed artifact dirs: $VQLAB_HUB_OWNER, else
+    [hub] owner; None when neither is set."""
+    return (os.environ.get("VQLAB_HUB_OWNER")
+            or _file_table(str(config_file()), "hub").get("owner") or None)
+
+
 def card() -> dict:
     """The [card] table (sponsor_url, contact, blurb, contract); {} when unset."""
     return dict(_file_table(str(config_file()), "card"))
+
+
+class RepoIdError(SystemExit):
+    """A Hub repo id that cannot be formed or is malformed. A SystemExit
+    like config's other refusals (the CLI prints it as is); api maps it to
+    INVALID_ARG."""
+
+    def __init__(self, why: str):
+        super().__init__(f"REFUSED: {why}")
+
+
+def check_repo(repo: str) -> str:
+    """`repo` if it is a Hub repo id `owner/name` (both sides non-empty, no
+    further `/`, no `--`, no blanks); RepoIdError otherwise."""
+    owner, _, name = repo.partition("/")
+    if not (owner and name) or "/" in name or "--" in repo or any(c.isspace() for c in repo):
+        raise RepoIdError(f"{repo!r} is not a Hub repo id owner/name")
+    return repo
+
+
+def hub_repo(name: str, owner: str | None = None) -> str:
+    """The Hub repo id `owner/title` for artifact directory `name`: `owner`
+    when given, else the directory's own `owner--title` prefix (the Hub
+    cache's naming), else hub_owner(). Refuses (RepoIdError) when none says,
+    or when the result is not a valid owner/name."""
+    prefix, sep, title = name.partition("--")
+    if sep and not (prefix and title):
+        raise RepoIdError(f"{name!r} is not owner--title: one side is empty")
+    if not sep:
+        title = name
+    elif not owner:
+        return check_repo(f"{prefix}/{title}")
+    owner = owner or hub_owner()
+    if not owner:
+        raise RepoIdError(f"no Hub owner for {name!r}: name the directory owner--{name}, "
+                        "or set [hub] owner in the vqlab config ($VQLAB_HUB_OWNER)")
+    return check_repo(f"{owner}/{title}")
 
 
 def alert_command() -> list[str]:
@@ -216,7 +267,7 @@ def boxes() -> dict:
     `teachers` makes `teachers()` resolve to the box's local copy when
     running ON that box (see `this_box`), so minibase / fit-moe read local
     shards without hand-written paths (a local copy roughly halved a remote
-    box's fit read contention over SMB, 2026-10-02). Teacher shards are shared
+    box's fit read contention over a network share, 2026-10-02). Teacher shards are shared
     by hard link with other tenants: never rewrite one in place.
     """
     return _file_table(str(config_file()), "boxes")

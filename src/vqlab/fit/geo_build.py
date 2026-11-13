@@ -229,9 +229,9 @@ def teacher_weight(teacher: str, index: dict, family: str, name: str) -> mx.arra
     # they stay bound to the GPU stream, and the eval below -- however it is
     # wrapped -- still pays the read inside a command buffer. That is a
     # watchdog kill, and it only shows up once the teacher is slow enough to
-    # exceed the timeout: these same reads passed for months from fast local
-    # storage and died the first time the teacher sat on slower storage (GPU
-    # Timeout in teacher_weight, 2026-09-16).
+    # exceed the timeout: these same reads passed for months with the bf16
+    # teacher on fast storage and died the first time it was read off slow
+    # (spinning) storage (GPU Timeout in teacher_weight, 2026-09-16).
     with mx.stream(mx.cpu):
         W = mx.load(os.path.join(teacher, index[key]))[key]
         if W.ndim == 2:

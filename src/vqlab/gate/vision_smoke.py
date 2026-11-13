@@ -44,7 +44,9 @@ import tempfile
 import time
 import urllib.request
 
+from vqlab import config
 from vqlab.core.artifacts.artifact import INDEX, Artifact, tensor_class
+from vqlab.core.artifacts.pin_record import MARKER as pin_marker
 from vqlab.core.box import knurlogic_client
 from vqlab.core.box.knurlogic_client import NO_THINKING
 from vqlab.plan import preflight_ram
@@ -186,9 +188,9 @@ def _knurlogic(art, a, K=None, ready_timeout=1800, poll=10,
         if not job or out.get("refused") or out.get("error"):
             raise SystemExit(f"FAIL: Knurlogic load refused or failed: {out}")
         try:
-            # Readiness and routing both go through THIS Mac's page: a model
+            # Readiness and routing both go through THIS machine's page: a model
             # server binds 127.0.0.1 by design, so a probe straight at its port
-            # from the other Mac is refused (F205).
+            # from the other machine is refused (F205).
             mid = _wait_ready(page, name, ready_timeout, poll, sleep)
             print(f"knurlogic       : {', '.join(machines)} via {page}\n"
                   f"model_id        : {mid}")
@@ -233,7 +235,10 @@ def _cluster(art, a):
     patch count) and that a caption came back -- a model served WITHOUT the
     image would answer the same question with a far shorter prompt.
     """
-    mid = a.cluster_model or ("TheDrainFlorist/" + art.name.split("--", 1)[-1])
+    if not a.cluster_model and (art / pin_marker).exists():
+        raise SystemExit(f"REFUSED: {art.name} is a pin, so its name is not a Hub id; "
+                         "pass --cluster-model <owner/name> (the placed instance's model id)")
+    mid = a.cluster_model or config.hub_repo(art.name)
 
     def _post(doc):
         req = urllib.request.Request(
@@ -409,7 +414,7 @@ def main(argv=None) -> int:
                     nargs="?", const="fit",
                     help="put the image through Knurlogic on this role: here | "
                          "peers | all | fit (default when given no value; stands "
-                         "alone: this Mac if it fits, else the smallest set that "
+                         "alone: this machine if it fits, else the smallest set that "
                          "places it), or a page machine name; passed straight "
                          "to load(machines=...); roles and names may mix, "
                          "fit may not. The runtime we serve on, and "

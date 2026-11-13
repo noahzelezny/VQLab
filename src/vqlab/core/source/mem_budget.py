@@ -47,9 +47,9 @@ def eval_params_budgeted(module, budget_gb: float,
     PLE shards of 0.745 GiB beside 4.7 GiB of expert stacks) spent the
     8 GiB budget reading shards the forward never touches and left the
     expert stacks to be read inside the forward's command buffer: a
-    watchdog kill from an HDD (F200). With it, the unused shards are not
+    watchdog kill from slow (spinning) storage (F200). With it, the unused shards are not
     read and the expert stacks are read in this eval instead. That this
-    eval survives the watchdog from an HDD is UNPROVEN: F120's 12.2 GiB
+    eval survives the watchdog from slow storage is UNPROVEN: F120's 12.2 GiB
     blocks died inside eval_params_budgeted itself. Which tensors are
     evaluated eagerly changes no arithmetic: the same read ops run either
     way.

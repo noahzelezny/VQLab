@@ -101,7 +101,7 @@ knee, then ship once.
    Corollary: probe the LOWEST rung first; stop when the rung is clean.
 4. Diff-style candidates (unchanged modules keep shipped bytes) make
    whole-artifact probes cheap enough to replace proxies entirely.
-5. Ops: geometry refits under HDD contention crash ~1/3 modules — the
+5. Ops: geometry refits under slow-storage contention crash ~1/3 modules — the
    retry-supervisor + per-module-checkpoint pattern absorbs it.
 
 ## Assets

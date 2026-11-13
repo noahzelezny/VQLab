@@ -20,18 +20,19 @@ from vqlab.queue import reserve as R
 from vqlab.queue import remote as rq
 from vqlab.queue import report
 from vqlab.queue import runner
+from vqlab.util import fs
 
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
-    """A config with an m4 box (teachers override) and scratch under tmp."""
+    """A config with a boxb box (teachers override) and scratch under tmp."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     f = tmp_path / "config.toml"
-    f.write_text(f'[paths]\nscratch = "{scratch}"\nteachers = "{tmp_path}/hdd-teachers"\n'
-                 f'[boxes.m4]\nssh = "u@m4"\nrepo = "{tmp_path}/clone"\npython = "/py"\n'
-                 f'config = "{tmp_path}/m4.toml"\nqueue_dir = "{tmp_path}/q-m4"\n'
-                 f'teachers = "{tmp_path}/m4-local-teachers"\n')
+    f.write_text(f'[paths]\nscratch = "{scratch}"\nteachers = "{tmp_path}/store-teachers"\n'
+                 f'[boxes.boxb]\nssh = "u@boxb"\nrepo = "{tmp_path}/clone"\npython = "/py"\n'
+                 f'config = "{tmp_path}/boxb.toml"\nqueue_dir = "{tmp_path}/q-boxb"\n'
+                 f'teachers = "{tmp_path}/boxb-local-teachers"\n')
     for k in ("VQLAB_BOX", "VQLAB_TEACHERS_DIR", "VQLAB_RESERVATIONS", "VQLAB_SCRATCH", "VQLAB_WHO"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VQLAB_CONFIG", str(f))
@@ -56,52 +57,52 @@ def test_parse_until():
 
 
 def test_reserve_list_release_and_refusal(cfg, monkeypatch, capsys):
-    monkeypatch.setenv("VQLAB_WHO", "noah")
-    R.main(["m4", "--for", "knurlogic", "--until", "+2h", "--note", "vision bench"])
+    monkeypatch.setenv("VQLAB_WHO", "alice")
+    R.main(["boxb", "--for", "knurlogic", "--until", "+2h", "--note", "vision bench"])
     store = cfg / "scratch" / R.FILE
     assert store.exists(), "reservations go to the shared scratch root"
-    assert R.get("m4")["for"] == "knurlogic"
-    why = R.refusal("m4")
+    assert R.get("boxb")["for"] == "knurlogic"
+    why = R.refusal("boxb")
     assert why and "knurlogic" in why and "--override-reservation" in why
-    assert R.refusal("m4", override=True) is None
+    assert R.refusal("boxb", override=True) is None
     monkeypatch.setenv("VQLAB_WHO", "knurlogic")
-    assert R.refusal("m4") is None                      # your own reservation
-    monkeypatch.setenv("VQLAB_WHO", "noah")
+    assert R.refusal("boxb") is None                    # your own reservation
+    monkeypatch.setenv("VQLAB_WHO", "alice")
     with pytest.raises(SystemExit):                     # someone else's: --force needed
-        R.reserve("m4", "noah", "+1h")
+        R.reserve("boxb", "alice", "+1h")
     R.main(["--list"])
     assert "reserved for knurlogic" in capsys.readouterr().out
-    R.main(["--release", "m4"])
-    assert R.get("m4") is None
+    R.main(["--release", "boxb"])
+    assert R.get("boxb") is None
 
 
 def test_expired_reservation_is_ignored(cfg, monkeypatch):
     past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).isoformat()
     (cfg / "scratch" / R.FILE).write_text(json.dumps(
-        {"reservations": [{"box": "m4", "for": "x", "until": past}]}))
-    assert R.active() == [] and R.refusal("m4") is None
+        {"reservations": [{"box": "boxb", "for": "x", "until": past}]}))
+    assert R.active() == [] and R.refusal("boxb") is None
 
 
 def test_fallback_when_scratch_unreachable(cfg, monkeypatch, capsys):
     monkeypatch.setenv("VQLAB_RESERVATIONS", str(cfg / "unmounted" / R.FILE))
-    r = R.reserve("here", "noah", "+1h")
+    r = R.reserve("here", "alice", "+1h")
     assert r["store"] == str(R.local_path())
     assert "visible ONLY" in capsys.readouterr().err
     assert R.active()[0]["local_only"]
 
 
 def test_gpu_state_lists_reservations(cfg, monkeypatch):
-    R.reserve("m4", "knurlogic", "+1h")
+    R.reserve("boxb", "knurlogic", "+1h")
     monkeypatch.setattr(ops_box, "_box_state", lambda n, b: {"stub": True})
     monkeypatch.setattr(ops_box, "_exo_instances", lambda: [])
     out = ms.t_gpu_state()
-    assert [r["box"] for r in out["reservations"]] == ["m4"]
+    assert [r["box"] for r in out["reservations"]] == ["boxb"]
     assert "knurlogic" in out["reservations"][0]["text"]
 
 
 def test_queue_run_refuses_reserved_box(cfg, monkeypatch):
-    monkeypatch.setenv("VQLAB_WHO", "noah")
-    monkeypatch.setenv("VQLAB_BOX", "m4")              # "here" is m4
+    monkeypatch.setenv("VQLAB_WHO", "alice")
+    monkeypatch.setenv("VQLAB_BOX", "boxb")            # "here" is boxb
     R.reserve("here", "knurlogic", "+1h")
     called = []
     monkeypatch.setattr(runner, "create", lambda *a, **k: called.append(a))
@@ -109,14 +110,14 @@ def test_queue_run_refuses_reserved_box(cfg, monkeypatch):
         runner.main(["run", str(cfg / "q.json")])
     assert "knurlogic" in str(e.value) and not called
     monkeypatch.delenv("VQLAB_BOX")
-    with pytest.raises(SystemExit) as e:                # and --on m4 from the home box
-        runner.main(["run", str(cfg / "q.json"), "--on", "m4"])
+    with pytest.raises(SystemExit) as e:                # and --on boxb from the home box
+        runner.main(["run", str(cfg / "q.json"), "--on", "boxb"])
     assert "knurlogic" in str(e.value)
 
 
 def test_override_is_recorded(cfg, monkeypatch):
-    monkeypatch.setenv("VQLAB_WHO", "noah")
-    monkeypatch.setenv("VQLAB_BOX", "m4")
+    monkeypatch.setenv("VQLAB_WHO", "alice")
+    monkeypatch.setenv("VQLAB_BOX", "boxb")
     R.reserve("here", "knurlogic", "+1h")
     qdir = cfg / "qd"
     qdir.mkdir()
@@ -126,7 +127,7 @@ def test_override_is_recorded(cfg, monkeypatch):
     assert runner.main(["run", str(cfg / "q.json"), "--override-reservation"]) == 0
     s = json.loads((qdir / "state.json").read_text())
     assert s["reservation_override"]["for"] == "knurlogic"
-    assert s["reservation_override"]["overridden_by"] == "noah"
+    assert s["reservation_override"]["overridden_by"] == "alice"
 
 
 # ------------------------------------------------------------ remote path check
@@ -138,24 +139,25 @@ def _fake_ssh(results, seen=None):
     return run
 
 
-def test_remote_check_eio_and_unmounted(monkeypatch):
-    b = {"ssh": "u@m4", "python": "/py"}
+def test_remote_check_eio_and_unmounted(monkeypatch, tmp_path):
+    root = tmp_path / "mnt"
+    monkeypatch.setattr(fs, "MOUNT_ROOTS", (str(root),))
+    a, b_vol = root / "VolA", root / "VolB"
+    b = {"ssh": "u@boxb", "python": "/py"}
     seen = []
     monkeypatch.setattr(rq.subprocess, "run", _fake_ssh([
-        {"path": "/Volumes/Store SSD/a", "exists": True, "listed": True,
+        {"path": f"{a}/a", "exists": True, "listed": True,
          "readable": False, "errno": "EIO"},
-        {"path": "/Volumes/Store SSD/b", "exists": True, "readable": False, "errno": "EIO"},
-        {"path": "/Volumes/Store HDD/t", "exists": False, "ancestor": "/Volumes"},
-        {"path": "/Volumes/Store SSD/x/missing", "exists": False,
-         "ancestor": "/Volumes/Store SSD/x"},
-        {"path": "/Volumes/Store SSD/ok", "exists": True, "readable": True}], seen))
-    probs = rq.remote_check("m4", b, ["/Volumes/Store SSD/a"])
+        {"path": f"{a}/b", "exists": True, "readable": False, "errno": "EIO"},
+        {"path": f"{b_vol}/t", "exists": False, "ancestor": str(root)},
+        {"path": f"{a}/x/missing", "exists": False, "ancestor": f"{a}/x"},
+        {"path": f"{a}/ok", "exists": True, "readable": True}], seen))
+    probs = rq.remote_check("boxb", b, [f"{a}/a"])
     assert probs == [
-        "on m4: /Volumes/Store SSD is listed but unreadable (EIO): remount Store SSD on m4",
-        "on m4: /Volumes/Store HDD is not mounted (/Volumes/Store HDD/t does not exist): "
-        "mount Store HDD on m4",
-        "on m4: /Volumes/Store SSD/x/missing does not exist"]
-    assert seen[0][:2] == ["ssh", "-o"] and seen[0][-2] == "u@m4"
+        f"on boxb: {a} is listed but unreadable (EIO): remount VolA on boxb",
+        f"on boxb: {b_vol} is not mounted ({b_vol}/t does not exist): mount VolB on boxb",
+        f"on boxb: {a}/x/missing does not exist"]
+    assert seen[0][:2] == ["ssh", "-o"] and seen[0][-2] == "u@boxb"
 
 
 def test_remote_probe_script_reads_a_file(tmp_path):
@@ -183,27 +185,27 @@ def test_run_on_refuses_before_launch(cfg, monkeypatch):
             [{"path": p, "exists": True, "readable": False, "errno": "EIO"} for p in paths]), "")
     monkeypatch.setattr(rq.subprocess, "run", fake)
     monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
-    paths = rq.remote_paths(json.loads(q.read_text()), q, C.boxes()["m4"], "m4")
-    assert str(cfg / "m4-local-teachers" / "DS4") in paths     # the box's teachers override
+    paths = rq.remote_paths(json.loads(q.read_text()), q, C.boxes()["boxb"], "boxb")
+    assert str(cfg / "boxb-local-teachers" / "DS4") in paths   # the box's teachers override
     with pytest.raises(SystemExit) as e:
-        rq.run_on("m4", q)
+        rq.run_on("boxb", q)
     assert "unreadable (EIO)" in str(e.value) and "nothing launched" in str(e.value)
 
 
 
 def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):
-    d = cfg / "q-m4" / "night"
+    d = cfg / "q-boxb" / "night"
     d.mkdir(parents=True)
-    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7, "host": "m4",
-                                              "qdir": "/shared/q-m4/night", "steps": []}))
+    (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7, "host": "boxb",
+                                              "qdir": "/shared/q-boxb/night", "steps": []}))
     sent = []
     monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
     monkeypatch.setattr(runner.os, "kill", lambda *a: pytest.fail("signalled a local pid"))
     assert runner.main(["stop", str(d)]) == 0
     (argv,) = sent
-    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@m4"]
-    assert f"cd {cfg}/clone && " in argv[-1] and f"VQLAB_CONFIG={cfg}/m4.toml" in argv[-1]
-    assert argv[-1].endswith("-m vqlab.cli queue stop /shared/q-m4/night")
+    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@boxb"]
+    assert f"cd {cfg}/clone && " in argv[-1] and f"VQLAB_CONFIG={cfg}/boxb.toml" in argv[-1]
+    assert argv[-1].endswith("-m vqlab.cli queue stop /shared/q-boxb/night")
     (d / "state.json").write_text(json.dumps({"status": "running", "pid": 7,
                                               "host": "nobox", "steps": []}))
     assert runner.main(["stop", str(d)]) == 1 and len(sent) == 1
@@ -217,44 +219,44 @@ def _readable_ssh(argv, **kw):
 
 
 def test_resume_on_another_box(cfg, monkeypatch, capsys):
-    d = cfg / "q-m4" / "night"
+    d = cfg / "q-boxb" / "night"
     d.mkdir(parents=True)
     (d / "state.json").write_text(json.dumps({
-        "status": "stopped", "host": "m4", "qdir": "/shared/q-m4/night", "steps": []}))
+        "status": "stopped", "host": "boxb", "qdir": "/shared/q-boxb/night", "steps": []}))
     probed, sent = [], []
     monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: probed.append(argv)
                         or _readable_ssh(argv))
     monkeypatch.setattr(rq, "_fast_forward", lambda clone: "abc1234567")
     monkeypatch.setattr(rq.subprocess, "call", lambda argv: sent.append(argv) or 0)
     monkeypatch.setattr(runner, "run", lambda *a, **k: pytest.fail("resumed here"))
-    assert runner.main(["run", "--on", "m4", "--resume", str(d), "--force"]) == 0
-    assert "/shared/q-m4/night" in json.loads(shlex.split(probed[0][-1])[-1])
+    assert runner.main(["run", "--on", "boxb", "--resume", str(d), "--force"]) == 0
+    assert "/shared/q-boxb/night" in json.loads(shlex.split(probed[0][-1])[-1])
     (argv,) = sent
-    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@m4"]
-    assert "VQLAB_BOX=m4 " in argv[-1] and f"VQLAB_CONFIG={cfg}/m4.toml" in argv[-1]
-    assert argv[-1].endswith("queue run --resume /shared/q-m4/night --force "
+    assert argv[:-1] == ["ssh", "-o", "ConnectTimeout=10", "u@boxb"]
+    assert "VQLAB_BOX=boxb " in argv[-1] and f"VQLAB_CONFIG={cfg}/boxb.toml" in argv[-1]
+    assert argv[-1].endswith("queue run --resume /shared/q-boxb/night --force "
                              "--lease-wait 1800 --detach")
 
 
 def test_resume_on_a_missing_qdir_is_refused(cfg, monkeypatch):
     monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
     with pytest.raises(SystemExit, match="REFUSED, nothing launched"):
-        runner.main(["run", "--on", "m4", "--resume", str(cfg / "no-such-queue")])
+        runner.main(["run", "--on", "boxb", "--resume", str(cfg / "no-such-queue")])
 
 
 def test_resume_on_refuses_a_reserved_box(cfg, monkeypatch):
-    d = cfg / "q-m4" / "night"
+    d = cfg / "q-boxb" / "night"
     d.mkdir(parents=True)
-    (d / "state.json").write_text(json.dumps({"status": "stopped", "host": "m4",
+    (d / "state.json").write_text(json.dumps({"status": "stopped", "host": "boxb",
                                               "steps": []}))
     monkeypatch.setattr(rq.resv, "refusal", lambda name, _override: f"{name} is reserved")
     monkeypatch.setattr(rq.subprocess, "call", lambda *a, **k: pytest.fail("launched"))
-    with pytest.raises(SystemExit, match="m4 is reserved"):
-        runner.main(["run", "--on", "m4", "--resume", str(d)])
+    with pytest.raises(SystemExit, match="boxb is reserved"):
+        runner.main(["run", "--on", "boxb", "--resume", str(d)])
 
 
 def test_box_for_host_matches_name_or_hostname(cfg):
-    assert C.box_for_host("M4") == "m4" and C.box_for_host("elsewhere") is None
+    assert C.box_for_host("BOXB") == "boxb" and C.box_for_host("elsewhere") is None
     assert C.box_for_host(None) is None
 
 
@@ -311,11 +313,11 @@ def test_a_box_with_no_clone_cannot_run_queues_and_says_so(cfg, monkeypatch):
 
 # ------------------------------------------------------------ teachers override
 def test_teachers_override_on_that_box(cfg, monkeypatch):
-    assert C.teachers() == cfg / "hdd-teachers"
-    monkeypatch.setenv("VQLAB_BOX", "m4")
-    assert C.teachers() == cfg / "m4-local-teachers"
-    assert C.expand("<teachers>/DS4") == f"{cfg}/m4-local-teachers/DS4"
-    assert C.expand("--src=<teachers>/DS4") == f"--src={cfg}/m4-local-teachers/DS4"
+    assert C.teachers() == cfg / "store-teachers"
+    monkeypatch.setenv("VQLAB_BOX", "boxb")
+    assert C.teachers() == cfg / "boxb-local-teachers"
+    assert C.expand("<teachers>/DS4") == f"{cfg}/boxb-local-teachers/DS4"
+    assert C.expand("--src=<teachers>/DS4") == f"--src={cfg}/boxb-local-teachers/DS4"
     assert C.expand("a<teachers>/x") == "a<teachers>/x"
     monkeypatch.setenv("VQLAB_TEACHERS_DIR", "/env/wins")
     assert str(C.teachers()) == "/env/wins"
@@ -323,10 +325,10 @@ def test_teachers_override_on_that_box(cfg, monkeypatch):
 
 def test_config_show_documents_override(cfg, monkeypatch, capsys):
     from vqlab.agents import config_cmd
-    monkeypatch.setenv("VQLAB_BOX", "m4")
+    monkeypatch.setenv("VQLAB_BOX", "boxb")
     config_cmd.show()
     out = capsys.readouterr().out
-    assert "m4-local-teachers" in out and "[boxes.m4] teachers" in out
+    assert "boxb-local-teachers" in out and "[boxes.boxb] teachers" in out
 
 
 # ------------------------------------------------------------ ETA
@@ -425,12 +427,12 @@ def test_status_prints_eta(tmp_path, monkeypatch, capsys):
 def test_box_models_resolves_peer_root(cfg):
     """check-release --cluster-peer reads a peer's models root from its
     [boxes.NAME] `models`; no built-in default."""
-    assert C.box_models("u@m4") is None                 # key unset: no guess
+    assert C.box_models("u@boxb") is None                 # key unset: no guess
     f = cfg / "config.toml"
     f.write_text(f.read_text() + 'models = "/peer/models"\n')
     C._file_table.cache_clear()
-    assert C.box_models("u@m4") == "/peer/models"
-    assert C.box_models("m4") == "/peer/models"
+    assert C.box_models("u@boxb") == "/peer/models"
+    assert C.box_models("boxb") == "/peer/models"
     assert C.box_models("other@elsewhere") is None
 
 
@@ -446,3 +448,4 @@ def test_eta_distill_targets_from_its_selfgen_lines(tmp_path):
     e = queue_eta.queue_eta(d, tmp_path, now=now)
     assert e["steps"][0]["eta_s"] == round(112 * 4096 / 64.0 - 24)
     assert e["steps"][0]["basis"] == "self-generated 16/128 sequences at 64.0 tok/s"
+

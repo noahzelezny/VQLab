@@ -363,6 +363,25 @@ def test_card(lab, monkeypatch, tmp_path):
         api.card(artifact=str(lab["art"]), kl=["a.json"], this="r1", opts={"draft": True})
 
 
+def test_card_repo_owner_opts_and_a_refusal_is_invalid_arg(lab, monkeypatch):
+    from vqlab.config import RepoIdError
+    from vqlab.ship import card as tool
+    seen = {}
+
+    def fake_build(ns):
+        seen["ns"] = ns
+        if ns.repo == "bad":
+            raise RepoIdError("'bad' is not a Hub repo id owner/name")
+        return "# Card\n"
+    monkeypatch.setattr(tool, "build", fake_build)
+    api.card(artifact=str(lab["art"]), kl=["a.json"], this="r1",
+             opts={"repo": "alice/M", "owner": "bob"})
+    assert seen["ns"].repo == "alice/M" and seen["ns"].owner == "bob"
+    with pytest.raises(api.ApiError) as e:
+        api.card(artifact=str(lab["art"]), kl=["a.json"], this="r1", opts={"repo": "bad"})
+    assert e.value.code == "INVALID_ARG" and "not a Hub repo id" in str(e.value)
+
+
 def test_fits(tmp_path):
     rec = {"fit_id": "f1", "family": "qwen4_exp", "teacher": "Flash-Next", "layer": 3,
            "proj": "gate", "d": 4, "K": 256}

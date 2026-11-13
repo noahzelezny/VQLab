@@ -58,6 +58,10 @@ def show(sizes=False):
     print("  card      " + (", ".join(f"{k}={v!r}" for k, v in card.items()) if card else
                             "no [card] table: model cards get no support block "
                             "(keys: sponsor_url, contact, blurb, contract)"))
+    owner = C.hub_owner()
+    print("  hub       " + (f"owner={owner!r}" if owner else
+                            "no [hub] owner: an artifact dir without an owner-- prefix "
+                            "cannot name its Hub repo"))
     bell = C.alert_command()
     print("  alerts    " + (" ".join(bell) if bell else
                             "no [alerts] command: a paused or failed step rings nothing"))

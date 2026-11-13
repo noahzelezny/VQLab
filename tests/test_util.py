@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 
 import pytest
 
@@ -107,3 +108,24 @@ def test_building_says_where_a_build_it_could_not_rename_is(tmp_path, monkeypatc
         (d / "config.json").write_text("{}")
     assert (d / "config.json").exists()                    # the whole build is kept
     assert "export completed" in said[-1] and str(d) in said[-1]
+
+
+def test_mount_roots_are_platform_independent_and_inside_abs_roots():
+    assert fs.MOUNT_ROOTS == ("/Volumes", "/mnt")
+    assert set(fs.MOUNT_ROOTS) <= set(fs.ABS_PATH_ROOTS)
+    assert "/media" in fs.ABS_PATH_ROOTS and "/media" not in fs.MOUNT_ROOTS
+
+
+def test_mount_point_is_the_root_and_its_first_child():
+    root = fs.MOUNT_ROOTS[0]
+    assert fs.mount_point(f"{root}/A B/x") == f"{root}/A B"
+    assert fs.mount_point(root) is None
+    assert fs.mount_point("rel/A/x") is None
+
+
+def test_roots_pattern_dedupes_takes_extra_and_escapes():
+    pat = fs.roots_pattern(("/tmp", "/a.b"))
+    assert pat.count("tmp") == 1
+    assert re.fullmatch(pat, "a.b") and not re.fullmatch(pat, "aXb")
+    assert re.fullmatch(pat, "home") and not re.fullmatch(pat, "opt")
+

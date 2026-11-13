@@ -24,9 +24,10 @@ import time
 
 import mlx.core as mx
 
+from vqlab import config
 from vqlab import vq_dense as VD
 
-MODELS = os.path.expanduser("~/.exo/models")
+MODELS = str(config.models())
 RUNGS = (
     ("3.9bpw", "TheDrainFlorist--Qwen3.8-27B-VQ-3.9bpw"),
     ("4.5bpw", "TheDrainFlorist--Qwen3.8-27B-VQ-4.5bpw"),

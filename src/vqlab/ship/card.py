@@ -38,6 +38,7 @@ import pathlib
 import re
 import sys
 
+from vqlab import config
 from vqlab.core.artifacts.artifact import sizes
 from vqlab.records import provenance
 from vqlab.ship import card_tables
@@ -177,10 +178,8 @@ def build(a) -> str:
     loose = {k: v for k, v in extra.items() if k.lower() not in SLOTS}
     recs, recipe = provenance.records(art)
 
-    owner, _, title = art.name.partition("--")
-    if not title:
-        owner, title = "TheDrainFlorist", art.name
-    repo = f"{owner}/{title}"
+    repo = config.check_repo(a.repo) if a.repo else config.hub_repo(art.name, owner=a.owner)
+    title = repo.split("/", 1)[1]
     base = a.base_model or next((i.get("hf_repo") for r in recs for i in r.get("inputs", [])
                                  if i.get("hf_repo")), None)
     lic = _license(art, a.license)
@@ -298,6 +297,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--kl", action="append", required=True)
     ap.add_argument("--this", required=True, help="the KL JSON's rung that IS --artifact")
     ap.add_argument("--base-model")
+    ap.add_argument("--repo", help="Hub repo id owner/name (default: from the artifact dir "
+                                   "name, else --owner, else [hub] owner)")
+    ap.add_argument("--owner", help="Hub owner for a dir name with no owner-- prefix")
     ap.add_argument("--runtime", choices=("knurlogic", "mlx-lm"), default="knurlogic")
     ap.add_argument("--label", action="append", default=[], help='rung="row label"')
     ap.add_argument("--extra", action="append", default=[],

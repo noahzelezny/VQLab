@@ -158,6 +158,16 @@ def _run_entry(e, log_path, timeout_s):
     return True, None
 
 
+def _publish_repo(name: str) -> tuple[str, str | None]:
+    """The repo id the publish line names, and a hint when no owner is
+    known: a missing [hub] owner must not cost the rest of the night's
+    summary, so the line is written with an <owner> placeholder instead."""
+    try:
+        return config.hub_repo(name), None
+    except config.RepoIdError as e:
+        return f"<owner>/{name}", str(e.code)
+
+
 def cmd_run(a):
     entries = _load()
     pending = [e for e in entries if e["status"] == "pending"]
@@ -184,12 +194,13 @@ def cmd_run(a):
         if ok:
             lines.append(
                 "- ready to review for publish (gated, manual):")
-            repo = e["name"].replace("--", "/", 1) if "--" in e["name"] \
-                else f"TheDrainFlorist/{e['name']}"
+            repo, hint = _publish_repo(e["name"])
             lines.append(
                 f"  `python -m vqlab.cli publish --artifact \"{e['artifact']}\""
                 f" --repo {repo} --files model.py"
                 f" README.md --message \"...\"`")
+            if hint:
+                lines.append(f"  ({hint})")
         else:
             lines.append(f"- failed at: `{failed_cmd}`")
         lines.append("")

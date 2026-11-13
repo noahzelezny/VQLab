@@ -141,7 +141,7 @@ def main(argv=None) -> int:
             T = src_tensor(SRC, src_map, FAM, li, proj, _src_cache)
             mx.eval(T)
             # The ARTIFACT side is lazy too. The staged-local workflow hid it;
-            # verifying with the artifact itself on SMB (cross-box, 2026-08-28)
+            # verifying with the artifact itself on a network share (cross-box, 2026-08-28)
             # died at the diff 74 tensors in — same watchdog, other operand.
             mx.eval(codes, cb, scales)
 

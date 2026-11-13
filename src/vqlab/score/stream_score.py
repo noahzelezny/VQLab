@@ -282,7 +282,7 @@ def score_glm5_next(model, ids_list, args):
     """
     # VALIDATED 2026-08-29 (rule 5): streamed pass vs direct forward on a
     # tiny random-init glm5_next LanguageModel (4 layers = 3 KDA + 1 DSA,
-    # dense+sparse MLP, hc_mult=4, 33 tokens; glm5vlm venv, M3 metal):
+    # dense+sparse MLP, hc_mult=4, 33 tokens; glm5vlm venv, Metal):
     # logits BITWISE IDENTICAL (max|diff| 0.0), ppl equal to all printed
     # decimals. Same run answered the open unknown: the DSA indexer
     # accepts cache=None at full-sequence prefill. Scope: tiny geometry,
