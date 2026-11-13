@@ -55,3 +55,23 @@ def test_a_promoted_preflight_offers_no_second_full_run(tmp_path, monkeypatch):
     by = {r["id"]: r["promoted"] for r in gui.api_queues({"n": ["5"]})}
     assert by == {"20260101-000000-a-preflight": True,
                   "20260101-000001-b-preflight": False, "20260101-000002-a": False}
+
+
+def test_waiting_on_shows_only_while_the_runner_lives(lab_dirs, monkeypatch):
+    from vqlab import config
+    from vqlab.queue import report
+    qd = lab_dirs.queues / "20260101-000000-b"
+    qd.mkdir()
+    (qd / "queue.json").write_text(json.dumps({"name": "b", "steps": [{"name": "s1"}]}))
+    (qd / "state.json").write_text(json.dumps({
+        "name": "b", "status": "running", "host": config.short_host(), "pid": 42,
+        "waiting_on": ["/q/20251231-000000-a"], "note": "why",
+        "steps": [{"name": "s1", "status": "pending"}]}))
+    monkeypatch.setattr(report, "pid_alive", lambda pid: pid == 42)
+    monkeypatch.setattr(report, "pid_cmdline", lambda pid: "python -m vqlab.cli queue run q.json")
+    [r] = gui.queues_snapshot()
+    assert r["waiting_on"] == ["20251231-000000-a"] and r["note"] == "why"
+    assert r["eta"]["eta_s"] is None                 # its own steps' sum would be too early
+    monkeypatch.setattr(report, "pid_alive", lambda pid: False)
+    [r] = gui.queues_snapshot()
+    assert r["waiting_on"] == [] and r["note"] == "why"

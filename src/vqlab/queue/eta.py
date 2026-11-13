@@ -208,7 +208,8 @@ def queue_eta(qdir: pathlib.Path, qroot: pathlib.Path, now: float | None = None)
         steps.append(e)
         if rec.get("status") in ("running", "pending"):
             total = None if (total is None or e["eta_s"] is None) else total + e["eta_s"]
-    open_ = s.get("status") in ("running", "created")
+    # waiting on its `after`: its own steps' sum would say done too early
+    open_ = s.get("status") in ("running", "created") and not s.get("waiting_on")
     return {"steps": steps, "eta_s": round(total) if open_ and total is not None else None,
             "finish": (dt.datetime.fromtimestamp(now + total).astimezone().isoformat(timespec="minutes")
                        if open_ and total is not None else None)}

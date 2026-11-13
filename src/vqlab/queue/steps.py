@@ -89,6 +89,20 @@ def validate(q) -> list[str]:
         why = _preflight_problem(st)
         if why:
             errs.append(f"{tag}: {why}")
+    return errs + _after_problems(q)
+
+
+def _after_problems(q) -> list[str]:
+    """The queue-level `after` / `after_timeout_s` fields (queue/after.py)."""
+    errs = []
+    after = q.get("after", [])
+    if not (isinstance(after, list) and all(isinstance(a, str) and a for a in after)):
+        errs.append("after must be a list of queue dirs or queue names")
+    elif any("/" in a and not _config.expand(a).startswith("/") for a in after):
+        errs.append("after: a queue dir must be an absolute path (a name needs no slash)")
+    t = q.get("after_timeout_s")
+    if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0):
+        errs.append("after_timeout_s must be a positive number of seconds (absent: unbounded)")
     return errs
 
 
@@ -252,6 +266,17 @@ def pin_check(st, args) -> tuple[list[str], list[str]]:
 # ------------------------------------------------------------------ preflight
 
 
+def earlier_output(path: str, outs) -> str | None:
+    """The output of an EARLIER step that `path` is or lies under (the
+    longest match among `outs`, real output paths without a trailing `/`),
+    else None: such an input is made by the queue itself, so it need not
+    exist before the queue runs."""
+    for real in sorted(outs, key=len, reverse=True):
+        if path == real or path.startswith(real + "/"):
+            return real
+    return None
+
+
 def redirect_outs(args, pfdir: pathlib.Path, outmap: dict, cmd: str | None = None):
     """Preflight: send every output-flag value under pfdir (recording
     real -> preflight in outmap), and point any arg naming an EARLIER step's
@@ -275,10 +300,9 @@ def redirect_outs(args, pfdir: pathlib.Path, outmap: dict, cmd: str | None = Non
         else:
             name = a[: len(a) - len(strip_name(a))]
             path = a[len(name):]
-            for real in sorted(outmap, key=len, reverse=True):
-                if path == real or path.startswith(real + "/"):
-                    a = name + outmap[real] + path[len(real):]
-                    break
+            real = earlier_output(path, outmap)
+            if real is not None:
+                a = name + outmap[real] + path[len(real):]
         res.append(a)
         prev = None
     return res

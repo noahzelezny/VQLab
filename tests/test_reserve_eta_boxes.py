@@ -122,6 +122,7 @@ def test_override_is_recorded(cfg, monkeypatch):
     qdir = cfg / "qd"
     qdir.mkdir()
     (qdir / "state.json").write_text(json.dumps({"steps": []}))
+    (qdir / "queue.json").write_text(json.dumps({"steps": []}))
     monkeypatch.setattr(runner, "create", lambda *a, **k: qdir)
     monkeypatch.setattr(runner, "run", lambda *a, **k: 0)
     assert runner.main(["run", str(cfg / "q.json"), "--override-reservation"]) == 0
@@ -191,6 +192,39 @@ def test_run_on_refuses_before_launch(cfg, monkeypatch):
         rq.run_on("boxb", q)
     assert "unreadable (EIO)" in str(e.value) and "nothing launched" in str(e.value)
 
+
+
+def test_remote_paths_skip_inputs_an_earlier_step_writes(cfg):
+    out = str(cfg / "o" / "build")
+    q = {"steps": [{"name": "build", "cmd": "geo-build", "args": ["--out", out]},
+                   {"name": "pin", "cmd": "pin", "args": [out, "--out", str(cfg / "o" / "pin")]},
+                   {"name": "ls", "cmd": "kl-ladder", "args": ["--rung", f"r={out}/sub"]}]}
+    paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
+    assert out not in paths and f"{out}/sub" not in paths
+    assert str(cfg) in paths                  # the outputs' nearest existing ancestor
+    q["after"] = ["/shared/q/1-a", "night-a"]           # a name is not a path
+    paths = rq.remote_paths(q, cfg / "q.json", C.boxes()["boxb"], "boxb")
+    assert "/shared/q/1-a" in paths and "night-a" not in paths
+
+
+def test_status_on_reads_the_status_line_queue_wait_prints_there(cfg, monkeypatch):
+    seen, out = [], {}
+    monkeypatch.setattr(rq._config, "box_for_host", lambda host: "boxb" if host == "hb" else None)
+    monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: seen.append(argv) or
+                        subprocess.CompletedProcess(argv, out["rc"], out["stdout"], out["stderr"]))
+
+    def ask(rc, stdout="", stderr=""):
+        out.update(rc=rc, stdout=stdout, stderr=stderr)
+        return rq.status_on("hb", "/shared/q/1-a")
+    assert ask(4, "2026-11-13T00:00  1-a: died (0/1 passed)\n") == ("died", None)
+    # not through vqlab.cli: a check every few minutes must not fill the peer's run log
+    assert seen[0][-2] == "u@boxb" and "-m vqlab.queue.runner wait /shared/q/1-a" in seen[0][-1]
+    assert ask(2, "t  1-a: running (0/1 passed)\ntimed out after 0.001 s\n") == ("running", None)
+    st, why = ask(2, "", "usage: vqlab queue ... error: unrecognized arguments")
+    assert st is None and why.startswith("status check failed on hb (exit 2): usage")
+    assert ask(255, "", "ssh: connect: no route") == (None, "cannot reach hb over ssh u@boxb")
+    assert ask(1, "", "Traceback ...")[1].startswith("status check failed on hb (exit 1)")
+    assert rq.status_on("unknown", "/shared/q/1-a")[0] is None
 
 
 def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):

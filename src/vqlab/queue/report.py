@@ -99,6 +99,11 @@ def status(qdir) -> int:
     eta = queue_eta.queue_eta(qdir, queues_dir())
     print(f"{s['name']}  {s['status']}{' (runner alive)' if alive else ''}  "
           f"@ {s['commit'][:10]}  {qdir}")
+    if s.get("waiting_on") and alive:
+        names = ", ".join(pathlib.Path(w).name for w in s["waiting_on"])
+        print(f"  waiting on: {names} (no GPU lease held)")
+    if s.get("note"):
+        print(f"  {s['note']}")
     if s.get("reservation_override"):
         print(f"  ran over a reservation: {s['reservation_override']}")
     for i, r in enumerate(s["steps"]):
@@ -108,6 +113,7 @@ def status(qdir) -> int:
     if s["status"] in ("running", "created"):
         print(f"  queue: {queue_eta.fmt(eta['eta_s'])}"
               + (f", done ~{eta['finish']}" if eta["finish"] else
+                 " (waiting on its after queues)" if s.get("waiting_on") and alive else
                  " (a step has neither progress lines nor a past run)"))
     return 0
 

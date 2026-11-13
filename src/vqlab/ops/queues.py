@@ -39,6 +39,8 @@ def queue_status(name: Optional[str] = None, n: int = 5) -> Dict[str, Any]:
             "eta": _queue_eta.fmt(eta["eta_s"]) if live else None,
             "finish": eta["finish"] if live else None,
             "reservation_override": s.get("reservation_override"),
+            "waiting_on": s.get("waiting_on", []) if live else [],
+            "after_resolved": s.get("after_resolved"), "note": s.get("note"),
             "steps": [{"name": r["name"], "status": r["status"], "seconds": r.get("seconds"),
                        "reasons": r.get("reasons", []),
                        **({"eta_s": e["eta_s"], "eta_basis": e["basis"]}

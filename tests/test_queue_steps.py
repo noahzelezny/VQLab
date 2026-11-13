@@ -77,3 +77,28 @@ def test_a_train_preflight_names_its_real_out(tmp_path, monkeypatch):
 def test_paths_under_linux_mount_and_home_roots_are_pathlike():
     text = 'a = "/mnt/store/x.json"; b = "/home/u/run"'
     assert steps._PATHLIKE.findall(text) == ["/mnt/store/x.json", "/home/u/run"]
+
+
+def test_earlier_output_is_the_longest_output_a_path_lies_under():
+    outs = {"/V/build", "/V/build/pin"}
+    assert steps.earlier_output("/V/build/pin/config.json", outs) == "/V/build/pin"
+    assert steps.earlier_output("/V/build", outs) == "/V/build"
+    assert steps.earlier_output("/V/buildx", outs) is None
+
+
+def test_after_must_be_a_list_of_names():
+    st = {"name": "s", "cmd": "smoke", "args": ["--n", "1"], "preflight": {"skip": "x"}}
+    assert steps.validate({"steps": [dict(st)], "after": ["night-a", "/q/1-b"]}) == []
+    assert steps.validate({"steps": [dict(st)], "after": "night-a"}) == [
+        "after must be a list of queue dirs or queue names"]
+    for bad in (True, 0, -5, "60"):
+        assert steps.validate({"steps": [dict(st)], "after_timeout_s": bad}) == [
+            "after_timeout_s must be a positive number of seconds (absent: unbounded)"]
+    assert steps.validate({"steps": [dict(st)], "after_timeout_s": 3600}) == []
+
+
+def test_an_after_dir_must_be_absolute():
+    st = {"name": "s", "cmd": "smoke", "args": ["--n", "1"], "preflight": {"skip": "x"}}
+    assert steps.validate({"steps": [dict(st)], "after": ["q/1-a"]}) == [
+        "after: a queue dir must be an absolute path (a name needs no slash)"]
+    assert steps.validate({"steps": [dict(st)], "after": ["/q/1-a", "night-a"]}) == []

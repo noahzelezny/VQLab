@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 
@@ -56,36 +57,57 @@ print(json.dumps([probe(p) for p in json.loads(sys.argv[1])]))
 
 def remote_paths(q, file, b, name, preflight=False) -> list[str]:
     """Every absolute path a queue names, as the box `name` will see it:
-    the queue file, the clone, config and queue dir, each step's input paths
-    and the nearest existing ancestor of each output."""
+    the queue file, the clone, config and queue dir, the queue dirs its
+    `after` names by path, each step's input paths (but not one an EARLIER
+    step writes, `steps.earlier_output`: it cannot exist yet) and the nearest
+    existing ancestor of each output."""
     out = [str(pathlib.Path(file).resolve()), b["repo"], b["config"],
            str(pathlib.Path(b["queue_dir"]).parent)]
+    # a path entry is probed like a step input: absolute only (steps.validate
+    # refuses a relative one; the ssh login dir is not the launch cwd)
+    out += [p for p in (_config.expand(a, box=name) for a in q.get("after", []))
+            if p.startswith("/")]
+    made: set[str] = set()
     for st in q["steps"]:
-        arglists = [st.get("args", [])]
+        arglists, step_outs = [st.get("args", [])], []
         pf = st.get("preflight") or {}
         if preflight and "args" in pf:
             arglists.append(pf["args"])
         for args in arglists:
             ins, outs = _steps.path_args([_config.expand(str(a), box=name) for a in args],
                                         st.get("cmd"))
-            out += [p for p in ins if p.startswith("/")]
+            out += [p for p in ins if p.startswith("/") and _steps.earlier_output(p, made) is None]
+            step_outs += [o.rstrip("/") for o in outs]
             for o in outs:
                 if o.startswith("/"):
                     a = pathlib.Path(o).parent
                     while not a.exists() and a != a.parent:
                         a = a.parent
                     out.append(str(a))
+        made.update(step_outs)
     return list(dict.fromkeys(out))
+
+
+SSH_TIMEOUT_S = 120      # one captured ssh command; a hung mount there must not hang this box
+
+
+def _ssh_capture(b, remote: str) -> subprocess.CompletedProcess | None:
+    """`remote` run over ssh to box `b`, never prompting, output captured;
+    None when it timed out."""
+    try:
+        return subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", b["ssh"],
+                               remote], capture_output=True, text=True, timeout=SSH_TIMEOUT_S,
+                              check=False)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def _ssh_probe(name, b, paths):
     """(results, None) from the probe on box `name`, or (None, problem)."""
     cmd = f"{shlex.quote(b['python'])} -c {shlex.quote(_REMOTE_PROBE)} {shlex.quote(json.dumps(paths))}"
-    try:
-        r = subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", b["ssh"], cmd],
-                           capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired:
-        return None, f"on {name}: the path check timed out after 120 s (a hung mount?)"
+    r = _ssh_capture(b, cmd)
+    if r is None:
+        return None, f"on {name}: the path check timed out after {SSH_TIMEOUT_S} s (a hung mount?)"
     if r.returncode:
         return None, (f"on {name}: could not run the path check over ssh {b['ssh']} "
                       f"(exit {r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
@@ -130,9 +152,10 @@ def _fast_forward(clone: pathlib.Path) -> str:
         raise SystemExit(str(e)) from e
 
 
-def _remote_cli(name, b, fwd="") -> str:
-    """The shell prefix that runs `vqlab` in box `name`'s clone with that
-    box's config and queue dir (append the subcommand)."""
+def _remote_cli(name, b, fwd="", module: str = "vqlab.cli") -> str:
+    """The shell prefix that runs `vqlab` (`python -m module`) in box
+    `name`'s clone with that box's config and queue dir (append the
+    subcommand)."""
     # VQLAB_BOX names the box there (its reservation, its `teachers` override);
     # the override is forwarded too, since that box's own config may not carry it
     ident = f"{_config.BOX_ENV}={shlex.quote(name)} VQLAB_WHO={shlex.quote(resv.who())}" + (
@@ -140,7 +163,7 @@ def _remote_cli(name, b, fwd="") -> str:
     return (f"cd {shlex.quote(b['repo'])} && {fwd} {ident} "
             f"{_config.CONFIG_ENV}={shlex.quote(b['config'])} "
             f"VQLAB_QUEUE_DIR={shlex.quote(b['queue_dir'])} PYTHONPATH=src "
-            f"{shlex.quote(b['python'])} -m vqlab.cli")
+            f"{shlex.quote(b['python'])} -m {module}")
 
 
 def _queue_box(box: str) -> tuple[str, dict]:
@@ -169,6 +192,37 @@ def stop_on(box, qdir) -> int:
     name, b = _queue_box(box)
     print(f"{name}: stopping {qdir} over ssh {b['ssh']}", flush=True)
     return _ssh(b, f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}")
+
+
+SSH_UNREACHABLE = 255      # ssh's own exit status: no connection, the command never ran
+
+
+def status_on(host: str | None, qdir: str) -> tuple[str | None, str | None]:
+    """(status, None) as the box that runs queue `qdir` (the [boxes.NAME] for
+    `host`) judges it, over the ssh path `stop_on` uses -- `queue wait`
+    there sees a dead runner as died, which this box cannot; else (None, why
+    it could not be asked). The status is read from the line `queue wait`
+    prints for that queue, never inferred from an exit code (an argparse
+    error there exits 2, as a timeout does). It runs `vqlab.queue.runner`,
+    not `vqlab.cli`, so a long wait writes nothing to that box's run log."""
+    box = _config.box_for_host(host)
+    if box is None:
+        return None, f"no [boxes.NAME] names {host}"
+    try:
+        name, b = _queue_box(box)
+    except SystemExit as e:
+        return None, str(e)
+    r = _ssh_capture(b, f"{_remote_cli(name, b, module='vqlab.queue.runner')} wait "
+                        f"{shlex.quote(qdir)} --timeout 0.001 --poll 0")
+    if r is None:
+        return None, f"the status check on {host} timed out after {SSH_TIMEOUT_S} s"
+    if r.returncode == SSH_UNREACHABLE:
+        return None, f"cannot reach {host} over ssh {b['ssh']}"
+    said = re.findall(rf"\s{re.escape(pathlib.PurePath(qdir).name)}: (\w+) \(", r.stdout)
+    if not said:
+        return None, (f"status check failed on {host} (exit {r.returncode}): "
+                      f"{(r.stderr or r.stdout).strip()[-300:]}")
+    return said[-1], None
 
 
 def _launch_box(box, override_reservation) -> tuple[str, dict]:

@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+import pytest
+
 from vqlab import config
 from vqlab.queue import report as rq
 from vqlab.queue import runner
@@ -187,3 +189,171 @@ def test_a_step_held_by_a_pause_in_progress_does_not_time_out(monkeypatch):
     monkeypatch.setattr(runner.thermal, "held_now", lambda pid: checks.append(pid) or True)
     assert runner._wait_active(Proc(), 50, 0.0) == 0
     assert checks and set(checks) == {4242}
+
+
+# ---------------------------------------------------------------- after, through run()
+@pytest.fixture
+def chain(tmp_path, monkeypatch):
+    """A queue `2-b` after `1-a` (state given per test), run() with the pin
+    check, the drain, the tidy, signals, alerts and the GPU lease stubbed; the
+    order things happen in is recorded in `events`."""
+    monkeypatch.setenv("VQLAB_QUEUE_DIR", str(tmp_path))
+    monkeypatch.setattr(runner.after, "POLL_S", 0.0)
+    monkeypatch.setattr(runner.after.report, "pid_cmdline", lambda pid: "vqlab.cli queue run x")
+    events = []
+    monkeypatch.setattr(runner, "_check_pin", lambda state: None)
+    monkeypatch.setattr(runner, "_tidy", lambda *a: None)
+    monkeypatch.setattr(runner.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(runner.alerts, "alert", lambda name, msg: events.append(("alert", msg)))
+    monkeypatch.setattr(runner.resv, "refusal", lambda box, override=False: None)
+    monkeypatch.setattr(runner.gpu_lease, "acquire_lease",
+                        lambda *a, **k: events.append(("lease",)) or 7)
+    monkeypatch.setattr(runner.gpu_lease, "release_lease", lambda fd: None)
+
+    def drain(qdir, q, state, todo, preflight, force):
+        events.append(("drain",))
+        for i in todo:
+            state["steps"][i]["status"] = "pass"
+        return False
+    monkeypatch.setattr(runner, "_drain", drain)
+    monkeypatch.setitem(runner._stop, "flag", False)
+    up = tmp_path / "1-a"
+    up.mkdir()
+    me = tmp_path / "2-b"
+    me.mkdir()
+
+    def make(up_state, preflight=False, after_=("a",)):
+        (up / "state.json").write_text(json.dumps({"name": "a", "steps": [], **up_state}))
+        (me / "queue.json").write_text(json.dumps({"name": "b", "after": list(after_), "steps": [
+            {"name": "s", "cmd": "kl-ladder"}]}))
+        (me / "state.json").write_text(json.dumps({"name": "b", "status": "created", "commit": "c" * 10,
+                                                   "tree": str(tmp_path), "preflight": preflight,
+                                                   "steps": [{"name": "s", "status": "pending"}]}))
+        return me
+    return argparse.Namespace(up=up, me=me, make=make, events=events)
+
+
+def _state(d):
+    return json.loads((d / "state.json").read_text())
+
+
+def test_preflight_ignores_after(chain):
+    me = chain.make({"status": "running", "pid": os.getpid()}, preflight=True, after_=["nope"])
+    assert runner.run(me) == 0 and chain.events == [("lease",), ("drain",)]
+
+
+def test_the_lease_is_taken_only_after_the_wait(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()})
+
+    def upstream_passes(_s):
+        chain.events.append(("waited",))
+        (chain.up / "state.json").write_text(json.dumps({"name": "a", "status": "passed",
+                                                         "steps": []}))
+    monkeypatch.setattr(runner.after.time, "sleep", upstream_passes)
+    assert runner.run(me) == 0
+    assert chain.events == [("waited",), ("lease",), ("drain",)]
+    assert "waiting_on" not in _state(me)
+    assert _state(me)["after_resolved"][0]["dir"] == str(chain.up)
+
+
+def test_a_stop_while_waiting_resumes_into_the_wait_again(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()})
+    monkeypatch.setitem(runner._stop, "flag", True)
+    assert runner.run(me) == 1
+    s = _state(me)
+    assert s["status"] == "stopped" and "waiting_on" not in s and "pid" not in s
+    monkeypatch.setitem(runner._stop, "flag", False)
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+        json.dumps({"name": "a", "status": "passed", "steps": []})))
+    assert runner.run(me) == 0            # resolved once, waited again
+    assert _state(me)["status"] == "passed" and "note" not in _state(me)
+
+
+def test_a_deferral_after_the_wait_alerts(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.gpu_lease, "acquire_lease", lambda *a, **k: None)
+    assert runner.run(me) == 3
+    s = _state(me)
+    assert s["status"] == "deferred" and "pid" not in s
+    assert chain.events and chain.events[0][0] == "alert" and "GPU lease" in chain.events[0][1]
+
+
+def test_a_reservation_made_during_the_wait_defers_before_the_lease(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.resv, "refusal", lambda box, override=False: "REFUSED: reserved")
+    assert runner.run(me) == 3
+    assert _state(me)["note"] == "REFUSED: reserved"
+    assert chain.events == [("alert", "REFUSED: reserved")]
+
+
+def test_a_died_upstream_fails_the_queue_loudly(chain, monkeypatch):
+    # alive at launch (one dead already is refused there), its runner dies mid-wait
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+        json.dumps({"name": "a", "status": "running", "pid": 2**22 + 12345, "steps": []})))
+    assert runner.run(me) == 4
+    assert _state(me)["note"] == "after: 1-a ended died"
+    assert chain.events == [("alert", "after: 1-a ended died")]
+
+
+def test_a_cycle_fails_the_queue(chain):
+    me = chain.make({"status": "running", "pid": os.getpid(),
+                     "waiting_on": [str(chain.me)]})
+    assert runner.run(me) == 4 and "cycle 2-b -> 1-a -> 2-b" in _state(me)["note"]
+
+
+def test_a_foreign_upstream_whose_runner_is_gone_fails(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": 1, "host": "elsewhere-box"})
+    monkeypatch.setattr(runner.after.remote, "status_on", lambda host, qdir: ("failed", None))
+    assert runner.run(me) == 4 and "is gone" in _state(me)["note"]
+
+
+def test_launch_refuses_a_name_that_already_ended(chain):
+    me = chain.make({"status": "passed"})
+    with pytest.raises(SystemExit) as e:
+        runner._pin_after(me)
+    assert "already ended" in str(e.value) and _state(me)["status"] == "failed"
+
+
+def test_a_refused_queue_refuses_again_on_resume(chain):
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=["a", "typo"])
+    with pytest.raises(SystemExit):
+        runner._pin_after(me)
+    assert runner.run(me) == 4                   # --resume / Jobs Resume: refused again
+    assert "typo" in _state(me)["note"] and ("drain",) not in chain.events
+
+
+def test_an_upstream_removed_mid_wait_fails_with_an_alert(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").unlink())
+    assert runner.run(me) == 4
+    assert chain.events == [("alert", "after: 1-a's state.json is gone")]
+
+
+def test_the_pin_is_checked_again_after_the_wait(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    seen = []
+
+    def check(state):
+        seen.append(1)
+        if len(seen) > 1:
+            raise SystemExit("installed vqlab changed since the queue was created")
+    monkeypatch.setattr(runner, "_check_pin", check)
+    assert runner.run(me) == 4 and len(seen) == 2
+    assert _state(me)["note"].startswith("installed vqlab changed")
+    assert chain.events == [("alert", "installed vqlab changed since the queue was created")]
+
+
+def test_a_tree_gone_during_the_wait_fails_with_an_alert(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    seen = []
+
+    def check(state):
+        seen.append(1)
+        if len(seen) > 1:
+            raise RuntimeError("git rev-parse HEAD failed: not a git repository")
+    monkeypatch.setattr(runner, "_check_pin", check)
+    assert runner.run(me) == 4
+    s = _state(me)
+    assert s["status"] == "failed" and "pid" not in s and "not a git repository" in s["note"]
+    assert chain.events and chain.events[0][0] == "alert"
