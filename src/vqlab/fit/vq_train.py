@@ -287,7 +287,8 @@ RECURRENCE_KERNEL = "gated_delta_kernel"
 # detached inputs (`kernel_valued`)
 RECURRENCE_GATE = "compute_g"
 # the kernel runs one SIMD group (32 lanes) per value row over Dk; the
-# runtime takes it only when Dk is a whole number of lanes
+# runtime (mlx-lm gated_delta_update, knurlogic engine.gated_delta.recurrence)
+# takes it only on a Metal GPU and when Dk is a whole, nonzero number of lanes
 KERNEL_LANES = 32
 # full attention's entry, as mlx-lm's arch modules import it from base
 ATTENTION_ENTRY = "scaled_dot_product_attention"
@@ -1709,7 +1710,7 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0
     sort by its deterministic form (`deterministic_gather_sort`). A `scan_chunk`
     on a model with linear attention whose scan it cannot find is refused:
     the flag would silently do nothing."""
-    gpu = mx.default_device() == mx.gpu
+    gpu = mx.default_device() == mx.gpu and mx.metal.is_available()
     out = [(g, name, lambda f, g=g: chunked_scan(
                 f, scan_chunk, g.get(RECURRENCE_KERNEL) if gpu else None))
            for g in _recurrence_namespaces(model)
@@ -1866,7 +1867,7 @@ def chunked_scan(per_token: Callable[..., tuple[mx.array, mx.array]], segment: i
             else:
                 y, s = gdn_chunked.gated_delta_chunked(q, k, v, lg, beta, state, mask)
             return y.astype(q.dtype), s
-        if kernel is None or k.shape[-1] % KERNEL_LANES:
+        if kernel is None or k.shape[-1] < KERNEL_LANES or k.shape[-1] % KERNEL_LANES:
             return chunked(q, k, v, g, beta, state)
         return kernel_valued(lambda *a: kernel(*a, mask), chunked)(q, k, v, g, beta, state)
     return scan
