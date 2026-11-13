@@ -75,17 +75,13 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     ids = [mx.array([r[:-1]]) for r in rows]
     hs = []
     for i in ids:
-        h = core.embed_tokens(i)
-        h = mx.contiguous(mx.broadcast_to(
-            h[:, :, None, :], (*h.shape[:2], core.args.hc_mult, h.shape[-1])))
+        h = embed(core, i)
         mx.eval(h)
         hs.append(h)
     caches = [lm.make_cache() for _ in rows]   # before any layer is dropped
 
     def forward(blk, c, h, r):
-        S = h.shape[1]
-        return [blk(h[:, s0:min(s0 + C, S)], c, ids[r][:, s0:min(s0 + C, S)])
-                for s0 in range(0, S, C)]
+        return block_chunks(blk, c, h, ids[r], C)
 
     hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
                      forward, getattr(args, "memory_check", None))
@@ -94,6 +90,25 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
         mx.eval(core.hc_head.parameters(), core.norm.parameters(),
                 lm.lm_head.parameters())
     yield from row_logits(hs, C, lambda h: lm.lm_head(core.norm(core.hc_head(h))))
+
+
+def embed(core, ids: mx.array) -> mx.array:
+    """Token ids [B, S] -> the stack's input (B, S, hc_mult, D): the
+    embedding broadcast over the hyper-connection streams, contiguous, as
+    DeepseekV4Model.__call__ builds it (hc bookend #1)."""
+    h = core.embed_tokens(ids)
+    return mx.contiguous(mx.broadcast_to(
+        h[:, :, None, :], (*h.shape[:2], core.args.hc_mult, h.shape[-1])))
+
+
+def block_chunks(blk, cache, h: mx.array, ids: mx.array, chunk: int) -> list[mx.array]:
+    """One deepseek_v4 block over h in `chunk`-position pieces carrying
+    `cache` (its DeepseekV4Cache) from one to the next -> one output per
+    piece. Each piece passes its own slice of the token ids: the hash-routed
+    layers pick experts from them."""
+    S = h.shape[1]
+    return [blk(h[:, s0:min(s0 + chunk, S)], cache, ids[:, s0:min(s0 + chunk, S)])
+            for s0 in range(0, S, chunk)]
 
 
 def _variant():

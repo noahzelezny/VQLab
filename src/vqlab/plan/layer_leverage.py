@@ -16,7 +16,9 @@ bigger K), not a quality score: hidden-state norms are not output KL, and
 the verdict on any mixed build is still the referee + KL scorer.
 
 FAMILY SUPPORT IS EXPLICIT, same argument as stream_score: a streamed loop
-re-implements the forward; unknown model_type is a hard error.
+re-implements the forward; unknown model_type is a hard error. A family is
+one `setup` in PROBES (embedding, masks/caches, the block call); the walk
+and its memory pattern are shared.
 
     python -m vqlab.cli layer-leverage --teacher <bf16 dir> --student <dir>
         --corpus <txt> [--tokens N] [--out probe.json]
@@ -37,11 +39,14 @@ import importlib
 import json
 import pathlib
 import time
+from collections.abc import Callable
+from typing import NamedTuple
 
 import mlx.core as mx
 
 from vqlab.core.box import memory
-from vqlab.core.source.mem_budget import eval_params_budgeted
+from vqlab.core.source.mem_budget import eval_params_budgeted, qwen3_5_chunks
+from vqlab.family import deepseek_v4 as ds4
 from vqlab.family import model_loader as runtime_load
 from vqlab.util.fs import GIB, read_json
 
@@ -55,42 +60,130 @@ def _rel(a, b):
     return float((num / den).item())
 
 
-# Probes eval each block through eval_params_budgeted: qwen4_exp's layer 1 is
-# 100.3 GiB of PLE tables in bf16 (F115); the budget
+# The walk evals each block through eval_params_budgeted: qwen4_exp's layer 1
+# is 100.3 GiB of PLE tables in bf16 (F115); the budget
 # is per BLOCK. The tables are a LOOKUP (a forward gathers only the rows its
 # token ids touch) and their lazy reads were bound to the CPU stream inside
 # load_model (see the WATCHDOG note in main), so leaving them lazy is free.
 
+# forward(blk, i, h) -> layer i's output on hidden state h
+Forward = Callable[[object, int, mx.array], mx.array]
 
-def probe_qwen4_exp(teacher, student, ids_list, args):
+
+class Arm(NamedTuple):
+    """One model, ready to walk: its decoder core (`.layers`), the stack's
+    input hidden state, and one Forward per pass the walk makes over each
+    layer (the teacher makes one, the student two: local and trajectory).
+    A family whose layers keep a cache gives each pass its own cache list,
+    built here, before the walk drops any layer."""
+    core: object
+    h: mx.array
+    forwards: list[Forward]
+
+
+def _embedded(model, ids: mx.array, embed: Callable | None = None):
+    """(lm, core, h): the text model under any vision wrapper
+    (language_model.model...), its core, and the evaluated stack input
+    (`embed(core, ids)` when the family builds more than the embedding)."""
+    lm = getattr(model, "language_model", model)
+    core = lm.model
+    with mx.stream(mx.cpu):
+        mx.eval(core.embed_tokens.parameters())
+    h = embed(core, ids) if embed else core.embed_tokens(ids)
+    mx.eval(h)
+    return lm, core, h
+
+
+def _cached(lm, passes: int, chunks: Callable) -> list[Forward]:
+    """One Forward per pass, each over its own make_cache() list (built now,
+    while every layer is still present): `chunks(blk, cache, h)` is the
+    family's chunk loop, one output per piece."""
+    def forward_over(caches: list) -> Forward:
+        def forward(blk, i, h):
+            cache, caches[i] = caches[i], None
+            parts = chunks(blk, cache, h)
+            return mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+        return forward
+    return [forward_over(lm.make_cache()) for _ in range(passes)]
+
+
+def setup_qwen4_exp(model, ids, _args, passes: int) -> Arm:
     """Mirrors stream_score.score_qwen4_exp's forward exactly (same layer
     signature, same hc tiling, ids/prev_ctx fed so the PLE path runs)."""
     from mlx_lm.models.qwen4_exp import create_attention_mask, create_ssm_mask
+    core = model.model
+    with mx.stream(mx.cpu):
+        mx.eval(core.embed_tokens.parameters())
+    h = core.embed_tokens(ids)
+    mask = create_attention_mask(h, None)
+    lin = [i for i, l in enumerate(core.layers)
+           if l.layer_type == "linear_attention"]
+    conv = create_ssm_mask(h, None) if lin else None
+    prev = None
+    if core.ple_layers:
+        ctx = core.args.ngram_size - 1
+        eos = core.args.eos_token_id
+        eos = eos[0] if isinstance(eos, list) else eos
+        prev = mx.full((ids.shape[0], ctx), eos, ids.dtype)
+    h = mx.tile(h, (1, 1, core.hc))
+    mx.eval(h)
 
+    def forward(blk, _i, h):
+        return blk(h, core.rope, mask, conv, None, None, ids, prev)
+    return Arm(core, h, [forward] * passes)
+
+
+def setup_glm5_next(model, ids, _args, passes: int) -> Arm:
+    """Mirrors stream_score.score_glm5_next (rule-5 validated, bitwise,
+    2026-08-29): masks on pre-broadcast h, hc_mult broadcast + contiguous,
+    per-layer is_linear mask dispatch, layer(x, mask, cache). The hc mean /
+    final norm / head are irrelevant here — the probe compares hidden
+    states, so trajectories stay in the (B, S, hc, D) representation."""
+    _, core, h = _embedded(model, ids)
+    lang = importlib.import_module(type(core).__module__)
+    attn_mask = lang.create_attention_mask(h, None, return_array=True)
+    ssm_mask = lang.create_ssm_mask(h, None)
+    h = mx.contiguous(mx.broadcast_to(h[:, :, None, :],
+                                      (*h.shape[:2], core.hc_mult, h.shape[-1])))
+    mx.eval(h)
+
+    def forward(blk, _i, h):
+        return blk(h, mask=ssm_mask if blk.is_linear else attn_mask, cache=None)
+    return Arm(core, h, [forward] * passes)
+
+
+def setup_qwen3_5(model, ids, args, passes: int) -> Arm:
+    """qwen3_5 (dense Qwen3.8-27B) and qwen3_5_moe (397B, 35B): the layer
+    walk of stream_score.score_qwen3_5_moe, through mem_budget.qwen3_5_chunks
+    with a cache per layer. GatedDeltaNet keeps recurrent state on 3 layers
+    in 4, so the forward is chunk-dependent (F111) and runs at --chunk as the
+    scorer does. No hc bookends: h is (B, S, D). Dense vs MoE lives inside
+    `.mlp`, which the walk never touches."""
+    lm, core, h = _embedded(model, ids)
+    return Arm(core, h, _cached(
+        lm, passes, lambda blk, c, h: qwen3_5_chunks(blk, c, h, args.chunk)))
+
+
+def setup_deepseek_v4(model, ids, args, passes: int) -> Arm:
+    """deepseek_v4 (DeepSeek-V4-Flash): the layer walk of
+    family.deepseek_v4.score_deepseek_v4 -- the scorer's numerics variant,
+    the hc broadcast (h stays (B, S, hc_mult, D); hc_head collapses it only
+    after the stack), each block chunked over its own DeepseekV4Cache with
+    the chunk's token ids (the hash-routed layers read them)."""
+    lm, core, h = _embedded(model, ids, ds4.embed)
+    ds4._apply_variant(core)
+    return Arm(core, h, _cached(
+        lm, passes, lambda blk, c, h: ds4.block_chunks(blk, c, h, ids, args.chunk)))
+
+
+def walk(setup: Callable[..., Arm], teacher, student, ids_list, args) -> list[dict]:
+    """Per-layer local_rel / traj_rel rows for one teacher/student pair:
+    `setup` is the family's (PROBES); the loop and its memory pattern are
+    every family's."""
     rows = []
     ids = mx.array([ids_list[:-1]])
-
-    def prologue(model):
-        core = model.model
-        with mx.stream(mx.cpu):
-            mx.eval(core.embed_tokens.parameters())
-        h = core.embed_tokens(ids)
-        mask = create_attention_mask(h, None)
-        lin = [i for i, l in enumerate(core.layers)
-               if l.layer_type == "linear_attention"]
-        conv_mask = create_ssm_mask(h, None) if lin else None
-        prev_ctx = None
-        if core.ple_layers:
-            ctx = core.args.ngram_size - 1
-            eos = core.args.eos_token_id
-            eos = eos[0] if isinstance(eos, list) else eos
-            prev_ctx = mx.full((ids.shape[0], ctx), eos, ids.dtype)
-        h = mx.tile(h, (1, 1, core.hc))
-        mx.eval(h)
-        return core, h, mask, conv_mask, prev_ctx
-
-    t_core, h_t, t_mask, t_conv, t_prev = prologue(teacher)
-    s_core, h_s, s_mask, s_conv, s_prev = prologue(student)
+    t_core, h_t, (t_fwd,) = setup(teacher, ids, args, 1)
+    s_core, h_s, (s_local_fwd, s_traj_fwd) = setup(student, ids, args, 2)
     # embeddings are not VQ'd, so the two trajectories must start identical;
     # a mismatch here means the models disagree before any expert runs.
     start_rel = _rel(h_s, h_t)
@@ -126,8 +219,7 @@ def probe_qwen4_exp(teacher, student, ids_list, args):
         if i < args.start_layer:
             with mx.stream(mx.cpu):
                 eval_params_budgeted(s_blk, args.lazy_over_gb)
-            h_s = s_blk(h_s, s_core.rope, s_mask, s_conv, None, None,
-                        ids, s_prev)          # same signature as the ranked path
+            h_s = s_traj_fwd(s_blk, i, h_s)     # same forward as the ranked path
             mx.eval(h_s)
             h_t = h_s                           # both arms share the front
             t_core.layers[i] = None
@@ -153,18 +245,15 @@ def probe_qwen4_exp(teacher, student, ids_list, args):
         # against the 335 GiB teacher). Now each forward is eval'd alone, and
         # the teacher's layer weights are released before the student runs.
         # Same ops, same values — only concurrency changes.
-        t_out = t_blk(h_t, t_core.rope, t_mask, t_conv, None, None,
-                      ids, t_prev)
+        t_out = t_fwd(t_blk, i, h_t)
         mx.eval(t_out)
         t_core.layers[i] = None                 # teacher weights out of the
         del t_blk                               # peak before student runs
-        s_local = s_blk(h_t, s_core.rope, s_mask, s_conv, None, None,
-                        ids, s_prev)                    # injected: teacher h
+        s_local = s_local_fwd(s_blk, i, h_t)    # injected: teacher h
         mx.eval(s_local)
         local = _rel(s_local, t_out)
         del s_local                             # freed before the 3rd graph
-        s_traj = s_blk(h_s, s_core.rope, s_mask, s_conv, None, None,
-                       ids, s_prev)                     # student trajectory
+        s_traj = s_traj_fwd(s_blk, i, h_s)      # student trajectory
         mx.eval(s_traj)
         traj = _rel(s_traj, t_out)
         rows.append({"layer": i, "local_rel": round(local, 6),
@@ -182,86 +271,17 @@ def probe_qwen4_exp(teacher, student, ids_list, args):
     return rows
 
 
-def probe_glm5_next(teacher, student, ids_list, args):
-    """Mirrors stream_score.score_glm5_next (rule-5 validated, bitwise,
-    2026-08-29): masks on pre-broadcast h, hc_mult broadcast + contiguous,
-    per-layer is_linear mask dispatch, layer(x, mask, cache). The hc mean /
-    final norm / head are irrelevant here — the probe compares hidden
-    states, so trajectories stay in the (B, S, hc, D) representation.
-    Memory pattern identical to probe_qwen4_exp's fixed loop."""
-    import importlib
-
-    rows = []
-    ids = mx.array([ids_list[:-1]])
-
-    def prologue(model):
-        lm = getattr(model, "language_model", model)
-        core = lm.model
-        with mx.stream(mx.cpu):
-            mx.eval(core.embed_tokens.parameters())
-        h = core.embed_tokens(ids)
-        lang = importlib.import_module(type(core).__module__)
-        attn_mask = lang.create_attention_mask(h, None, return_array=True)
-        ssm_mask = lang.create_ssm_mask(h, None)
-        h = mx.broadcast_to(h[:, :, None, :],
-                            (*h.shape[:2], core.hc_mult, h.shape[-1]))
-        h = mx.contiguous(h)
-        mx.eval(h)
-        return core, h, attn_mask, ssm_mask
-
-    t_core, h_t, t_attn, t_ssm = prologue(teacher)
-    s_core, h_s, s_attn, s_ssm = prologue(student)
-    start_rel = _rel(h_s, h_t)
-    if start_rel > 1e-3:
-        print(f"WARNING: trajectories differ at the embedding "
-              f"(rel {start_rel:.2e}) — local numbers are still valid, "
-              f"traj numbers include this offset.", flush=True)
-
-    n = len(t_core.layers)
-    if len(s_core.layers) != n:
-        raise SystemExit(f"FAIL: layer count mismatch (teacher {n}, "
-                         f"student {len(s_core.layers)})")
-    for i in range(n):
-        t_blk, s_blk = t_core.layers[i], s_core.layers[i]
-        with mx.stream(mx.cpu):
-            _, t_skip = eval_params_budgeted(t_blk, args.lazy_over_gb)
-            _, s_skip = eval_params_budgeted(s_blk, args.lazy_over_gb)
-        if t_skip or s_skip:
-            print(f"  layer {i}: left "
-                  f"{(t_skip + s_skip) / GIB:.1f} GiB lazy "
-                  f"(over --lazy-over-gb)", flush=True)
-        t0 = time.time()
-        t_mask = t_ssm if t_blk.is_linear else t_attn
-        s_mask = s_ssm if s_blk.is_linear else s_attn
-        t_out = t_blk(h_t, mask=t_mask, cache=None)
-        mx.eval(t_out)
-        t_core.layers[i] = None
-        del t_blk
-        s_local = s_blk(h_t, mask=s_mask, cache=None)
-        mx.eval(s_local)
-        local = _rel(s_local, t_out)
-        del s_local
-        s_traj = s_blk(h_s, mask=s_mask, cache=None)
-        mx.eval(s_traj)
-        traj = _rel(s_traj, t_out)
-        rows.append({"layer": i, "local_rel": round(local, 6),
-                     "traj_rel": round(traj, 6)})
-        h_t, h_s = t_out, s_traj
-        s_core.layers[i] = None
-        del t_out, s_traj, s_blk
-        gc.collect()
-        mx.clear_cache()
-        print(f"  layer {i}/{n-1}  local {local:.4f}  traj {traj:.4f}  "
-              f"{time.time()-t0:.1f}s "
-              f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
-    return rows
-
-
+# model_type -> the family's setup and its runtime_load family. glm5_next:
+# loop validated on a tiny resident pair (see docstring). qwen3_5,
+# qwen3_5_moe, deepseek_v4: on tiny random models an identical student reads
+# zero at every layer and a perturbed layer shows its jump there
+# (tests/test_layer_leverage.py).
 PROBES = {
-    "qwen4_exp": {"fn": probe_qwen4_exp, "family": "qwen4_exp"},
-    # glm5_next: loop validated on a tiny resident pair (see docstring);
-    # runs under the mlx_vlm runtime via runtime_load, glm5vlm venv.
-    "glm5_next": {"fn": probe_glm5_next, "family": "glm5_next"},
+    "qwen4_exp": {"setup": setup_qwen4_exp, "family": "qwen4_exp"},
+    "glm5_next": {"setup": setup_glm5_next, "family": "glm5_next"},
+    "qwen3_5": {"setup": setup_qwen3_5, "family": "qwen3_5"},
+    "qwen3_5_moe": {"setup": setup_qwen3_5, "family": "qwen3_5"},
+    "deepseek_v4": {"setup": setup_deepseek_v4, "family": "deepseek_v4"},
 }
 
 
@@ -286,6 +306,11 @@ def main():
                          "qwen4_exp layer 1 holds 96 GiB of PLE n-gram "
                          "tables in 0.75 GiB shards, which no eager eval "
                          "fits and which a forward only GATHERS from.")
+    ap.add_argument("--chunk", type=int, default=512,
+                    help="positions per forward piece on the families whose "
+                         "layers keep a cache (qwen3_5, qwen3_5_moe, "
+                         "deepseek_v4): their forward is chunk-dependent, so "
+                         "it runs as the KL scorer does (stream-score --chunk)")
     ap.add_argument("--out", default=None, help="write per-layer JSON here")
     a = ap.parse_args()
 
@@ -300,6 +325,9 @@ def main():
     # Cap MLX's buffer cache: with three forwards per layer the cache can
     # hold a layer's worth of freed intermediates between clear_cache calls.
     memory.cap_cache()
+    # Knurlogic's architecture serves every family (deepseek_v4 exists only
+    # there): install its finder before the import below, as the load would.
+    runtime_load.install_vendored_arch()
     # IMPORT THE ARCH FIRST, OUTSIDE ANY CPU-STREAM BLOCK (fix 2026-08-30).
     # mlx-vlm's hyper_connection builds its fused sinkhorn Metal kernel AT
     # IMPORT TIME behind `if mx.default_device() != mx.gpu: return None`, and
@@ -331,11 +359,11 @@ def main():
     if bos is not None and (not ids or ids[0] != bos):
         ids = [bos] + ids[: a.tokens]
 
-    rows = entry["fn"](teacher, student, ids, a)
+    rows = walk(entry["setup"], teacher, student, ids, a)
     ranked = sorted(rows, key=lambda r: -r["local_rel"])
     rec = {"teacher": a.teacher, "student": str(sp), "corpus": a.corpus,
-           "tokens": len(ids) - 1, "start_layer": a.start_layer, "layers": rows,
-           "top_local": [r["layer"] for r in ranked[:8]]}
+           "tokens": len(ids) - 1, "start_layer": a.start_layer, "chunk": a.chunk,
+           "layers": rows, "top_local": [r["layer"] for r in ranked[:8]]}
     print(json.dumps({"top_local": rec["top_local"],
                       "final_traj_rel": rows[-1]["traj_rel"]}), flush=True)
     if a.out:
