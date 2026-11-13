@@ -173,8 +173,8 @@ def _tiny_factory(moe: bool):
     return cfg, build, weights
 
 
-def _args():
-    return type("A", (), {"chunk": 4, "lazy_over_gb": 8.0, "memory_check": None})()
+def _args(chunk: int = 4):
+    return type("A", (), {"chunk": chunk, "lazy_over_gb": 8.0, "memory_check": None})()
 
 
 ROWS = [[1, 7, 3, 9, 4, 22, 5], list(range(10, 23)), [5, 6, 7], list(range(30, 50))]
@@ -883,29 +883,39 @@ def _tiny_vendored_factory(model_type: str):
 
 
 VENDORED = ["glm5_next", "deepseek_v4"]
+# knurlogic's glm5_next takes a chunk of at most SMALL_L = 4 positions
+# through the decode-style branch (absorbed MLA, incremental indexer pool)
+# and a wider one through the prefill branch real scoring at chunk 512
+# takes (gathered attention, the indexer's full pool, which sets _no_pad).
+# 4: every chunk small; 5: wide chunks, every row's last chunk ragged and
+# small; 8: a row in one wide chunk, a wide chunk then a small one, and a
+# ragged wide-then-small tail.
+CHUNKS = [4, 5, 8]
 
 
+@pytest.mark.parametrize("chunk", CHUNKS)
 @pytest.mark.parametrize("mt", VENDORED)
-def test_vendored_rows_in_one_pass_equal_each_row_alone_bit_for_bit(mt):
+def test_vendored_rows_in_one_pass_equal_each_row_alone_bit_for_bit(mt, chunk):
     mx.set_default_device(mx.cpu)
     _, build, _ = _tiny_vendored_factory(mt)
     fn = stream_score.SCORERS[mt]["fn"]
-    together = list(fn(build(), ROWS, _args()))
+    together = list(fn(build(), ROWS, _args(chunk)))
     assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
     for r, t in zip(ROWS, together, strict=True):
-        (alone,) = fn(build(), [r], _args())
+        (alone,) = fn(build(), [r], _args(chunk))
         assert np.array_equal(np.array(alone), np.array(t))
 
 
+@pytest.mark.parametrize("chunk", CHUNKS)
 @pytest.mark.parametrize("mt", VENDORED)
-def test_vendored_one_row_is_the_resident_chunked_forward(mt):
+def test_vendored_one_row_is_the_resident_chunked_forward(mt, chunk):
     """One row's streamed walk against the model's own __call__ over the
-    same 4-token chunks with one cache list (rule 5 on the tiny model):
+    same chunks with one cache list (rule 5 on the tiny model):
     glm5_next's attention mask comes from the latent cache, as there."""
     mx.set_default_device(mx.cpu)
     _, build, _ = _tiny_vendored_factory(mt)
     row = ROWS[3]
-    (streamed,) = stream_score.SCORERS[mt]["fn"](build(), [row], _args())
+    (streamed,) = stream_score.SCORERS[mt]["fn"](build(), [row], _args(chunk))
     m = build()
     if mt == "deepseek_v4":
         from vqlab.family.deepseek_v4 import _apply_variant
@@ -915,8 +925,8 @@ def test_vendored_one_row_is_the_resident_chunked_forward(mt):
         return getattr(out, "logits", out)[0].astype(mx.float32)
     cache = m.make_cache()
     ids = mx.array([row[:-1]])
-    direct = mx.concatenate([logits(m(ids[:, s:s + 4], cache=cache))
-                             for s in range(0, ids.shape[1], 4)], axis=0)
+    direct = mx.concatenate([logits(m(ids[:, s:s + chunk], cache=cache))
+                             for s in range(0, ids.shape[1], chunk)], axis=0)
     assert np.array_equal(np.array(streamed), np.array(direct))
 
 

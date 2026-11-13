@@ -94,9 +94,10 @@ def memory_need(model_dir, tokens: int | Sequence[int], kl_cache=None, save_full
     `top_k`, every row's stored top-k (TOPK_ROW_BYTES an entry), held
     until the cache is written, and every row's ids where the family keeps
     them for the walk (mem_estimate.row_ids_bytes_per_token: qwen4_exp's
-    PLE lookup). A row's recurrent and KV state is its layer cache, dropped
-    once the row has passed that layer, so only the row in flight holds
-    one. One row prices as it always has, plus a PLE family's ids.
+    PLE lookup, deepseek_v4's hash-routed layers). A row's recurrent and
+    KV state is its layer cache, dropped once the row has passed that
+    layer, so only the row in flight holds one. One row prices as it
+    always has, plus the ids of a family that keeps them.
 
     The layer is priced whole, not at the --lazy-over-gb eager budget: a
     tensor left lazy is still materialised by the forward that reads it, so
@@ -143,7 +144,8 @@ def rows_need(cfg: dict, lengths: Sequence[int], save_full: bool = False,
               top_k: int = 0) -> int:
     """memory_need's part for one pass over rows of `lengths` positions:
     the longest row's cache and logits, the other rows' activations and
-    every row's stored top-k and held ids (qwen4_exp's PLE lookup)."""
+    every row's stored top-k and held ids (qwen4_exp's PLE lookup,
+    deepseek_v4's hash-routed layers)."""
     if not lengths:
         raise ValueError("rows_need: no rows to price")
     longest = max(lengths)
@@ -291,7 +293,10 @@ def score_glm5_next(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     The attention mask is built from the CacheList's LATENT cache
     (`c[0]`), as Glm5NextModel.__call__ builds it from `fa_cache[0]`: the
     CacheList itself has no make_mask, and passing it built an offset-free
-    causal mask the size of the chunk, wrong from the second chunk on.
+    causal mask the size of the chunk, which the installed knurlogic
+    refused at the second chunk (broadcast_shapes (4,4) vs (1,2,4,8) at
+    chunk 4): the old path raised rather than scored, so it produced no
+    multi-chunk glm5_next numbers, wrong or otherwise.
     """
     # VALIDATED 2026-08-29 (rule 5): streamed pass vs direct forward on a
     # tiny random-init glm5_next LanguageModel (4 layers = 3 KDA + 1 DSA,
