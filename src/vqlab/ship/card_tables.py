@@ -22,6 +22,7 @@ import argparse
 import sys
 
 from vqlab.core.artifacts.artifact import sizes
+from vqlab.score import kl_ladder
 from vqlab.util.fs import GIB, read_json
 
 CORPORA = ("prose", "code", "lit")
@@ -41,7 +42,8 @@ def _rows(paths):
             vals = [per[c]["mean_kl_millinats"] for c in CORPORA if c in per]
             if len(vals) != len(CORPORA):
                 raise SystemExit(f"{p}: rung {rung} lacks a corpus ({sorted(per)})")
-            rows[rung] = {"vals": vals, "path": d["rungs"][rung]}
+            rows[rung] = {"vals": vals, "path": d["rungs"][rung],
+                          "unvalidated": any(per[c].get("unvalidated") for c in CORPORA)}
             builds += [per[c].get("numerics") for c in CORPORA]
         for rung, per in (d.get("paired") or {}).items():
             paired.append((rung, d["reference"], per))
@@ -63,6 +65,16 @@ def measured_with(builds) -> str:
     return "Measured with MIXED builds (not one harness): " + " | ".join(seen) + "."
 
 
+def _paired_cell(p: dict | None) -> str:
+    """One paired delta, or why kl-ladder gave none: unpaired arrays, or a
+    pairing it refused (an unvalidated cell beside a validated one)."""
+    if p is None:
+        return "unpaired"
+    if "refused" in p:
+        return "refused ([U] mix)"
+    return f"{p['delta']:+.1f} (t {p['t']:+.1f})"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vqlab card-tables", description=__doc__.split("\n")[0])
     ap.add_argument("--kl", action="append", required=True)
@@ -81,7 +93,9 @@ def render(kl_paths, labels=None, this=None, extras=()) -> str:
     labels = labels or {}
     rows, paired, builds = _rows(kl_paths)
     stamp = measured_with(builds)
-    out = ["| build | GiB (text) | prose | code | literary | mean |", "|---|---|---|---|---|---|"]
+    unval = [r for r, row in rows.items() if row["unvalidated"]]
+    out = [*([f"{kl_ladder.UNVALIDATED_HEADER}: {', '.join(unval)}", ""] if unval else []),
+           "| build | GiB (text) | prose | code | literary | mean |", "|---|---|---|---|---|---|"]
     for x in extras:
         name, nums = x.split("=", 1)
         v = [float(n) for n in nums.split(",")]
@@ -94,7 +108,7 @@ def render(kl_paths, labels=None, this=None, extras=()) -> str:
         except (SystemExit, OSError):
             gib = "?"
         cells = [gib] + [f"{v:.1f}" for v in r["vals"]] + [f"{sum(r['vals']) / 3:.1f}"]
-        name = labels.get(rung, rung)
+        name = labels.get(rung, rung) + (" [U]" if r["unvalidated"] else "")
         if rung == this:
             name, cells = f"**{name}**", [f"**{c}**" for c in cells]
         out.append(f"| {name} | " + " | ".join(cells) + " |")
@@ -104,7 +118,7 @@ def render(kl_paths, labels=None, this=None, extras=()) -> str:
                 "|t|>2 is a difference):", "",
                 "| rung | vs | prose | code | literary |", "|---|---|---|---|---|"]
         for rung, ref, per in paired:
-            cells = [f"{per[c]['delta']:+.1f} (t {per[c]['t']:+.1f})" for c in CORPORA]
+            cells = [_paired_cell(per.get(c)) for c in CORPORA]
             out.append(f"| {labels.get(rung, rung)} | {labels.get(ref, ref)} | "
                        + " | ".join(cells) + " |")
         out += ["", stamp]

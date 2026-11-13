@@ -57,9 +57,9 @@ def test_build_records_loaded_file_without_comparing_it(toy_arch, tmp_path, monk
 def test_deepseek_variant_via_plugin_hook(monkeypatch):
     from vqlab.family import variant_for
     monkeypatch.delenv("VQLAB_DS4_SHARED_CLAMP", raising=False)
-    assert variant_for("deepseek_v4") == "shared-clamp"
+    assert variant_for("deepseek_v4") == "shared-clamp+f32-head"
     monkeypatch.setenv("VQLAB_DS4_SHARED_CLAMP", "0")
-    assert variant_for("deepseek_v4") is None
+    assert variant_for("deepseek_v4") == "f32-head"
     assert variant_for("no_such_family") is None
 
 
@@ -233,3 +233,54 @@ def test_kl_ladder_reads_the_corpus_list_kl_cache_records():
     assert one == KL.cache_corpus({"corpus": "src/vqlab/score/referee/referee_corpus.txt"}, "c")
     with pytest.raises(SystemExit):
         KL.cache_corpus({"corpus": ["a/x.txt", "a/y.txt"]}, "c")
+
+
+def test_an_old_head_deepseek_cache_is_refused_beside_the_new_head():
+    """Every deepseek_v4 cache stamped before the float32 head ("shared-clamp")
+    is refused by a run on the new head ("shared-clamp+f32-head")."""
+    run = {**RUN, "scorer_variant": "shared-clamp+f32-head"}
+    with pytest.raises(SystemExit, match="scorer_variant"):
+        N.check_cache({"numerics": RUN}, run)
+    with pytest.raises(SystemExit, match="scorer_variant"):
+        N.check_cache({"scorer_variant": "shared-clamp"}, run)
+
+
+def test_kl_pair_refuses_an_unvalidated_array_beside_a_validated_one():
+    side = {"kl_cache": {"tokens_sha256": "t"}, "numerics": RUN, "kl_positions": 4}
+    assert not N.pairing_problems(side, side)
+    assert not N.pairing_problems({**side, "unvalidated": True}, {**side, "unvalidated": True})
+    (prob,) = N.pairing_problems({**side, "unvalidated": True}, side)
+    assert "UNVALIDATED" in prob
+
+
+def test_two_unvalidated_arrays_pair_marked_never_clean(tmp_path, monkeypatch, capsys):
+    """Both arrays stamped: they pair (the same instrument), but kl-pair heads
+    the table UNVALIDATED and tags the row; pair_one says so for its callers
+    (kl-snapshots, route-probe)."""
+    from vqlab.score import kl_pair
+    _arm(tmp_path, "r", [1, 2, 3, 4], {**_sidecar_rec(), "unvalidated": True})
+    _arm(tmp_path, "x", [1, 2, 3, 5], {**_sidecar_rec(), "unvalidated": True})
+    monkeypatch.setattr(sys, "argv", ["kl-pair", "--per-pos-dir", str(tmp_path), "--arm", "x",
+                                      "--ref", "r", "--corpus", "prose"])
+    assert kl_pair.main() == 0
+    out = capsys.readouterr().out
+    assert "UNVALIDATED SCORER" in out and out.rstrip().count("[U]") >= 2
+    r = kl_pair.pair_one(str(tmp_path), "x", "r", "prose")
+    assert r["unvalidated"] and kl_pair.format_row("prose", r).endswith("[U]")
+    _arm(tmp_path, "r", [1, 2, 3, 4], _sidecar_rec())
+    with pytest.raises(SystemExit, match="UNVALIDATED"):
+        kl_pair.pair_one(str(tmp_path), "x", "r", "prose")
+
+
+def test_kl_pair_tags_either_stamped_side_and_old_unstamped_unvalidated_arrays(tmp_path):
+    from vqlab.score import kl_pair
+    _arm(tmp_path, "r", [1, 2, 3, 4], {**_sidecar_rec(), "unvalidated": True})
+    _arm(tmp_path, "x", [1, 2, 3, 5], _sidecar_rec())
+    r = kl_pair.pair_one(str(tmp_path), "x", "r", "prose", allow=True)   # a mix, allowed
+    assert r["unvalidated"] and r["problems"]
+    model = tmp_path / "ds4"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+    for name in ("r", "x"):                              # old-head: no stamp at all
+        _arm(tmp_path, name, [1, 2, 3, 4], {**_sidecar_rec(), "model": str(model)})
+    assert kl_pair.pair_one(str(tmp_path), "x", "r", "prose")["unvalidated"]

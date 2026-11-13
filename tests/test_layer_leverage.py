@@ -6,7 +6,7 @@ jumps there."""
 import mlx.core as mx
 import mlx.utils
 import pytest
-from test_stream_score import _tiny_factory, _tiny_qwen4_factory, _tiny_vendored_factory
+from tiny_models import tiny_build
 
 from vqlab.family import plugins
 from vqlab.plan import layer_leverage
@@ -15,20 +15,12 @@ FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4", "glm5_next", "qwen4_exp"]
 IDS = list(range(3, 24))          # 20 positions: five chunks of 4
 
 
-def _builder(mt):
-    if mt in ("deepseek_v4", "glm5_next"):
-        return _tiny_vendored_factory(mt)[1]
-    if mt == "qwen4_exp":
-        return _tiny_qwen4_factory()[1]
-    return _tiny_factory(moe=mt == "qwen3_5_moe")[1]
-
-
 def _args():
     return type("A", (), {"chunk": 4, "lazy_over_gb": 8.0, "start_layer": 0})()
 
 
 def _walk(mt, student):
-    build = _builder(mt)
+    build = tiny_build(mt)
     rows, start_rel = layer_leverage.walk(layer_leverage.PROBES[mt]["setup"], build(),
                                           student(build), IDS, _args())
     assert start_rel == 0.0               # embeddings are never perturbed here
@@ -60,7 +52,7 @@ def test_identical_student_reads_zero_at_every_layer(mt):
 @pytest.mark.parametrize("mt", FAMILIES)
 def test_a_perturbed_layer_shows_its_jump_there(mt):
     mx.set_default_device(mx.cpu)
-    for k in range(len(_layers(_builder(mt)()))):
+    for k in range(len(_layers(tiny_build(mt)()))):
         rows = _walk(mt, lambda build, k=k: _perturbed(build, k))
         local = [r["local_rel"] for r in rows]
         traj = [r["traj_rel"] for r in rows]
@@ -72,7 +64,7 @@ def test_a_perturbed_layer_shows_its_jump_there(mt):
 
 def test_a_start_layer_past_the_last_layer_is_refused_before_any_setup():
     mx.set_default_device(mx.cpu)
-    build = _builder("qwen3_5")
+    build = tiny_build("qwen3_5")
     args = _args()
     args.start_layer = len(_layers(build()))
 

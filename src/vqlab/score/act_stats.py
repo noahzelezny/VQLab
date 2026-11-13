@@ -11,7 +11,9 @@ Generic here: the corpus loop (prose / code / lit, BOS handling, token cap),
 the clamp counter, the JSON lines. Family-specific: WHERE the clamped
 activations live, which is the plugin's `act_stats` hook (family/<name>.py);
 a family without one is refused. GPU: streams the teacher through the
-family's validated scorer, one corpus at a time.
+family's streamed scorer, one corpus at a time (deepseek_v4's is not yet
+rule-5 validated: a clamp rate is a count, not a KL, so it does not need
+the gate's instrument, but say so beside the numbers).
 
     vqlab act-stats deepseek_v4 --model <teacher> --tokens 12288
 """

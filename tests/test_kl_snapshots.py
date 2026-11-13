@@ -62,8 +62,9 @@ def _caches(tmp_path):
 def _fake_ladder(monkeypatch, cache):
     calls = []
 
-    def ladder(caches, rungs, per_pos, out, tuned, force_memory=False):
+    def ladder(caches, rungs, per_pos, out, tuned, force_memory=False, allow_unvalidated=False):
         calls.append((dict(rungs), dict(tuned)))
+        out.write_text("{}")                     # kl-ladder's --out
         for name in rungs:
             _arrays(per_pos, name, [9.0, 9.0, 9.0, 5.0, 9.0, 9.0], cache)
     monkeypatch.setattr(KS, "run_ladder", ladder)
@@ -220,3 +221,9 @@ def test_a_changed_base_is_refused_before_the_ladder(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match=r"REFUSED: .* does not hold the bytes"):
         KS.main(_argv(run, cache, tmp_path, "--base", str(other)))
     assert calls == []
+
+
+def test_an_unvalidated_pair_is_tagged_in_the_snapshot_table():
+    r = {"pct": -1.0, "t": -3.0, "unvalidated": True}
+    out = KS.format_table({2: {"prose": r}}, "base", ["prose"], ["s2 x prose"])
+    assert out.startswith("UNVALIDATED SCORER") and "[U]" in out.splitlines()[-1]

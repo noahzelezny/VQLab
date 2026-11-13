@@ -149,6 +149,7 @@
   "thermal-guard",
   "unpack-dense",
   "validate",
+  "validate-scorer",
   "verify",
   "vision-layout",
   "vision-smoke",
@@ -190,6 +191,7 @@
   "stream-score",
   "tasks",
   "validate",
+  "validate-scorer",
   "verify"
  ],
  "mcp_gpu_free": [

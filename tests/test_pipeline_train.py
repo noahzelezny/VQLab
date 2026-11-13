@@ -296,9 +296,9 @@ def test_qwen4_exp_stages_equal_the_whole_model():
     no final `norm`, so the generic slice cannot run it. Chained one-layer
     stages (PLE layers among the later ones) give the whole model's logits,
     and a PLE stage given no tokens refuses."""
-    from test_stream_score import _tiny_qwen4_factory
+    from tiny_models import tiny_qwen4_factory
     mx.set_default_device(mx.cpu)
-    model = _tiny_qwen4_factory()[1]()
+    model = tiny_qwen4_factory()[1]()
     n, path = len(vq_train.decoder_stack(model).layers), vq_train.decoder_path(model)
     x = mx.array(np.random.default_rng(0).integers(0, sm.DISTILL_VOCAB, (2, 16)), mx.int32)
     assert P.stage_parity(model, [P.Stage(i, i + 1, n, path) for i in range(n)], x) == 0.0
@@ -308,13 +308,13 @@ def test_qwen4_exp_stages_equal_the_whole_model():
 
 
 def test_qwen4_exp_streamed_step_equals_the_whole_step(tmp_path):
-    from test_stream_score import _tiny_artifact, _tiny_qwen4_factory
+    from tiny_models import tiny_artifact, tiny_qwen4_factory
 
     from vqlab.selftest import stream_check
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_qwen4_factory()
+    cfg, build, weights = tiny_qwen4_factory()
     micro = stream_check.hybrid_batch(rows=2, seq=16, n_micro=2)
     res = stream_check.compare_both(lambda: _floats_trainable(build), micro,
-                                    _tiny_artifact(tmp_path / "m", cfg, weights),
+                                    tiny_artifact(tmp_path / "m", cfg, weights),
                                     tmp_path / "pages", 2.0, 1e-3, log=lambda *_: None)
     assert all(r.exact for r in res.values()), res

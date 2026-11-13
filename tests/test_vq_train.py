@@ -1844,8 +1844,8 @@ def test_train_graph_swaps_the_arch_mx_and_restores_it():
                    reason="knurlogic's qwen4_exp takes its MoE routing and QSA block "
                    "top-k without stop_gradient; when this passes, drop IndexStoppedMx")
 def test_qwen4_exp_still_needs_the_index_stop():
-    from test_stream_score import _tiny_qwen4_factory
-    _, build, _ = _tiny_qwen4_factory()
+    from tiny_models import tiny_qwen4_factory
+    _, build, _ = tiny_qwen4_factory()
     model = build()
     ids = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
 

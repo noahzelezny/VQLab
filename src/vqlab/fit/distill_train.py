@@ -85,7 +85,7 @@ from vqlab.core.box import memory
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.family import version_stamp
 from vqlab.fit import vq_train
-from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file, rows_for
+from vqlab.fit.targets import Batch, Bucketed, Targets, meta_file, rows_for, unvalidated
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.runtime import vq_dense, vq_pack, vq_switch
@@ -2060,7 +2060,8 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
     BucketSchedule.as_json) the step-by-step data order, `skip_seen`
     (distill_seen.skip_seen's record) the row subset it draws from. A bucketed
     targets set is named by its buckets.json, which carries every bucket
-    meta's sha256."""
+    meta's sha256. Targets from an unvalidated scorer add
+    `unvalidated_targets: true` (cmd_train refuses them without the flag)."""
     extra = {"n_layers": n_layers} if cfg.stream == "disk" else {}
     if init_from is not None:
         extra["init_from"] = init_from
@@ -2068,6 +2069,8 @@ def run_record(artifact: Path, targets: Path, canary_caches: list[Path], cfg: Tr
         extra["data"] = data
     if skip_seen is not None:
         extra["skip_seen"] = skip_seen
+    if unvalidated(targets):          # trained past the refusal: --allow-unvalidated-targets
+        extra["unvalidated_targets"] = True
     return {**extra, "schema": RUN_SCHEMA, "artifact": str(artifact.resolve()),
             "artifact_fingerprint": provenance.shard_fingerprint(artifact),
             "targets": str(targets.resolve()),

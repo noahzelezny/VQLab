@@ -27,7 +27,19 @@ def test_plugin_applies_and_stamps(monkeypatch):
                                  layers=[types.SimpleNamespace(ffn=types.SimpleNamespace(shared_experts=sh))])
     monkeypatch.setenv("VQLAB_DS4_SHARED_CLAMP", "0")
     P.apply_variant(core)
-    assert sh.swiglu_limit == 0.0 and P._variant() is None
+    assert sh.swiglu_limit == 0.0 and P._variant() == "f32-head"
     monkeypatch.delenv("VQLAB_DS4_SHARED_CLAMP", raising=False)
     P.apply_variant(core)
-    assert sh.swiglu_limit == 10.0 and P._variant() == "shared-clamp"
+    assert sh.swiglu_limit == 10.0 and P._variant() == "shared-clamp+f32-head"
+
+
+def test_a_hidden_state_walk_stamps_no_head(monkeypatch):
+    """layer-leverage never reaches the head, so its record carries only the
+    clamp part of the scorer variant."""
+    from vqlab.family import deepseek_v4 as P
+    monkeypatch.delenv("VQLAB_DS4_SHARED_CLAMP", raising=False)
+    assert P.trunk_variant() == "shared-clamp"
+    monkeypatch.setenv("VQLAB_DS4_SHARED_CLAMP", "0")
+    assert P.trunk_variant() is None
+    from vqlab.plan import layer_leverage
+    assert layer_leverage.PROBES["deepseek_v4"]["variant"] is P.trunk_variant

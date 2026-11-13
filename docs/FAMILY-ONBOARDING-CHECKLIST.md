@@ -12,6 +12,10 @@ Copy this list into the campaign's notes and tick it there.
 - [ ] Family entry in `family/registry.py` (with `model_type`, so
       artifact-only tools resolve it); the CPU loader gate passes:
       `python src/vqlab/core/source/expert_src.py --selftest`.
+- [ ] Streamed scorer (`stream_score.SCORERS` or the family plugin's)
+      validated, rule 5: `vqlab score validate-scorer --model <a real build
+      that fits resident>` PASS with `rule5=true` (2048 and 12288 at chunk
+      512); the maintainer flips `"validated"` citing the record.
 - [ ] Teacher archived in configured storage, never re-downloaded
       (`vqlab lab config`, `where_is`).
 - [ ] Depth law MEASURED for this family (`layer-leverage`, ranked by the

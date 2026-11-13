@@ -119,6 +119,23 @@ def split_copy(x: np.ndarray, y: np.ndarray, ids: np.ndarray) -> dict:
     return {"copy": _stats(x[mask], y[mask]), "first": _stats(x[~mask], y[~mask])}
 
 
+def sidecar(per_pos_file: str) -> dict | None:
+    """The .json record stream_score / kl-ladder write beside an array, or None."""
+    try:
+        return read_json(per_pos_file + ".json")
+    except (OSError, ValueError):
+        return None
+
+
+def unvalidated_array(per_pos_file: str) -> bool:
+    """An array stamped by an unvalidated scorer, or scored on a model dir
+    (its sidecar's `model`, when readable) whose scorer is unvalidated now."""
+    from vqlab.score.kl_ladder import scorer_unvalidated
+    side = sidecar(per_pos_file) or {}
+    return bool(side.get("unvalidated")) or (
+        bool(side.get("model")) and scorer_unvalidated(side["model"]))
+
+
 def verify(fa: str, fb: str, allow: bool = False) -> list:
     """Refuse a pairing the sidecars cannot vouch for; return the problems.
 
@@ -127,13 +144,7 @@ def verify(fa: str, fb: str, allow: bool = False) -> list:
     that; the .json sidecar stream_score / kl-ladder write beside every array
     does (cache identity, build stamp, position count)."""
     from vqlab.family.version_stamp import pairing_problems
-
-    def side(f):
-        try:
-            return read_json(f + ".json")
-        except (OSError, ValueError):
-            return None
-    probs = pairing_problems(side(fa), side(fb))
+    probs = pairing_problems(sidecar(fa), sidecar(fb))
     if probs and not allow:
         raise SystemExit(f"FAIL: cannot verify that {Path(fa).name} and "
                          f"{Path(fb).name} are pairable: " + "; ".join(probs)
@@ -146,8 +157,12 @@ def pair_one(per_pos_dir: str, arm: str, ref: str, corpus: str,
              allow: bool = False, split: str | None = None) -> dict:
     """One corpus's paired comparison of rung `arm` against rung `ref` from
     their saved per-position arrays: paired() plus the sidecar problems
-    (empty when verified) and the delta as a % of the reference's own KL;
-    with `split` "copy", also each subset's (`split_copy`) under "split".
+    (empty when verified), the delta as a % of the reference's own KL, and
+    `unvalidated`: either array was stamped by an unvalidated scorer (a mix
+    reaches here only under --allow-unverified-pair), or its sidecar's model
+    dir belongs to a family whose scorer has not passed rule 5 NOW (an
+    old-head deepseek_v4 array carries no stamp); with `split` "copy", also
+    each subset's (`split_copy`) under "split".
     Raises SystemExit on a missing array or an unverifiable pairing."""
     fa = str(Path(per_pos_dir) / f"{arm}__{corpus}.safetensors")
     fb = str(Path(per_pos_dir) / f"{ref}__{corpus}.safetensors")
@@ -157,16 +172,19 @@ def pair_one(per_pos_dir: str, arm: str, ref: str, corpus: str,
     probs = verify(fa, fb, allow)
     x, y = _per_pos(fa), _per_pos(fb)
     _same_positions(x, y)
-    out = {"corpus": corpus, **_stats(x, y), "problems": probs}
+    out = {"corpus": corpus, **_stats(x, y), "problems": probs,
+           "unvalidated": any(unvalidated_array(f) for f in (fa, fb))}
     if split == "copy":
         out["split"] = split_copy(x, y, cache_tokens(fb))
     return out
 
 
 def format_row(label: str, r: dict) -> str:
-    """One printed row: reference KL, arm KL, delta, %, sem, t."""
+    """One printed row: reference KL, arm KL, delta, %, sem, t; [U] when
+    both arrays came from an unvalidated scorer."""
     return (f"  {label:<10} {r['ref_mean']:>10.3f} {r['arm_mean']:>10.3f} "
-            f"{r['delta']:>+9.3f} {r['pct']:>+6.2f}% {r['sem']:>8.4f} {r['t']:>+8.2f}")
+            f"{r['delta']:>+9.3f} {r['pct']:>+6.2f}% {r['sem']:>8.4f} {r['t']:>+8.2f}"
+            + (" [U]" if r.get("unvalidated") else ""))
 
 
 def main(argv=None) -> int:
@@ -192,8 +210,12 @@ def main(argv=None) -> int:
     print(f"  {'-'*10} {'-'*10} {'-'*10} {'-'*9} {'-'*7} {'-'*8} {'-'*8}")
     worst = 0.0
     unverified = []
-    for c in a.corpus:
-        r = pair_one(a.per_pos_dir, a.arm, a.ref, c, a.allow_unverified_pair, a.split)
+    rows = [pair_one(a.per_pos_dir, a.arm, a.ref, c, a.allow_unverified_pair, a.split)
+            for c in a.corpus]
+    if unval := [r["corpus"] for r in rows if r["unvalidated"]]:
+        from vqlab.score.kl_ladder import UNVALIDATED_HEADER
+        print(f"  {UNVALIDATED_HEADER}: {', '.join(unval)}\n")
+    for c, r in zip(a.corpus, rows, strict=True):
         if r["problems"]:
             unverified.append((c, r["problems"]))
         worst = max(worst, abs(r["pct"]))

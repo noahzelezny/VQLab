@@ -617,6 +617,9 @@ them needs new evidence first, not disk.
   the literary corpus and inverted a sign on the same artifact [F99].
 - **A streamed scorer must chunk its forward AND its head projection**, and
   be checked against a direct forward at the length it is used [F111-F113].
+  The check is `vqlab score validate-scorer` (float64 NLL / KL / top-k
+  logprob bounds at 2048 and 12288, chunk 512, recorded), never a scratch
+  direct-forward script.
 - **Bill a decode step by `active-bytes`**, every tensor as the step reads
   it; counting the quantized stack alone understated Flash's traffic ~9x
   [F130].

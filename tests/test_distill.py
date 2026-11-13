@@ -1255,3 +1255,36 @@ def test_training_refuses_a_staged_artifact_with_an_older_stage_runtime(staged_a
     cfg = distill_train.TrainConfig(groups=frozenset())
     with pytest.raises(DistillError, match="rebundle"):
         distill._init_stage_alphas(None, cfg, stale)
+
+
+def _stamp_unvalidated(cache):
+    import json
+    meta = cache / "meta.json"
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), "unvalidated": True}))
+
+
+def test_train_refuses_targets_an_unvalidated_scorer_wrote(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    base, cache = _tiny_run_inputs(tmp_path)
+    _stamp_unvalidated(cache)
+    loaded = _machine(monkeypatch, 0, 0)
+    with pytest.raises(SystemExit, match="never a training target"):
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                      "--out", str(tmp_path / "run")])
+    assert not loaded
+
+
+def test_the_flag_passes_unvalidated_targets_and_run_json_says_so(tmp_path, monkeypatch):
+    from vqlab.fit import distill_train, targets
+    monkeypatch.setenv("VQLAB_SCRATCH", str(tmp_path))
+    base, cache = _tiny_run_inputs(tmp_path)
+    _stamp_unvalidated(cache)
+    assert targets.unvalidated(cache)
+    _machine(monkeypatch, 0, 0)
+    with pytest.raises(SystemExit, match=r"REFUSED: .*larger machine"):   # past the refusal
+        distill.main(["train", "--artifact", str(base), "--targets", str(cache),
+                      "--out", str(tmp_path / "run"), "--allow-unvalidated-targets"])
+    cfg = distill._train_config(distill.parser().parse_args(
+        ["train", "--artifact", str(base), "--targets", str(cache), "--out", "o"]))
+    rec = distill_train.run_record(base, cache, [], cfg, {})
+    assert rec["unvalidated_targets"] is True

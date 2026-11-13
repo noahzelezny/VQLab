@@ -95,7 +95,7 @@ import re
 import sys
 
 from vqlab import config
-from vqlab.family import registry
+from vqlab.family import registry, scored_type
 from vqlab.mtp import registry as mtp_registry
 from vqlab.plan import preflight_ram
 from vqlab.util.errors import UserError
@@ -773,7 +773,7 @@ def _vision_steps(r: Recipe, src: str, by: dict, oversized: bool):
 
 
 def _tail_steps(r: Recipe, src: str, by: dict, head: MtpHead | None,
-                oversized: bool = False):
+                oversized: bool = False, arch: dict | None = None):
     """What every chain ends with: [vision graft + smoke], [skip-zero],
     [the MTP head], the pin's smoke, the bundle and release checks,
     [kl-ladder] -> (steps, warnings).
@@ -836,7 +836,12 @@ def _tail_steps(r: Recipe, src: str, by: dict, head: MtpHead | None,
                      "preflight and the run.")
     steps.append(_step("release-check", "check-release", release, release_pf,
                        retries=0, timeout_s=2 * 3600))
-    if r.score:
+    if r.score and scored_type(arch or {})[1] is False:
+        # never --allow-unvalidated on the user's behalf: that number could
+        # not be gated or carded, so the queue does not spend a night on it
+        warns.append("This teacher's scorer has not passed its validation yet, so the "
+                     "build is not scored.")
+    elif r.score:
         caches = _caches(r.teacher)
         if caches:
             kl = [a for c in caches for a in ("--cache", c)] + [
@@ -905,7 +910,8 @@ def _compile(raw: dict) -> tuple[dict, list[str]]:
     # base (Flash-Next: ~69 GiB built, ~94 GiB struct-base preflight).
     pf_gib += head.gib if head else 0.0
     oversized = max(art_gib, pf_gib) > preflight_ram.bar_gib()
-    tail, tail_warns = _tail_steps(r, src, by, head, oversized=oversized)
+    tail, tail_warns = _tail_steps(r, src, by, head, oversized=oversized,
+                                   arch=prof["arch"])
     return {"name": r.name, "commit": "HEAD", "recipe": r.raw,
             # estimates for the confirmation, not measurements: the artifact
             # from the profile's exact per-geometry bytes, scratch = every

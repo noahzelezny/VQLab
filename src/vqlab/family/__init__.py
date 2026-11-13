@@ -9,7 +9,7 @@ fitter guard. A plugin module here declares a family's pieces in one place:
         name="deepseek_v4",                 # FAMILY key (fit-moe --family, verify)
         model_types=("deepseek_v4",),       # checkpoint model_type(s) it serves
         fit={...},                          # the FAMILY entry: source layout, projections
-        scorer={"fn": score, "family": "deepseek_v4", "validated": True, ...},
+        scorer={"fn": score, "family": "deepseek_v4", "validated": False, ...},
         tokenizer_register=fn,              # make AutoTokenizer load (optional)
         reference="org/repo: inference/model.py",   # the OFFICIAL inference code
         parity=(Parity(...), ...),          # reference behaviours + their tests
@@ -169,3 +169,35 @@ def variant_for(model_type: str):
     family.version_stamp.build."""
     fn = (scorers().get(model_type) or {}).get("variant")
     return fn() if callable(fn) else None
+
+
+# Whether the streamed scorer of each family that predates the plugins
+# (stream_score.SCORERS's own entries) has passed rule 5 (`vqlab score
+# validate-scorer`). The ONE home of that bit: SCORERS reads it, and so do
+# layers below score (plan's recipe compiler) that must not import score.
+# The evidence for each value is the comment on its SCORERS entry.
+CORE_SCORER_VALIDATED = {"qwen4_exp": True, "glm5_next": False,
+                         "qwen3_5_moe": True, "qwen3_5": True}
+
+
+def scored_type(arch: dict) -> tuple[str | None, bool | None]:
+    """(the model_type key a streamed scorer matched on, scorer_validated of
+    it) for a profile's `arch` block: its model_type, else its
+    text_model_type (a VLM wrapper); (None, None) when neither has one."""
+    for key in (arch.get("model_type"), arch.get("text_model_type")):
+        ok = scorer_validated(key)
+        if ok is not None:
+            return key, ok
+    return None, None
+
+
+def scorer_validated(model_type: str | None) -> bool | None:
+    """Whether stream_score's scorer for model_type has passed rule 5; None
+    when there is no streamed scorer for it. A plugin's own scorer entry
+    carries its bit; the core families' is CORE_SCORER_VALIDATED."""
+    if not model_type:
+        return None
+    entry = scorers().get(model_type)
+    if entry is not None:
+        return bool(entry.get("validated"))
+    return CORE_SCORER_VALIDATED.get(model_type)

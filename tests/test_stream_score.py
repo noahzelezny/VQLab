@@ -3,15 +3,26 @@ artifact's headers, refused before any load), the per-layer watchdog in
 the streamed walk, and route-probe passing --force-memory through. CPU,
 tiny fake artifacts; nothing is scored."""
 import json
+import pathlib
 import sys
 
 import mlx.core as mx
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
+from tiny_models import (
+    DS4,
+    QWEN4,
+    Tok,
+    tiny_artifact,
+    tiny_build,
+    tiny_factory,
+    tiny_qwen4_factory,
+    tiny_vendored_factory,
+)
 
 from vqlab.core.box import memory
-from vqlab.score import route_probe, stream_score
+from vqlab.score import route_probe, stream_score, validate_scorer
 from vqlab.util.fs import GIB
 
 CFG = {"model_type": "qwen3_5_moe", "num_hidden_layers": 2, "num_attention_heads": 2,
@@ -117,62 +128,49 @@ def test_too_large_for_the_machine_is_refused(tmp_path, monkeypatch):
         stream_score.main()
 
 
+def test_route_probe_rescores_a_saved_arm_whose_validation_stamp_is_stale(
+        tmp_path, monkeypatch, capsys):
+    """A saved arm resumes only through kl_ladder.resume_mismatch: here the
+    student's family (deepseek_v4) is unvalidated now and the record is not
+    stamped (an old-head arm), so it is rescored with the reason printed."""
+    student = tmp_path / "student"
+    student.mkdir()
+    (student / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+    arm = route_probe.ARMS[0]
+    pp = route_probe.per_pos_file(tmp_path, arm.name, "prose")
+    pp.parent.mkdir(parents=True)
+    pp.write_bytes(b"x")
+    pathlib.Path(f"{pp}.json").write_text(json.dumps(
+        {"model": str(student), "_cache_dir": "c", "_tuned": None}))
+    if arm.record:
+        route_probe.route_file(tmp_path, arm.name, "prose").parent.mkdir(parents=True,
+                                                                          exist_ok=True)
+        route_probe.route_file(tmp_path, arm.name, "prose").write_text("{}")
+    scored = []
+    monkeypatch.setattr(route_probe.kl_ladder, "score_one",
+                        lambda *a, **k: scored.append(a) or {"model": str(student)})
+    a = type("A", (), {"out": str(tmp_path), "python": "py", "teacher": str(student),
+                       "student": str(student), "lazy_over_gb": 8.0, "force_memory": False,
+                       "allow_unvalidated": True})()
+    route_probe.score_arm(a, arm, "prose", {"dir": "c", "corpus": "x", "tokens": 4,
+                                            "chunk": 4})
+    assert scored and "validation mismatch" in capsys.readouterr().out
+
+
 def test_route_probe_passes_force_memory_to_every_arm(tmp_path, monkeypatch):
     seen = []
     (tmp_path / "per-pos").mkdir()
     monkeypatch.setattr(route_probe.kl_ladder, "score_one",
                         lambda *a, extra=(), **k: seen.append(extra) or {})
     a = type("A", (), {"out": str(tmp_path), "python": "py", "teacher": "t",
-                       "student": "s", "lazy_over_gb": 8.0, "force_memory": True})()
+                       "student": "s", "lazy_over_gb": 8.0, "force_memory": True,
+                       "allow_unvalidated": False})()
     route_probe.score_arm(a, route_probe.ARMS[0], "prose",
                           {"dir": "c", "corpus": "x", "tokens": 4, "chunk": 4})
     assert seen[0][-1] == "--force-memory"
 
 
 # ----------------------------------------------------- several rows per pass
-# A tiny random qwen3_5 / qwen3_5_moe (the 397B's family): one linear-
-# attention layer (GatedDeltaNet, recurrent state) and one full-attention
-# layer, chunk 4, so rows longer than a chunk carry state across chunks.
-TINY = {
-    "hidden_size": 32, "num_hidden_layers": 2, "full_attention_interval": 2,
-    "layer_types": ["linear_attention", "full_attention"],
-    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
-    "linear_num_key_heads": 2, "linear_num_value_heads": 4,
-    "linear_key_head_dim": 8, "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
-    "intermediate_size": 24, "vocab_size": 96, "rms_norm_eps": 1e-6, "hidden_act": "silu",
-    "max_position_embeddings": 4096, "attn_output_gate": True,
-    "rope_parameters": {"rope_type": "default", "rope_theta": 10000000,
-                        "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1],
-                        "mrope_interleaved": True},
-}
-MOE = {"model_type": "qwen3_5_moe_text", "num_experts": 6, "num_experts_per_tok": 2,
-       "moe_intermediate_size": 12, "shared_expert_intermediate_size": 10,
-       "tie_word_embeddings": False}
-DENSE = {"model_type": "qwen3_5_text", "tie_word_embeddings": True}
-
-
-def _tiny_factory(moe: bool):
-    """(config, a builder of fresh copies of ONE random model): a streamed
-    pass drops every layer it walks, so each pass gets its own copy."""
-    import importlib
-
-    import mlx.utils
-    mod = importlib.import_module("mlx_lm.models.qwen3_5_moe" if moe else "mlx_lm.models.qwen3_5")
-    cfg = {"model_type": "qwen3_5_moe" if moe else "qwen3_5",
-           "text_config": {**TINY, **(MOE if moe else DENSE)}}
-    mx.random.seed(1234)
-    first = mod.Model(mod.ModelArgs.from_dict(cfg))
-    weights = mlx.utils.tree_flatten(first.parameters())
-    mx.eval([w for _, w in weights])
-
-    def build():
-        m = mod.Model(mod.ModelArgs.from_dict(cfg))
-        m.load_weights(weights)
-        m.eval()
-        return m
-    return cfg, build, weights
-
-
 def _args(chunk: int = 4):
     return type("A", (), {"chunk": chunk, "lazy_over_gb": 8.0, "memory_check": None})()
 
@@ -183,7 +181,7 @@ ROWS = [[1, 7, 3, 9, 4, 22, 5], list(range(10, 23)), [5, 6, 7], list(range(30, 5
 @pytest.mark.parametrize("moe", [True, False], ids=["qwen3_5_moe", "qwen3_5"])
 def test_rows_in_one_pass_equal_each_row_alone_bit_for_bit(moe):
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_factory(moe)
+    _, build, _ = tiny_factory(moe)
     together = list(stream_score.score_qwen3_5_moe(build(), ROWS, _args()))
     assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
     for r, t in zip(ROWS, together, strict=True):
@@ -191,27 +189,11 @@ def test_rows_in_one_pass_equal_each_row_alone_bit_for_bit(moe):
         assert np.array_equal(np.array(alone), np.array(t))
 
 
-class _Tok:
-    """A toy chat template over the tiny vocabulary (one template for
-    teacher and student: the teacher dir is its own student template)."""
-    eos_token_id = 0
-
-    def get_vocab(self):
-        return {f"t{i}": i for i in range(96)}
-
-    def convert_ids_to_tokens(self, ids):
-        return [f"t{i}" for i in ids]
-
-    def apply_chat_template(self, messages, add_generation_prompt, tokenize):
-        ids = [1, 2] + [5 + len(m["content"]) for m in messages]
-        return ids + ([3, 4] if add_generation_prompt else [])
-
-
 def _answers(path, answers, first=0):
     """A `generate` file: one finished conversation per (answer ids, holdout
     [, question length]), the i-th asking a question of length first + i + 1
     unless one is given."""
-    tok = _Tok()
+    tok = Tok()
     lines = []
     for i, (ans, hold, *q) in enumerate(answers, first):
         msgs = [{"role": "user", "content": "x" * (q[0] if q else i + 1)}]
@@ -223,17 +205,9 @@ def _answers(path, answers, first=0):
     return path
 
 
-def _tiny_artifact(d, cfg, weights):
-    """The tiny model as a dir memory_need prices from (config + weights)."""
-    d.mkdir()
-    (d / "config.json").write_text(json.dumps(cfg))
-    mx.save_safetensors(str(d / "model.safetensors"), dict(weights))
-    return d
-
-
 def _rows_from(monkeypatch, model_dir, build, jsonl, out, *extra):
     import mlx_lm.utils
-    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: _Tok())
+    monkeypatch.setattr(mlx_lm.utils, "load_tokenizer", lambda _p: Tok())
     monkeypatch.setattr(stream_score.runtime_load, "load_for_family",
                         lambda *a, **k: (build(), {}))
     monkeypatch.setattr(sys, "argv", ["stream_score", "--model", str(model_dir),
@@ -255,8 +229,8 @@ def test_rows_from_writes_one_targets_cache_equal_to_each_row_scored_alone(
     from vqlab.core.source import topk_cache
     from vqlab.fit import targets
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     out = tmp_path / "cache"
     _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", ANSWERS), out,
                "--seq-len", "24")
@@ -283,8 +257,8 @@ def test_rows_from_writes_one_targets_cache_equal_to_each_row_scored_alone(
 def test_rows_from_buckets_score_every_bucket_in_the_same_pass(tmp_path, monkeypatch):
     from vqlab.fit import targets
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     passes = []
     monkeypatch.setattr(stream_score, "SCORERS", {**stream_score.SCORERS, "qwen3_5_moe": {
         **stream_score.SCORERS["qwen3_5_moe"],
@@ -300,8 +274,8 @@ def test_rows_from_buckets_score_every_bucket_in_the_same_pass(tmp_path, monkeyp
 
 def test_rows_from_is_priced_for_every_row_and_refused_before_loading(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     monkeypatch.setattr(memory, "ram_bytes", lambda: 1)
     monkeypatch.setattr(stream_score.runtime_load, "load_for_family",
                         lambda *a, **k: pytest.fail("loaded"))
@@ -376,8 +350,8 @@ def _same(x, y):
 
 def test_passes_of_two_rows_equal_one_pass_bit_for_bit(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     passes = _counting(monkeypatch)
     _rows_from(monkeypatch, d, build, jsonl, tmp_path / "one", "--seq-len", "24")
@@ -402,8 +376,8 @@ def _killed_after_one_pass(monkeypatch, d, build, jsonl, out):
 
 def test_a_killed_run_resumes_from_the_passes_it_wrote(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     out = tmp_path / "cache"
     _killed_after_one_pass(monkeypatch, d, build, jsonl, out)
@@ -420,8 +394,8 @@ def test_rows_already_scored_are_kept_at_another_rows_per_pass_and_order(tmp_pat
     conversations reordered and one appended, scores only the rows no pass
     file holds."""
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     out = tmp_path / "cache"
     first = [(ans, hold, i + 1) for i, (ans, hold) in enumerate(FIVE)]
     _killed_after_one_pass(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", first), out)
@@ -434,8 +408,8 @@ def test_rows_already_scored_are_kept_at_another_rows_per_pass_and_order(tmp_pat
 
 def test_a_rerun_of_a_finished_job_scores_nothing(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     out = tmp_path / "cache"
     _rows_from(monkeypatch, d, build, jsonl, out, "--seq-len", "24")
@@ -484,14 +458,14 @@ def test_the_streamed_cache_matches_what_resident_targets_writes(tmp_path, monke
     from vqlab.core.source import topk_cache
     from vqlab.fit import distill, targets
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     _rows_from(monkeypatch, d, build, jsonl, tmp_path / "streamed", "--seq-len", "24")
     a = argparse.Namespace(seq_len=24, top_k=5, batch_size=1, seed=None,
                            student_template=str(d), force_memory=True, drop_ids=None,
                            include_capped=False)
-    distill._score_cross(a, build(), _Tok(), jsonl, tmp_path / "resident", None,
+    distill._score_cross(a, build(), Tok(), jsonl, tmp_path / "resident", None,
                          {"teacher": str(d), "seed": None, "chat_wrapped": True,
                           "numerics": "resident"}, {"forced": True})
     harness = {"numerics", "streamed", "score_chunk", "scorer_variant", "memory",
@@ -532,8 +506,8 @@ def test_rows_need_refuses_no_rows(tmp_path):
 
 def test_duplicate_conversations_are_scored_once(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     same = [([20, 21, 22], False, 1)] * 3 + [([30, 31], False, 2)]
     passes = _counting(monkeypatch)
     _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", same),
@@ -548,8 +522,8 @@ def test_a_targets_refusal_is_a_fail_line(tmp_path, monkeypatch):
     """A DistillError from the shared targets code (here: no conversation
     in the file aligns: all refused) ends stream-score with a FAIL line, not a traceback."""
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     bad = tmp_path / "a.jsonl"
     bad.write_text(json.dumps({"id": "q0", "stop": "eos", "tokens": [1, 2, 3]}) + "\n")
     with pytest.raises(SystemExit, match=r"^FAIL: .*conversations refused"):
@@ -557,55 +531,9 @@ def test_a_targets_refusal_is_a_fail_line(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------- qwen4_exp, several rows
-# A tiny random qwen4_exp (Qwen3.8-Flash-Next's family): two gated-delta
-# layers that are also PLE layers (n-gram lookup, the PLE conv window) and
-# two QSA attention layers whose indexer budget (4) is below the row
-# lengths, hyper-connections tiled x2, chunk 4.
-QWEN4 = {
-    "hidden_size": 32, "num_hidden_layers": 4,
-    "layer_types": ["linear_attention", "full_attention"] * 2,
-    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 96,
-    "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 12,
-    "shared_expert_intermediate_size": 10,
-    "linear_num_key_heads": 2, "linear_num_value_heads": 4,
-    "linear_key_head_dim": 8, "linear_value_head_dim": 8,
-    "hc_count": 2, "hc_lowrank": 8,
-    "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 8,
-    "indexer_budget": 4, "indexer_compress_ratio": 2,
-    "ngram_size": 3, "heads_per_ngram": 2, "ngram_vocab_size_base": 500,
-    "make_ngram_vocab_size_divisible_by": 8, "split_ngram_parts": 2,
-    "ple_embed_dim": 16, "ple_layer_ids": [1, 3], "eos_token_id": 0,
-    "rope_parameters": {"rope_theta": 10000, "partial_rotary_factor": 0.5,
-                        "mrope_section": [2, 1, 1]},
-}
-
-
-def _tiny_qwen4_factory():
-    """_tiny_factory for qwen4_exp, through the vendored architecture
-    (the one stream-score loads it with)."""
-    import mlx.utils
-
-    from vqlab.family import model_loader
-    if not model_loader.install_vendored_arch():
-        pytest.skip("knurlogic (the qwen4_exp architecture) is not installed")
-    from mlx_lm.models import qwen4_exp
-    cfg = {"model_type": "qwen4_exp", "text_config": QWEN4}
-    mx.random.seed(1234)
-    first = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(cfg))
-    weights = mlx.utils.tree_flatten(first.parameters())
-    mx.eval([w for _, w in weights])
-
-    def build():
-        m = qwen4_exp.Model(qwen4_exp.ModelArgs.from_dict(cfg))
-        m.load_weights(weights)
-        m.eval()
-        return m
-    return cfg, build, weights
-
-
 def test_qwen4_exp_rows_in_one_pass_equal_each_row_alone_bit_for_bit():
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_qwen4_factory()
+    _, build, _ = tiny_qwen4_factory()
     together = list(stream_score.score_qwen4_exp(build(), ROWS, _args()))
     assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
     for r, t in zip(ROWS, together, strict=True):
@@ -618,14 +546,10 @@ def test_qwen4_exp_one_row_is_the_resident_chunked_forward():
     the same 4-token chunks with one cache list (rule 5 on the tiny model):
     the PLE history, masks and indexer reach every layer as they do there."""
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_qwen4_factory()
+    _, build, _ = tiny_qwen4_factory()
     row = ROWS[3]
     (streamed,) = stream_score.score_qwen4_exp(build(), [row], _args())
-    m = build()
-    cache = m.make_cache()
-    ids = mx.array([row[:-1]])
-    direct = mx.concatenate([m(ids[:, s:s + 4], cache)[0].astype(mx.float32)
-                             for s in range(0, ids.shape[1], 4)], axis=0)
+    direct = validate_scorer.chunked_forward(stream_score.SCORERS["qwen4_exp"], build(), row, 4)
     assert np.array_equal(np.array(streamed), np.array(direct))
 
 
@@ -635,8 +559,8 @@ def test_qwen4_exp_rows_from_with_check_rows_equals_one_row_passes(tmp_path, mon
     cache equals one written a row per pass."""
     from vqlab.core.source import topk_cache
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_qwen4_factory()
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_qwen4_factory()
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     passes = []
     real = stream_score.SCORERS["qwen4_exp"]
@@ -658,8 +582,8 @@ def test_qwen4_exp_rows_from_with_check_rows_equals_one_row_passes(tmp_path, mon
 
 def test_a_failed_check_rows_refuses_the_run_and_keeps_no_pass(tmp_path, monkeypatch):
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     real = stream_score.SCORERS["qwen3_5_moe"]
 
     def drifts(m, rows, a):
@@ -685,8 +609,8 @@ def test_check_rows_refuses_one_row(tmp_path, monkeypatch):
 def test_check_rows_checks_at_most_a_pass(tmp_path, monkeypatch):
     """K above the pass size checks a pass's worth, not a refusal."""
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     passes = _counting(monkeypatch)
     _rows_from(monkeypatch, d, build, _answers(tmp_path / "a.jsonl", FIVE), tmp_path / "c",
                "--seq-len", "24", "--check-rows", "3", "--rows-per-pass", "2")
@@ -703,8 +627,8 @@ def test_a_check_killed_before_it_passed_stamps_nothing(tmp_path, monkeypatch):
     """Killed during the one-row verification: the shared pass stays
     pending, so a rerun neither reads it nor stamps the cache from it."""
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     out = tmp_path / "c"
     _counting(monkeypatch, fail_on=2)                # the first one-row read dies
@@ -721,8 +645,8 @@ def test_a_resume_with_no_rows_to_check_does_not_claim_the_check(tmp_path, monke
     """Passes from a run without --check-rows and one row left: no check
     can run and none is on disk, so the cache carries no rows_check."""
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_factory(True)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_factory(True)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     out = tmp_path / "c"
     _counting(monkeypatch, fail_on=3)                # passes 1 and 2 (4 rows) written
@@ -765,10 +689,10 @@ def test_qwen4_exp_budgeted_walk_is_the_resident_forward(tmp_path, stream_ple):
 
     from vqlab.core.source import ple_stream
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_qwen4_factory()
+    cfg, build, weights = tiny_qwen4_factory()
     weights = [(n, w.astype(mx.bfloat16) if ple_stream.is_streamed_table(n) else w)
                for n, w in weights]
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     (d / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {n: "model.safetensors" for n, _ in weights}}))
 
@@ -800,7 +724,7 @@ def _load_binding_nothing(monkeypatch, d):
     monkeypatch.setattr(stream_score.distill_export, "apply_tuned_spec", lambda *a: None)
     monkeypatch.setattr(ple_stream, "install_ple_stream", lambda *a, **k: 0)
     a = type("A", (), {"tuned": None, "stream_ple": True})()
-    stream_score._load(a, d, {"family": "qwen4_exp"})
+    stream_score.load_model(a, d, {"family": "qwen4_exp"})
     return a
 
 
@@ -820,68 +744,6 @@ def test_stream_ple_binding_nothing_refuses_a_price_that_left_shards_out(tmp_pat
 
 
 # ------------------------------------- glm5_next and deepseek_v4, several rows
-# A tiny random glm5_next: two KDA layers (conv window, recurrent state) and
-# two DSA layers whose indexer budget (8) is below the longest row, so it
-# selects pooled keys from its own cache; hc 4.
-GLM5 = {
-    "vocab_size": 96, "hidden_size": 32, "intermediate_size": 16, "moe_intermediate_size": 8,
-    "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 2,
-    "n_shared_experts": 1, "n_routed_experts": 8, "routed_scaling_factor": 2.5,
-    "kv_lora_rank": 8, "q_lora_rank": 16, "qk_rope_head_dim": 0, "v_head_dim": 8,
-    "qk_nope_head_dim": 8, "qk_head_dim": 8, "num_experts_per_tok": 2,
-    "first_k_dense_replace": 1, "max_position_embeddings": 4096, "rms_norm_eps": 1e-5,
-    "index_topk": 8, "index_head_dim": 8, "index_n_heads": 4, "index_kpool": 4,
-    "layer_types": ["linear_attention", "deepseek_sparse_attention"] * 2,
-    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"], "indexer_types": ["full"] * 4,
-    "linear_attn_config": {"num_heads": 2, "head_dim": 8, "short_conv_kernel_size": 4,
-                           "gate_lower_bound": -5.0},
-    "hc_mult": 4,
-}
-# A tiny random deepseek_v4: layer 0 hash-routed (its tid2eid drawn at
-# random, so each row's ids pick its experts), layers 1-2 score-routed with
-# compressor and indexer attention past a sliding window of 4; hc 2.
-DS4 = {
-    "vocab_size": 96, "hidden_size": 32, "num_hidden_layers": 3, "num_attention_heads": 2,
-    "q_lora_rank": 16, "o_lora_rank": 16, "o_groups": 2, "head_dim": 16,
-    "qk_rope_head_dim": 8, "sliding_window": 4, "compress_ratios": [0, 4, 4],
-    "index_n_heads": 2, "index_head_dim": 8, "index_topk": 2, "moe_intermediate_size": 32,
-    "n_routed_experts": 8, "num_experts_per_tok": 2, "num_hash_layers": 1, "hc_mult": 2,
-    "max_position_embeddings": 4096,
-}
-
-
-def _tiny_vendored_factory(model_type: str):
-    """_tiny_factory for a family whose architecture is knurlogic's (the
-    copy stream-score loads): glm5_next's text model, or deepseek_v4."""
-    import importlib
-
-    import mlx.utils
-
-    from vqlab.family import model_loader
-    if not model_loader.install_vendored_arch():
-        pytest.skip(f"knurlogic (the {model_type} architecture) is not installed")
-    if model_type == "glm5_next":
-        lang = importlib.import_module("mlx_lm.models.glm5_next.language")
-        args = lang.TextConfig.from_dict({"model_type": "glm5_next_text", **GLM5})
-        cls, cfg = lang.LanguageModel, {"model_type": "glm5_next", "text_config": GLM5}
-    else:
-        mod = importlib.import_module("mlx_lm.models.deepseek_v4")
-        args = mod.ModelArgs.from_dict(DS4)
-        cls, cfg = mod.Model, {"model_type": "deepseek_v4", **DS4}
-    mx.random.seed(1234)
-    weights = mlx.utils.tree_flatten(cls(args).parameters())
-    weights = [(k, mx.random.randint(0, 8, w.shape).astype(w.dtype) if k.endswith("tid2eid")
-                else w) for k, w in weights]
-    mx.eval([w for _, w in weights])
-
-    def build():
-        m = cls(args)
-        m.load_weights(weights)
-        m.eval()
-        return m
-    return cfg, build, weights
-
-
 VENDORED = ["glm5_next", "deepseek_v4"]
 # knurlogic's glm5_next takes a chunk of at most SMALL_L = 4 positions
 # through the decode-style branch (absorbed MLA, incremental indexer pool)
@@ -897,7 +759,7 @@ CHUNKS = [4, 5, 8]
 @pytest.mark.parametrize("mt", VENDORED)
 def test_vendored_rows_in_one_pass_equal_each_row_alone_bit_for_bit(mt, chunk):
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_vendored_factory(mt)
+    _, build, _ = tiny_vendored_factory(mt)
     fn = stream_score.SCORERS[mt]["fn"]
     together = list(fn(build(), ROWS, _args(chunk)))
     assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
@@ -913,44 +775,38 @@ def test_vendored_one_row_is_the_resident_chunked_forward(mt, chunk):
     same chunks with one cache list (rule 5 on the tiny model):
     glm5_next's attention mask comes from the latent cache, as there."""
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_vendored_factory(mt)
+    _, build, _ = tiny_vendored_factory(mt)
     row = ROWS[3]
-    (streamed,) = stream_score.SCORERS[mt]["fn"](build(), [row], _args(chunk))
-    m = build()
-    if mt == "deepseek_v4":
-        from vqlab.family.deepseek_v4 import apply_variant
-        apply_variant(m.model)                    # the scorer's numerics variant
-
-    def logits(out):
-        return getattr(out, "logits", out)[0].astype(mx.float32)
-    cache = m.make_cache()
-    ids = mx.array([row[:-1]])
-    direct = mx.concatenate([logits(m(ids[:, s:s + chunk], cache=cache))
-                             for s in range(0, ids.shape[1], chunk)], axis=0)
+    entry = stream_score.SCORERS[mt]
+    (streamed,) = entry["fn"](build(), [row], _args(chunk))
+    # the entry's `prepare` applies deepseek_v4's numerics variant, as its scorer does
+    direct = validate_scorer.chunked_forward(entry, build(), row, chunk)
     assert np.array_equal(np.array(streamed), np.array(direct))
 
 
 @pytest.mark.parametrize("chunk", CHUNKS)
-def test_deepseek_v4_bf16_one_row_is_the_resident_chunked_forward(chunk):
-    """In bf16 the scorer's head is the model's own float32 head_logits,
-    not a bf16 lm_head cast up: exactly Model.__call__ over the same
-    chunks (a cast head differed by up to 0.0055 with the trunk equal)."""
-    from vqlab.family.deepseek_v4 import apply_variant
+@pytest.mark.parametrize("mt", ["qwen3_5_moe", "qwen3_5", "qwen4_exp", *VENDORED])
+def test_bf16_one_row_is_the_resident_chunked_forward(mt, chunk):
+    """In bf16, as the artifacts ship, each family's streamed row equals the
+    model's own __call__ over the same chunks with one cache list exactly
+    (validate_scorer.chunked_forward). deepseek_v4 is why: a bf16 lm_head
+    cast up differed by up to 0.0055 from the arch's float32 head_logits
+    with the trunk equal, and a float32 tiny model could not see it."""
     mx.set_default_device(mx.cpu)
-    _, build, _ = _tiny_vendored_factory("deepseek_v4")
+    build = tiny_build(mt)
 
     def bf16():
+        # MLX's CPU gather_mm runs float32 only, so the routed-expert stacks
+        # (SwitchLinear / SwitchGLU) stay float32; everything else is bf16
         m = build()
         m.set_dtype(mx.bfloat16)
+        for _, mod in m.named_modules():
+            if "Switch" in type(mod).__name__:
+                mod.set_dtype(mx.float32)
         return m
-    row = ROWS[3]
-    (streamed,) = stream_score.SCORERS["deepseek_v4"]["fn"](bf16(), [row], _args(chunk))
-    m = bf16()
-    apply_variant(m.model)
-    cache = m.make_cache()
-    ids = mx.array([row[:-1]])
-    direct = mx.concatenate([m(ids[:, s:s + chunk], cache=cache)[0].astype(mx.float32)
-                             for s in range(0, ids.shape[1], chunk)], axis=0)
+    entry, row = stream_score.SCORERS[mt], ROWS[3]
+    (streamed,) = entry["fn"](bf16(), [row], _args(chunk))
+    direct = validate_scorer.chunked_forward(entry, bf16(), row, chunk)
     assert np.array_equal(np.array(streamed), np.array(direct))
 
 
@@ -960,8 +816,8 @@ def test_vendored_rows_from_with_check_rows_equals_one_row_passes(tmp_path, monk
     the identity, and the cache equals one written a row per pass."""
     from vqlab.core.source import topk_cache
     mx.set_default_device(mx.cpu)
-    cfg, build, weights = _tiny_vendored_factory(mt)
-    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    cfg, build, weights = tiny_vendored_factory(mt)
+    d = tiny_artifact(tmp_path / "m", cfg, weights)
     jsonl = _answers(tmp_path / "a.jsonl", FIVE)
     passes = []
     real = stream_score.SCORERS[mt]

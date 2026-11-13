@@ -165,13 +165,25 @@ def gpu_command(step, ctx):
     raise KeyError(step)
 
 
+def _scored_type(ctx) -> tuple[str | None, bool | None]:
+    """family.scored_type over the teacher's profile."""
+    from vqlab.family import scored_type
+    return scored_type((ctx.get("profile") or {}).get("arch") or {})
+
+
 def streamed_scorer(ctx) -> bool:
     """Does stream_score have a VALIDATED scorer for this teacher's model_type?"""
-    arch = (ctx.get("profile") or {}).get("arch") or {}
-    from vqlab.score import stream_score
-    e = stream_score.SCORERS.get(arch.get("model_type")) or \
-        stream_score.SCORERS.get(arch.get("text_model_type"))
-    return bool(e and e.get("validated"))
+    return _scored_type(ctx)[1] is True
+
+
+def unvalidated_scorer(ctx) -> str | None:
+    """The model_type key matched, when stream_score's scorer for this
+    teacher has NOT passed rule 5; else None."""
+    key, ok = _scored_type(ctx)
+    return key if ok is False else None
+
+
+RECHECK = "recheck"     # a blocked step's result key: re-evaluated on every run
 
 
 def fits_resident(ctx):
@@ -243,15 +255,20 @@ def main(argv=None) -> int:
 
     for step in STEPS[1:]:
         s = state["steps"][step]
-        if s["status"] in ("done", "blocked"):
+        if s["status"] == "done" or (s["status"] == "blocked"
+                                     and not (s.get("result") or {}).get(RECHECK)):
             continue
+        if s["status"] == "blocked":     # a RECHECK block: evaluated afresh below
+            s["status"], s["result"] = "pending", {}
         prev = state["steps"][STEPS[STEPS.index(step) - 1]]["status"]
         if prev not in ("done", "blocked"):
             break                       # strictly sequential: one step at a time
         if step == "determinism" and any(
                 state["steps"][x]["status"] == "blocked" for x in ("cache_a", "cache_b")):
             s["status"] = "blocked"
-            s["result"] = {"why": "no teacher caches on this box (see cache_a)"}
+            s["result"] = {"why": "no teacher caches on this box (see cache_a)",
+                           RECHECK: any((state["steps"][x].get("result") or {}).get(RECHECK)
+                                        for x in ("cache_a", "cache_b"))}
             save()
             continue
         if step not in GPU_STEPS:
@@ -275,17 +292,31 @@ def main(argv=None) -> int:
             if s["status"] != "done":
                 break
             continue
+        mt = unvalidated_scorer(ctx) if step in ("cache_a", "cache_b") else None
         if step in ("cache_a", "cache_b") and not streamed_scorer(ctx):
             ok, why = fits_resident(ctx)
             if not ok:
                 s["status"] = "blocked"
-                s["result"] = {"why": "teacher does not fit resident on this box; "
-                                      "kl cache loads it whole. Build the cache on a "
-                                      "bigger box or with the streamed scorer "
-                                      "(vqlab score / stream_score)", "preflight": why}
+                s["result"] = {"why": (
+                    f"the {mt} streamed scorer is UNVALIDATED (rule 5 owed) and the "
+                    "teacher does not fit resident for the kl cache. Run `vqlab score "
+                    "validate-scorer --model <a build that fits resident>` and have it "
+                    "marked validated; this step re-checks itself on every run"
+                    if mt else
+                    "teacher does not fit resident on this box; kl cache loads it whole. "
+                    "Build the cache on a bigger box or with the streamed scorer "
+                    "(vqlab score / stream_score)"), "preflight": why, RECHECK: bool(mt)}
+                if mt:
+                    print(f"BLOCKED: {step}: {s['result']['why']}", flush=True)
                 save()
                 continue
         cmd, extra = gpu_command(step, ctx)
+        if mt:
+            # determinism never needed the gate's instrument: the resident kl
+            # cache answers it, and says it is not a gate cache
+            extra = {**extra, "gate_cache": False,
+                     "why": f"the {mt} streamed scorer is unvalidated: this kl cache "
+                            "serves the determinism check only, not the KL gate"}
         if not a.launch:
             s["result"] = {**extra, "command": "vqlab " + " ".join(cmd)}
             save()

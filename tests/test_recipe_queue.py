@@ -871,3 +871,16 @@ def test_an_oversized_preflight_gates_a_fitting_build_remotely(fams, monkeypatch
     assert est < pf
     _small_box(monkeypatch, gib=(est + pf) / 2)
     assert "knurlogic-link" in _names(rq.compile_recipe(r)[0])
+
+
+def test_an_unvalidated_scorer_family_is_not_scored_and_says_why(fams, monkeypatch):
+    """The compiler never adds --allow-unvalidated for the user: an
+    unvalidated teacher family's build gets no kl-ladder step, and a warning."""
+    fams("qwen3_5", "T", "moe", 4)
+    monkeypatch.setattr(rq.registry, "teacher_caches", lambda t=None: [
+        {"teacher": "T", "corpus": "prose", "path": "/c/prose"}])
+    monkeypatch.setattr(rq, "scored_type", lambda arch: (arch["model_type"], False))
+    q, warns = rq.compile_recipe({"name": "a", "family": "qwen3_5", "teacher": "T",
+                                  "geo": "d4-K256", "score": True})
+    assert "score" not in _names(q)
+    assert any("not passed its validation" in w for w in warns)

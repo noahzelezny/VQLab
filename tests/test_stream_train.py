@@ -1076,8 +1076,8 @@ def _qwen4_vq_setup(root):
     QuantizedLinear), saved as an artifact, its float teacher's targets and
     a fresh-copy factory with codebooks+scales unfrozen."""
     from mlx import nn
-    from test_stream_score import QWEN4, _tiny_qwen4_factory
-    _, build, _ = _tiny_qwen4_factory()
+    from tiny_models import QWEN4, tiny_qwen4_factory
+    _, build, _ = tiny_qwen4_factory()
 
     def student():
         m = build()

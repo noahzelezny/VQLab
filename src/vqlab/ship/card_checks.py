@@ -3,8 +3,10 @@ not measured on this artifact.
 
 check_kl   refuses a KL JSON whose fingerprint for --this is not the
            artifact's (unless the only difference is a sidecar holding no
-           text tensors: text_match names it), mixed builds, or a scorer
-           that saw artifacts change during the run.
+           text tensors: text_match names it), mixed builds, a scorer
+           that saw artifacts change during the run, or any cell scored by
+           an UNVALIDATED scorer (stamped by --allow-unvalidated): a card
+           never prints a number rule 5 has not vouched for.
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import sys
 
 from vqlab.core.artifacts.artifact import Artifact
 from vqlab.records import provenance
+from vqlab.score import kl_ladder
 from vqlab.ship import card_tables
 from vqlab.util.fs import read_json
 
@@ -23,9 +26,27 @@ class Refuse(SystemExit):
         super().__init__(2)
 
 
+def refuse_unvalidated(path, d: dict) -> None:
+    """Refuse a KL JSON holding any cell an unvalidated scorer produced."""
+    unval = d.get("unvalidated_cells") or kl_ladder.unvalidated_cells(d["table"])
+    if unval:
+        raise Refuse(f"{path}: scored by an UNVALIDATED scorer (--allow-unvalidated): "
+                     f"{', '.join(unval)}; a card states only rule-5 validated numbers")
+
+
+def refuse_unvalidated_family(artifact: pathlib.Path) -> None:
+    """Refuse an artifact whose family scorer has not passed rule 5 now: a
+    ladder JSON from before the stamp (every old-head deepseek_v4 one) says
+    nothing, so the stamp alone cannot keep its numbers off a card."""
+    if kl_ladder.scorer_unvalidated(str(artifact)):
+        raise Refuse(f"{artifact}'s family scorer has not passed rule 5 (`vqlab score "
+                     "validate-scorer`); its KL numbers cannot go on a card")
+
+
 def check_kl(kl_paths, this: str, artifact: pathlib.Path) -> dict:
     """Refusals, and the KL JSON facts the card states. Returns
     {"fingerprint": stamped-or-None, "tokens": {corpus: n}, "variants": set}."""
+    refuse_unvalidated_family(artifact)
     have = provenance.shard_fingerprint(artifact)
     stamped, found, keys, tokens = set(), False, set(), {}
     for p in kl_paths:
@@ -33,6 +54,7 @@ def check_kl(kl_paths, this: str, artifact: pathlib.Path) -> dict:
         if d.get("changed_during_run"):
             raise Refuse(f"{p}: the scorer recorded artifacts changing during the run: "
                          f"{d['changed_during_run']}")
+        refuse_unvalidated(p, d)
         for rung, per in d["table"].items():
             for c, row in per.items():
                 keys.add((card_tables.measured_with([row.get("numerics")]),

@@ -88,3 +88,17 @@ def test_kl_ladder_index_failure_only_warns(lab_dirs, monkeypatch, capsys):
     monkeypatch.setattr(scores, "append", boom)
     kl_ladder.index_cells({"a": {"prose": {}}}, {"a": _m("/a")}, [], {"prose": {"dir": "c"}})
     assert "disk full" in capsys.readouterr().out
+
+
+def test_kl_ladder_never_indexes_an_unvalidated_cell(lab_dirs, capsys):
+    """An --allow-unvalidated cell stays out of the index, so it can neither
+    show as measured nor replace a validated line in latest()."""
+    from vqlab.score import kl_ladder
+    tmp_path = lab_dirs.root
+    meta = {"prose": {"dir": str(tmp_path / "c-prose")}}
+    before = {"a": _m("/a", fp="fa")}
+    kl_ladder.index_cells({"a": {"prose": {"mean_kl_millinats": 5.0}}}, before, [], meta)
+    kl_ladder.index_cells({"a": {"prose": {"mean_kl_millinats": 1.0, "unvalidated": True}}},
+                          before, [], meta)
+    assert [r["kl_mnats"] for r in scores.latest()] == [5.0]
+    assert "UNVALIDATED" in capsys.readouterr().out

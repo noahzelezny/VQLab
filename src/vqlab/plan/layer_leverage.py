@@ -137,8 +137,10 @@ def setup_qwen4_exp(model, ids, _args, passes: int) -> Arm:
 
 
 def setup_glm5_next(model, ids, _args, passes: int) -> Arm:
-    """Mirrors stream_score.score_glm5_next (rule-5 validated, bitwise,
-    2026-08-29): masks on pre-broadcast h, hc_mult broadcast + contiguous,
+    """Mirrors stream_score.score_glm5_next (NOT rule-5 validated: its
+    2026-08-29 bitwise run was a tiny model at 33 tokens, before the chunking
+    fix, F113; a `vqlab score validate-scorer` run is owed): masks on
+    pre-broadcast h, hc_mult broadcast + contiguous,
     per-layer is_linear mask dispatch, layer(x, mask, cache). The hc mean /
     final norm / head are irrelevant here — the probe compares hidden
     states, so trajectories stay in the (B, S, hc, D) representation."""
@@ -299,7 +301,9 @@ def top_jump(rows: list[dict], start_rel: float = 0.0, n: int = 8) -> list[int]:
 
 # model_type -> the family's setup and its runtime_load family; "chunked":
 # its forward runs at --chunk (the others run each layer whole, unchunked);
-# "variant": the scorer's numerics variant, stamped into the record. glm5_next:
+# "variant": the numerics variant of the part of the scorer this walk runs,
+# stamped into the record (deepseek_v4: trunk_variant, never "+f32-head": the
+# probe compares hidden states and never reaches the head). glm5_next:
 # loop validated on a tiny resident pair (see docstring). qwen3_5,
 # qwen3_5_moe, deepseek_v4: on tiny random models an identical student reads
 # zero at every layer and a perturbed layer shows its jump there
@@ -310,7 +314,7 @@ PROBES = {
     "qwen3_5": {"setup": setup_qwen3_5, "family": "qwen3_5", "chunked": True},
     "qwen3_5_moe": {"setup": setup_qwen3_5, "family": "qwen3_5", "chunked": True},
     "deepseek_v4": {"setup": setup_deepseek_v4, "family": "deepseek_v4",
-                    "chunked": True, "variant": ds4.SPEC.scorer["variant"]},
+                    "chunked": True, "variant": ds4.trunk_variant},
 }
 
 

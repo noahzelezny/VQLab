@@ -52,7 +52,7 @@ from vqlab.family import version_stamp
 from vqlab.fit import distill_export, distill_train
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
-from vqlab.score import kl_pair
+from vqlab.score import kl_ladder, kl_pair
 from vqlab.util.fs import read_json, write_json_atomic
 
 log = logging.getLogger(__name__)
@@ -120,7 +120,8 @@ def link_reference(ref_dir: Path, name: str, corpora: list[str], per_pos: Path) 
 
 
 def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Path,
-               tuned: dict[str, str], force_memory: bool = False) -> None:
+               tuned: dict[str, str], force_memory: bool = False,
+               allow_unvalidated: bool = False) -> None:
     """One kl-ladder invocation over every rung (its own process: it holds
     the GPU and resumes finished cells); `tuned` maps a rung to the
     RUN:STEP kl-ladder loads onto its dir."""
@@ -134,6 +135,8 @@ def run_ladder(caches: list[str], rungs: dict[str, Path], per_pos: Path, out: Pa
         cmd += ["--tuned", f"{name}={spec}"]
     if force_memory:
         cmd.append("--force-memory")
+    if allow_unvalidated:
+        cmd.append("--allow-unvalidated")
     rc = subprocess.run(cmd, check=False).returncode
     if rc == memory.PAUSED_EXIT:
         # a memory pause, not a failure: a queue reruns kl-snapshots and the
@@ -167,16 +170,21 @@ def table(steps: list[int], ref: str, corpora: list[str], per_pos: Path,
                 for c in corpora} for s in steps}
 
 
-def format_table(rows: dict[int, dict[str, dict]], ref: str, corpora: list[str]) -> str:
+def format_table(rows: dict[int, dict[str, dict]], ref: str, corpora: list[str],
+                 unvalidated: list[str] = ()) -> str:
     """step x corpus: delta % and t against the base (negative = better);
-    a split's subsets on their own lines."""
+    a split's subsets on their own lines; kl-ladder's unvalidated-scorer
+    header first when any cell was scored --allow-unvalidated."""
     width = 22
-    lines = [f"paired KL: snapshot minus {ref}, delta % of {ref}'s KL and t "
+    lines = [*([f"{kl_ladder.UNVALIDATED_HEADER}: {', '.join(unvalidated)}"] if unvalidated
+               else []),
+             f"paired KL: snapshot minus {ref}, delta % of {ref}'s KL and t "
              f"(negative = better)",
              "step".ljust(14) + "".join(c.rjust(width) for c in corpora)]
 
     def cell(r: dict) -> str:
-        return f"{r['pct']:+7.2f}% t={r['t']:+7.2f}".rjust(width)
+        tag = " [U]" if r.get("unvalidated") else ""
+        return f"{r['pct']:+7.2f}% t={r['t']:+7.2f}{tag}".rjust(width)
     for step, by_corpus in rows.items():
         lines.append(str(step).ljust(14) + "".join(cell(by_corpus[c]) for c in corpora))
         subsets = next(iter(by_corpus.values())).get("split", {})
@@ -208,6 +216,9 @@ def parser() -> argparse.ArgumentParser:
                     help="export past --max-write-gb anyway")
     ap.add_argument("--force-memory", action="store_true",
                     help="kl-ladder's cells skip their memory preflight (recorded)")
+    ap.add_argument("--allow-unvalidated", action="store_true",
+                    help="kl-ladder's cells score through a scorer that has not passed "
+                         "rule 5 (stamped in every cell and in the pairs record)")
     ap.add_argument("--base", metavar="DIR",
                     help="this copy of the run's base (a `vqlab pin`; default: the "
                          "artifact run.json names) for every step: the in-place steps "
@@ -259,15 +270,17 @@ def main(argv: list[str] | None = None) -> int:
                  writes["total_bytes"] / 1e9, a.max_write_gb)
     rungs = {rung(s): ensure_export(run, s, ap, a, base) if s in exported else base for s in steps}
     tuned = {rung(s): f"{run.resolve()}:{s}" for s in steps if s not in exported}
-    run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory)
+    run_ladder(a.cache, rungs, per_pos, run / LADDER_JSON, tuned, a.force_memory,
+               a.allow_unvalidated)
     rows = table(steps, ref, corpora, per_pos, a.split)
+    unvalidated = read_json(run / LADDER_JSON).get("unvalidated_cells", [])
     write_json_atomic(run / PAIRS_JSON, {
         "rows": rows, "reference": {"name": ref, "dir": str(Path(ref_dir).resolve())},
         "caches": a.cache, "args": vars(a), "writes": writes,
         "rungs": {k: str(v) for k, v in rungs.items()}, "tuned": tuned,
-        "ladder_out": str(run / LADDER_JSON),
+        "ladder_out": str(run / LADDER_JSON), "unvalidated_cells": unvalidated,
         **provenance.scorer_record(base, version_stamp.build(model_dir=base))})
-    print(format_table(rows, ref, corpora))
+    print(format_table(rows, ref, corpora, unvalidated))
     log.info("-> %s", run / PAIRS_JSON)
     return 0
 

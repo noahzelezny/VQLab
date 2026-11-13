@@ -363,11 +363,23 @@ def cache_identity(cache_dir) -> dict:
     return out
 
 
+def validation_mix(a: dict, b: dict) -> str:
+    """Why two score records may not be paired on rule 5, or "": one was
+    scored by an UNVALIDATED streamed scorer (stamped "unvalidated": true by
+    stream_score --allow-unvalidated) and the other not, so their delta
+    would mix an instrument that has passed rule 5 with one that has not."""
+    ua, ub = bool(a.get("unvalidated")), bool(b.get("unvalidated"))
+    if ua == ub:
+        return ""
+    return ("one array was scored by an UNVALIDATED scorer (--allow-unvalidated) and "
+            "the other by a validated one; score both the same way")
+
+
 def pairing_problems(a: dict | None, b: dict | None) -> list:
     """Why two per-position sidecar records can NOT be paired ([] = pairable)."""
     if not a or not b:
         return ["a per-position array has no .json sidecar"]
-    probs = []
+    probs = [mix] if (mix := validation_mix(a, b)) else []
     ca, cb = a.get("kl_cache"), b.get("kl_cache")
     if not ca or not cb:
         probs.append("a sidecar predates the cache identity stamp (kl_cache)")

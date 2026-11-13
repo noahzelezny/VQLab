@@ -220,6 +220,8 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        "MoE student KL with the teacher's top-k experts forced: do routing flips own it?"),
     _C('runtime-equiv', 'vqlab.score.runtime_equiv', 'runtime_equiv.py', 'score', False, True,
        'same model slice through two interpreters: bitwise equal, or max |logit diff| (F194; run whenever an env moves)'),
+    _C('validate-scorer', 'vqlab.score.validate_scorer', 'validate_scorer.py', 'score', True, True,
+       'rule 5: a streamed scorer vs the resident chunked forward, recorded'),
     _C('kl-ladder', 'vqlab.score.kl_ladder', 'kl_ladder.py', 'score', True, True,
        'rank rungs by KL against per-corpus teacher caches, with error bars'),
     _C('speed-pair', 'vqlab.bench.speed_pair', 'speed_pair.py', 'bench', False, True,
@@ -393,6 +395,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'kernel-truth-moe': 'kernel-truth-moe',
         'act-stats': 'act-stats',
         'runtime-equiv': 'runtime-equiv',
+        'validate-scorer': 'validate-scorer',
     }),
     'bench': ('how fast is it, and where does the time go', {
         'decode-timeline': 'decode-timeline',

@@ -1,7 +1,7 @@
 """DeepSeek-V4-Flash (deepseek_v4): the family as one plugin.
 
 Fit layout (official FP4 release read natively), the streamed KL/ppl scorer
-(rule-5 validated), and the tokenizer registration check-release needs until
+(rule 5 owed: see its SCORERS entry), and the tokenizer registration check-release needs until
 transformers registers model_type deepseek_v4 (huggingface/transformers#45616).
 Moved here from family/registry.py, score/stream_score.py and
 gate/check_release.py on 2026-10-02; the scorer since takes several rows a pass.
@@ -68,12 +68,14 @@ def score_deepseek_v4(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     compressor's and indexer's pooled state, so it computes exactly its
     one-row walk. The MTP stages are dropped in sanitize and never run.
 
-    Proven (rule 5, tests/test_stream_score.py) on a tiny random model,
-    fp32 and bf16, at chunks 4, 5 and 8: one row's streamed walk equals
-    Model.__call__ over the same chunks with one cache list exactly, and
-    rows in one pass equal each row alone. The earlier "bitwise at 2048
-    and 12288" was measured with the bf16-then-cast head on both sides,
-    so it did not cover the head.
+    Tested on a tiny random model (tests/test_stream_score.py), fp32 and
+    bf16, at chunks 4, 5 and 8: one row's streamed walk equals Model.__call__
+    over the same chunks with one cache list exactly, and rows in one pass
+    equal each row alone. That is a tiny model, NOT rule 5: rule 5 is a
+    `vqlab score validate-scorer` PASS on a real build, still owed, so the
+    scorer is unvalidated (its SCORERS entry). The earlier "bitwise at 2048
+    and 12288" was measured with the bf16-then-cast head on both sides, so
+    it did not cover the head.
     """
     import importlib
 
@@ -134,13 +136,30 @@ def _variant():
     (limit = swiglu_limit, 10) to the SHARED expert too. mlx-lm's
     deepseek_v4 builds it unclamped (F195: the clamp fires on ~0.026% of
     shared activations and moves that expert's output 2% on average);
-    VQLAB_DS4_SHARED_CLAMP=0 opts into mlx-lm's variant, for comparison only."""
+    VQLAB_DS4_SHARED_CLAMP=0 opts into mlx-lm's variant, for comparison only.
+    "+f32-head" (always on): logits through the arch's float32 head_logits,
+    not a bf16 lm_head cast up. A cache or cell stamped without it (plain
+    "shared-clamp", or None) is the OLD head, and the stamp comparison
+    (stamp_fields.COMPARED, kl-ladder resume) refuses to mix the two."""
     import os
-    return None if os.environ.get("VQLAB_DS4_SHARED_CLAMP") == "0" else "shared-clamp"
+    clamp = os.environ.get("VQLAB_DS4_SHARED_CLAMP") != "0"
+    return f"{SHARED_CLAMP}+{F32_HEAD}" if clamp else F32_HEAD
+
+
+SHARED_CLAMP = "shared-clamp"     # the reference's SwiGLU clamp on the shared expert (F195)
+F32_HEAD = "f32-head"             # logits through the arch's float32 head_logits
+
+
+def trunk_variant():
+    """The parts of _variant() a walk that never reaches the head exercises
+    (layer-leverage compares hidden states): the shared-expert clamp, or
+    None. Stamping "+f32-head" there would claim a head that never ran."""
+    parts = [p for p in _variant().split("+") if p != F32_HEAD]
+    return "+".join(parts) or None
 
 
 def apply_variant(core):
-    if _variant() == "shared-clamp":
+    if SHARED_CLAMP in _variant().split("+"):
         lim = float(getattr(core.args, "swiglu_limit", 10.0) or 10.0)
         n = 0
         for blk in core.layers:
@@ -151,6 +170,12 @@ def apply_variant(core):
         print(f"  [deepseek_v4] shared-expert SwiGLU clamped at {lim:g} on {n} layers "
               f"(reference parity, F195)", flush=True)
 
+
+
+def prepare_reference(model) -> None:
+    """The scorer's numerics variant on a whole model, for the reference
+    forward `score validate-scorer` compares the streamed walk against."""
+    apply_variant(getattr(model, "language_model", model).model)
 
 
 def _register_tokenizer(model_type: str) -> None:
@@ -239,7 +264,7 @@ def act_stats(model_dir, corpora, tokens, args):
     """How often each SwiGLU clamp in PARITY fires: per corpus, the routed
     experts (_DSV4SwiGLU, clamp live) and the shared expert (counted at
     swiglu_limit whether or not the scorer variant applies it). Streams the
-    teacher through the validated scorer. GPU; yields one dict per probe."""
+    teacher through the streamed scorer. GPU; yields one dict per probe."""
     import pathlib
     import types
 
@@ -276,6 +301,7 @@ def act_stats(model_dir, corpora, tokens, args):
                     lazy_over_gb=getattr(args, "lazy_over_gb", 16.0))):
                 pass                              # the counters are the result
             for probe, c in counters.items():
+                # the whole scorer ran, head included: its full variant
                 yield {"corpus": name, "tokens": len(ids) - 1, "probe": probe,
                        "variant": _variant(), **c.result()}
             del model, core
@@ -299,9 +325,14 @@ SPEC = FamilyPlugin(
     # layers, compressor and indexer attention past the sliding window)
     # scores each row identically in one pass and alone
     # (tests/test_stream_score.py).
+    # validated False: the 2026-10-02 "bitwise at 2048 and 12288" claim
+    # predates knurlogic edit 24 and compared the bf16-cast head with itself;
+    # the scorer now projects through the arch's float32 head_logits (a
+    # harness change for every existing deepseek_v4 cache). A real
+    # `vqlab score validate-scorer` run on a DeepSeek-V4-Flash build is owed.
     scorer={"fn": score_deepseek_v4, "family": "deepseek_v4",
-            "validated": True, "cpu_stream_load": True, "variant": _variant,
-            "multi_row": True},
+            "validated": False, "cpu_stream_load": True, "variant": _variant,
+            "prepare": prepare_reference, "multi_row": True},
     tokenizer_register=_register_tokenizer,
     reference=REFERENCE,
     parity=PARITY,

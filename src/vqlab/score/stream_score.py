@@ -56,14 +56,14 @@ import numpy as np
 
 from vqlab.core.artifacts.artifact import read_header, text_layer_bytes
 from vqlab.core.box import memory
-from vqlab.core.source import mem_estimate, topk_cache
+from vqlab.core.source import clamps, mem_estimate, topk_cache
 from vqlab.core.source.mem_budget import (
     qwen3_5_chunks,
     row_logits,
     stream_rows,
 )
+from vqlab.family import CORE_SCORER_VALIDATED, qwen4_exp, variant_for
 from vqlab.family import model_loader as runtime_load
-from vqlab.family import qwen4_exp
 from vqlab.fit import distill, distill_export
 from vqlab.score import routing
 from vqlab.util.fs import read_json
@@ -257,7 +257,8 @@ def score_glm5_next(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     (F112); this function has now been given the same fix (per-layer cache
     across --chunk blocks, chunked head projection) but has NOT been re-run
     against a direct forward. Re-validate before any GLM number from it enters
-    a ladder or a card.
+    a ladder or a card: `vqlab score validate-scorer --model <a GLM-5.3-Flash
+    build that fits resident>` (score/validate_scorer.py) is that run.
 
 
     Written 2026-08-29; LINE-VERIFIED the same day against the installed
@@ -443,14 +444,25 @@ def score_qwen3_5_moe(model, rows, args):
 # logits after ONE streamed walk over all of them (row_logits_of). `runtime`
 # names the loader (runtime_load), and
 # `validated` is house rule 5: a scorer is validated only once its streamed
-# pass has reproduced a direct forward to all printed decimals. Unvalidated
-# scorers refuse without --allow-unvalidated and stamp their output record.
+# pass has reproduced the model's own chunked forward within
+# validate_scorer's float64 bounds on a real artifact (not "to all printed
+# decimals", which was bitwise-or-luck). Unvalidated scorers refuse without
+# --allow-unvalidated and stamp "unvalidated": true into every record and
+# per-position sidecar; kl-ladder, kl-snapshots and route-probe pass the
+# flag through and kl-ladder / kl-pair refuse to pair a stamped array with
+# an unstamped one.
+# The evidence for flipping it comes from `vqlab score validate-scorer
+# --model <real artifact of the family>` (score/validate_scorer.py): a PASS
+# record under <records>/scorer-validations/ at 2048 and 12288 tokens, cited
+# in the entry's comment. The command never edits this table. An optional
+# `prepare(model)` applies the scorer's numerics variant to the whole model
+# for that command's reference forward (deepseek_v4's).
 SCORERS = {
     # multi_row: a tiny random qwen4_exp (gated-delta and QSA layers, two PLE
     # layers, hc 2) scores each row identically in one pass and alone, and
     # one row exactly as the one-row scorer before it (tests/test_stream_score).
     "qwen4_exp": {"fn": score_qwen4_exp, "family": "qwen4_exp",
-                  "validated": True, "multi_row": True},
+                  "validated": CORE_SCORER_VALIDATED["qwen4_exp"], "multi_row": True},
     # F113: the 2026-08-29 rule-5 run predates the chunking fix and was done
     # at 33 tokens, where chunking cannot matter. Re-validate before trusting.
     # multi_row: a tiny random glm5_next (KDA and DSA layers, the indexer
@@ -458,7 +470,7 @@ SCORERS = {
     # pass and alone, and one row exactly as the model's own chunked forward
     # (tests/test_stream_score); that is the tiny model, not rule 5.
     "glm5_next": {"fn": score_glm5_next, "family": "glm5_next",
-                  "validated": False, "multi_row": True},
+                  "validated": CORE_SCORER_VALIDATED["glm5_next"], "multi_row": True},
     # Registry key is the checkpoint's model_type; "family" names the
     # runtime_load loader (qwen3_5 -> mlx_lm). Rule-5 run 2026-09-17 on the
     # 35B-A3B twin at 2048 AND 12288 tokens, exact to all printed decimals.
@@ -466,7 +478,8 @@ SCORERS = {
     # inside a GPU command buffer without tripping the watchdog. Neutral on
     # this family's numbers (35B-3.4 @12288 reads 5.414175 either way).
     "qwen3_5_moe": {"fn": score_qwen3_5_moe, "family": "qwen3_5",
-                    "validated": True, "cpu_stream_load": True, "multi_row": True},
+                    "validated": CORE_SCORER_VALIDATED["qwen3_5_moe"],
+                    "cpu_stream_load": True, "multi_row": True},
     # The DENSE variant (Qwen3.8-27B) is the SAME mlx_lm module: qwen3_5's
     # DecoderLayer picks SparseMoeBlock or MLP on `num_experts > 0`, and that
     # choice lives inside `.mlp`, which this scorer never touches -- it walks
@@ -479,7 +492,8 @@ SCORERS = {
     # 14.5 GB so it fits resident) vs a direct full-model forward, chunk 512:
     # 5.227517/5.227517 at 2048 and 5.829932/5.829932 at 12288, exact.
     "qwen3_5": {"fn": score_qwen3_5_moe, "family": "qwen3_5",
-                "validated": True, "cpu_stream_load": True, "multi_row": True},
+                "validated": CORE_SCORER_VALIDATED["qwen3_5"],
+                "cpu_stream_load": True, "multi_row": True},
 }
 
 
@@ -503,6 +517,27 @@ def row_logits_of(entry: dict, model, rows: list[list[int]], args) -> Iterator[m
     if len(rows) != 1:
         raise SystemExit(MULTI_ROW_ONLY)
     yield entry["fn"](model, rows[0], args)
+
+
+def model_type_of(mp: pathlib.Path) -> str:
+    """The checkpoint's model_type (its own, else its text_config's), refused
+    when no streamed scorer knows it: a generic loop would mis-run it."""
+    cfg = read_json(mp / "config.json")
+    mt = cfg.get("model_type") or cfg.get("text_config", {}).get("model_type")
+    if mt not in SCORERS:
+        raise SystemExit(f"FAIL: no streaming scorer for model_type={mt!r}. "
+                         f"Supported: {sorted(SCORERS)}. A generic loop "
+                         f"would silently mis-run this family.")
+    return mt
+
+
+def ppl_of(logits: mx.array, ids: list[int], lse: mx.array | None = None) -> float:
+    """Perplexity of fp32 [len - 1, V] logits over a row's next tokens
+    (`lse`: their logsumexp, when the caller already holds it)."""
+    tgt = mx.array(ids[1:])
+    lse = mx.logsumexp(logits, axis=-1) if lse is None else lse
+    pk = mx.take_along_axis(logits, tgt[:, None].astype(mx.int64), axis=-1)[:, 0]
+    return math.exp(float(mx.mean(lse - pk).item()))
 
 
 def main():
@@ -639,17 +674,17 @@ def row_topk(logits: mx.array, lse: mx.array, k: int, chunk: int, full: bool = F
     return idx, top, cap, full_c
 
 
-def _guard(a, need: int) -> dict:
+def guard_memory(a, need: int, what: str = "this streamed score") -> dict:
     """The cell's memory preflight (refused or paused before any load) and
-    the per-layer pressure watchdog the streamed walk runs (a.memory_check)."""
-    mem = memory.guard(need, "this streamed score", a.force_memory,
-                       lambda m: print(m, flush=True))
-    a.memory_check = memory.step_watchdog("this streamed score", a.force_memory, mem,
+    the per-layer pressure watchdog the streamed walk runs (a.memory_check);
+    `what` names the job in the refusal and pause lines."""
+    mem = memory.guard(need, what, a.force_memory, lambda m: print(m, flush=True))
+    a.memory_check = memory.step_watchdog(what, a.force_memory, mem,
                                           lambda m: print(m, flush=True))
     return mem
 
 
-def _load(a, mp: pathlib.Path, entry: dict):
+def load_model(a, mp: pathlib.Path, entry: dict):
     """The model, lazily, through the family's declared runtime, with a
     --tuned snapshot applied and --stream-ple installed -> (model, the
     tuned record or None).
@@ -723,9 +758,9 @@ def _score_rows(a, mp: pathlib.Path, mt: str, entry: dict) -> None:
         raise SystemExit(f"FAIL: {a.rows_from} has no conversation to score")
     fixed, cfg = fixed_need(mp, tuned=a.tuned, stream_ple=a.stream_ple)
     n = rows_per_pass(a, entry, lengths, fixed, cfg)
-    mem = _guard(a, fixed + rows_need(cfg, sorted(lengths)[-n:], top_k=a.save_topk))
-    model, tuned = _load(a, mp, entry)          # the numerics build and --tuned record
-    variant = entry["variant"]() if callable(entry.get("variant")) else None
+    mem = guard_memory(a, fixed + rows_need(cfg, sorted(lengths)[-n:], top_k=a.save_topk))
+    model, tuned = load_model(a, mp, entry)          # the numerics build and --tuned record
+    variant = variant_for(mt)
     plan.source.update(numerics=numerics.build(mt, family=entry["family"], model=model,
                                                variant=variant), scorer_variant=variant)
     del model
@@ -862,7 +897,7 @@ def _score_passes(a, mp: pathlib.Path, entry: dict, ids: list[list[int]],
     work.mkdir(parents=True, exist_ok=True)
     passes = range(0, len(ids), n)
     for p, g in enumerate(passes):
-        model = _load(a, mp, entry)[0]
+        model = load_model(a, mp, entry)[0]
         print(f"pass {p + 1}/{len(passes)}: {len(ids[g:g + n])} rows", flush=True)
         write_pass(work, keys[g:g + n], row_logits_of(entry, model, ids[g:g + n], a),
                    a.save_topk, _chunk(a), n)
@@ -894,13 +929,13 @@ def check_rows(a, mp: pathlib.Path, entry: dict, ids: list[list[int]], keys: lis
         return 0
     print(f"--check-rows {k}: {k} rows in one pass, then each alone", flush=True)
     work.mkdir(parents=True, exist_ok=True)
-    pending = write_pass(work, keys[:k], row_logits_of(entry, _load(a, mp, entry)[0],
+    pending = write_pass(work, keys[:k], row_logits_of(entry, load_model(a, mp, entry)[0],
                                                        ids[:k], a),
                          a.save_topk, _chunk(a), k, checked=True)
     gc.collect()
     shared = RowStore(dict.fromkeys(keys[:k], pending))
     for r, key in enumerate(keys[:k]):
-        model = _load(a, mp, entry)[0]
+        model = load_model(a, mp, entry)[0]
         (lg,) = row_logits_of(entry, model, [ids[r]], a)
         del model
         idx, top, _, _ = row_topk(lg, mx.logsumexp(lg, axis=-1), a.save_topk, _chunk(a))
@@ -1009,13 +1044,7 @@ def score():
 
     from mlx_lm.utils import load_tokenizer
     mp = pathlib.Path(a.model)
-    cfg_peek = read_json(mp / "config.json")
-    mt = cfg_peek.get("model_type") or \
-        cfg_peek.get("text_config", {}).get("model_type")
-    if mt not in SCORERS:
-        raise SystemExit(f"FAIL: no streaming scorer for model_type={mt!r}. "
-                         f"Supported: {sorted(SCORERS)}. A generic loop "
-                         f"would silently mis-run this family.")
+    mt = model_type_of(mp)
     entry = SCORERS[mt]
     if not entry["validated"] and not a.allow_unvalidated:
         raise SystemExit(f"FAIL: the {mt!r} scorer is UNVALIDATED (rule 5: "
@@ -1029,9 +1058,9 @@ def score():
         except DistillError as e:
             raise SystemExit(f"FAIL: {e}") from e
         return
-    mem = _guard(a, memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
+    mem = guard_memory(a, memory_need(mp, a.tokens, a.kl_cache, a.save_full, a.tuned,
                                 a.stream_ple))
-    model, tuned = _load(a, mp, entry)
+    model, tuned = load_model(a, mp, entry)
     probe = None
     if a.route_record or a.route_replay:
         probe = routing.Probe(
@@ -1041,17 +1070,13 @@ def score():
         print(f"[route probe] {probe.mode.value}: "
               f"{routing.install(model, probe)} MoE blocks", flush=True)
     tok = load_tokenizer(mp)
-    from vqlab import _layout
-    ids = tok.encode(pathlib.Path(_layout.corpus(a.corpus)).read_text())[: a.tokens + 1]
-    bos = getattr(tok, "bos_token_id", None)
-    if bos is not None and (not ids or ids[0] != bos):
-        ids = [bos] + ids[: a.tokens]
+    ids = clamps.corpus_ids(tok, a.corpus, a.tokens)
 
     # THE NUMERICS BUILD (F194), resolved and checked BEFORE the forward: a
     # cache made by another mlx / mlx-lm / arch file / scorer variant is
     # refused before the first GPU minute, not after the last.
     from vqlab.family import version_stamp as numerics
-    variant = entry["variant"]() if callable(entry.get("variant")) else None
+    variant = variant_for(mt)
     build = numerics.build(mt, family=entry["family"], model=model, variant=variant)
     build_check = None
     if a.kl_cache:
@@ -1067,11 +1092,8 @@ def score():
         probe.save(a.route_record, {"model": str(mp), "corpus": a.corpus,
                                     "tokens": str(len(ids) - 1),
                                     "chunk": str(_chunk(a))})
-    tgt = mx.array(ids[1:])
     lse = mx.logsumexp(logits, axis=-1)
-    pk = mx.take_along_axis(logits, tgt[:, None].astype(mx.int64), axis=-1)[:, 0]
-    nll = lse - pk
-    ppl = math.exp(float(mx.mean(nll).item()))
+    ppl = ppl_of(logits, ids, lse)
     rec = {"model": str(mp), "corpus": a.corpus,
            "tokens": len(ids) - 1, "ppl": round(ppl, 6)}
     if variant:

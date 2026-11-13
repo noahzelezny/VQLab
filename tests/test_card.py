@@ -187,6 +187,38 @@ def test_mixed_builds_refuse(tmp_path):
     assert e.value.code == 2
 
 
+@pytest.mark.parametrize("where", ["row", "ladder"])
+def test_an_unvalidated_scorer_refuses_the_card(tmp_path, capsys, where):
+    """A card never prints a number rule 5 has not vouched for: one stamped
+    row, or the ladder's own list of stamped cells, refuses it."""
+    import json
+    art = _artifact(tmp_path)
+    j = _kl(tmp_path, art, fp=provenance.shard_fingerprint(art))
+    d = json.loads(j.read_text())
+    if where == "row":
+        d["table"]["ref"]["prose"]["unvalidated"] = True
+    else:
+        d["unvalidated_cells"] = ["ref x prose"]
+    j.write_text(json.dumps(d))
+    with pytest.raises(SystemExit) as e:
+        C.main(["--artifact", str(art), "--kl", str(j), "--this", "cand", "--draft"])
+    assert e.value.code == 2
+    assert "UNVALIDATED" in capsys.readouterr().err
+
+
+def test_an_unstamped_ladder_of_an_unvalidated_family_refuses_the_card(tmp_path, capsys):
+    """A pre-stamp (old-head) deepseek_v4 ladder JSON carries no stamp: the
+    family's scorer state now refuses the card anyway."""
+    import json
+    art = _artifact(tmp_path)
+    cfg = json.loads((art / "config.json").read_text())
+    (art / "config.json").write_text(json.dumps({**cfg, "model_type": "deepseek_v4"}))
+    j = _kl(tmp_path, art, fp=provenance.shard_fingerprint(art))
+    with pytest.raises(SystemExit) as e:
+        C.main(["--artifact", str(art), "--kl", str(j), "--this", "cand", "--draft"])
+    assert e.value.code == 2 and "rule 5" in capsys.readouterr().err
+
+
 def test_mtp_sidecar_with_unprefixed_keys_is_not_text(tmp_path):
     """A packed MTP head stores block.* / fc.* keys (no mtp. prefix);
     outside the index and named mtp-head*, it is a sidecar, not text."""

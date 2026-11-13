@@ -69,6 +69,12 @@ def read_caches(caches: dict[str, str]) -> dict[str, dict]:
     meta = {}
     for name, d in caches.items():
         m = read_json(os.path.join(d, "meta.json"))
+        if m.get("gate_cache") is False:
+            raise SystemExit(f"FAIL: cache {name} ({d}) is marked gate_cache false: "
+                             "`vqlab score kl cache` wrote it (a resident cache for "
+                             "`score kl` or onboarding's determinism check). The KL gate "
+                             "scores only against stream-score caches; build one with "
+                             "`vqlab score stream-score --save-topk`")
         corpus = cache_corpus(m, d)
         meta[name] = {"dir": d, "corpus": corpus,
                       "tokens": m.get("seq_len") or (m["tokens"] - 1),
@@ -150,12 +156,26 @@ def _preflight_builds(python, rungs, meta, caches, allow):
     return run
 
 
-def rung_args(tuned: str | None, force_memory: bool) -> list[str]:
+def rung_args(tuned: str | None, force_memory: bool,
+              allow_unvalidated: bool = False) -> list[str]:
     """The stream_score arguments a rung adds: its --tuned snapshot (the
-    base's dir with a distill run's params loaded, no export written) and
-    --force-memory."""
+    base's dir with a distill run's params loaded, no export written),
+    --force-memory, and --allow-unvalidated (a scorer that has not passed
+    rule 5 runs, and stream_score stamps every record it writes)."""
     return [*(["--tuned", tuned] if tuned else []),
-            *(["--force-memory"] if force_memory else [])]
+            *(["--force-memory"] if force_memory else []),
+            *(["--allow-unvalidated"] if allow_unvalidated else [])]
+
+
+UNVALIDATED_HEADER = ("UNVALIDATED SCORER: cells marked [U] were scored by a streamed "
+                      "scorer that has not passed rule 5 (`vqlab score validate-scorer`); "
+                      "they pair only with [U] cells and are not a release gate")
+
+
+def unvalidated_cells(table: dict) -> list[str]:
+    """"rung x corpus" for every cell stamped unvalidated."""
+    return [f"{r} x {c}" for r, cells in table.items() for c, rec in cells.items()
+            if rec.get("unvalidated")]
 
 
 def limit_applied(rec: dict) -> bool:
@@ -164,25 +184,43 @@ def limit_applied(rec: dict) -> bool:
     return (rec.get("memory") or {}).get("limit_gib") is not None
 
 
+def scorer_unvalidated(rdir: str) -> bool:
+    """Whether the rung's family scorer has NOT passed rule 5 right now
+    (family.scorer_validated over its config's model_type), i.e. whether a
+    fresh cell of it would be stamped "unvalidated"."""
+    from vqlab.family import scorer_validated
+    try:
+        cfg = read_json(pathlib.Path(rdir) / "config.json")
+    except (OSError, ValueError):
+        return False
+    mt = cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type")
+    return scorer_validated(mt) is False
+
+
 def resume_mismatch(old_rec: dict, rdir: str, cache_dir: str, tuned: str | None,
-                    run_build: dict | None, limited: bool) -> str:
+                    run_build: dict | None, limited: bool,
+                    unvalidated_now: bool | None = None) -> str:
     """Why a saved cell record is NOT this rung's, or "" when a rerun keeps
     it (same dir, cache, tuned snapshot and numerics build, and scored under
     an MLX limit exactly when this run applies one: `limited`). The limit is
     an instrument change until its A/B is measured (score/CONTEXT.md), so a
     ladder never pairs a limited cell with an unlimited one. The reason is
     printed for every saved cell rescored, so a rerun never re-pays one
-    silently."""
+    silently. `unvalidated_now` (scorer_unvalidated): a saved cell whose
+    "unvalidated" stamp disagrees with the scorer's state now (validated
+    since, or un-validated since) is rescored too."""
     ob = old_rec.get("numerics")
-    if old_rec.get("model") != rdir:
-        return f"model mismatch: {old_rec.get('model')!r} vs {rdir!r}"
-    if old_rec.get("_cache_dir") != cache_dir:
-        return f"cache mismatch: {old_rec.get('_cache_dir')!r} vs {cache_dir!r}"
-    if old_rec.get("_tuned") != tuned:
-        return f"tuned mismatch: {old_rec.get('_tuned')!r} vs {tuned!r}"
+    for key, want in (("model", rdir), ("_cache_dir", cache_dir), ("_tuned", tuned)):
+        if old_rec.get(key) != want:
+            name = {"model": "model", "_cache_dir": "cache", "_tuned": "tuned"}[key]
+            return f"{name} mismatch: {old_rec.get(key)!r} vs {want!r}"
     diff = [k for k in PREFLIGHT_FIELDS if ob and run_build and ob.get(k) != run_build.get(k)]
     if diff:
         return "build mismatch: " + ", ".join(diff)
+    stamped = bool(old_rec.get("unvalidated"))
+    if unvalidated_now is not None and stamped != unvalidated_now:
+        return (f"validation mismatch: saved cell unvalidated={stamped}, "
+                f"the scorer now unvalidated={unvalidated_now}")
     if limit_applied(old_rec) != limited:
         return (f"limit mismatch: saved cell limited={limit_applied(old_rec)}, "
                 f"this run limited={limited}")
@@ -193,7 +231,9 @@ def index_cells(table, before, changed, meta) -> None:
     """Every cell of every rung that did not change during the run goes to
     the scores index, resumed ones included (a crashed campaign's cells were
     scored, just not by this process); a cell already indexed with the same
-    bytes, runtime, cache and number is not written again."""
+    bytes, runtime, cache and number is not written again. A cell stamped
+    "unvalidated" is never indexed: the index is what the GUI Library shows
+    as measured, and its latest() would let it replace a validated line."""
     from vqlab.records import scores
     try:
         seen = {scores.key(r) for r in scores.read()}
@@ -204,6 +244,10 @@ def index_cells(table, before, changed, meta) -> None:
         if rname in changed:
             continue
         for cname, rec in cells.items():
+            if rec.get("unvalidated"):
+                print(f"[kl-ladder] {rname} x {cname}: scored by an UNVALIDATED scorer; "
+                      "not recorded in the scores index", flush=True)
+                continue
             try:
                 scores.append(before[rname], cname, meta[cname], rec, seen)
             except Exception as exc:  # the index is a convenience; the campaign's numbers are not
@@ -238,6 +282,10 @@ def main(argv=None):
                          "the base's score.")
     ap.add_argument("--force-memory", action="store_true",
                     help="each cell skips its memory preflight and watchdog (recorded)")
+    ap.add_argument("--allow-unvalidated", action="store_true",
+                    help="score through a streamed scorer that has not passed rule 5; "
+                         "every such cell is stamped \"unvalidated\", marked [U] in "
+                         "the table, and pairs only with other [U] cells")
     a = ap.parse_args(argv)
     rungs, tuned = _kv(a.rung, "rung"), _kv(a.tuned, "tuned")
     if unknown := sorted(set(tuned) - set(rungs)):
@@ -294,7 +342,8 @@ def main(argv=None):
             rec = None
             old_rec = read_json(rj) if os.path.exists(pp) and os.path.exists(rj) else None
             why = old_rec and resume_mismatch(old_rec, rdir, cm["dir"], tuned.get(rname),
-                                              run_build, not a.force_memory)
+                                              run_build, not a.force_memory,
+                                              scorer_unvalidated(rdir))
             if old_rec and not why:
                 rec = old_rec
                 print("    (resumed from saved record)", flush=True)
@@ -305,7 +354,8 @@ def main(argv=None):
                                 cm["tokens"], cm["chunk"], a.stream_ple,
                                 a.lazy_over_gb, per_pos=pp,
                                 allow_build_mismatch=a.allow_build_mismatch,
-                                extra=rung_args(tuned.get(rname), a.force_memory))
+                                extra=rung_args(tuned.get(rname), a.force_memory,
+                                                a.allow_unvalidated))
                 rec["_cache_dir"] = cm["dir"]
                 rec["_tuned"] = tuned.get(rname)
                 with open(rj + ".tmp", "w") as f:
@@ -330,6 +380,10 @@ def main(argv=None):
         """
         import numpy as np
         from safetensors.numpy import load_file
+
+        from vqlab.family.version_stamp import validation_mix
+        if mix := validation_mix(table[rname][cname], table[ref][cname]):
+            return {"refused": mix}
         fa = os.path.join(ppdir, f"{rname}__{cname}.safetensors")
         fb = os.path.join(ppdir, f"{ref}__{cname}.safetensors")
         if not (os.path.exists(fa) and os.path.exists(fb)):
@@ -347,6 +401,8 @@ def main(argv=None):
     print(f"\nKL to teacher, millinats at 12288 tokens (reference: {ref})")
     print("paired delta = this rung minus reference on identical positions; "
           "|t|>2 is a difference")
+    if unval := unvalidated_cells(table):
+        print(f"{UNVALIDATED_HEADER}: {', '.join(unval)}")
     print("rung".ljust(12) + "".join(f"{c:>34s}" for c in names))
     for rname in rungs:
         cells = []
@@ -357,6 +413,9 @@ def main(argv=None):
                 cells.append(f"{m:14.2f}+/-{e:5.2f}{'':>13s}")
                 continue
             pd = paired(rname, c)
+            if pd is not None and "refused" in pd:
+                cells.append(f"{m:14.2f}{'  REFUSED: [U] mix':>20s}")
+                continue
             if pd is None:
                 cells.append(f"{m:14.2f}+/-{e:5.2f}{'  (unpaired)':>13s}")
                 continue
@@ -364,7 +423,8 @@ def main(argv=None):
                 "BETTER" if pd["delta"] < 0 else "WORSE")
             cells.append(f"{m:14.2f}  d={pd['delta']:+7.2f} t={pd['t']:+6.1f} "
                          f"{tag:6s}")
-        print(rname.ljust(12) + "".join(cells))
+        unval = any(table[rname][c].get("unvalidated") for c in names)
+        print((rname + (" [U]" if unval else "")).ljust(12) + "".join(cells))
 
     after = {r: measured(d) for r, d in rungs.items()}
     changed = [r for r in rungs if (before[r].get("runtime"), before[r].get("fingerprint"))
@@ -382,6 +442,8 @@ def main(argv=None):
         pathlib.Path(a.out).write_text(json.dumps(
             {"measured": before, "changed_during_run": changed,
              "allow_build_mismatch": bool(a.allow_build_mismatch),
+             "allow_unvalidated": bool(a.allow_unvalidated),
+             "unvalidated_cells": unvalidated_cells(table),
              "caches": meta, "rungs": rungs, "reference": ref,
              "table": table, "per_position_dir": ppdir,
              "paired": {r: {c: paired(r, c) for c in names}

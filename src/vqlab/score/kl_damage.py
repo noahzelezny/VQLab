@@ -211,6 +211,9 @@ def cmd_cache(args):
         "num_samples": args.num_samples, "seq_len": args.seq_len,
         "batch_size": args.batch_size, "seed": args.seed,
         "chat_wrapped": not args.raw, "numerics": build,
+        # a resident cache for `score kl` (and onboarding's determinism
+        # check), NOT the KL gate's: kl-ladder refuses it before any GPU minute
+        "gate_cache": False,
     })
     idx, captured = top.indices, top.captured_mass
     print(f"\ndone -> {out}  indices {idx.shape}")

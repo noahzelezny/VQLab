@@ -251,6 +251,16 @@ def read_meta(path: Path) -> dict:
             **({"sources": m["sources"]} if "sources" in m else {})}
 
 
+def unvalidated(path: Path) -> bool:
+    """Whether a split's teacher top-k came from a streamed scorer that had
+    not passed rule 5 (stream_score stamps its source "unvalidated"), in
+    its own identity or any merged source's."""
+    m = read_meta(path)
+    srcs = m.get("sources") or []
+    return bool(m.get("unvalidated")) or any(
+        isinstance(s, dict) and s.get("unvalidated") for s in srcs)
+
+
 def size_caches(path: Path) -> dict[int, list[Path]]:
     """A bucketed split's caches by row length, shortest first: a size's
     manifest entry is one dir, or a list of them after `merge_split`."""

@@ -41,7 +41,7 @@ DEFAULT_RETRIES = _commands.DEFAULT_RETRIES
 # long-lived manager model, these are refused here and belong on `fit_host`.
 HEAVY = {"fit-moe", "fit-dense", "geo-build", "alloc-sweep", "layer-leverage",
          "score", "kl", "validate", "smoke", "verify",
-         "probe-init", "kl-ladder", "tasks", "decode-timeline"}
+         "probe-init", "kl-ladder", "tasks", "decode-timeline", "validate-scorer"}
 
 
 def runs_dir() -> Path:

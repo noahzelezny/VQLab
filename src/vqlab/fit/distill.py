@@ -644,6 +644,11 @@ def cmd_train(a) -> int:
     _refuse_train(cfg, a)
     _refuse_no_save(cfg, a.parity_tokens)
     run, artifact, cache = Path(a.out), Path(a.artifact), Path(a.targets)
+    if targets.unvalidated(cache) and not a.allow_unvalidated_targets:
+        raise SystemExit(f"FAIL: {cache} was scored by a streamed scorer that has not "
+                         "passed rule 5 (its source is stamped unvalidated): never a "
+                         "training target. Pass --allow-unvalidated-targets to train on it "
+                         "anyway (stamped into run.json)")
     config.require_storage(run.parent)
     if cfg.page_dir:
         config.require_storage(cfg.page_dir)
@@ -1431,6 +1436,9 @@ def _train_write_args(r: argparse.ArgumentParser) -> None:
 def _train_source_args(r: argparse.ArgumentParser) -> None:
     """`fit distill train`'s earlier runs it builds on: their params
     (--init-from) and the rows they drew (--skip-seen-from)."""
+    r.add_argument("--allow-unvalidated-targets", action="store_true",
+                   help="train on targets an unvalidated streamed scorer wrote (refused "
+                        "by default; run.json carries unvalidated_targets: true)")
     r.add_argument("--init-from", metavar="RUN[:STEP]",
                    help="start from another run's trained params (its snapshot at STEP, "
                         "else its final) instead of the base's, on the same --artifact; "
