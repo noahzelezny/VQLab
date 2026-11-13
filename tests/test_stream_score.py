@@ -519,8 +519,9 @@ def test_one_row_scorers_refuse_more_rows_per_pass():
     assert calls == [[1, 2]]                        # the one-row call, as on master
     with pytest.raises(SystemExit, match="multi-row passes are validated on"):
         list(stream_score.row_logits_of(entry, None, [[1, 2], [3, 4]], None))
-    for mt in ("glm5_next", "deepseek_v4"):
-        assert not stream_score.SCORERS[mt].get("multi_row")
+    for mt in ("qwen3_5", "qwen3_5_moe", "qwen4_exp", "glm5_next", "deepseek_v4"):
+        assert stream_score.SCORERS[mt].get("multi_row")
+        assert mt in stream_score.MULTI_ROW_ONLY        # the refusal names who may
 
 
 def test_rows_need_refuses_no_rows(tmp_path):
@@ -816,3 +817,136 @@ def test_stream_ple_binding_nothing_refuses_a_price_that_left_shards_out(tmp_pat
                      {"model.layers.1.ngram_embedding.shard_0.weight": GIB})
     with pytest.raises(SystemExit, match="bound no table"):
         _load_binding_nothing(monkeypatch, d)
+
+
+# ------------------------------------- glm5_next and deepseek_v4, several rows
+# A tiny random glm5_next: two KDA layers (conv window, recurrent state) and
+# two DSA layers whose indexer budget (8) is below the longest row, so it
+# selects pooled keys from its own cache; hc 4.
+GLM5 = {
+    "vocab_size": 96, "hidden_size": 32, "intermediate_size": 16, "moe_intermediate_size": 8,
+    "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 2,
+    "n_shared_experts": 1, "n_routed_experts": 8, "routed_scaling_factor": 2.5,
+    "kv_lora_rank": 8, "q_lora_rank": 16, "qk_rope_head_dim": 0, "v_head_dim": 8,
+    "qk_nope_head_dim": 8, "qk_head_dim": 8, "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1, "max_position_embeddings": 4096, "rms_norm_eps": 1e-5,
+    "index_topk": 8, "index_head_dim": 8, "index_n_heads": 4, "index_kpool": 4,
+    "layer_types": ["linear_attention", "deepseek_sparse_attention"] * 2,
+    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"], "indexer_types": ["full"] * 4,
+    "linear_attn_config": {"num_heads": 2, "head_dim": 8, "short_conv_kernel_size": 4,
+                           "gate_lower_bound": -5.0},
+    "hc_mult": 4,
+}
+# A tiny random deepseek_v4: layer 0 hash-routed (its tid2eid drawn at
+# random, so each row's ids pick its experts), layers 1-2 score-routed with
+# compressor and indexer attention past a sliding window of 4; hc 2.
+DS4 = {
+    "vocab_size": 96, "hidden_size": 32, "num_hidden_layers": 3, "num_attention_heads": 2,
+    "q_lora_rank": 16, "o_lora_rank": 16, "o_groups": 2, "head_dim": 16,
+    "qk_rope_head_dim": 8, "sliding_window": 4, "compress_ratios": [0, 4, 4],
+    "index_n_heads": 2, "index_head_dim": 8, "index_topk": 2, "moe_intermediate_size": 32,
+    "n_routed_experts": 8, "num_experts_per_tok": 2, "num_hash_layers": 1, "hc_mult": 2,
+    "max_position_embeddings": 4096,
+}
+
+
+def _tiny_vendored_factory(model_type: str):
+    """_tiny_factory for a family whose architecture is knurlogic's (the
+    copy stream-score loads): glm5_next's text model, or deepseek_v4."""
+    import importlib
+
+    import mlx.utils
+
+    from vqlab.family import model_loader
+    if not model_loader.install_vendored_arch():
+        pytest.skip(f"knurlogic (the {model_type} architecture) is not installed")
+    if model_type == "glm5_next":
+        lang = importlib.import_module("mlx_lm.models.glm5_next.language")
+        args = lang.TextConfig.from_dict({"model_type": "glm5_next_text", **GLM5})
+        cls, cfg = lang.LanguageModel, {"model_type": "glm5_next", "text_config": GLM5}
+    else:
+        mod = importlib.import_module("mlx_lm.models.deepseek_v4")
+        args = mod.ModelArgs.from_dict(DS4)
+        cls, cfg = mod.Model, {"model_type": "deepseek_v4", **DS4}
+    mx.random.seed(1234)
+    weights = mlx.utils.tree_flatten(cls(args).parameters())
+    weights = [(k, mx.random.randint(0, 8, w.shape).astype(w.dtype) if k.endswith("tid2eid")
+                else w) for k, w in weights]
+    mx.eval([w for _, w in weights])
+
+    def build():
+        m = cls(args)
+        m.load_weights(weights)
+        m.eval()
+        return m
+    return cfg, build, weights
+
+
+VENDORED = ["glm5_next", "deepseek_v4"]
+
+
+@pytest.mark.parametrize("mt", VENDORED)
+def test_vendored_rows_in_one_pass_equal_each_row_alone_bit_for_bit(mt):
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_vendored_factory(mt)
+    fn = stream_score.SCORERS[mt]["fn"]
+    together = list(fn(build(), ROWS, _args()))
+    assert [t.shape for t in together] == [(len(r) - 1, 96) for r in ROWS]
+    for r, t in zip(ROWS, together, strict=True):
+        (alone,) = fn(build(), [r], _args())
+        assert np.array_equal(np.array(alone), np.array(t))
+
+
+@pytest.mark.parametrize("mt", VENDORED)
+def test_vendored_one_row_is_the_resident_chunked_forward(mt):
+    """One row's streamed walk against the model's own __call__ over the
+    same 4-token chunks with one cache list (rule 5 on the tiny model):
+    glm5_next's attention mask comes from the latent cache, as there."""
+    mx.set_default_device(mx.cpu)
+    _, build, _ = _tiny_vendored_factory(mt)
+    row = ROWS[3]
+    (streamed,) = stream_score.SCORERS[mt]["fn"](build(), [row], _args())
+    m = build()
+    if mt == "deepseek_v4":
+        from vqlab.family.deepseek_v4 import _apply_variant
+        _apply_variant(m.model)                    # the scorer's numerics variant
+
+    def logits(out):
+        return getattr(out, "logits", out)[0].astype(mx.float32)
+    cache = m.make_cache()
+    ids = mx.array([row[:-1]])
+    direct = mx.concatenate([logits(m(ids[:, s:s + 4], cache=cache))
+                             for s in range(0, ids.shape[1], 4)], axis=0)
+    assert np.array_equal(np.array(streamed), np.array(direct))
+
+
+@pytest.mark.parametrize("mt", VENDORED)
+def test_vendored_rows_from_with_check_rows_equals_one_row_passes(tmp_path, monkeypatch, mt):
+    """--check-rows on glm5_next / deepseek_v4: the check passes and stamps
+    the identity, and the cache equals one written a row per pass."""
+    from vqlab.core.source import topk_cache
+    mx.set_default_device(mx.cpu)
+    cfg, build, weights = _tiny_vendored_factory(mt)
+    d = _tiny_artifact(tmp_path / "m", cfg, weights)
+    jsonl = _answers(tmp_path / "a.jsonl", FIVE)
+    passes = []
+    real = stream_score.SCORERS[mt]
+    monkeypatch.setattr(stream_score, "SCORERS", {**stream_score.SCORERS, mt: {
+        **real, "validated": True,
+        "fn": lambda m, rows, a: passes.append(len(rows)) or real["fn"](m, rows, a)}})
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "checked", "--seq-len", "24",
+               "--check-rows", "3")
+    assert passes == [3, 1, 1, 1, 2]
+    meta = json.loads((tmp_path / "checked" / topk_cache.META).read_text())
+    assert meta["rows_check"] == stream_score.ROWS_CHECKED
+    _rows_from(monkeypatch, d, build, jsonl, tmp_path / "single", "--seq-len", "24",
+               "--rows-per-pass", "1")
+    _same(_cache_arrays(tmp_path / "checked"), _cache_arrays(tmp_path / "single"))
+
+
+def test_rows_need_prices_deepseek_v4s_ids_for_every_row():
+    """The hash-routed layers read each row's ids through the whole walk."""
+    from vqlab.core.source import mem_estimate
+    cfg = {"model_type": "deepseek_v4", **DS4}
+    assert mem_estimate.row_ids_bytes_per_token(cfg) == mem_estimate.TOKEN_ID_BYTES
+    assert mem_estimate.row_ids_bytes_per_token({**cfg, "num_hash_layers": 0}) == 0

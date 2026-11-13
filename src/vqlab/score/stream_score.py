@@ -27,8 +27,9 @@ wrong answer waiting to happen, so unknown model_type is a hard error.
     vqlab stream-score --model <dir> --rows-from <generate.jsonl>
         --save-topk K --out <dir> [--student-template <dir>] [--buckets ...]
 
-SEVERAL ROWS PER PASS (qwen3_5 / qwen3_5_moe / qwen4_exp, "multi_row" in
-SCORERS; the other families refuse more than one row a pass). The scorer
+SEVERAL ROWS PER PASS (qwen3_5 / qwen3_5_moe / qwen4_exp / glm5_next /
+deepseek_v4, "multi_row" in SCORERS; any other family refuses more than one
+row a pass). The scorer
 takes a list of rows and yields each row's logits; mem_budget.stream_rows
 passes every row through a layer before the next one loads, so
 `--rows-from` reads the weights once per --rows-per-pass rows (a 751 GB
@@ -48,7 +49,6 @@ import json
 import math
 import pathlib
 import shutil
-import time
 from collections.abc import Callable, Iterator, Sequence
 
 import mlx.core as mx
@@ -66,7 +66,7 @@ from vqlab.family import model_loader as runtime_load
 from vqlab.family import qwen4_exp
 from vqlab.fit import distill, distill_export
 from vqlab.score import routing
-from vqlab.util.fs import GIB, read_json
+from vqlab.util.fs import read_json
 
 STREAM_LOGIT_COPIES = 2   # the fp32 [S, V] logits and their normalized copy (s_lp_all)
 FULL_CACHE = "teacher_full.safetensors"
@@ -246,7 +246,7 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     yield from row_logits(hs, C, lambda h: proj(mixer(h)))
 
 
-def score_glm5_next(model, ids_list, args):
+def score_glm5_next(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     """GLM-5.3-Flash streamed scorer. RULE-5 RUN IS STALE — see F113.
 
     The 2026-08-29 validation below was run on the UNCHUNKED version at 33
@@ -279,6 +279,19 @@ def score_glm5_next(model, ids_list, args):
       - KDA layers take an ssm mask, DSA layers an attention mask; helper
         names are resolved from the model's own module (III.13: score with
         the copy that loaded, never a parallel import).
+
+    SEVERAL ROWS PER PASS, as score_qwen3_5_moe (mem_budget.stream_rows /
+    row_logits): each row keeps its own make_cache() list -- the KDA
+    layers' ArraysCache (conv window, recurrent state), the DSA layers'
+    CacheList of the MLA latent cache and the indexer's key cache, whose
+    pooled keys (`_pool`, `_no_pad`) live on that cache object -- so it
+    computes exactly its one-row walk. sanitize drops the MTP head (`mtp.`),
+    so no other state exists.
+
+    The attention mask is built from the CacheList's LATENT cache
+    (`c[0]`), as Glm5NextModel.__call__ builds it from `fa_cache[0]`: the
+    CacheList itself has no make_mask, and passing it built an offset-free
+    causal mask the size of the chunk, wrong from the second chunk on.
     """
     # VALIDATED 2026-08-29 (rule 5): streamed pass vs direct forward on a
     # tiny random-init glm5_next LanguageModel (4 layers = 3 KDA + 1 DSA,
@@ -290,78 +303,52 @@ def score_glm5_next(model, ids_list, args):
     # cross-checked against another instrument once one exists.
     lm = getattr(model, "language_model", model)
     core = lm.model
-    ids = mx.array([ids_list[:-1]])
-    with mx.stream(mx.cpu):
-        mx.eval(core.embed_tokens.parameters())
-    h = core.embed_tokens(ids)
-
+    C = _chunk(args)
     import importlib
     lang = importlib.import_module(type(core).__module__)
     make_attn = getattr(lang, "create_attention_mask", None)
     make_ssm = getattr(lang, "create_ssm_mask", None)
-    if make_attn is None:
-        raise SystemExit("FAIL: create_attention_mask not found in "
+    if make_attn is None or make_ssm is None:
+        raise SystemExit("FAIL: create_attention_mask / create_ssm_mask not found in "
                          f"{type(core).__module__} — the runtime's helper "
                          "names moved; update score_glm5_next against the "
                          "resolved module before scoring.")
-    h = mx.broadcast_to(h[:, :, None, :],
-                        (*h.shape[:2], core.hc_mult, h.shape[-1]))
-    h = mx.contiguous(h)
-    mx.eval(h)
+    with mx.stream(mx.cpu):
+        mx.eval(core.embed_tokens.parameters())
+    hs = []
+    for r in rows:
+        h = core.embed_tokens(mx.array([r[:-1]]))
+        h = mx.contiguous(mx.broadcast_to(h[:, :, None, :],
+                                          (*h.shape[:2], core.hc_mult, h.shape[-1])))
+        mx.eval(h)
+        hs.append(h)
+    caches = [lm.make_cache() for _ in rows]   # before any layer is dropped
 
-    S = ids.shape[1]
-    C = _chunk(args)
-    caches = lm.make_cache() if hasattr(lm, "make_cache") else [None] * len(core.layers)
-
-    n = len(core.layers)
-    for i in range(n):
-        blk = core.layers[i]
-        with mx.stream(mx.cpu):
-            mx.eval(blk.parameters())
-        t0 = time.time()
-        c = caches[i] if caches else None
+    def forward(blk, c, h, _r):
+        S = h.shape[1]
         parts = []
         for s0 in range(0, S, C):
-            e0 = min(s0 + C, S)
-            hc_ = h[:, s0:e0]
-            # masks rebuilt per chunk against THIS layer's cache, mirroring the
-            # per-call construction in Glm5NextModel.__call__
-            hp = hc_[:, :, 0, :] if hc_.ndim == 4 else hc_
-            m = (make_ssm(hp, c) if (blk.is_linear and make_ssm is not None)
-                 else make_attn(hp, c, return_array=True))
+            hc_ = h[:, s0:min(s0 + C, S)]
+            # masks rebuilt per chunk against THIS layer's cache, on the
+            # pre-broadcast h, as Glm5NextModel.__call__ builds them per call
+            hp = hc_[:, :, 0, :]
+            m = (make_ssm(hp, c) if blk.is_linear
+                 else make_attn(hp, c[0], return_array=True))
             parts.append(blk(hc_, mask=m, cache=c))
-        h = mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
-        mx.eval(h)
-        core.layers[i] = None
-        if caches:
-            caches[i] = None
-        del blk, parts
-        gc.collect()
-        mx.clear_cache()
-        print(f"  layer {i}/{n-1} {time.time()-t0:.1f}s wall "
-              f"(peak {mx.get_peak_memory()/GIB:.1f}G)", flush=True)
-        if getattr(args, "memory_check", None) is not None:
-            args.memory_check()
+        return parts
 
-    h = h.mean(axis=2)                      # hc bookend #2
+    hs = stream_rows(core, caches, hs, getattr(args, "lazy_over_gb", 8.0),
+                     forward, getattr(args, "memory_check", None))
+
+    head = None if lm.args.tie_word_embeddings else lm.lm_head
     with mx.stream(mx.cpu):
-        mx.eval(core.norm.parameters())
-    out = core.norm(h)                      # final norm EXISTS here
-    head = getattr(lm, "lm_head", None)
-    tied = getattr(getattr(lm, "args", None), "tie_word_embeddings", False)
-    with mx.stream(mx.cpu):
-        mx.eval(head.parameters() if (head is not None and not tied)
+        mx.eval(core.norm.parameters(),
+                head.parameters() if head is not None
                 else core.embed_tokens.parameters())
-    # Head in CHUNKS: a whole-sequence projection is the largest
-    # length-scaling op in the pass and is what broke qwen4_exp above 8192.
-    lg = []
-    for s0 in range(0, out.shape[1], C):
-        o = out[:, s0:min(s0 + C, out.shape[1])]
-        lg.append((head(o) if (head is not None and not tied)
-                   else core.embed_tokens.as_linear(o)).astype(mx.float32)[0])
-        mx.eval(lg[-1])
-    logits = mx.concatenate(lg, axis=0) if len(lg) > 1 else lg[0]
-    return logits
+    # hc bookend #2 (the unweighted stream mean), the final norm and the head
+    # in CHUNKS (mem_budget.row_logits); all three are per-position.
+    proj = head if head is not None else core.embed_tokens.as_linear
+    yield from row_logits(hs, C, lambda h: proj(core.norm(h.mean(axis=2))))
 
 
 def score_qwen3_5_moe(model, rows, args):
@@ -461,8 +448,12 @@ SCORERS = {
                   "validated": True, "multi_row": True},
     # F113: the 2026-08-29 rule-5 run predates the chunking fix and was done
     # at 33 tokens, where chunking cannot matter. Re-validate before trusting.
+    # multi_row: a tiny random glm5_next (KDA and DSA layers, the indexer
+    # selecting past its budget, hc 4) scores each row identically in one
+    # pass and alone, and one row exactly as the model's own chunked forward
+    # (tests/test_stream_score); that is the tiny model, not rule 5.
     "glm5_next": {"fn": score_glm5_next, "family": "glm5_next",
-                  "validated": False},
+                  "validated": False, "multi_row": True},
     # Registry key is the checkpoint's model_type; "family" names the
     # runtime_load loader (qwen3_5 -> mlx_lm). Rule-5 run 2026-09-17 on the
     # 35B-A3B twin at 2048 AND 12288 tokens, exact to all printed decimals.
@@ -492,9 +483,9 @@ from vqlab.family import scorers as _plugin_scorers
 
 SCORERS.update(_plugin_scorers())
 
-MULTI_ROW_ONLY = ("FAIL: multi-row passes are validated on qwen3_5/qwen3_5_moe/qwen4_exp "
-                  "only; "
-                  "pass --rows-per-pass 1 for this family")
+MULTI_ROW_ONLY = ("FAIL: multi-row passes are validated on the scorers marked multi_row "
+                  f"({'/'.join(sorted(mt for mt, e in SCORERS.items() if e.get('multi_row')))}) "
+                  "only; pass --rows-per-pass 1 for this family")
 
 
 def row_logits_of(entry: dict, model, rows: list[list[int]], args) -> Iterator[mx.array]:
