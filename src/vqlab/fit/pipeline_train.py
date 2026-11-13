@@ -221,7 +221,7 @@ def stage_forward(model: nn.Module, stage: Stage, x: mx.array,
         try:
             return own(model, stage.lo, stage.hi, stage.last and stage.head, x,
                        x if stage.first else tokens)
-        except ValueError as e:
+        except family.StageNeedsTokens as e:
             raise DistillError(str(e)) from e
     cache = [None] * stage.n_layers
     with _sliced(model, stage) as inner:

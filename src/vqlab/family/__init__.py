@@ -30,6 +30,11 @@ import pathlib
 from typing import Callable, Optional
 
 
+class StageNeedsTokens(Exception):
+    """A family's stage forward (FamilyPlugin.stage_forward) was handed a
+    hidden without the batch's token ids, and a layer in its range reads them."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Parity:
     """One behaviour of the family's REFERENCE inference code that VQLab's

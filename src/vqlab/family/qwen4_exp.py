@@ -19,7 +19,7 @@ import re
 import mlx.core as mx
 
 from vqlab.core.artifacts.artifact import Artifact, read_header, text_config
-from vqlab.family import FamilyPlugin, Parity
+from vqlab.family import FamilyPlugin, Parity, StageNeedsTokens
 from vqlab.util.fs import read_json
 
 _KEY = re.compile(r"^model\.layers\.(\d+)\.ple\.ple_embedding\.layer_multipliers$")
@@ -123,7 +123,20 @@ def ple_contexts(core, ids: mx.array, chunk: int) -> list[mx.array] | None:
     return [hist[:, s:s + ctx] for s in range(0, ids.shape[1], chunk)]
 
 
-def stage_forward(model, lo: int, hi: int, head: bool, x, tokens):
+def embed(core, ids: mx.array) -> mx.array:
+    """Token ids [B, S] -> the stack's input [B, S, hc * H]: the embedding
+    tiled into the `hc` hyper-connection residual streams."""
+    return mx.tile(core.embed_tokens(ids), (1, 1, core.hc))
+
+
+def head(model):
+    """The output projection after `hyper_connection_mixer`: lm_head, or
+    the tied embedding as a linear (Model builds no lm_head when tied)."""
+    lm_head = getattr(model, "lm_head", None)
+    return model.model.embed_tokens.as_linear if lm_head is None else lm_head
+
+
+def stage_forward(model, lo: int, hi: int, with_head: bool, x, tokens):
     """Layers [lo, hi) of a qwen4_exp model on tokens `x` (lo == 0) or a
     hidden, uncached, as one Model.__call__ on the text path computes them
     (FamilyPlugin.stage_forward). The generic sliced re-entry cannot be
@@ -132,25 +145,23 @@ def stage_forward(model, lo: int, hi: int, head: bool, x, tokens):
     PLE layers read the token ids, which a hidden does not carry, and it has
     no final `norm`: `hyper_connection_mixer` folds the streams back to H,
     then the head. `tokens` are the batch's ids (`x` itself on the first
-    stage); ValueError if a PLE layer in range has none."""
+    stage); StageNeedsTokens if a PLE layer in range has none."""
     core = model.model
     arch = importlib.import_module(type(core).__module__)
     layers = core.layers[lo:hi]
     if tokens is None and any(layer.ple is not None for layer in layers):
-        raise ValueError(f"qwen4_exp layers [{lo}, {hi}) read the token ids (PLE) "
+        raise StageNeedsTokens(f"qwen4_exp layers [{lo}, {hi}) read the token ids (PLE) "
                          "and none were given")
-    h = mx.tile(core.embed_tokens(x), (1, 1, core.hc)) if lo == 0 else x
+    h = embed(core, x) if lo == 0 else x
     mask = arch.create_attention_mask(h, None)
     conv_mask = arch.create_ssm_mask(h, None)
     ctx = ple_contexts(core, tokens, tokens.shape[1]) if tokens is not None else None
     prev_ctx = ctx[0] if ctx else None
     for layer in layers:
         h = layer(h, core.rope, mask, conv_mask, None, None, tokens, prev_ctx)
-    if not head:
+    if not with_head:
         return h
-    out = core.hyper_connection_mixer(h)
-    lm_head = getattr(model, "lm_head", None)
-    return core.embed_tokens.as_linear(out) if lm_head is None else lm_head(out)
+    return head(model)(core.hyper_connection_mixer(h))
 
 
 SPEC = FamilyPlugin(

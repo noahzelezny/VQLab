@@ -196,7 +196,7 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
     prev_ctxs = [qwen4_exp.ple_contexts(core, i, C) for i in ids]
     hs = []
     for i in ids:
-        h = mx.tile(core.embed_tokens(i), (1, 1, core.hc))
+        h = qwen4_exp.embed(core, i)
         mx.eval(h)
         hs.append(h)
     # make_cache reads the config only, but is built before any layer drops
@@ -235,17 +235,15 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
                      streamed_tables(getattr(args, "stream_ple", False)))
 
     mixer = core.hyper_connection_mixer
-    head = model.lm_head if not model.args.text.tie_word_embeddings else None
+    proj = qwen4_exp.head(model)
     with mx.stream(mx.cpu):
-        mx.eval(mixer.parameters(),
-                head.parameters() if head is not None
-                else core.embed_tokens.parameters())
+        # a tied head is embed_tokens.as_linear: its module is the bound method's owner
+        mx.eval(mixer.parameters(), getattr(proj, "__self__", proj).parameters())
     # Head in CHUNKS too (mem_budget.row_logits). vocab is 248320 here, so a
     # whole-sequence projection is 9.5 GiB of fp32 logits at 10240 tokens --
     # the largest length-scaling op in the pass, and the resident scorer
     # never builds it (it accumulates NLL per chunk). Chunking keeps each
     # matmul the size the model is normally run at.
-    proj = head if head is not None else core.embed_tokens.as_linear
     yield from row_logits(hs, C, lambda h: proj(mixer(h)))
 
 
