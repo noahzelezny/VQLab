@@ -91,3 +91,7 @@ def test_after_must_be_a_list_of_names():
     assert steps.validate({"steps": [dict(st)], "after": ["night-a", "/q/1-b"]}) == []
     assert steps.validate({"steps": [dict(st)], "after": "night-a"}) == [
         "after must be a list of queue dirs or queue names"]
+    for bad in (True, 0, -5, "60"):
+        assert steps.validate({"steps": [dict(st)], "after_timeout_s": bad}) == [
+            "after_timeout_s must be a positive number of seconds (absent: unbounded)"]
+    assert steps.validate({"steps": [dict(st)], "after_timeout_s": 3600}) == []

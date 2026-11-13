@@ -72,7 +72,7 @@ def test_another_boxs_upstream_is_asked_over_ssh(qroot, monkeypatch):
     up = _q(qroot, "1-a", status="running", pid=1, host="elsewhere-box", qdir="/shared/1-a")
     asked = []
     monkeypatch.setattr(after.remote, "status_on",
-                        lambda host, qdir: asked.append((host, qdir)) or "failed")
+                        lambda host, qdir: asked.append((host, qdir)) or ("failed", None))
     assert after.wait(qroot / "2-b", [up], lambda: False) == [
         "after: 1-a's runner on elsewhere-box is gone (failed there)"]
     assert asked == [("elsewhere-box", "/shared/1-a")]
@@ -80,6 +80,18 @@ def test_another_boxs_upstream_is_asked_over_ssh(qroot, monkeypatch):
 
 def test_an_unreachable_box_is_bounded_by_after_timeout(qroot, monkeypatch):
     up = _q(qroot, "1-a", status="running", pid=1, host="elsewhere-box")
-    monkeypatch.setattr(after.remote, "status_on", lambda host, qdir: None)
+    monkeypatch.setattr(after.remote, "status_on", lambda host, qdir: (None, "cannot reach"))
     assert "after_timeout_s" in after.wait(qroot / "2-b", [up], lambda: False,
                                            timeout_s=1e-9)[0]
+
+
+def test_an_upstream_whose_state_is_gone_fails(qroot):
+    up = _q(qroot, "1-a", status="running", pid=os.getpid())
+    (up / "state.json").unlink()
+    assert after.wait(qroot / "2-b", [up], lambda: False) == ["after: 1-a's state.json is gone"]
+
+
+def test_a_refused_pin_keeps_no_resolution(qroot):
+    _q(qroot, "1-a", name="a", status="running", pid=os.getpid())
+    state = {"after_resolved": [{"dir": "stale"}]}
+    assert after.pin(qroot / "2-b", state, ["a", "typo"]) and "after_resolved" not in state

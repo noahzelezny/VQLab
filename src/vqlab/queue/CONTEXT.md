@@ -21,7 +21,7 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   A runner claims its queue (status running) before it waits on anything.
   A queue's `after` is resolved at launch (`_pin_after`, before `--detach`)
   into state's `after_resolved`, then waited on without the GPU lease
-  (`after.wait`); the reservation is re-checked after it, and a deferral
+  (`after.wait`); the pin and the reservation are re-checked after it, and a deferral
   then alerts. `waiting_on` (only while the runner lives) and `note` show in
   `queue status`, MCP `queue_status` and Jobs; the ETA is unknown while waiting.
 - `after.py` — a queue's `after`: `resolve` (dirs or names; a name is the
@@ -29,10 +29,14 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   ended), `cycle`, `wait`. What fails a wait, exactly: an upstream whose
   `live_status` is failed/stopped/deferred/died; a cycle through upstreams'
   `waiting_on`; an upstream `created` with no live runner for
-  CREATED_GRACE_S; an upstream on another box whose `queue wait` there
-  (`remote.status_on`, every REMOTE_CHECK_S) reports it ended; the queue's
-  `after_timeout_s`. NOT detected: an unreachable box's dead runner (printed,
-  then bounded only by `after_timeout_s`).
+  CREATED_GRACE_S; an upstream whose state.json is gone; an upstream on
+  another box whose `queue wait` there (`remote.status_on`, every
+  REMOTE_CHECK_S, via `vqlab.queue.runner` so the peer's run log stays
+  clean) reports it ended; the queue's `after_timeout_s` (a positive number;
+  absent: unbounded). NOT detected: a dead runner on a box that cannot be
+  asked -- ssh unreachable (exit 255) or the check failing there -- which is
+  printed once, then bounded only by `after_timeout_s`. A refused queue
+  keeps no `after_resolved`, so resuming it resolves, and refuses, again.
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:

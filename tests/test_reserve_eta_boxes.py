@@ -204,18 +204,24 @@ def test_remote_paths_skip_inputs_an_earlier_step_writes(cfg):
     assert str(cfg) in paths                  # the outputs' nearest existing ancestor
 
 
-def test_status_on_asks_queue_wait_on_the_box_that_ran_it(cfg, monkeypatch):
-    seen, rc = [], {"v": 4}
+def test_status_on_reads_the_status_line_queue_wait_prints_there(cfg, monkeypatch):
+    seen, out = [], {}
     monkeypatch.setattr(rq._config, "box_for_host", lambda host: "boxb" if host == "hb" else None)
     monkeypatch.setattr(rq.subprocess, "run", lambda argv, **kw: seen.append(argv) or
-                        subprocess.CompletedProcess(argv, rc["v"], "", ""))
-    assert rq.status_on("hb", "/shared/q/1-a") == "failed"
-    assert seen[0][-2] == "u@boxb" and "queue wait /shared/q/1-a --timeout" in seen[0][-1]
-    rc["v"] = 2
-    assert rq.status_on("hb", "/shared/q/1-a") == "running"
-    rc["v"] = 255                                  # ssh itself failed
-    assert rq.status_on("hb", "/shared/q/1-a") is None
-    assert rq.status_on("unknown", "/shared/q/1-a") is None
+                        subprocess.CompletedProcess(argv, out["rc"], out["stdout"], out["stderr"]))
+
+    def ask(rc, stdout="", stderr=""):
+        out.update(rc=rc, stdout=stdout, stderr=stderr)
+        return rq.status_on("hb", "/shared/q/1-a")
+    assert ask(4, "2026-11-13T00:00  1-a: died (0/1 passed)\n") == ("died", None)
+    # not through vqlab.cli: a check every few minutes must not fill the peer's run log
+    assert seen[0][-2] == "u@boxb" and "-m vqlab.queue.runner wait /shared/q/1-a" in seen[0][-1]
+    assert ask(2, "t  1-a: running (0/1 passed)\ntimed out after 0.001 s\n") == ("running", None)
+    st, why = ask(2, "", "usage: vqlab queue ... error: unrecognized arguments")
+    assert st is None and why.startswith("status check failed on hb (exit 2): usage")
+    assert ask(255, "", "ssh: connect: no route") == (None, "cannot reach hb over ssh u@boxb")
+    assert ask(1, "", "Traceback ...")[1].startswith("status check failed on hb (exit 1)")
+    assert rq.status_on("unknown", "/shared/q/1-a")[0] is None
 
 
 def test_stop_reaches_a_queue_launched_on_another_box(cfg, monkeypatch, capsys):

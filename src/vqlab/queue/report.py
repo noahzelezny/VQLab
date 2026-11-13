@@ -113,7 +113,7 @@ def status(qdir) -> int:
     if s["status"] in ("running", "created"):
         print(f"  queue: {queue_eta.fmt(eta['eta_s'])}"
               + (f", done ~{eta['finish']}" if eta["finish"] else
-                 " (waiting on its after queues)" if s.get("waiting_on") else
+                 " (waiting on its after queues)" if s.get("waiting_on") and alive else
                  " (a step has neither progress lines nor a past run)"))
     return 0
 

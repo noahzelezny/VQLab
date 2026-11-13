@@ -107,3 +107,15 @@ def test_a_host_reservation_matches_in_any_case(tmp_path, monkeypatch):
     reserve.reserve(config.short_host().swapcase(), "someone", "+1h")
     assert reserve.get_by_host()["for"] == "someone"
     assert reserve.refusal("here") is not None
+
+
+def test_mcp_queue_status_shows_the_after_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("VQLAB_QUEUE_DIR", str(tmp_path))
+    monkeypatch.setattr(rq, "pid_cmdline", lambda pid: "python -m vqlab.cli queue run x")
+    d = _q(tmp_path, "20261002-b", "running", pid=os.getpid())
+    s = json.loads((d / "state.json").read_text())
+    s.update(waiting_on=["/q/a"], note="n", after_resolved=[{"entry": "a", "dir": "/q/a"}])
+    (d / "state.json").write_text(json.dumps(s))
+    [r] = ms.t_queue_status()["queues"]
+    assert r["waiting_on"] == ["/q/a"] and r["note"] == "n"
+    assert r["after_resolved"] == [{"entry": "a", "dir": "/q/a"}] and r["eta_s"] is None

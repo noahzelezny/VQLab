@@ -302,7 +302,7 @@ def test_a_cycle_fails_the_queue(chain):
 
 def test_a_foreign_upstream_whose_runner_is_gone_fails(chain, monkeypatch):
     me = chain.make({"status": "running", "pid": 1, "host": "elsewhere-box"})
-    monkeypatch.setattr(runner.after.remote, "status_on", lambda host, qdir: "failed")
+    monkeypatch.setattr(runner.after.remote, "status_on", lambda host, qdir: ("failed", None))
     assert runner.run(me) == 4 and "is gone" in _state(me)["note"]
 
 
@@ -311,3 +311,32 @@ def test_launch_refuses_a_name_that_already_ended(chain):
     with pytest.raises(SystemExit) as e:
         runner._pin_after(me)
     assert "already ended" in str(e.value) and _state(me)["status"] == "failed"
+
+
+def test_a_refused_queue_refuses_again_on_resume(chain):
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=["a", "typo"])
+    with pytest.raises(SystemExit):
+        runner._pin_after(me)
+    assert runner.run(me) == 4                   # --resume / Jobs Resume: refused again
+    assert "typo" in _state(me)["note"] and ("drain",) not in chain.events
+
+
+def test_an_upstream_removed_mid_wait_fails_with_an_alert(chain, monkeypatch):
+    me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
+    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").unlink())
+    assert runner.run(me) == 4
+    assert chain.events == [("alert", "after: 1-a's state.json is gone")]
+
+
+def test_the_pin_is_checked_again_after_the_wait(chain, monkeypatch):
+    me = chain.make({"status": "passed"}, after_=[str(chain.up)])
+    seen = []
+
+    def check(state):
+        seen.append(1)
+        if len(seen) > 1:
+            raise SystemExit("installed vqlab changed since the queue was created")
+    monkeypatch.setattr(runner, "_check_pin", check)
+    assert runner.run(me) == 4 and len(seen) == 2
+    assert _state(me)["note"].startswith("installed vqlab changed")
+    assert chain.events == [("alert", "installed vqlab changed since the queue was created")]

@@ -77,7 +77,8 @@ chained steps (pin <- build) preflight end to end. A `name=path` argument
 (kl-ladder --cache prose=/..., --rung r39=/...) is checked as its path.
 
 AFTER: `"after": [<queue dir> | <queue name>, ...]` (optionally
-`"after_timeout_s"`) makes a campaign one command. `queue run` resolves it
+`"after_timeout_s"`, a positive number; absent, the wait is unbounded)
+makes a campaign one command. `queue run` resolves it
 at launch, before `--detach`, printing `after: NAME -> DIR (status, created
 T)` and keeping it in state.json (`after_resolved`); a name is the newest
 full run of that name, and one that had already ended is REFUSED (a typo,
@@ -86,8 +87,10 @@ finished run). A runner claims its queue (status running) before it waits
 on anything, then blocks WITHOUT the GPU lease (`waiting_on`) until every
 upstream passes; what fails it, with a `note` and an alert, is in
 queue/after.py's docstring (an upstream that ended other than passed, a
-cycle, one never started, a runner gone on another box, the timeout). The
-box's reservation is checked again after the wait; a deferral then, or on
+cycle, one never started, one whose state.json is gone, a runner gone on
+another box, the timeout). A refused queue keeps no `after_resolved`, so a
+resume resolves and refuses again. The pin and the box's reservation are
+checked again after the wait; a deferral then, or on
 the lease, alerts. `queue stop` ends the wait and `--resume` waits again on
 the same dirs; preflight ignores `after`. With `--on` the queue resolves on
 that box (its shared queue dir), and a path entry is read-checked there.
@@ -451,7 +454,12 @@ def run(qdir: pathlib.Path, force=False, lease_wait=1800, keep_preflight=False) 
         rc = _wait_after(qdir, state, q)
         if rc is not None:
             return rc
-        # hours may have passed: the box may be reserved since the launch checked
+        # hours may have passed: the code may have changed under an installed
+        # pin, and the box may be reserved since the launch checked
+        try:
+            _check_pin(state)
+        except SystemExit as e:
+            return _end_early(qdir, state, "failed", str(e), alert=True, rc=4)
         why = resv.refusal("here", bool(state.get("reservation_override")))
         if why:
             return _end_early(qdir, state, "deferred", why, alert=True, rc=3)

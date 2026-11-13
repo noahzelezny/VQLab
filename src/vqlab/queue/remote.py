@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 
@@ -148,9 +149,10 @@ def _fast_forward(clone: pathlib.Path) -> str:
         raise SystemExit(str(e)) from e
 
 
-def _remote_cli(name, b, fwd="") -> str:
-    """The shell prefix that runs `vqlab` in box `name`'s clone with that
-    box's config and queue dir (append the subcommand)."""
+def _remote_cli(name, b, fwd="", module: str = "vqlab.cli") -> str:
+    """The shell prefix that runs `vqlab` (`python -m module`) in box
+    `name`'s clone with that box's config and queue dir (append the
+    subcommand)."""
     # VQLAB_BOX names the box there (its reservation, its `teachers` override);
     # the override is forwarded too, since that box's own config may not carry it
     ident = f"{_config.BOX_ENV}={shlex.quote(name)} VQLAB_WHO={shlex.quote(resv.who())}" + (
@@ -158,7 +160,7 @@ def _remote_cli(name, b, fwd="") -> str:
     return (f"cd {shlex.quote(b['repo'])} && {fwd} {ident} "
             f"{_config.CONFIG_ENV}={shlex.quote(b['config'])} "
             f"VQLAB_QUEUE_DIR={shlex.quote(b['queue_dir'])} PYTHONPATH=src "
-            f"{shlex.quote(b['python'])} -m vqlab.cli")
+            f"{shlex.quote(b['python'])} -m {module}")
 
 
 def _queue_box(box: str) -> tuple[str, dict]:
@@ -189,26 +191,35 @@ def stop_on(box, qdir) -> int:
     return _ssh(b, f"{_remote_cli(name, b)} queue stop {shlex.quote(str(qdir))}")
 
 
-# `queue wait QDIR --timeout ~0` there: its exit status -> the queue's state as that box judges it
-_WAIT_RC = {0: "passed", 2: "running", 4: "failed"}
+SSH_UNREACHABLE = 255      # ssh's own exit status: no connection, the command never ran
 
 
-def status_on(host: str | None, qdir: str) -> str | None:
-    """How the box that runs queue `qdir` (the [boxes.NAME] for `host`) judges
-    it, over the ssh path `stop_on` uses -- `queue wait` there sees a dead
-    runner as died, which this box cannot: "passed", "running" or "failed"
-    (failed/stopped/deferred/died); None when that box is not configured or
-    does not answer."""
+def status_on(host: str | None, qdir: str) -> tuple[str | None, str | None]:
+    """(status, None) as the box that runs queue `qdir` (the [boxes.NAME] for
+    `host`) judges it, over the ssh path `stop_on` uses -- `queue wait`
+    there sees a dead runner as died, which this box cannot; else (None, why
+    it could not be asked). The status is read from the line `queue wait`
+    prints for that queue, never inferred from an exit code (an argparse
+    error there exits 2, as a timeout does). It runs `vqlab.queue.runner`,
+    not `vqlab.cli`, so a long wait writes nothing to that box's run log."""
     box = _config.box_for_host(host)
     if box is None:
-        return None
+        return None, f"no [boxes.NAME] names {host}"
     try:
         name, b = _queue_box(box)
-    except SystemExit:
-        return None
-    r = _ssh_capture(b, f"{_remote_cli(name, b)} queue wait {shlex.quote(qdir)} "
-                        "--timeout 0.001 --poll 0")
-    return None if r is None else _WAIT_RC.get(r.returncode)
+    except SystemExit as e:
+        return None, str(e)
+    r = _ssh_capture(b, f"{_remote_cli(name, b, module='vqlab.queue.runner')} wait "
+                        f"{shlex.quote(qdir)} --timeout 0.001 --poll 0")
+    if r is None:
+        return None, f"the status check on {host} timed out after {SSH_TIMEOUT_S} s"
+    if r.returncode == SSH_UNREACHABLE:
+        return None, f"cannot reach {host} over ssh {b['ssh']}"
+    said = re.findall(rf"\s{re.escape(pathlib.PurePath(qdir).name)}: (\w+) \(", r.stdout)
+    if not said:
+        return None, (f"status check failed on {host} (exit {r.returncode}): "
+                      f"{(r.stderr or r.stdout).strip()[-300:]}")
+    return said[-1], None
 
 
 def _launch_box(box, override_reservation) -> tuple[str, dict]:
