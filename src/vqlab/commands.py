@@ -103,6 +103,8 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        'the next rung at matched bytes, weight error on a real sample (CPU); `write`: '
        'stages for a real artifact as a sidecar artifact the runtime serves; `mask`: a pin '
        'of a subset of written stages, composed across writes over one base'),
+    _C('lowrank-probe', 'vqlab.fit.lowrank_probe', 'lowrank_probe.py', 'fit', False, True,
+       'VQ weight residual a rank-r fp / binary correction removes (CPU)'),
     _C('harvest-parts', 'vqlab.fit.harvest_parts', 'harvest_parts.py', 'fit', False, True,
        "extract a shipped rung's VQ fits into a geo-build --reuse parts dir"),
     _C('pack', 'vqlab.build.pack', 'pack.py', 'build', False, True,
@@ -325,6 +327,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'pipeline-check': 'pipeline-check',
         'stream-check': 'stream-check',
         'harvest-parts': 'harvest-parts',
+        'lowrank-probe': 'lowrank-probe',
     }),
     'build': ('codes -> an artifact that loads (the build/ stage)', {
         'pack': 'pack',

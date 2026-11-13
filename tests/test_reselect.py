@@ -593,3 +593,86 @@ def test_apply_reruns_over_a_stale_partial_from_its_parts(tmp_path, monkeypatch)
     got = _tensors(out)
     assert got.keys() == want.keys()
     assert all(np.array_equal(np.array(got[k]), want[k]) for k in want)
+
+
+def test_load_gram_reads_a_pooled_bank(tmp_path):
+    g = np.arange(16, dtype=np.float32).reshape(4, 4)
+    R.bank_path(tmp_path, "m.a").parent.mkdir(parents=True)
+    mx.save_safetensors(str(R.bank_path(tmp_path, "m.a")), {"gram": mx.array(g)})
+    np.testing.assert_array_equal(R.load_gram(tmp_path, "m.a"), g)
+
+
+def test_load_gram_refuses_missing_and_per_expert(tmp_path):
+    with pytest.raises(SystemExit, match=r"m\.a"):
+        R.load_gram(tmp_path, "m.a")
+    R.bank_path(tmp_path, "m.b").parent.mkdir(parents=True)
+    mx.save_safetensors(str(R.bank_path(tmp_path, "m.b")),
+                        {"expert_blocks": mx.zeros((2, 1, 4, 4)),
+                         "expert_rows": mx.zeros((2,))})
+    with pytest.raises(SystemExit, match="per-expert"):
+        R.load_gram(tmp_path, "m.b")
+
+
+DENSE = "language_model.model.layers.0.mlp.gate_proj"
+
+
+def _teacher(path, tensors):
+    path.mkdir()
+    mx.save_safetensors(str(path / "model.safetensors"),
+                        {k: mx.array(v) for k, v in tensors.items()})
+    return R.TensorIndex(str(path))
+
+
+def test_target_tensor_falls_back_to_a_dense_family_spelling(tmp_path):
+    w = np.arange(6, dtype=np.float32).reshape(2, 3)
+    tix = _teacher(tmp_path / "t", {"model.language_model.layers.0.mlp.gate_proj.weight": w})
+    np.testing.assert_array_equal(np.array(R.target_tensor(tix, {}, DENSE, switch=False)), w)
+
+
+def test_target_tensor_refuses_an_unreadable_layout(tmp_path):
+    tix = _teacher(tmp_path / "t", {"other.weight": np.zeros((2,), np.float32)})
+    with pytest.raises(SystemExit, match="layout this tool reads"):
+        R.target_tensor(tix, {}, DENSE, switch=False)
+
+
+def test_target_weight_refuses_a_teacher_of_another_shape(tmp_path):
+    tix = _teacher(tmp_path / "t", {f"{DENSE}.weight": np.zeros((2, 3), np.float32)})
+    got = R._target_weight(tix, {}, DENSE, {"experts": 1, "out": 2, "in": 3})
+    assert got.shape == (1, 2, 3)
+    with pytest.raises(SystemExit, match=r"\(1, 2, 3\).*\(1, 4, 3\)"):
+        R._target_weight(tix, {}, DENSE, {"experts": 1, "out": 4, "in": 3})
+
+
+def test_target_tensor_refuses_a_quantized_fallback(tmp_path):
+    key = "model.language_model.layers.0.mlp.gate_proj"
+    tix = _teacher(tmp_path / "t", {f"{key}.weight": np.zeros((2, 3), np.uint32),
+                                    f"{key}.scales": np.zeros((2, 1), np.float16)})
+    with pytest.raises(SystemExit, match="quantized"):
+        R.target_tensor(tix, {}, DENSE, switch=False)
+
+
+def test_target_tensor_fallback_reads_a_relative_teacher_dir(tmp_path, monkeypatch):
+    """A relative --target: TensorIndex makes the dir absolute once, so the
+    fallback (dense spelling and an unfused stack) does not double it."""
+    monkeypatch.chdir(tmp_path)
+    w = np.arange(6, dtype=np.float32).reshape(2, 3)
+    stack = np.arange(24, dtype=np.float32).reshape(3, 2, 4)
+    ups = [f"model.language_model.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(3)]
+    downs = [k.replace("up_proj", "down_proj") for k in ups]
+    tix = _teacher(tmp_path / "rel", {
+        "model.language_model.layers.0.mlp.gate_proj.weight": w,
+        **dict(zip(ups, stack, strict=True)),
+        **{k: np.zeros((4, 2), np.float32) for k in downs}})
+    tix = R.TensorIndex("rel")
+    assert tix.d == str(tmp_path / "rel")
+    np.testing.assert_array_equal(np.array(R.target_tensor(tix, {}, DENSE, switch=False)), w)
+    switch = "language_model.model.layers.0.mlp.switch_mlp.up_proj"
+    np.testing.assert_array_equal(np.array(R.target_tensor(tix, {}, switch, switch=True)), stack)
+
+
+def test_target_tensor_exits_on_an_unreadable_shard(tmp_path):
+    tix = _teacher(tmp_path / "t", {"x.weight": np.zeros((2,), np.float32)})
+    gone = str(tmp_path / "gone.safetensors")
+    tix.map["model.language_model.layers.0.mlp.gate_proj.weight"] = gone
+    with pytest.raises(SystemExit, match="layout this tool reads"):
+        R.target_tensor(tix, {}, DENSE, switch=False)

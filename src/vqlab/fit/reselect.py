@@ -170,7 +170,7 @@ import numpy as np
 from vqlab import config
 from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
 from vqlab.family.version_stamp import model_type_of
-from vqlab.fit import selfgen
+from vqlab.fit import selfgen, vq_train
 from vqlab.records import provenance
 from vqlab.runtime import vq_pack, vq_switch
 from vqlab.util.fs import GIB, building, read_json, write_json
@@ -223,6 +223,25 @@ def module_file(module: str) -> str:
 def bank_path(bank: str | Path, module: str) -> Path:
     """Where a bank keeps one module's Gram tensors: <bank>/grams/<module>."""
     return Path(bank) / GRAMS_DIR / module_file(module)
+
+
+def load_gram(bank: str | Path, module: str) -> np.ndarray:
+    """A pooled calibrate bank's [IN, IN] float32 input Gram for `module`
+    (the mean x^T x over the rows it saw), read on the CPU stream. Refuses a
+    missing bank file and a per-expert bank (no full Gram to return)."""
+    import mlx.core as mx
+    path = bank_path(bank, module)
+    if not path.exists():
+        raise SystemExit(f"no Gram for {module} in bank {bank} (looked for {path})")
+    with mx.stream(mx.cpu):
+        tensors = mx.load(str(path))
+        if "gram" not in tensors:
+            raise SystemExit(
+                f"{module}: bank {bank} is per-expert ({sorted(tensors)}), "
+                "not a pooled Gram; calibrate without --per-expert")
+        g = tensors["gram"]
+        mx.eval(g)
+    return np.array(g)
 
 
 # ======================================================================= math
@@ -641,7 +660,10 @@ class TensorIndex:
     """tensor name -> real file, over one mlx safetensors dir."""
 
     def __init__(self, d):
-        self.d = d
+        # absolute once, here: map values are joined with d, and every reader
+        # (vq_train.teacher_tensor, expert_src) joins them again with the dir.
+        # absolute, not resolved: a hub snapshot loads by its link path
+        self.d = d = str(Path(d).absolute())
         if os.path.exists(os.path.join(d, INDEX)):
             self.map = {k: os.path.join(d, v) for k, v in Artifact(d).index.items()}
         else:
@@ -691,27 +713,41 @@ def _fused_expert_weight(tix, n: str):
     return w[..., :mid, :] if half == 0 else w[..., mid:, :]
 
 
-def _target_weight(tix, tcfg, n):
-    """Module n's teacher weight as fp32 numpy (target_tensor, whole)."""
+def _target_weight(tix, tcfg, n, entry: dict):
+    """Module n's teacher weight as fp32 numpy [E, OUT, IN] (target_tensor,
+    whole); exits when its shape is not the config `entry`'s."""
     import mlx.core as mx
-    w = target_tensor(tix, tcfg, n)
+    want = (int(entry.get("experts") or 1), int(entry["out"]), int(entry["in"]))
+    w = target_tensor(tix, tcfg, n, switch=want[0] > 1)
     with mx.stream(mx.cpu):
         w = w.astype(mx.float32)
+        if w.ndim == 2:
+            w = w[None]
         mx.eval(w)
+    if tuple(w.shape) != want:
+        sys.exit(f"REFUSED: the target's {n} is {tuple(w.shape)}, the artifact's is {want} "
+                 "(experts, out, in): not the teacher this artifact was fit from")
     return np.array(w)
 
 
-def target_tensor(tix, tcfg, n):
+def target_tensor(tix, tcfg, n, switch: bool):
     """Module n's teacher weight [E, OUT, IN] as an evaluated mx array in its
     stored dtype (an affine teacher dequantized), so a caller can take fp32
-    copies one expert chunk at a time instead of the whole module."""
+    copies one expert chunk at a time instead of the whole module. `switch`:
+    n is an expert stack (vq_train.teacher_tensor's fallback layouts)."""
     import mlx.core as mx
     k = n + ".weight"
     if tix.has(k):
         w = tix.get(k)
     elif (w := _fused_expert_weight(tix, n)) is None:
-        sys.exit(f"target has no {k} (an mlx-format teacher, e.g. the mlx-community "
-                 f"snapshot, or a Hugging Face one with fused experts.gate_up_proj)")
+        try:      # the other layouts a module name resolves to (vq_train.teacher_tensor)
+            key, w = vq_train.teacher_tensor(tix.d, tix.map, n, switch)
+        # RuntimeError: a shard mlx cannot open (a wrong path, a bad file)
+        except (vq_train.DistillError, RuntimeError) as e:
+            sys.exit(f"target has no {k} in a layout this tool reads: {e}")
+        if not mx.issubdtype(w.dtype, mx.floating):     # packed affine words
+            sys.exit(f"REFUSED: the target's {key} is quantized ({w.dtype}) under another "
+                     "spelling than the artifact's; give its bf16 teacher")
     if tix.has(n + ".scales"):
         q = (tcfg.get("quantization") or {})
         q = q.get(n, q)
@@ -935,7 +971,7 @@ def cmd_apply(a):
         if os.path.exists(part) and os.path.exists(rep):
             report[n] = read_json(rep)
             continue
-        tensors, r = _reselect_module(a, aix, vqm, n, _target_weight(tix, tcfg, n))
+        tensors, r = _reselect_module(a, aix, vqm, n, _target_weight(tix, tcfg, n, vqm[n]))
         mx.save_safetensors(part, tensors)
         del tensors                   # nothing of a module outlives its part file
         write_json(rep, r)

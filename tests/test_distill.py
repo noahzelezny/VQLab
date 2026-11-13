@@ -881,6 +881,10 @@ def test_latent_sizes_count_the_band_and_the_stored_codes():
     stored["model.layers.0.self_attn.q_proj.codes"] = 8 * 2 * 2
 
     class Art:
+        @property
+        def vq_entries(self):
+            return {**self.map("vq_linear"), **self.map("vq_modules")}
+
         def map(self, name):
             if name == "vq_modules":
                 return {f"model.layers.{i}.mlp.experts.up_proj":

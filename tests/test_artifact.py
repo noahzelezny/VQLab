@@ -2,7 +2,12 @@
 single-file index, stored tensor bytes, and the replace-some-tensors writer
 (write_with_tensors, write_rewritten), placing a shard (place), and how a
 linear is stored (linear)."""
-from vqlab.core.artifacts.artifact import copy_config_files, copy_tokenizer_files
+from vqlab.core.artifacts.artifact import (
+    Artifact,
+    copy_config_files,
+    copy_tokenizer_files,
+)
+from vqlab.util.fs import write_json
 
 
 def test_teacher_tokenizer_files_are_copied_verbatim(tmp_path):
@@ -205,3 +210,10 @@ def test_write_rewritten_drops_the_named_files(tmp_path):
                     drop=frozenset({"model-b.safetensors"}))
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
         "config.json", "model-a.safetensors"]
+
+
+def test_vq_entries_merges_dense_and_switch_entries(tmp_path):
+    dense, switch = {"experts": 1, "out": 4, "in": 8}, {"experts": 2, "out": 4, "in": 8}
+    write_json(tmp_path / "config.json", {"vq_linear": {"a.q_proj": dense, "group_size": 64},
+                                         "vq_modules": {"a.switch_mlp.up_proj": switch}})
+    assert Artifact(tmp_path).vq_entries == {"a.q_proj": dense, "a.switch_mlp.up_proj": switch}

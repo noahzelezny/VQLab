@@ -476,7 +476,7 @@ def _vq_weight(base: Artifact, m: str, e: dict, params: dict[str, mx.array]) -> 
     for t in VQ_TENSORS:
         if src[t] is None:
             src[t] = _base_tensor(base, f"{m}.{t}")
-    spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"], int(e.get("pack_bits", 0)))
+    spec = vq_train.VQSpec.from_entry(e)
     return vq_train.decode_weight(src["codes"], src["codebook"].astype(mx.float16),
                                   src["vq_scales"].astype(mx.float16), spec,
                                   None if src[vq_train.OFFSETS] is None
@@ -549,7 +549,7 @@ def dense_weight(base: Artifact, m: str, lin: StoredLinear) -> mx.array:
     [E, out, in]): a plain one as stored, an affine one dequantized (its
     quantization-map entry, else the map's top level), a VQ one decoded."""
     if lin.kind == "vq":
-        return _vq_weight(base, m, {**base.map("vq_linear"), **base.map("vq_modules")}[m], {})
+        return _vq_weight(base, m, base.vq_entries[m], {})
     t = {k.rsplit(".", 1)[-1]: _base_tensor(base, k) for k in lin.stored}
     if lin.kind == "plain":
         return t["weight"]
@@ -658,13 +658,12 @@ def latent_codes(base: Artifact, params: dict[str, mx.array],
     `<module>.codes` as they are, and per module the fraction of its codes
     that differ from the base's."""
     out, changed = dict(params), {}
-    entries = {**base.map("vq_linear"), **base.map("vq_modules")}
+    entries = base.vq_entries
     latents = {k.rsplit(".", 1)[0]: k for k in params
                if k.rsplit(".", 1)[-1] == vq_train.LATENT}
     for m in sorted({*latents, *(k.rsplit(".", 1)[0] for k in coded or {})}):
         e = entries[m]
-        spec = vq_train.VQSpec(e["in"], e["out"], e["dim"], e["group"],
-                               int(e.get("pack_bits", 0)))
+        spec = vq_train.VQSpec.from_entry(e)
         stored = _base_tensor(base, f"{m}.codes")
         old = vq_train.unpacked_codes(stored, spec)
         if m in latents:

@@ -734,8 +734,13 @@ def test_latent_from_the_teacher_reads_the_fitter_spelling(tmp_path):
     assert vq_train.init_latents(wrap, vq_train.LatentInit.TEACHER, tmp_path) == 1
     assert np.allclose(np.array(m.vq_latent), np.array(mx.array(w).astype(mx.bfloat16)
                                                        .astype(mx.float32)))
-    with pytest.raises(vq_train.DistillError, match="latent-init recon"):
+    with pytest.raises(vq_train.DistillError, match="no dense spelling"):
         vq_train.teacher_key(name, {})
+    other = tmp_path / "other"
+    other.mkdir()
+    _teacher_dir(other, {"x.weight": mx.zeros((2,))})
+    with pytest.raises(vq_train.DistillError, match="latent-init recon"):   # the call site's hint
+        vq_train.init_latents(wrap, vq_train.LatentInit.TEACHER, other)
 
 
 def _switch_latent(packed: bool, commit=0.0):
@@ -850,7 +855,7 @@ def test_switch_latent_from_the_teacher_reads_the_expert_stack(tmp_path, layout)
     assert vq_train.init_latents(wrap, vq_train.LatentInit.TEACHER, teacher) == 1
     assert np.array_equal(np.array(m.vq_latent),
                           np.array(mx.array(w).astype(mx.bfloat16).astype(mx.float32)))
-    with pytest.raises(vq_train.DistillError, match="latent-init recon"):
+    with pytest.raises(vq_train.DistillError, match="no expert layouts"):
         vq_train.teacher_experts(name, {})
 
 
@@ -1704,3 +1709,58 @@ def test_stage_alpha_refuses_a_model_without_stages():
         vq_train.init_stage_alphas(model, "scalar")
     with pytest.raises(vq_train.DistillError, match="--stage-alpha"):
         vq_train.init_stage_alpha(model, "per-expert")
+
+
+def test_vqspec_from_entry():
+    e = {"in": "16", "out": 8, "dim": 4, "group": 64, "k": 256}
+    assert vq_train.VQSpec.from_entry(e) == vq_train.VQSpec(16, 8, 4, 64, 0)
+    assert vq_train.VQSpec.from_entry({**e, "pack_bits": 8}).pack_bits == 8
+
+
+SWITCH = "language_model.model.layers.0.mlp.switch_mlp.up_proj"
+DENSE_NAME = "language_model.model.layers.0.mlp.up_proj"
+
+
+def test_teacher_tensor_dense_and_ambiguous(tmp_path):
+    w = np.arange(6, dtype=np.float32).reshape(2, 3)
+    one = {f"{DENSE_NAME}.weight": w}
+    _save(tmp_path, one)
+    key, got = vq_train.teacher_tensor(tmp_path, dict.fromkeys(one, "a.safetensors"),
+                                       DENSE_NAME, False)
+    assert key == f"{DENSE_NAME}.weight" and np.array_equal(np.array(got), w)
+    both = {**one, "model.language_model.layers.0.mlp.up_proj.weight": w}
+    with pytest.raises(vq_train.DistillError, match="ambiguous"):
+        vq_train.teacher_key(DENSE_NAME, both)
+
+
+def _save(d, tensors, name="a.safetensors"):
+    mx.save_safetensors(str(d / name), {k: mx.array(v) for k, v in tensors.items()})
+
+
+def test_teacher_tensor_switch_reads_the_stack_through_teacher_experts(tmp_path):
+    """switch=True on `<m>.weight` (an MLX-format stack) reads what
+    switch=False reads for the same key: one layout, both ways."""
+    w = np.random.default_rng(0).standard_normal((3, 2, 4)).astype(np.float32)
+    _save(tmp_path, {f"{SWITCH}.weight": w})
+    idx = {f"{SWITCH}.weight": "a.safetensors"}
+    for switch in (True, False):
+        key, got = vq_train.teacher_tensor(tmp_path, idx, SWITCH, switch)
+        assert key == f"{SWITCH}.weight"
+        np.testing.assert_array_equal(np.array(got), w)
+
+
+def test_teacher_tensor_unfused_stack_by_absolute_paths(tmp_path):
+    """An unfused per-expert layout (glm5_next's) through an index of
+    absolute paths; a gap in the experts is a DistillError, not a KeyError."""
+    w = np.random.default_rng(1).standard_normal((3, 2, 4)).astype(np.float32)
+    keys = [f"model.language_model.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(3)]
+    downs = [k.replace("up_proj", "down_proj") for k in keys]
+    _save(tmp_path, {**dict(zip(keys, w, strict=True)),
+                     **{k: np.zeros((4, 2), np.float32) for k in downs}})
+    path = str(tmp_path / "a.safetensors")
+    idx = dict.fromkeys(keys + downs, path)
+    _, got = vq_train.teacher_tensor("/nonexistent-root", idx, SWITCH, True)
+    np.testing.assert_array_equal(np.array(got), w)
+    gapped = {k: v for k, v in idx.items() if ".experts.1." not in k}
+    with pytest.raises(vq_train.DistillError, match="do not read"):
+        vq_train.teacher_tensor("/nonexistent-root", gapped, SWITCH, True)
