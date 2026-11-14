@@ -29,6 +29,8 @@ def tiny(tmp_path, monkeypatch):
     monkeypatch.setattr(validate_scorer.clamps, "corpus_ids",
                         lambda _tok, _name, n: ROW[: n + 1])
     monkeypatch.setattr(validate_scorer.config, "records", lambda: tmp_path / "records")
+    monkeypatch.setattr(validate_scorer.config, "scratch", lambda: tmp_path / "scratch")
+    monkeypatch.delenv("VQLAB_SKIP_DISK_CHECK", raising=False)
     return d
 
 
@@ -112,7 +114,7 @@ def test_the_price_is_the_larger_phase_with_everything_the_class_loads(tiny):
     loaded = validate_scorer.param_bytes(build())
     need = validate_scorer.validation_need(tiny, loaded, 29, 4)
     assert need >= stream_score.memory_need(tiny, 29)
-    assert need > loaded + 29 * 96 * 4                 # weights + the kept streamed logits
+    assert need > loaded + 4 * 96 * 4                  # weights + one read-back chunk
     assert validate_scorer.validation_need(tiny, loaded + GIB, 29, 4) == need + GIB
 
 
@@ -161,3 +163,54 @@ def test_a_target_minus_inf_in_both_passes_is_refused_not_compared():
     lg = mx.array([[0.0, -1.0, float("-inf")]])
     with pytest.raises(SystemExit, match="BOTH passes"):
         validate_scorer.compare_chunks([0, 2], iter([lg]), lg)
+
+
+def _spill_dir(tmp_path):
+    return tmp_path / "scratch" / validate_scorer.SPILL_SUBDIR
+
+
+def test_spilled_logits_compare_identically_and_are_removed(tiny, tmp_path, capsys):
+    """The spilled map gives the same numbers as the in-RAM logits, the
+    record says so, and no spill file outlives the run."""
+    rng = np.random.default_rng(1)
+    row = [int(t) for t in rng.integers(0, 50, 21)]
+    ref, got = (mx.array(rng.standard_normal((20, 50)).astype(np.float32)) for _ in "ab")
+    in_ram = validate_scorer.compare_chunks(row, iter([ref[:8], ref[8:]]), got)
+    path = tmp_path / "s" / "x.npy"
+    with validate_scorer.spill_logits(got, path, 3) as m:
+        assert path.exists() and not m.flags.writeable
+        spilled = validate_scorer.compare_chunks(row, iter([ref[:8], ref[8:]]), m)
+        del m
+    assert spilled == in_ram and not path.exists()
+    assert _run(tiny) == 0
+    assert _record(tmp_path)["streamed_logits"] == "spilled"
+    assert "streamed logits spilled to" in capsys.readouterr().out
+    assert not any(_spill_dir(tmp_path).iterdir())
+
+
+def test_the_spill_file_is_removed_when_the_comparison_fails(tiny, tmp_path, monkeypatch):
+    def boom(*_a):
+        assert any(_spill_dir(tmp_path).iterdir())
+        raise RuntimeError("reference died")
+    monkeypatch.setattr(validate_scorer, "compare_chunks", boom)
+    with pytest.raises(RuntimeError, match="reference died"):
+        _run(tiny)
+    assert not any(_spill_dir(tmp_path).iterdir())
+
+
+def test_the_price_drops_by_the_kept_logits(tiny):
+    """One more position grows the resident phase by its cache only: the
+    streamed [S, V] logits are on scratch, not priced in RAM."""
+    est, loaded = validate_scorer.mem_estimate, 1000 * GIB   # resident phase dominates
+    cfg = validate_scorer.read_json(tiny / "config.json")
+    grow = (validate_scorer.validation_need(tiny, loaded, 29, 4)
+            - validate_scorer.validation_need(tiny, loaded, 28, 4))
+    assert grow == est.cache_bytes(cfg, 1, 29) - est.cache_bytes(cfg, 1, 28)
+    assert grow < est.logits_bytes(1, stream_score.runtime_load.vocab_size(cfg))
+
+
+def test_too_little_scratch_for_the_spill_is_refused(tiny, tmp_path, monkeypatch):
+    monkeypatch.setattr(validate_scorer.config, "free_bytes", lambda _p: GIB)
+    monkeypatch.setattr(stream_score, "row_logits_of", lambda *a: pytest.fail("scored"))
+    with pytest.raises(SystemExit, match=r"REFUSED \(validate-scorer streamed-logits spill\)"):
+        _run(tiny)

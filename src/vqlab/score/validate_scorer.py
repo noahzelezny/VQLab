@@ -23,6 +23,17 @@ Per length, on the artifact loaded through the loader the scorer uses
       kl-ladder number is measured at.
 Each reference chunk is compared with the same positions of (a) as it is
 made, in float64 on the CPU stream, so no second whole [S, V] copy exists.
+The streamed logits do not stay in RAM across (b): they are SPILLED, chunk
+by chunk, to an fp32 .npy under the configured scratch root, freed, and
+memory-mapped read-only, and each reference chunk reads back only its own
+positions (spill_logits). The spill is always taken, never conditional on
+the price: it is one code path, the round trip is exact fp32 (the same
+values are compared), and it costs one sequential write of the [S, V]
+array (~7 GiB at 12288 x a 150k vocab) against holding that array
+resident beside the whole model, which is what refused a ~97 GiB build on
+a 128 GB box. A scratch volume that cannot hold it is refused before the
+weights are read; the file is removed after the comparison, failure
+included, and its path and size are printed.
 
 THE VERDICT (float64, stated tolerances, at EVERY length):
   |mean NLL(streamed) - mean NLL(reference)|  <= MAX_MEAN_NLL_DELTA  (1e-5 nats)
@@ -61,8 +72,9 @@ a bf16 tie. Both are still printed and recorded (`ppl_*`, `top1_agreement`,
 any other run is a diagnostic. A corpus shorter than a requested length is
 refused, never truncated. The memory price is the larger of the streamed
 phase (stream_score.memory_need) and the resident phase (everything the
-model class loads, vision tower included, plus the cache, the kept
-streamed logits and one chunk's comparison temporaries); a price over this
+model class loads, vision tower included, plus the cache,
+one chunk read back from the spilled streamed logits and one chunk's
+comparison temporaries); a price over this
 machine's budget is REFUSED before the weights are read (memory.guard),
 never swapped into. There is no --force-memory.
 
@@ -73,11 +85,13 @@ scorer's "validated". Exit 0 on PASS, 1 on FAIL.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import gc
 import hashlib
 import json
 import math
+import os
 import pathlib
 import sys
 from collections.abc import Iterator
@@ -85,6 +99,7 @@ from dataclasses import asdict, dataclass
 
 import mlx.core as mx
 import mlx.utils
+import numpy as np
 
 from vqlab import _layout, config
 from vqlab.core.box import memory
@@ -95,6 +110,7 @@ from vqlab.util.fs import read_json
 from vqlab.util.hashing import sha256_file
 
 RECORDS_SUBDIR = "scorer-validations"   # under vqlab.config.records()
+SPILL_SUBDIR = "validate-scorer-spill"  # under vqlab.config.scratch(); emptied after each length
 HOUSE_CHUNK = 512                       # the chunk every published KL / ppl is scored at
 RULE5_LENGTHS = (2048, 12288)           # short, and the gate's length (F111/F112)
 TOPK = 64                               # the top-k a teacher cache stores, kl-ladder reads
@@ -230,12 +246,49 @@ class Comparison:
 
 
 def compare_chunks(row: list[int], reference: Iterator[mx.array],
-                   streamed: mx.array) -> LengthResult:
-    """Each reference chunk against the streamed logits at its positions."""
+                   streamed: mx.array | np.ndarray) -> LengthResult:
+    """Each reference chunk against the streamed logits at its positions
+    (an mx array, or a spilled memory map read one slice at a time)."""
     cmp = Comparison(row)
     for part in reference:
-        cmp.add(part, streamed[cmp.pos:cmp.pos + part.shape[0]])
+        got = streamed[cmp.pos:cmp.pos + part.shape[0]]
+        cmp.add(part, mx.array(got) if isinstance(got, np.ndarray) else got)
     return cmp.result()
+
+
+def spill_path(model_type: str, tokens: int) -> pathlib.Path:
+    """Where one length's streamed logits are spilled (per process, so two
+    runs never share a file)."""
+    return config.scratch() / SPILL_SUBDIR / f"{model_type}-{tokens}-{os.getpid()}.npy"
+
+
+def require_spill_room(tokens: int, vocab: int) -> None:
+    """Refuse before any weights are read when scratch cannot hold the
+    longest length's spilled fp32 [tokens, vocab] logits."""
+    config.require_free(config.scratch(), mem_estimate.logits_bytes(tokens, vocab),
+                        "validate-scorer streamed-logits spill")
+
+
+@contextlib.contextmanager
+def spill_logits(logits: mx.array, path: pathlib.Path,
+                 chunk: int) -> Iterator[np.ndarray]:
+    """Write fp32 [S, V] `logits` to `path` `chunk` rows at a time and
+    yield it memory-mapped read-only; the file is removed on exit, an
+    exception included. The caller drops `logits` once inside, so only the
+    map (paged by the OS) is held while the reference runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32,
+                                        shape=tuple(logits.shape))
+        for s in range(0, logits.shape[0], chunk):
+            out[s:s + chunk] = np.array(logits[s:s + chunk].astype(mx.float32))
+        out.flush()
+        del out
+        print(f"[validate-scorer] streamed logits spilled to {path} "
+              f"({path.stat().st_size / 2**30:.2f} GiB)", flush=True)
+        yield np.load(path, mmap_mode="r")
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def ids_sha256(ids: list[int]) -> str:
@@ -253,8 +306,9 @@ def param_bytes(model) -> int:
 def validation_need(model_dir: pathlib.Path, loaded: int, longest: int, chunk: int) -> int:
     """The larger of the two phases at the longest length: the streamed walk
     (stream_score.memory_need) and the resident reference (`loaded`
-    parameter bytes, the cache, the streamed logits kept for the comparison,
-    one chunk's forward transients (its bf16 logits and MLP activations,
+    parameter bytes, the cache, one chunk read back from the spilled
+    streamed logits (spill_logits: the whole [S, V] is on scratch, not in
+    RAM), one chunk's forward transients (its bf16 logits and MLP activations,
     mem_estimate.FORWARD_MLP_COPIES of mlp_width) and its float32 and
     float64 comparison copies)."""
     cfg = read_json(model_dir / "config.json")
@@ -264,7 +318,7 @@ def validation_need(model_dir: pathlib.Path, loaded: int, longest: int, chunk: i
                + mem_estimate.FORWARD_MLP_COPIES * c * mem_estimate.mlp_width(cfg)
                * mem_estimate.BF16_BYTES)
     resident = (loaded + mem_estimate.cache_bytes(cfg, 1, longest)
-                + mem_estimate.logits_bytes(longest, vocab) + forward
+                + mem_estimate.logits_bytes(c, vocab) + forward
                 + mem_estimate.logits_bytes(c, vocab, copies=COMPARE_F32_COPIES)
                 + mem_estimate.logits_bytes(c, vocab, dtype_bytes=8, copies=COMPARE_F64_COPIES))
     return max(stream_score.memory_need(model_dir, longest), resident)
@@ -314,20 +368,24 @@ def validate(a: argparse.Namespace) -> dict:
     del model
     mem = stream_score.guard_memory(a, validation_need(mp, loaded, max(rows), a.chunk),
                                     "this scorer validation")
+    require_spill_room(max(rows), stream_score.runtime_load.vocab_size(
+        read_json(mp / "config.json")))
     results, build = [], None
     for n, row in rows.items():
         model, _ = stream_score.load_model(a, mp, entry)
         (streamed,) = stream_score.row_logits_of(entry, model, [row], a)
         mx.eval(streamed)
         del model
-        _release()
-        model, _ = stream_score.load_model(a, mp, entry)
-        mx.eval(model.parameters())                  # resident, as the runtime holds it
-        if build is None:
-            build = numerics.build(mt, family=entry["family"], model=model,
-                                   variant=variant_for(mt))
-        res = compare_chunks(row, chunked_logits(entry, model, row, a.chunk), streamed)
-        del model, streamed
+        with spill_logits(streamed, spill_path(mt, n), a.chunk) as spilled:
+            del streamed
+            _release()
+            model, _ = stream_score.load_model(a, mp, entry)
+            mx.eval(model.parameters())              # resident, as the runtime holds it
+            if build is None:
+                build = numerics.build(mt, family=entry["family"], model=model,
+                                       variant=variant_for(mt))
+            res = compare_chunks(row, chunked_logits(entry, model, row, a.chunk), spilled)
+            del model, spilled
         _release()
         print(f"[validate-scorer] {mt} {n} tokens: |dNLL| "
               f"{abs(res.mean_nll_streamed - res.mean_nll_reference):.3g} mean KL "
@@ -350,6 +408,7 @@ def validate(a: argparse.Namespace) -> dict:
             "validated_in_scorers": bool(entry.get("validated")),
             "corpus": a.corpus, "corpus_sha256": sha256_file(_layout.corpus(a.corpus)),
             "chunk": a.chunk, "lazy_over_gb": a.lazy_over_gb,
+            "streamed_logits": "spilled",
             "cpu_stream_load": bool(entry.get("cpu_stream_load", False)),
             "argv": list(a.argv),
             "lengths": [r.record() for r in results],
