@@ -137,9 +137,9 @@ def setup_qwen4_exp(model, ids, _args, passes: int) -> Arm:
 
 
 def setup_glm5_next(model, ids, _args, passes: int) -> Arm:
-    """Mirrors stream_score.score_glm5_next (NOT rule-5 validated: its
-    2026-08-29 bitwise run was a tiny model at 33 tokens, before the chunking
-    fix, F113; a `vqlab score validate-scorer` run is owed): masks on
+    """Mirrors stream_score.score_glm5_next (rule 5 passed 2026-11-14 on a
+    real build, exact at 2048 and 12288; that run tested the scorer's chunked
+    walk, this probe walks each layer whole): masks on
     pre-broadcast h, hc_mult broadcast + contiguous,
     per-layer is_linear mask dispatch, layer(x, mask, cache). The hc mean /
     final norm / head are irrelevant here — the probe compares hidden

@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from vqlab import family
 from vqlab.agents import onboard
 
 
@@ -11,7 +12,9 @@ def _ctx(arch: dict) -> dict:
     return {"profile": {"arch": arch}}
 
 
-def test_the_scorer_is_matched_on_model_type_or_text_model_type():
+def test_the_scorer_is_matched_on_model_type_or_text_model_type(monkeypatch):
+    # glm5_next passed rule 5; mark it unvalidated here to test the text_model_type match
+    monkeypatch.setitem(family.CORE_SCORER_VALIDATED, "glm5_next", False)
     assert onboard.unvalidated_scorer(_ctx({"model_type": "deepseek_v4"})) == "deepseek_v4"
     assert onboard.unvalidated_scorer(
         _ctx({"model_type": "glm5v", "text_model_type": "glm5_next"})) == "glm5_next"

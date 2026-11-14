@@ -249,17 +249,18 @@ def score_qwen4_exp(model, rows: list[list[int]], args) -> Iterator[mx.array]:
 
 
 def score_glm5_next(model, rows: list[list[int]], args) -> Iterator[mx.array]:
-    """GLM-5.3-Flash streamed scorer. RULE-5 RUN IS STALE — see F113.
+    """GLM-5.3-Flash streamed scorer.
 
-    The 2026-08-29 validation below was run on the UNCHUNKED version at 33
-    tokens, where chunking cannot matter. The qwen4_exp twin carried the same
-    structure and was wrong by 0.03 at 2048 and catastrophically above 8192
-    (F112); this function has now been given the same fix (per-layer cache
-    across --chunk blocks, chunked head projection) but has NOT been re-run
-    against a direct forward. Re-validate before any GLM number from it enters
-    a ladder or a card: `vqlab score validate-scorer --model <a GLM-5.3-Flash
-    build that fits resident>` (score/validate_scorer.py) is that run.
-
+    VALIDATED 2026-11-14 by `vqlab score validate-scorer` (rule
+    5) on a real GLM-5.3-Flash build (VQ-2.7 experts on a 4-bit affine
+    skeleton, 313.3B weights, resident on a 128 GB box): prose, chunk 512,
+    2048 tokens ppl 2.489435 = 2.489435 and 12288 tokens 2.666280 =
+    2.666280, every logit EXACT (|dNLL|, KL and top-64 deltas all 0);
+    knurlogic 0.1.8, mlx 0.32.3; record
+    scorer-validations/glm5_next-20261114T011921+0000.json under the
+    records root.
+    The 2026-08-29 validation below predates the chunking fix (F113) and is
+    kept as history only.
 
     Written 2026-08-29; LINE-VERIFIED the same day against the installed
     release (mlx-vlm 0.6.17, venv glm5vlm) — every step below mirrors
@@ -463,8 +464,8 @@ SCORERS = {
     # one row exactly as the one-row scorer before it (tests/test_stream_score).
     "qwen4_exp": {"fn": score_qwen4_exp, "family": "qwen4_exp",
                   "validated": CORE_SCORER_VALIDATED["qwen4_exp"], "multi_row": True},
-    # F113: the 2026-08-29 rule-5 run predates the chunking fix and was done
-    # at 33 tokens, where chunking cannot matter. Re-validate before trusting.
+    # Rule 5 PASSED 2026-11-14 (validate-scorer, exact at 2048 and 12288;
+    # see score_glm5_next's docstring for the record). F113's stale run is history.
     # multi_row: a tiny random glm5_next (KDA and DSA layers, the indexer
     # selecting past its budget, hc 4) scores each row identically in one
     # pass and alone, and one row exactly as the model's own chunked forward

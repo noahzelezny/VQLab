@@ -176,7 +176,7 @@ def variant_for(model_type: str):
 # validate-scorer`). The ONE home of that bit: SCORERS reads it, and so do
 # layers below score (plan's recipe compiler) that must not import score.
 # The evidence for each value is the comment on its SCORERS entry.
-CORE_SCORER_VALIDATED = {"qwen4_exp": True, "glm5_next": False,
+CORE_SCORER_VALIDATED = {"qwen4_exp": True, "glm5_next": True,
                          "qwen3_5_moe": True, "qwen3_5": True}
 
 
