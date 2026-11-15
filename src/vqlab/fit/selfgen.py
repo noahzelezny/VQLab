@@ -430,13 +430,15 @@ def request_seed(seed: int, prompt_id: str) -> int:
 
 def served_answer(endpoint: str, served: str, tok, row: dict, how: Sampling) -> dict:
     """One conversation answered by a served model (Knurlogic's
-    /v1/chat/completions, thinking at `how.effort`): the prompt rendered here
+    /v1/chat/completions, thinking at `how.effort`, its loop guard on so a
+    repeating think block is nudged rather than run to the cap): the prompt rendered here
     with the artifact's own template and the thinking switch the server
     reports it applied, plus the completion's token ids from logprobs
     (thinking, a forced think-end and the end token included)."""
     from vqlab.core.box import knurlogic_client as kc
     doc = {"model": served, "messages": row["messages"], "max_tokens": how.max_tokens,
-           **how.request_fields(), "logprobs": True, "reasoning_effort": how.effort}
+           **how.request_fields(), "logprobs": True, "reasoning_effort": how.effort,
+           "reasoning_loop": True}
     if how.seed >= 0:
         doc["seed"] = request_seed(how.seed, row["id"])
     resp = kc.post(endpoint, doc, timeout=ANSWER_TIMEOUT_S, headers=NO_CACHE_KEEP)

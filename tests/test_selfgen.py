@@ -113,6 +113,7 @@ def test_served_answer_is_rendered_prompt_plus_completion_ids(monkeypatch):
     assert rec["prompt_tokens"] == 2 and rec["answer"] == "7 8"
     assert rec["messages"] == []
     assert sent["doc"]["reasoning_effort"] == "auto" and sent["doc"]["logprobs"] is True
+    assert sent["doc"]["reasoning_loop"] is True
     assert sent["doc"]["seed"] == selfgen.request_seed(1234, "q")
     assert sent["headers"] == selfgen.NO_CACHE_KEEP
 
