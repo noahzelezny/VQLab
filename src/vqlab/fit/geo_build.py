@@ -71,6 +71,7 @@ from vqlab.core.artifacts import codepack
 from vqlab.family.registry import FAMILY, dense_families, dense_fitter_names
 from vqlab.records import provenance
 from vqlab.fit.recipe import fitter_recipe, recipe_diff, recipe_matches
+from vqlab.core.source import expert_src
 from vqlab.core.source import fit_store as fitstore
 from vqlab.util.log import make_log
 # Packing is the shipped runtime's (runtime/vq_pack.py): one packer.
@@ -169,6 +170,20 @@ def store_name(module: str, family: str) -> str:
     return store_names(module, family)[-1]
 
 
+def experts_out_mismatch(module: str, a_index: dict, codes_shape) -> str | None:
+    """Why a fit's codes cannot stand in for the shipped module, or None.
+    The shipped (experts, out) is read off its codes, or off its weight when
+    it shipped affine (the restore case); a fit with another expert count or
+    OUT is a different tensor, refused whether it came from the store or was
+    just fitted."""
+    shipped = a_index.get(module + ".codes") or a_index.get(module + ".weight")
+    if shipped is None:
+        return "no shipped codes or weight to compare"
+    want_eo = fitstore.experts_out(shipped[1]["shape"])
+    got_eo = fitstore.experts_out(codes_shape)
+    return None if got_eo == want_eo else f"codes {got_eo} != shipped {want_eo}"
+
+
 def shipped_in(module: str, cfg: dict, a_index: dict) -> int:
     """IN of `module` as the base artifact ships it: its VQ entry's `in`, else
     (a module shipped affine, the restore case) its affine weight's uint32
@@ -216,29 +231,16 @@ def teacher_weight(teacher: str, index: dict, family: str, name: str) -> mx.arra
     """[E, OUT, IN] fp32 from the bf16 teacher, per the family's key map. A
     dense family's 2-D [OUT, IN] weight comes back as [1, OUT, IN]: the
     layout fit_module and the store's dense fits share."""
-    spec = FAMILY[family]
-    li = name.split("layers.")[1].split(".")[0]
+    li = int(name.split("layers.")[1].split(".")[0])
     proj = name.rsplit(".", 1)[1]
-    src_name, half = spec["proj"][proj]
-    key = spec["src_key"].format(li=li, key=src_name, e=0)
-    if key not in index:                      # some families prefix differently
-        alt = key.replace("model.language_model.", "model.model.")
-        key = alt if alt in index else key
-    # A STREAM BINDS AT OP-CREATION, NOT AT EVAL (quantlab IV.1). The load and
-    # the gate_up half-slice have to be CREATED inside the CPU-stream block or
-    # they stay bound to the GPU stream, and the eval below -- however it is
-    # wrapped -- still pays the read inside a command buffer. That is a
-    # watchdog kill, and it only shows up once the teacher is slow enough to
-    # exceed the timeout: these same reads passed for months with the bf16
-    # teacher on fast storage and died the first time it was read off slow
-    # (spinning) storage (GPU Timeout in teacher_weight, 2026-09-16).
+    # expert_src is the one reader of a family's source keys (every expert,
+    # fused or per-expert 2-D, and the key-prefix fallback). It creates the
+    # reads on the CPU stream: a stream binds at op-creation, not at eval
+    # (quantlab IV.1), and a teacher read paid inside a GPU command buffer is
+    # a watchdog kill on slow storage (GPU Timeout in teacher_weight,
+    # 2026-09-16). The fp32 cast is created on that stream too.
+    W = expert_src.load_expert_stack(teacher, index, FAMILY[family], li, proj)
     with mx.stream(mx.cpu):
-        W = mx.load(os.path.join(teacher, index[key]))[key]
-        if W.ndim == 2:
-            W = W[None]
-        if half is not None:
-            h = W.shape[1] // 2
-            W = W[:, :h, :] if half == 0 else W[:, h:, :]
         W = W.astype(mx.float32)
         mx.eval(W)
     return W
@@ -555,17 +557,12 @@ def main():
             if cb is None or tuple(cb["shape"]) != (geo[n]["k"], geo[n]["dim"]):
                 continue
             codes = h.get(key + ".codes")
-            # a module shipped affine (the restore case) is identified by its
-            # weight, whose leading axes are the same (experts, out)
-            shipped = a_index.get(n + ".codes") or a_index.get(n + ".weight")
-            if codes is None or shipped is None:
+            if codes is None:
                 rejected.append((os.path.basename(f), "no codes to compare"))
                 continue
-            want_eo = fitstore.experts_out(shipped[1]["shape"])
-            got_eo = fitstore.experts_out(codes["shape"])
-            if got_eo != want_eo:
-                rejected.append((os.path.basename(f),
-                                 f"codes {got_eo} != shipped {want_eo}"))
+            why = experts_out_mismatch(n, a_index, codes["shape"])
+            if why:
+                rejected.append((os.path.basename(f), why))
                 continue
             if key == n:
                 shutil.copy(f, dst)
@@ -625,6 +622,11 @@ def main():
         P = a.tail_weight_pow if li >= a.tail_weight_from else 0.0
         cb, codes, scales = fit_module(W, D, K, rng, tail_pow=P, plain=a.plain_lloyd)
         del W
+        # The same identity check a stored fit must pass, before anything is
+        # written or filed: a wrong expert count is never built or stored.
+        why = experts_out_mismatch(n, a_index, codes.shape)
+        if why:
+            raise SystemExit(f"REFUSED: fresh fit of {n}: {why}")
         mx.save_safetensors(part, {n + ".codebook": cb, n + ".codes": codes,
                                    n + ".vq_scales": scales})
         rec = {"origin": "fit", "tool": "geo-build",

@@ -40,10 +40,10 @@ def test_unfused_two_shards(tmp_path):
         for proj in ("gate_proj", "up_proj", "down_proj"):
             T = load_expert_stack(u, wm, fam_u, 0, proj)
             assert T.shape == (E, OUT, IN), proj
-            assert bool(mx.all(T == ref[proj]).item()), proj
+            assert bool(mx.all(ref[proj] == T).item()), proj
         T = load_expert_stack(u, wm, fam_u, 0, "gate_proj", experts=2)
         assert T.shape == (2, OUT, IN)
-        assert bool(mx.all(T == ref["gate_proj"][:2]).item())
+        assert bool(mx.all(ref["gate_proj"][:2] == T).item())
         assert count_experts(fam_u, wm, 0) == E
 
         bad = {k: v for k, v in wm.items() if ".experts.2." not in k}
@@ -81,3 +81,22 @@ def test_dense_2d_gets_expert_axis(tmp_path):
         T = load_expert_stack(tmp_path, {kd2: "model-00001-of-00001.safetensors"},
                               fam_d, 0, "gate_proj")
         assert T.shape == (1, OUT, IN)
+
+
+def test_unfused_prefix_alias(tmp_path):
+    """A checkpoint spelling model.model.* where the registry says
+    model.language_model.* resolves through expert_src (the one home for
+    that fallback), for counting and loading alike."""
+    fam = FAMILY["glm5_next"]
+    with mx.stream(mx.cpu):
+        mx.random.seed(5)
+        key_t, _ = fam["proj"]["down_proj"]
+        ts = [mx.random.normal((IN, OUT)).astype(mx.bfloat16) for _ in range(E)]
+        tensors = {fam["src_key"].format(li=2, key=key_t, e=e)
+                   .replace("model.language_model.", "model.model."): t
+                   for e, t in enumerate(ts)}
+        mx.save_safetensors(str(tmp_path / "s.safetensors"), tensors)
+        wm = dict.fromkeys(tensors, "s.safetensors")
+        assert count_experts(fam, wm, 2) == E
+        T = load_expert_stack(tmp_path, wm, fam, 2, "down_proj")
+        assert T.shape == (E, IN, OUT) and bool(mx.all(mx.stack(ts) == T))

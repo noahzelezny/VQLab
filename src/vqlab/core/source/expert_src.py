@@ -47,13 +47,33 @@ def probe_key(fam: dict, li: int) -> str:
     return fam["src_key"].format(li=li, key=key_t, e=0)
 
 
+# Some checkpoints spell the text-model prefix differently from the family's
+# src_key (model.model.* where the registry says model.language_model.*).
+_PREFIX_ALIASES = (("model.language_model.", "model.model."),)
+
+
+def src_template(fam: dict, src_idx: dict, li: int) -> str:
+    """The family's src_key as this checkpoint spells it: the registry form
+    when the index holds it for layer `li`, else the first prefix alias the
+    index does hold (the one home for that fallback)."""
+    tmpl = fam["src_key"]
+    key_t, _ = fam["proj"]["down_proj"]
+    if tmpl.format(li=li, key=key_t, e=0) in src_idx:
+        return tmpl
+    for old, new in _PREFIX_ALIASES:
+        alt = tmpl.replace(old, new)
+        if alt != tmpl and alt.format(li=li, key=key_t, e=0) in src_idx:
+            return alt
+    return tmpl
+
+
 def count_experts(fam: dict, src_idx: dict, li: int) -> int:
     """Number of experts on one layer, discovered from the index — never
     trusted from a config (the config and the checkpoint can disagree; the
     index describes the bytes we will actually read)."""
     key_t, _ = fam["proj"]["down_proj"]
     sentinel = "EXPERTIDX"                      # survives re.escape verbatim
-    pat = re.escape(fam["src_key"].format(li=li, key=key_t, e=sentinel)
+    pat = re.escape(src_template(fam, src_idx, li).format(li=li, key=key_t, e=sentinel)
                     ).replace(sentinel, r"(\d+)")
     es = {int(m.group(1)) for k in src_idx if (m := re.fullmatch(pat, k))}
     if not es:
@@ -108,6 +128,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
     """
     src_dir = pathlib.Path(src_dir)
     key_t, half = fam["proj"][proj]
+    tmpl = src_template(fam, src_idx, li)
 
     def _resolve(sh):
         return str(shard_path(sh)) if shard_path else str(src_dir / sh)
@@ -128,7 +149,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
             E = count_experts(fam, src_idx, li)
             if experts is not None:
                 E = min(E, experts)
-            keys = [fam["src_key"].format(li=li, key=key_t, e=e)
+            keys = [tmpl.format(li=li, key=key_t, e=e)
                     for e in range(E)]
             # group by shard so each shard is opened once, but PRESERVE
             # expert order in the stack — order is the routing contract.
@@ -150,7 +171,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
                         per_expert[e] = data[keys[e]]
             T = mx.stack(per_expert)
         else:
-            sk = fam["src_key"].format(li=li, key=key_t)
+            sk = tmpl.format(li=li, key=key_t)
             T = _shard(src_idx[sk])[sk]
             if T.ndim == 2:                     # dense family: E=1
                 T = T[None]
