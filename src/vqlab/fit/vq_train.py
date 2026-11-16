@@ -168,6 +168,7 @@ import re
 import sys
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -913,9 +914,60 @@ def detached(a: mx.array) -> mx.array:
     the value has no inputs, so what made it is freed as soon as it is
     unreferenced. The copy goes through the host (unified memory; a
     bit-exact view, bf16 included)."""
+    return _from_host(*_to_host(a))
+
+
+def _to_host(a: mx.array) -> tuple[np.ndarray, mx.Dtype]:
+    """`a` evaluated, as host bytes (a same-width unsigned view) and its dtype."""
     mx.eval(a)
     bits = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size]
-    return mx.array(np.array(a.view(bits))).view(a.dtype)
+    return np.array(a.view(bits)), a.dtype
+
+
+def _from_host(host: np.ndarray, dtype: mx.Dtype) -> mx.array:
+    """`_to_host`'s bytes as an array again, made in the calling thread."""
+    return mx.array(host).view(dtype)
+
+
+@functools.cache
+def _untraced_worker() -> ThreadPoolExecutor:
+    """The one thread `untraced` runs on, made on first use."""
+    return ThreadPoolExecutor(1, thread_name_prefix="vqlab-untraced")
+
+
+def untraced(fn: Callable[..., mx.array]) -> Callable[..., mx.array]:
+    """fn on its arguments, computed on another thread and returned
+    cut (`detached`): mlx's tracing state is per thread, so there fn runs
+    outside any gradient transform its caller is in and takes the kernels
+    it takes untraced (mx.fast sdpa's fused one). The arguments cross as
+    host bytes and are rebuilt in the worker, in its own default stream
+    (an array made in the caller's stream is refused there: "no
+    Stream(gpu, 1) in current thread"); any other argument is passed as
+    given."""
+    def call(*args: object) -> mx.array:
+        hosts = [_to_host(a) if isinstance(a, mx.array) else a for a in args]
+
+        def run() -> tuple[np.ndarray, mx.Dtype]:
+            return _to_host(fn(*(_from_host(*h) if isinstance(h, tuple) else h
+                                 for h in hosts)))
+        return _from_host(*_untraced_worker().submit(run).result())
+    return call
+
+
+def uncut(a: mx.array) -> mx.array:
+    """`a` as it is: `detached`'s counterpart for a gradient transform that
+    spans one decoder layer (the streamed step's). There an eager cut costs
+    more than it frees: evaluating a tracer pins every upstream intermediate
+    it was traced from, and a value_and_grad whose gradient is never read
+    then runs the layer's whole backward in its forward sweep (Qwen3.8-27B
+    VQ-3.9, a full-attention layer at 16384 tokens: the vjp at 58.7 GiB cut
+    against 12.8 GiB lazy; the CLI's streamed 16384x1 step 85.5 -> 65.7 GiB
+    peak, 738 -> 462 s, loss unchanged; what holds the remaining peak is
+    not yet measured)."""
+    return a
+
+
+Cut = Callable[[mx.array], mx.array]
 
 
 # a backward tile's float32 dW holds at most this many elements (64 MiB):
@@ -1020,13 +1072,16 @@ def _dense_forward(x: mx.array, codebook: mx.array, scales: mx.array, codes: mx.
 
 
 def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
-                    spec: VQSpec, want_dw: bool = False) -> tuple[mx.array, ...]:
+                    spec: VQSpec, want_dw: bool = False, cut: Cut = detached
+                    ) -> tuple[mx.array, ...]:
     """dX, d codebook, d scales of `_dense_forward`, in tiles of output rows:
     each tile decodes its rows of W for dX = dY W and forms its rows of dW
     = dY^T X, reduced at once by `_row_grads`; neither W nor dW exists
     whole. A fifth primal is the vq-offsets, whose gradient is returned
     last. `want_dw` (the vq-latent straight-through) also returns dW
-    itself, float32 [out, in], after everything else."""
+    itself, float32 [out, in], after everything else. Each tile's running
+    sums are `cut` (`detached` under a whole-model transform, `uncut` under
+    one layer's)."""
     x, codebook, scales, codes, *offsets = primals
     off = offsets[0] if offsets else None
     xf = x.reshape(-1, spec.in_d).astype(mx.float32)
@@ -1042,11 +1097,11 @@ def _dense_backward(primals: tuple[mx.array, ...], cotangent: mx.array,
         d_x = d_x + dy[:, rows] @ w.astype(mx.float32)
         dw = dy[:, rows].T @ xf
         ds_t, db_t, d_cb = _row_grads(dw, c, codebook, scales[rows], spec, d_cb)
-        d_x, d_cb, ds_t, db_t = map(detached, (d_x, d_cb, ds_t, db_t))
+        d_x, d_cb, ds_t, db_t = map(cut, (d_x, d_cb, ds_t, db_t))
         d_s.append(ds_t)
         d_b.append(db_t)
         if want_dw:
-            d_w.append(detached(dw))
+            d_w.append(cut(dw))
     grads = (d_x.astype(x.dtype).reshape(x.shape), d_cb.astype(codebook.dtype),
              mx.concatenate(d_s).astype(scales.dtype), mx.zeros_like(codes))
     if off is not None:
@@ -1096,14 +1151,23 @@ def _latent_call(self, x: mx.array) -> mx.array:
     return fn(x, self.codebook, self.vq_scales, getattr(self, _CODES), self[LATENT])
 
 
-def dense_graph_call(self, x: mx.array) -> mx.array:
-    """VQLinear in train mode: `_dense_forward` with the tiled backward."""
+def dense_graph_call(self, x: mx.array, cut: Cut = detached) -> mx.array:
+    """VQLinear in train mode: `_dense_forward` with the tiled backward, its
+    forward value and backward tiles `cut` (`uncut` for a one-layer
+    transform, `layer_graph_calls`). A vq-latent module keeps the eager
+    cut either way, as do the switch, skip-zero and staged calls: the same
+    pattern, not yet measured under a one-layer transform."""
     if LATENT in self:
         return _latent_call(self, x)
     spec = _vq_spec(self, self.group_size)
-    fn = mx.custom_function(lambda *a: detached(_dense_forward(*a[:4], spec, *a[4:])))
-    fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec))
+    fn = mx.custom_function(lambda *a: cut(_dense_forward(*a[:4], spec, *a[4:])))
+    fn.vjp(lambda primals, cot, _out: _dense_backward(primals, cot, spec, cut=cut))
     return fn(x, self.codebook, self.vq_scales, self.codes, *_offsets(self))
+
+
+def layer_dense_graph_call(self, x: mx.array) -> mx.array:
+    """`dense_graph_call` with no eager cut: a one-layer transform's."""
+    return dense_graph_call(self, x, cut=uncut)
 
 
 def _compute_dtype() -> mx.Dtype:
@@ -1733,8 +1797,15 @@ def code_record(total: int, vs_base: int, vs_prev: int) -> dict:
             "changed_vs_prev": vs_prev / max(total, 1)}
 
 
-GRAPH_CALLS = {"VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call,
-               STAGED_SWITCH: staged_graph_call}
+GRAPH_CALLS: dict[str, Callable] = {
+    "VQLinear": dense_graph_call, "VQSwitchLinear": switch_graph_call,
+    STAGED_SWITCH: staged_graph_call}
+
+
+def layer_graph_calls(layer_vjp: bool) -> dict[str, Callable]:
+    """The graph calls for a transform over the whole model (GRAPH_CALLS) or
+    over one layer (`layer_vjp`: the dense call uncut, `uncut`)."""
+    return {**GRAPH_CALLS, "VQLinear": layer_dense_graph_call} if layer_vjp else GRAPH_CALLS
 
 
 def _refuse(name: str):
@@ -1952,8 +2023,9 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0) -> list
     kernel by the same (a caller that runs it in training mode, glm5_next's
     gated_delta_update without use_kernel=not training, then differentiates
     through the chunked recurrence), its decay gates valued off the tracer
-    (RECURRENCE_GATES), with `attn_chunk` full attention by its
-    query-chunked form, mlx-lm's routed-expert sort by its deterministic
+    (RECURRENCE_GATES), full attention valued by the runtime's fused call
+    (`runtime_attention`; differentiated in query chunks of `attn_chunk`
+    when set), mlx-lm's routed-expert sort by its deterministic
     form (`deterministic_gather_sort`), and, as a TEMPORARY measure, the
     `mx` of each model class module whose code reads an index op of
     mlx.core by IndexStoppedMx (knurlogic 0.1.8's qwen4_exp takes its top-k
@@ -1979,9 +2051,8 @@ def _graph_swaps(model: nn.Module, attn_chunk: int, scan_chunk: int = 0) -> list
                 if callable(g.get(RECURRENCE_KERNEL)) and callable(g.get(RECURRENCE_OPS[0]))]
     out += [(g, name, lambda f: kernel_valued(f, f), None)
             for g, _ in scope for name in RECURRENCE_GATES if callable(g.get(name))]
-    if attn_chunk:
-        out += [(g, ATTENTION_ENTRY, lambda f: chunked_attention(f, attn_chunk), None)
-                for g in _attention_namespaces(model)]
+    out += [(g, ATTENTION_ENTRY, lambda f: runtime_attention(f, attn_chunk), None)
+            for g in _attention_namespaces(model)]
     arch = class_globals(model_classes(model))
     out += [(g, GATHER_SORT, lambda _f: deterministic_gather_sort, None)
             for g in arch if callable(g.get(GATHER_SORT))]
@@ -2114,6 +2185,30 @@ def chunked_attention(sdpa: Callable[..., mx.array], chunk: int) -> Callable[...
             m = _chunk_mask(mask, prefix + p if causal else p, c, t)
             return sdpa(q, *kv, None, scale=scale, mask=m)
         return bounded_chunks(attend, queries, [keys, values], chunk, axis=2)
+    return call
+
+
+def runtime_attention(sdpa: Callable[..., mx.array], chunk: int = 0
+                      ) -> Callable[..., mx.array]:
+    """`sdpa` (mlx-lm's scaled_dot_product_attention) valued as the runtime
+    values it, differentiated through its traced form (`kernel_valued`).
+    mx.fast sdpa takes a fused kernel outside a gradient transform (above
+    ~1536 queries at head_dim 256) and an unfused fallback inside one;
+    against a float64 reference the fused value sits at the bf16 floor and
+    the fallback is 3-5x worse (Qwen3.8-27B VQ-3.9, L3), enough that parity
+    at 2048 tokens failed at max |diff| 8.5. So the forward value is the
+    whole call computed `untraced`, and the gradient is the fallback's
+    (`chunked_attention`'s with `chunk`): parity there became exact. Sinks
+    and a quantized cache go to the differentiable form unchanged."""
+    grad = chunked_attention(sdpa, chunk) if chunk else sdpa
+
+    def call(queries, keys, values, cache, scale, mask, sinks=None):
+        if sinks is not None or hasattr(cache, "bits"):
+            return grad(queries, keys, values, cache, scale=scale, mask=mask, sinks=sinks)
+        return kernel_valued(
+            untraced(lambda q, k, v, m: sdpa(q, k, v, None, scale=scale, mask=m)),
+            lambda q, k, v, m: grad(q, k, v, None, scale=scale, mask=m)
+        )(queries, keys, values, mask)
     return call
 
 
@@ -2319,13 +2414,15 @@ def _eager(cls: type) -> Callable:
 
 @contextlib.contextmanager
 def train_graph(model: nn.Module, checkpoint_layers: bool = True,
-                attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0) -> Iterator[None]:
+                attn_chunk: int = 0, scan_chunk: int = 0, mlp_chunk: int = 0,
+                layer_vjp: bool = False) -> Iterator[None]:
     """While open: the model is in training mode (mlx-lm's switch off its
     non-differentiable kernels), linear attention's per-token ops scan runs
     the chunked recurrence instead, valued by the runtime's Metal scan on
     the GPU (`chunked_scan`; over segments of `scan_chunk`
-    positions when set, `segmented_scan`), full attention runs over query chunks of
-    `attn_chunk` when set (`chunked_attention`), each layer's MLP / MoE
+    positions when set, `segmented_scan`), full attention takes the runtime's
+    fused value and the traced call's gradient (`runtime_attention`; over
+    query chunks of `attn_chunk` when set, `chunked_attention`), each layer's MLP / MoE
     block over position chunks of `mlp_chunk` when set (`chunked_mlp`),
     the VQ classes run their
     graph calls, every fused
@@ -2338,11 +2435,16 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
     vqlab.runtime. Not re-entrant: a nested block on the same model would
     wrap the graph calls twice, so it is refused. Blocks on two models of
     one arch share its swaps (`_hold`): the first makes them, the last
-    restores them, and one under other chunking is refused."""
+    restores them, and one under other chunking is refused. `layer_vjp`:
+    the gradient transform spans one decoder layer (the streamed step), so
+    the dense VQ calls make no eager cut (`layer_graph_calls`); it is part
+    of the swap config, so two models' opens under different settings are
+    refused too."""
     if id(model) in _OPEN:
         raise DistillError("train_graph is already open on this model")
     classes = model_classes(model, is_vq_module)
-    config = (checkpoint_layers, attn_chunk, scan_chunk, mlp_chunk)
+    config = (checkpoint_layers, attn_chunk, scan_chunk, mlp_chunk, layer_vjp)
+    calls = layer_graph_calls(layer_vjp)
     held: list[tuple[int, str]] = []
     was_training = model.training
     _OPEN.add(id(model))
@@ -2360,7 +2462,7 @@ def train_graph(model: nn.Module, checkpoint_layers: bool = True,
             take(g, name, swap, tag)
         model.train(True)
         for cls in classes:
-            take(cls, "__call__", lambda _f, c=cls: GRAPH_CALLS[c.__name__])
+            take(cls, "__call__", lambda _f, c=cls: calls[c.__name__])
         mlps = _mlp_classes(model) if mlp_chunk else []
         if mlp_chunk and not mlps:
             raise DistillError("--mlp-chunk: no decoder layer has an `mlp` block to chunk")

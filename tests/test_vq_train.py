@@ -2,6 +2,7 @@
 the fused-kernel guard (the checks themselves are the selftest's) and the
 chunked gated-delta scan training routes linear attention through."""
 import importlib
+import threading
 
 import mlx.core as mx
 import numpy as np
@@ -1161,8 +1162,10 @@ def test_train_graph_chunks_every_full_attention_namespace_and_restores_it():
         assert all(g[vq_train.ATTENTION_ENTRY] is not f for g, f in zip(spaces, before,
                                                                          strict=True))
     assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
-    with vq_train.train_graph(model):
-        assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
+    with vq_train.train_graph(model):       # valued by the runtime's call, unchunked
+        assert all(g[vq_train.ATTENTION_ENTRY] is not f for g, f in zip(spaces, before,
+                                                                         strict=True))
+    assert [g[vq_train.ATTENTION_ENTRY] for g in spaces] == before
 
 
 @pytest.mark.parametrize("segment", [64, 100, 129])
@@ -2039,3 +2042,95 @@ def test_hold_refuses_a_double_swap_and_another_kernel_on_a_shared_name():
     assert ns["f"] == "wrapped"
     vq_train._release(key, 2)
     assert ns["f"] == "orig" and key not in vq_train._HELD
+
+
+def test_the_layer_cut_keeps_the_eager_cuts_values_and_gradients(monkeypatch):
+    """A one-layer transform's dense call (`layer_dense_graph_call`, no
+    eager cut) computes the eager call's forward and gradients: dX and the
+    scales bitwise, the codebook to its scatter-add's summation order."""
+    monkeypatch.setattr(vq_train, "TILE_ELEMS", 3 * 128)
+    m = _vq_module(False, True)
+    m.codebook = m.codebook.astype(mx.float32)
+    rng = np.random.default_rng(5)
+    x = mx.array(rng.standard_normal((5, 128)).astype(np.float32))
+    r = mx.array(rng.standard_normal((5, 8)).astype(np.float32))
+    eager = _graph_grads(m, vq_train.dense_graph_call, (x,), r, plain=False)
+    lazy = _graph_grads(m, vq_train.layer_dense_graph_call, (x,), r, plain=False)
+    assert mx.array_equal(eager[0], lazy[0])
+    (gx, gcb, gs), (lx, lcb, ls) = eager[1], lazy[1]
+    assert np.array_equal(gx, lx) and np.array_equal(gs, ls)
+    assert np.abs(gcb - lcb).max() <= 1e-5 * np.abs(gcb).max()
+
+
+def test_train_graph_refuses_two_models_sharing_swaps_under_other_layer_cuts():
+    """`layer_vjp` is part of the swap config: a second model of the arch
+    opened under the other setting would be served the first's calls."""
+    a, b = sm.tiny_hybrid_moe_lm(), sm.tiny_hybrid_moe_lm()
+    with vq_train.train_graph(a, checkpoint_layers=False):
+        refused = vq_train.train_graph(b, checkpoint_layers=False, layer_vjp=True)
+        with pytest.raises(vq_train.DistillError, match="another model sharing"), refused:
+            pass
+        with vq_train.train_graph(b, checkpoint_layers=False):
+            pass
+    assert vq_train.layer_graph_calls(False) is vq_train.GRAPH_CALLS
+    assert vq_train.layer_graph_calls(True)["VQLinear"] is vq_train.layer_dense_graph_call
+
+
+def test_untraced_runs_on_another_thread_outside_the_transform():
+    """`untraced` computes fn where no gradient transform is open (another
+    thread; mlx's tracing state is per thread) and returns its value bit for
+    bit, non-array arguments passed as given. On the CPU test device the
+    fused-kernel threshold mx.fast sdpa has on the GPU is not reachable, so
+    this pins the mechanics; the real-artifact parity pins the kernel."""
+    seen = []
+
+    def fn(a, label):
+        seen.append((threading.current_thread() is threading.main_thread(), label))
+        return a * 2
+    a = mx.arange(6, dtype=mx.bfloat16).reshape(2, 3)
+    got = mx.value_and_grad(lambda a: mx.sum(vq_train.kernel_valued(
+        vq_train.untraced(fn), lambda a, _l: a * 2)(a, "x")))(a)
+    assert seen == [(False, "x")]
+    assert got[0].item() == 30.0 and mx.array_equal(got[1], mx.full((2, 3), 2.0))
+    assert vq_train.untraced(fn)(a, "y").dtype == mx.bfloat16
+
+
+@pytest.mark.parametrize("chunk", [0, 8])
+def test_runtime_attention_takes_the_untraced_value_and_the_fallbacks_gradient(chunk):
+    """The forward value is the whole call made outside any transform, bit
+    for bit, under value_and_grad too; the gradient is the traced call's
+    (the chunked one's with `chunk`)."""
+    mx.random.seed(6)
+    q = mx.random.normal((1, 4, 21, 8)).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, 21, 8)).astype(mx.bfloat16) for _ in range(2))
+    f = vq_train.runtime_attention(_sdpa, chunk)
+    grad = vq_train.chunked_attention(_sdpa, chunk) if chunk else _sdpa
+    want = _sdpa(q, k, v, None, 0.3, "causal")
+    seen = []
+
+    def loss(fn, q, k, v):
+        out = fn(q, k, v, None, 0.3, "causal")
+        seen.append(out)
+        return mx.sum(out.astype(mx.float32) ** 2)
+    _, got = mx.value_and_grad(lambda *a: loss(f, *a), argnums=(0, 1, 2))(q, k, v)
+    assert mx.array_equal(seen[-1], want)
+    assert mx.array_equal(f(q, k, v, None, 0.3, "causal"), want)
+    _, ref = mx.value_and_grad(lambda *a: loss(grad, *a), argnums=(0, 1, 2))(q, k, v)
+    for a, b in zip(got, ref, strict=True):
+        assert mx.array_equal(a, b)
+
+
+def test_runtime_attention_leaves_sinks_and_quantized_caches_to_the_differentiable_call():
+    calls = []
+
+    def sdpa(*a, **k):
+        calls.append(k)
+        return mx.zeros((1, 1, 4, 2))
+    f = vq_train.runtime_attention(sdpa)
+    q = mx.zeros((1, 1, 4, 2))
+
+    class Quant:
+        bits = 8
+    f(q, q, q, None, scale=1.0, mask=None, sinks=mx.zeros(1))
+    f(q, q, q, Quant(), scale=1.0, mask=None)
+    assert [c["sinks"] is not None for c in calls] == [True, False]
