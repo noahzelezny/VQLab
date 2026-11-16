@@ -41,9 +41,18 @@ def is_unfused(fam: dict) -> bool:
     return "{e}" in fam["src_key"]
 
 
+def _probe_proj(fam: dict) -> str:
+    """The projection key a layout's existence checks probe: down_proj, or
+    the only projection of a one-projection layout (a fused stack read by
+    module name, vq_train.teacher_experts)."""
+    proj = fam["proj"]
+    key_t, _ = proj["down_proj"] if "down_proj" in proj else next(iter(proj.values()))
+    return key_t
+
+
 def probe_key(fam: dict, li: int) -> str:
     """A representative source key for existence checks (expert 0)."""
-    key_t, _ = fam["proj"]["down_proj"]
+    key_t = _probe_proj(fam)
     return fam["src_key"].format(li=li, key=key_t, e=0)
 
 
@@ -57,7 +66,7 @@ def src_template(fam: dict, src_idx: dict, li: int) -> str:
     when the index holds it for layer `li`, else the first prefix alias the
     index does hold (the one home for that fallback)."""
     tmpl = fam["src_key"]
-    key_t, _ = fam["proj"]["down_proj"]
+    key_t = _probe_proj(fam)
     if tmpl.format(li=li, key=key_t, e=0) in src_idx:
         return tmpl
     for old, new in _PREFIX_ALIASES:
@@ -71,7 +80,7 @@ def count_experts(fam: dict, src_idx: dict, li: int) -> int:
     """Number of experts on one layer, discovered from the index — never
     trusted from a config (the config and the checkpoint can disagree; the
     index describes the bytes we will actually read)."""
-    key_t, _ = fam["proj"]["down_proj"]
+    key_t = _probe_proj(fam)
     sentinel = "EXPERTIDX"                      # survives re.escape verbatim
     pat = re.escape(src_template(fam, src_idx, li).format(li=li, key=key_t, e=sentinel)
                     ).replace(sentinel, r"(\d+)")
