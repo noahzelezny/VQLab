@@ -758,6 +758,18 @@ def dearest_shape(shapes: Sequence[tuple[int, int]]) -> tuple[int, int]:
     return max(shapes, key=lambda s: s[0])
 
 
+def capped_by_dearest(estimates: Sequence[int], shapes: Sequence[tuple[int, int]],
+                      dearest: tuple[int, int]) -> list[int]:
+    """A streamed run's per-shape step estimates (aligned with `shapes`),
+    each capped by the `dearest` shape's when that one is MEASURED: one row
+    is in flight at a time and no row is longer than the dearest's, so a
+    shorter bucket's step cannot outgrow it, while its seeds overprice
+    (Qwen3.8-27B VQ-3.9 at 8192: 92.3 GiB seeded against 42.9 measured,
+    which refused a 16384 run whose measured 62.8 GiB fit)."""
+    top = estimates[list(shapes).index(dearest)]
+    return [min(e, top) for e in estimates]
+
+
 def step_batch(targets: Targets | Bucketed, sched: BucketSchedule | None,
                batch_size: int, seed: int, step: int,
                subset: Sequence[np.ndarray] | None = None) -> tuple[Batch, int]:

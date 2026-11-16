@@ -1542,3 +1542,11 @@ def test_pipelined_ranks_agree_on_the_parity_tokens():
     T.parity_gate(student, tokens, 16, 1e-2, 8, lambda *a: None, None, measure,
                   agree=pipeline_train.agreed_tokens(_Link(250)))
     assert seen == [250]                                       # the other rank's larger n
+
+
+def test_a_measured_dearest_shape_caps_the_shorter_buckets():
+    """Streamed, one row in flight: a shorter bucket's seeded estimate is
+    capped by the longest row's measured one; a cheaper one is kept."""
+    shapes = [(2048, 2), (8192, 1), (16384, 1)]
+    est = [30, 92, 69]
+    assert T.capped_by_dearest(est, shapes, (16384, 1)) == [30, 69, 69]
