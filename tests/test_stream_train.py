@@ -259,6 +259,43 @@ def test_export_step_refuses_an_incomplete_page_set(tmp_path, monkeypatch):
     assert S.PageCheckpointer(run).params_at(3) is None
 
 
+def test_disk_without_latents_writes_pages_only_at_checkpoints(tmp_path, monkeypatch):
+    """A latent-free disk run holds its state (DiskPages.hold) and writes
+    every layer's page only at a checkpoint step (ckpt_every 2 of 5: steps
+    2, 4 and the last), leaving only the last one's; it equals the
+    in-memory loop."""
+    fresh, base, tg, canary = _loop_setup(tmp_path)
+    written = []
+    real = S.save_tensors
+
+    def spy(path, tensors):
+        written.append(path.name)
+        return real(path, tensors)
+    monkeypatch.setattr(S, "save_tensors", spy)
+    run = tmp_path / "disk"
+    _train(fresh, base, tg, canary, run, "disk", steps=5)
+    steps = sorted({int(n.split("_s")[1].split(".")[0]) for n in written})
+    assert steps == [2, 4, 5] and len(written) == 3 * 4
+    assert sorted(p.name for p in (run / S.PAGE_DIR).iterdir()) == \
+        [S.page_file(run / S.PAGE_DIR, i, 5).name for i in range(4)]
+    _train(fresh, base, tg, canary, tmp_path / "memory", "", steps=5)
+    assert _equal(_final(tmp_path / "memory"), _final(run))
+
+
+def test_disk_flush_refuses_a_torn_hold(tmp_path):
+    fresh, base, _, _ = _loop_setup(tmp_path)
+    """A held set is flushed whole and at one step, or not at all."""
+    pages = S.DiskPages(fresh(), base, tmp_path / "pages", hold=True)
+    for i in range(3):
+        pages.write(i, 3, ({}, {}, {}))
+    with pytest.raises(DistillError, match="3 of 4 layers held"):
+        pages.flush(3)
+    pages.write(3, 2, ({}, {}, {}))
+    with pytest.raises(DistillError, match="layer 3 holds step 2"):
+        pages.flush(3)
+    assert not list((tmp_path / "pages").glob("*.safetensors"))
+
+
 def test_disk_resume_prunes_pages_of_other_steps(tmp_path):
     fresh, base, tg, canary = _loop_setup(tmp_path)
     run = tmp_path / "run"

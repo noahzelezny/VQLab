@@ -1884,6 +1884,20 @@ def stage_costs(layer_weights: Mapping[int, int], tokens: int, shape: float, ext
 MAX_WRITE_GB = 50.0
 
 
+# Disk mode holds a latent-free run's masters and Adam moments in memory
+# between checkpoints (stream_train.DiskPages.hold) when they total at most
+# this: the 35B's rank-16 LoRA holds ~0.3 GB; a whole-linear run on it would
+# hold ~400 GB and pages every step instead.
+HOLD_MAX_BYTES = 8 * GIB
+
+
+def pages_held(params: int, latent_weights: int) -> bool:
+    """Whether disk mode holds its pages in memory and writes them only at a
+    checkpoint: no latents (their codes must follow every step) and fp32
+    masters plus two Adam moments, 3 x `params` bytes, within HOLD_MAX_BYTES."""
+    return not latent_weights and 3 * params <= HOLD_MAX_BYTES
+
+
 @dataclass(frozen=True)
 class RunSizes:
     """The bytes a run's files are made of (`write_estimate`)."""
@@ -1895,7 +1909,8 @@ class RunSizes:
 
 def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
     """Bytes the run will write: init (once), every checkpoint (disk mode:
-    every layer's page every step, the pages being the checkpoint), every
+    every layer's page every step unless `pages_held`, the pages being
+    the checkpoint), every
     snapshot, best (at most once per canary) and final, latents kept as
     their codes in all but a checkpoint. `per_step_bytes` is the most one
     step writes; `total_bytes` the run. Exports are not counted (their own
@@ -1907,7 +1922,7 @@ def write_estimate(cfg: TrainConfig, sizes: RunSizes) -> dict:
     adam = 2 * sizes.params + (2 * latents if cfg.latent_opt == "adam" else 0)
     ckpt = sizes.params + latents + adam + 2 * sizes.code_count   # c: codes, uint16
     kept = sizes.params + sizes.code_bytes
-    if cfg.stream == "disk":
+    if cfg.stream == "disk" and not pages_held(sizes.params, sizes.latent_weights):
         n_ckpt = cfg.steps
     else:
         n_ckpt = cfg.steps // cfg.ckpt_every + (1 if cfg.steps % cfg.ckpt_every else 0)

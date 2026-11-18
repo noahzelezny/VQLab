@@ -764,9 +764,10 @@ def test_write_guard_refuses_disk_paged_latents_on_the_35b():
 
 
 def test_write_guard_refuses_disk_paged_expert_lora_on_the_35b():
-    """lora-experts at r16 on the 35B is ~1.28 G fp32 adapter params; disk
-    mode rewrites them and their Adam moments every step (~15 GB), so a
-    200-step run is refused under the default budget; resident is not."""
+    """lora-experts at r16 on the 35B is ~1.28 G fp32 adapter params; with
+    their Adam moments a checkpoint is ~15 GB, so disk mode checkpointing
+    every 50 steps of 1000 is refused under the default budget; resident at
+    one checkpoint per 200 steps is not."""
     groups = frozenset({vq_train.Group.LORA_EXPERTS})
     sizes = T.RunSizes(4 * 1_279_500_000, 0, 0, 0)
     disk = T.write_estimate(T.TrainConfig(groups=groups, stream="disk", lora_rank=16), sizes)
@@ -777,6 +778,28 @@ def test_write_guard_refuses_disk_paged_expert_lora_on_the_35b():
                                               ckpt_every=200), sizes)
     T.check_writes(resident, T.MAX_WRITE_GB, False)
 
+
+def test_disk_mode_without_latents_writes_only_at_checkpoints():
+    """Disk mode holds a latent-free run's state in memory (DiskPages.hold):
+    the 35B's attention LoRA over 300 steps checkpoints every 25 steps, 12
+    checkpoints of ~0.3 GB, not 300 (77 GB, refused before the fix)."""
+    groups = frozenset({vq_train.Group.LORA_ATTN})
+    sizes = T.RunSizes(25_000_000, 0, 0, 0)
+    cfg = T.TrainConfig(groups=groups, steps=300, stream="disk", ckpt_every=25)
+    est = T.write_estimate(cfg, sizes)
+    assert est["checkpoints"] == 12
+    T.check_writes(est, T.MAX_WRITE_GB, False)
+
+
+def test_disk_mode_pages_a_large_trained_state_every_step():
+    """A latent-free run whose masters and moments exceed HOLD_MAX_BYTES is
+    not held in memory: it pages every step, and the estimate says so."""
+    big = T.HOLD_MAX_BYTES // 3 + 1
+    assert T.pages_held(T.HOLD_MAX_BYTES // 3, 0)
+    assert not T.pages_held(big, 0) and not T.pages_held(1, 1)
+    cfg = T.TrainConfig(groups=frozenset({vq_train.Group.LORA_ATTN}), steps=300,
+                        stream="disk", ckpt_every=25)
+    assert T.write_estimate(cfg, T.RunSizes(big, 0, 0, 0))["checkpoints"] == 300
 
 def test_write_guard_passes_an_in_memory_run_with_rare_checkpoints():
     """Resident bf16 + sign on the 35B checkpointed once (at the end) and

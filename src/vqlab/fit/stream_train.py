@@ -46,6 +46,12 @@ weights, its trainables' fp32 masters and its Adam moments:
             step s, written at s+1, the step-s pages deleted only after
             state.json commits s+1 (`PageCheckpointer`), so a crash at any
             point resumes from a whole step. The pages ARE the checkpoint.
+            A run with no latents and a small trained state (adapters,
+            scales: `distill_train.pages_held`) holds its masters and Adam
+            in memory instead and writes the pages only at a `--ckpt-every`
+            step (`hold`): paging it
+            every step rewrote ~0.3 GB a step for nothing (the 35B's LoRA
+            run, 77 GB over 300 steps).
 
 CODE SWITCHING (vq-latent). A layer's latents are trainables like any other,
 so they live in its page with their Adam moments; the codes its forward
@@ -112,6 +118,7 @@ from vqlab.fit.distill_train import (
     moved_fraction,
     optimizer_step,
     pack_page,
+    pages_held,
     save_tensors,
     shares,
     split_head_grads,
@@ -204,8 +211,10 @@ class DiskPages:
     resident = False
 
     def __init__(self, model: nn.Module, artifact: Path, root: Path,
-                 cpu_stream: bool = False) -> None:
-        self.root, self.cpu_stream = Path(root), cpu_stream
+                 cpu_stream: bool = False, hold: bool = False) -> None:
+        self.root, self.cpu_stream, self.hold = Path(root), cpu_stream, hold
+        # hold: layer -> (step, state) written since the last flush
+        self.held: dict[int, tuple[int, LayerState]] = {}
         self.layers = decoder_stack(model).layers
         art = Artifact.open(artifact)
         path = decoder_path(model)
@@ -284,6 +293,8 @@ class DiskPages:
         mx.clear_cache()
 
     def read(self, i: int, step: int) -> LayerState | None:
+        if i in self.held and self.held[i][0] == step:
+            return self.held[i][1]
         f = page_file(self.root, i, step)
         if not f.exists():
             return None
@@ -291,7 +302,24 @@ class DiskPages:
         return (*unpack_page(tensors), unpack_codes(tensors))
 
     def write(self, i: int, step: int, state: LayerState) -> None:
-        save_tensors(page_file(self.root, i, step), pack_page(*state))
+        if self.hold:
+            self.held[i] = (step, state)
+        else:
+            save_tensors(page_file(self.root, i, step), pack_page(*state))
+
+    def flush(self, step: int) -> None:
+        """Write every held layer's state at `step` as its page (a no-op
+        unless `hold`); a held state of another step is refused, since it
+        would commit a torn checkpoint, as would a layer missing."""
+        if self.hold and len(self.held) != len(self.layers):
+            raise DistillError(f"{len(self.held)} of {len(self.layers)} layers held at "
+                               f"step {step}: the checkpoint would be torn")
+        for i, (at, _) in sorted(self.held.items()):
+            if at != step:
+                raise DistillError(f"layer {i} holds step {at}, not {step}: "
+                                   f"the checkpoint would be torn")
+        for i, (_, state) in sorted(self.held.items()):
+            save_tensors(page_file(self.root, i, step), pack_page(*state))
 
 
 class Pager:
@@ -684,11 +712,11 @@ def _streamed_canary(pager: Pager, t: Targets, batch_size: int) -> float:
 
 
 class PageCheckpointer:
-    """Disk mode's checkpoint: the pages under run/pages written after every
-    step, committed by state.json (`save` after each step; the superseded
-    step's pages are dropped only then). Opened without a strategy it only
-    reads (`params_at`, for export)."""
-    every_step = True
+    """Disk mode's checkpoint: the pages under run/pages, committed by
+    state.json (`save`; the superseded step's pages are dropped only then).
+    Written after every step, or only at a checkpoint step when the pages
+    are held (`DiskPages.hold`). Opened without a strategy it only reads
+    (`params_at`, for export)."""
     code_log_ahead = 1
     kept_codes = True       # a page has always carried its layer's codes
 
@@ -698,6 +726,9 @@ class PageCheckpointer:
         page_dir = (strategy.cfg.page_dir if strategy is not None else
                     read_json(rec).get("config", {}).get("page_dir", "") if rec.exists() else "")
         self.root = page_root(self.run, page_dir)
+        pages = strategy.pager.pages if strategy is not None else None
+        self.pages = pages if isinstance(pages, DiskPages) else None
+        self.every_step = not (self.pages is not None and self.pages.hold)
 
     def resume(self) -> State:
         """state.json's step; every page of any other step (a torn step past
@@ -708,17 +739,24 @@ class PageCheckpointer:
             raise DistillError(f"{self.run}: state.json is at step {state.step} but a "
                                f"layer's page for it is missing; the run cannot resume, "
                                f"give a new --out")
-        keep = set(pages_at(self.root, state.step))
-        for p in self.root.glob("page_*.safetensors"):
-            if p not in keep:
-                p.unlink()
+        self._drop_pages_but(state.step)
         pager.step = state.step
         return state
 
+    def _drop_pages_but(self, step: int) -> None:
+        """Remove every page file not of `step`."""
+        keep = set(pages_at(self.root, step))
+        for p in self.root.glob("page_*.safetensors"):
+            if p not in keep:
+                p.unlink()
+
     def save(self, state: State) -> None:
+        """Commit `state`: flush held pages, write state.json, then drop
+        every other step's pages."""
+        if self.pages is not None:
+            self.pages.flush(state.step)
         state.write(self.run)
-        for p in pages_at(self.root, state.step - 1):
-            p.unlink()
+        self._drop_pages_but(state.step)
 
     def params_at(self, step: int) -> dict[str, mx.array] | None:
         """Every layer's params at a committed `step`; None when no page of
@@ -751,7 +789,11 @@ def streamed(model: nn.Module, cfg: TrainConfig, run: Path, artifact: Path,
         if cfg.stream == "resident":
             s = Streamed(model, cfg, HeldPages(), init, dtypes, run, latent_start)
             return s, WholeCheckpointer(run, s, cfg.keep_ckpts)
-        pages = DiskPages(model, artifact, page_root(run, cfg.page_dir), cfg.cpu_stream_load)
+        latent = {k for k in dtypes if k.rsplit(".", 1)[-1] == vq_train.LATENT}
+        hold = pages_held(4 * sum(v.size for k, v in init.items() if k not in latent),
+                          len(latent))
+        pages = DiskPages(model, artifact, page_root(run, cfg.page_dir),
+                          cfg.cpu_stream_load, hold)
         pages.verify()
         s = Streamed(model, cfg, pages, init, dtypes, run, latent_start)
         return s, PageCheckpointer(run, s)
