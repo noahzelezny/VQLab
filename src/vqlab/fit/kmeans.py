@@ -15,6 +15,8 @@ so the variants keep their own arithmetic and are named for how they work.
         kmeanspp_init_pooled(X, k, rng)   ++ over a 2^18-row sample
         assign_chunked(X, C)              argmin in K-scaled chunks
         lloyd_weighted(X, C, w, iters, K, rng)  weighted float64 M-step
+        emeans_weighted(X, C, w, epochs, K, rng)  mini-batch EMA update
+                                          (arXiv 2611.09501), same weighting
 
     resident MLX arrays (fit_moe.py, fit_dense_vq.py, fit_ple.py)
         kmeanspp_init_mx(X, k, cap, W)    ++ on a subsample, mx.random draws
@@ -25,7 +27,13 @@ MLX is imported lazily where it is used, so the numpy path runs without it.
 """
 from __future__ import annotations
 
+import logging
+import math
+from enum import StrEnum
+
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 # Rows per chunk in assign_chunked / lloyd_weighted before the K cap.
 CHUNK = 1 << 18
@@ -289,3 +297,124 @@ def assign_mx(X, C, chunk=None):
         outs.append(mx.argmin(d, axis=1).astype(mx.uint32))
         mx.eval(outs[-1])
     return mx.concatenate(outs)
+
+
+# ------------------------------------------- e-means (mini-batch EMA k-means)
+# "e-means: outperforming k-means (in one-tenth the epochs)", arXiv 2611.09501
+# (Meta AI / Oxford, Nov 2026). Values below are the paper's stated settings
+# unless marked as this lab's default; none is measured here yet.
+EMEANS_EPOCHS = 2            # paper: ~1/10 of Lloyd's passes; Lloyd here is 20
+EMEANS_REVIVE_EVERY = 5      # paper: revival check every 5 mini-batches
+EMEANS_REVIVE_FRAC = 0.1     # paper: dead = running count < 10% of the mean
+EMEANS_STEP_FLOOR = 0.1      # paper: cosine schedule ends at 10% of the peak
+# Lab default, unmeasured: ~32 points per centroid per batch keeps a batch's
+# per-cluster count far from zero, floored at 2^14 rows so small K still
+# amortises one GPU dispatch.
+EMEANS_ROWS_PER_CENTROID = 32
+EMEANS_MIN_BATCH = 1 << 14
+
+
+class KMeansMethod(StrEnum):
+    """The centroid update a codebook fit ran; recorded in the fitter recipe
+    (fit/recipe.py `kmeans`) so the fit store never pools one as the other."""
+    LLOYD = "lloyd"
+    EMEANS = "emeans"
+
+
+def emeans_batch(n: int, K: int) -> int:
+    """Default mini-batch rows for n points and K centroids (see
+    EMEANS_ROWS_PER_CENTROID), never more than n."""
+    return min(n, max(EMEANS_MIN_BATCH, EMEANS_ROWS_PER_CENTROID * K))
+
+
+def emeans_peak_step(total_batches: int) -> float:
+    """Default peak EMA step: the running statistics remember ~1/8 of the
+    run at the peak, clipped to [0.05, 1]. Lab default, unmeasured; the
+    paper fits a scaling law in its place."""
+    return float(min(1.0, max(0.05, 8.0 / max(total_batches, 1))))
+
+
+def cosine_step(t: int, total: int, peak: float,
+                floor: float = EMEANS_STEP_FLOOR) -> float:
+    """EMA step at batch t of `total`: cosine from `peak` down to floor*peak."""
+    frac = t / max(total - 1, 1)
+    return peak * (floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * frac)))
+
+
+def _revive(cnt, sums, xb, a, rng):
+    """Split the highest-count clusters into the dead ones (running count <
+    EMEANS_REVIVE_FRAC x the mean), in place. Each dead centroid restarts at a
+    random batch point its donor owns, taking half the donor's count and a
+    matching sum; the donor keeps the other half. Returns how many revived."""
+    dead = np.flatnonzero(cnt < EMEANS_REVIVE_FRAC * cnt.mean())
+    revived = 0
+    for k, donor in zip(dead, np.argsort(-cnt), strict=False):   # the top donors
+        own = np.flatnonzero(a == donor)
+        if cnt[donor] <= 0 or own.size == 0 or donor in dead:
+            continue
+        half = cnt[donor] / 2
+        sums[donor] *= 0.5
+        cnt[donor] = half
+        cnt[k] = half
+        sums[k] = xb[own[rng.integers(own.size)]].astype(np.float64) * half
+        revived += 1
+    return revived
+
+
+def emeans_weighted(Xs: np.ndarray, C, w: np.ndarray, epochs: int, K: int,
+                    rng: np.random.Generator, batch: int | None = None,
+                    peak_step: float | None = None):
+    """e-means: mini-batch k-means with EMA centroids, weighted like
+    lloyd_weighted (centroid = sum(w x) / sum(w)) and with its signature plus
+    the mini-batch knobs, so a caller swaps the update rule and nothing else.
+
+    Per mini-batch (rows shuffled each epoch by `rng`): assign through
+    assign_mx, then EMA each cluster's running weight and weighted sum with a
+    cosine-scheduled step; the centroid is sum / weight. Every
+    EMEANS_REVIVE_EVERY batches dead clusters are split from the heaviest
+    (_revive; the paper's ablation finds this matters most). Finally each
+    centroid is the plain weighted mean of its last-epoch assignments (an
+    empty one keeps its EMA value). Host statistics are float64, like
+    lloyd_weighted. Xs streams from host memory a batch at a time, so it may
+    be every group of a tensor, not only a sample. Returns MLX float32 [K, D].
+    """
+    mx = _mx()
+    n, D = Xs.shape
+    batch = batch or emeans_batch(n, K)
+    nb = -(-n // batch)
+    total = epochs * nb
+    peak = peak_step if peak_step is not None else emeans_peak_step(total)
+    cnt = np.zeros(K, np.float64)
+    sums = np.zeros((K, D), np.float64)
+    cur = np.array(C, dtype=np.float32)
+    revived = 0
+    t = 0
+    for ep in range(epochs):
+        last = ep == epochs - 1
+        num = np.zeros((K, D), np.float64)
+        den = np.zeros(K, np.float64)
+        order = rng.permutation(n)
+        for b in range(nb):
+            idx = order[b * batch:(b + 1) * batch]
+            xb, wb = Xs[idx], w[idx].astype(np.float64)
+            a = np.array(assign_mx(mx.array(xb), mx.array(cur))).astype(np.int64)
+            bw = np.bincount(a, weights=wb, minlength=K)
+            bs = np.zeros((K, D), np.float64)
+            np.add.at(bs, a, xb * wb[:, None])
+            scale = 1.0 / max(wb.sum(), 1e-30)          # batch-size invariant
+            step = 1.0 if t == 0 else cosine_step(t, total, peak)
+            cnt = (1 - step) * cnt + step * bw * scale
+            sums = (1 - step) * sums + step * bs * scale
+            if last:
+                num += bs
+                den += bw
+            t += 1
+            if t % EMEANS_REVIVE_EVERY == 0:
+                revived += _revive(cnt, sums, xb, a, rng)
+            live = cnt > 0
+            cur[live] = (sums[live] / cnt[live, None]).astype(np.float32)
+    live = den > 0
+    cur[live] = (num[live] / den[live, None]).astype(np.float32)
+    log.info("emeans: K=%d n=%d batch=%d epochs=%d peak_step=%.4g revived=%d",
+             K, n, batch, epochs, peak, revived)
+    return mx.array(cur)

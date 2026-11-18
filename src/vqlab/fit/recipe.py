@@ -15,19 +15,28 @@ from __future__ import annotations
 # or subvector rows (fit-moe); the other key is None.
 RECIPE_KEYS = ("init", "lloyd_iters", "sample_groups", "sample_rows", "group",
                "alternation", "alternation_rounds", "scales", "tail_weight_pow",
-               "tail_weight_from")
+               "tail_weight_from", "kmeans", "kmeans_epochs", "kmeans_batch")
+
+# What a record written before the centroid update was recorded ran: every
+# fitter used Lloyd, and the e-means knobs did not exist.
+_PRE_KMEANS = {"kmeans": "lloyd", "kmeans_epochs": None, "kmeans_batch": None}
 
 
-def fitter_recipe(*, init: str, lloyd_iters: int, group: int, alternation_rounds: int,
+def fitter_recipe(*, init: str, lloyd_iters: int | None, group: int, alternation_rounds: int,
                   scales: str, seed: int, rng: str, sample_groups: int | str | None = None,
                   sample_rows: int | None = None, tail_weight_pow: float = 0.0,
-                  tail_weight_from: int = 0) -> dict:
+                  tail_weight_from: int = 0, kmeans: str = "lloyd",
+                  kmeans_epochs: int | None = None,
+                  kmeans_batch: int | str | None = None) -> dict:
     """A fit's `fitter` record: RECIPE_KEYS plus the seed and rng that pick a
-    twin. seed < 0 is recorded as "unseeded"."""
+    twin. seed < 0 is recorded as "unseeded". `kmeans` names the centroid
+    update (kmeans.KMeansMethod); an e-means fit also records its epochs and
+    batch ("auto" = kmeans.emeans_batch), which change what the fit is."""
     return {"init": init, "lloyd_iters": lloyd_iters, "sample_groups": sample_groups,
             "sample_rows": sample_rows, "group": group, "alternation": alternation_rounds > 0,
             "alternation_rounds": alternation_rounds, "scales": scales,
             "tail_weight_pow": tail_weight_pow, "tail_weight_from": tail_weight_from,
+            "kmeans": kmeans, "kmeans_epochs": kmeans_epochs, "kmeans_batch": kmeans_batch,
             "seed": seed if seed >= 0 else "unseeded", "rng": rng}
 
 
@@ -44,9 +53,12 @@ def fitter_of(fit_recipe) -> dict:
     from before 2026-11-12 are mapped: fit-dense's ("kmeans++" + init_cap, no
     sample, rounds or tail fields, no group: that one stays unknown) and
     fit-moe's (no rounds; its scales spelled "max-abs per group"). A key a
-    record never had reads as None, as fitter_recipe records an unused one."""
+    record never had reads as None, as fitter_recipe records an unused one;
+    a record with no `kmeans` predates it and was a Lloyd fit (_PRE_KMEANS)."""
     rec = fit_recipe or {}
     f = dict(rec.get("fitter") or {})
+    if f:
+        f = {**_PRE_KMEANS, **f}
     if "alternation_rounds" in f:
         return f
     tool = rec.get("tool")

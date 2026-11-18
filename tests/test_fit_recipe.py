@@ -90,3 +90,46 @@ def test_geo_builds_own_recipe_differs_from_fit_moes():
                           group=64, alternation_rounds=0, scales="max-abs", seed=1234, rng="r")
     assert {"init", "sample_groups", "sample_rows"} <= set(
         recipe_diff(_fit_moe(), plain))
+
+
+def _geo_args(**over):
+    """geo-build's parsed flags that _method reads, at their defaults."""
+    import argparse
+    kw = {"plain_lloyd": True, "tail_weight_pow": 0.0, "tail_weight_from": 0, "seed": 1234,
+          "kmeans": "lloyd", "kmeans_epochs": 2, "kmeans_batch": None,
+          "kmeans_all_groups": False}
+    return argparse.Namespace(**{**kw, **over})
+
+
+def test_the_recipe_records_the_centroid_update():
+    lloyd, em = geo_build._method(_geo_args()), geo_build._method(_geo_args(kmeans="emeans"))
+    assert lloyd["kmeans"] == "lloyd" and lloyd["kmeans_epochs"] is None
+    assert em["kmeans"] == "emeans" and em["kmeans_epochs"] == 2
+    assert em["kmeans_batch"] == "auto" and em["lloyd_iters"] is None
+    assert {"kmeans", "kmeans_epochs", "kmeans_batch", "lloyd_iters"} <= set(
+        recipe_diff({"fitter": lloyd}, em))
+    assert geo_build._method(_geo_args(kmeans_all_groups=True))["sample_groups"] == "all"
+
+
+def test_a_record_from_before_the_kmeans_key_reads_as_lloyd():
+    today = geo_build._method(_geo_args())
+    legacy = {k: v for k, v in today.items()
+              if k not in ("kmeans", "kmeans_epochs", "kmeans_batch")}
+    assert recipe_matches({"tool": "geo-build", "fitter": legacy}, today)
+    assert not recipe_matches({"tool": "geo-build", "fitter": legacy},
+                              geo_build._method(_geo_args(kmeans="emeans")))
+
+
+def test_the_pool_never_mixes_lloyd_and_emeans_fits(monkeypatch, tmp_path):
+    """A Lloyd fit in the store is refit (strict: refused) for an e-means
+    build, and an e-means fit is refit for a Lloyd build."""
+    lloyd, em = geo_build._method(_geo_args()), geo_build._method(_geo_args(kmeans="emeans"))
+    name = geo_build.part_name(MOE, 4, 32)
+    for stored, build, sub in ((lloyd, em, "a"), (em, lloyd, "b")):
+        _store(monkeypatch, tmp_path, [{"tool": "geo-build", "fitter": stored}])
+        _, refit = geo_build._pool_dir(GEO, "qwen3_5", "t", str(tmp_path / sub), method=build)
+        assert "kmeans" in refit[MOE]["id0"]
+        assert not (tmp_path / sub / "_pool" / name).exists()
+        with pytest.raises(SystemExit, match="kmeans"):
+            geo_build._pool_dir(GEO, "qwen3_5", "t", str(tmp_path / f"{sub}s"), method=build,
+                                strict=True)

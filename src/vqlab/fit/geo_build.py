@@ -79,8 +79,11 @@ from vqlab.runtime.vq_pack import bits_for_k, pack, unpack, words_per_row
 # k-means lives in fit/kmeans.py (one home); fit_additive.py reads these
 # private names through this module.
 from vqlab.fit.kmeans import (
+    EMEANS_EPOCHS,
+    KMeansMethod,
     assign_chunked as _assign,
     chunk_rows as _chunk,
+    emeans_weighted as _emeans,
     kmeanspp_init_pooled as _kmeanspp,
     lloyd_weighted as _lloyd,
     sq_dists as _dists,
@@ -252,7 +255,9 @@ def _at_rank(t: mx.array, ndim: int) -> mx.array:
     return t[0] if t.ndim == 3 and ndim == 2 else t
 
 
-def fit_module(W, D, K, rng, tail_pow=0.0, plain=False):
+def fit_module(W, D, K, rng, tail_pow=0.0, plain=False,
+               kmeans: KMeansMethod = KMeansMethod.LLOYD, epochs: int = EMEANS_EPOCHS,
+               batch: int | None = None, all_groups: bool = False):
     """Returns (codebook fp16, packed codes uint32, scales fp16).
 
     tail_pow > 0 is E112's magnitude-weighted k-means: each subvector's
@@ -268,12 +273,22 @@ def fit_module(W, D, K, rng, tail_pow=0.0, plain=False):
     replicate E112 faithfully: with alternation on, least-squares scales
     drift against a tail-weighted codebook and the tail error gets WORSE,
     not better (measured 2026-09-25: top-0.1% relerr 0.224 -> 0.292).
+
+    kmeans=EMEANS swaps the FIRST refinement (ITERS_LLOYD Lloyd passes) for
+    `epochs` e-means epochs (kmeans.emeans_weighted, mini-batches of `batch`
+    rows, None = its default) from the same ++ seeds, so an A/B against Lloyd
+    isolates the update rule; the alternation rounds' 2-pass Lloyd refits are
+    unchanged. all_groups fits on every group of W instead of the NFITG
+    sample (seeding still draws from its 2^18-row pool).
     """
     E_, OUT_, IN_ = W.shape
     NGRP, bits = IN_ // GSZ, math.ceil(math.log2(K))
     Wg = np.array(W.reshape(-1, GSZ))
-    fidx = rng.choice(Wg.shape[0], min(NFITG, Wg.shape[0]), replace=False)
-    Gf = Wg[fidx].astype(np.float32)
+    if all_groups:
+        Gf = Wg.astype(np.float32)
+    else:
+        fidx = rng.choice(Wg.shape[0], min(NFITG, Wg.shape[0]), replace=False)
+        Gf = Wg[fidx].astype(np.float32)
     s = np.abs(Gf).max(axis=1) + 1e-8
     Xs = (Gf / s[:, None]).reshape(-1, D)
     if tail_pow:
@@ -281,7 +296,9 @@ def fit_module(W, D, K, rng, tail_pow=0.0, plain=False):
         wt = (wt / max(wt.mean(), 1e-20)).astype(np.float32)
     else:
         wt = np.ones(Xs.shape[0], np.float32)
-    C = _lloyd(Xs, mx.array(_kmeanspp(Xs, K, rng)), wt, ITERS_LLOYD, K, rng)
+    C0 = mx.array(_kmeanspp(Xs, K, rng))
+    C = (_emeans(Xs, C0, wt, epochs, K, rng, batch=batch) if kmeans is KMeansMethod.EMEANS
+         else _lloyd(Xs, C0, wt, ITERS_LLOYD, K, rng))
     for _ in range(0 if plain else ITERS_ALT):       # F80/F81 alternation
         Xs = (Gf / s[:, None]).reshape(-1, D)
         rec = np.array(C)[_assign(Xs, C)].reshape(-1, GSZ)
@@ -395,8 +412,12 @@ def _method(a):
     """The fitter settings a refit here actually used -- including the ones
     that are module constants, not flags, so no record depends on reading
     this file at the right commit to know them."""
+    em = a.kmeans == KMeansMethod.EMEANS.value
     return fitter_recipe(
-        init="kmeans++ (pool 2^18)", lloyd_iters=ITERS_LLOYD, sample_groups=NFITG,
+        init="kmeans++ (pool 2^18)", lloyd_iters=None if em else ITERS_LLOYD,
+        sample_groups="all" if a.kmeans_all_groups else NFITG,
+        kmeans=a.kmeans, kmeans_epochs=a.kmeans_epochs if em else None,
+        kmeans_batch=(a.kmeans_batch or "auto") if em else None,
         group=GSZ, alternation_rounds=0 if a.plain_lloyd else ITERS_ALT,
         scales="max-abs" if a.plain_lloyd else "least-squares (F80/F81)",
         tail_weight_pow=a.tail_weight_pow, tail_weight_from=a.tail_weight_from,
@@ -447,6 +468,19 @@ def main():
     ap.add_argument("--plain-lloyd", action="store_true",
                     help="E112's fitter: no scale alternation, max-abs scales. "
                          "Use for BOTH arms of a tail-weighting pair.")
+    ap.add_argument("--kmeans", choices=[m.value for m in KMeansMethod],
+                    default=KMeansMethod.LLOYD.value,
+                    help="centroid update for the first refinement: lloyd "
+                         f"({ITERS_LLOYD} passes, the default) or emeans (mini-batch "
+                         "EMA k-means, arXiv 2611.09501; recorded in the recipe, so "
+                         "--pool never mixes the two)")
+    ap.add_argument("--kmeans-epochs", type=int, default=EMEANS_EPOCHS,
+                    help="e-means epochs over the point set (--kmeans emeans)")
+    ap.add_argument("--kmeans-batch", type=int, default=None,
+                    help="e-means mini-batch rows; default kmeans.emeans_batch(n, K)")
+    ap.add_argument("--kmeans-all-groups", action="store_true",
+                    help=f"fit on every group of a tensor, not the {NFITG}-group "
+                         "sample (recorded as sample_groups='all')")
     ap.add_argument("--preflight", action="store_true",
                     help="build ONE module of --geomap (a small real run for "
                          "`vqlab queue --preflight`); the artifact is partial. The "
@@ -620,7 +654,9 @@ def main():
         check_exact(n, W.shape[2], D, K)
         li = int(n.split("layers.")[1].split(".")[0])
         P = a.tail_weight_pow if li >= a.tail_weight_from else 0.0
-        cb, codes, scales = fit_module(W, D, K, rng, tail_pow=P, plain=a.plain_lloyd)
+        cb, codes, scales = fit_module(W, D, K, rng, tail_pow=P, plain=a.plain_lloyd,
+                                       kmeans=KMeansMethod(a.kmeans), epochs=a.kmeans_epochs,
+                                       batch=a.kmeans_batch, all_groups=a.kmeans_all_groups)
         del W
         # The same identity check a stored fit must pass, before anything is
         # written or filed: a wrong expert count is never built or stored.
