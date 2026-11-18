@@ -87,7 +87,7 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('distill', 'vqlab.fit.distill', 'distill.py', 'fit', True, True,
        'output-level distillation: generate (answer a prompt file) / targets (the teacher\'s '
        'top-k over that text or its self-gen) / train (codebooks, scales, +affine, +norms) / '
-       'export (new artifact)'),
+       'export (new artifact) / eval (snapshots vs held-out targets)'),
     _C('pipeline-check', 'vqlab.selftest.pipeline_check', 'selftest/pipeline_check.py',
        'fit', False, True,
        'two-stage pipeline-parallel distill step vs the same step whole, under '

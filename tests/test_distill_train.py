@@ -1044,6 +1044,7 @@ def test_a_canary_forward_is_priced_at_its_rows_and_length_beside_the_state():
     want = mem_estimate.topk_forward_bytes(GIB, 2, 64, 100, cfg) + 5
     assert T.canary_bytes(GIB, 2, 64, 100, cfg, 5) == want
     assert T.canary_batch(None, 3) == 3
+    assert T.canary_batch({"rows_per_step": [4, 2, 1]}, 8) == 1     # a run record's
     assert T.canary_batch(T.BucketSchedule.plan([8, 32], [4, 4], 8), 8) == 2
 
 

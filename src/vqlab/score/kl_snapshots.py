@@ -50,6 +50,7 @@ from pathlib import Path
 from vqlab.core.box import memory
 from vqlab.family import version_stamp
 from vqlab.fit import distill_export, distill_train
+from vqlab.fit.distill_train import kept_steps
 from vqlab.fit.vq_train import DistillError
 from vqlab.records import provenance
 from vqlab.score import kl_ladder, kl_pair
@@ -61,21 +62,12 @@ EXPORTS = "exports"                 # <run>/exports/step_NNNNNN
 PER_POS = "kl_per_position"         # <run>/kl_per_position/<rung>__<corpus>.safetensors
 LADDER_JSON = "kl_snapshots.json"   # kl-ladder's --out
 PAIRS_JSON = "kl_snapshots_pairs.json"   # the step x corpus table and how it was made
-_SNAPSHOT = re.compile(r"step_(\d+)\.safetensors")   # distill_train.snapshot's name
 _EXPORT = re.compile(r"step_(\d+)")                  # export_dir's name
 
 
 def rung(step: int) -> str:
     """A snapshot's rung name in kl-ladder and kl-pair."""
     return f"step{step}"
-
-
-def kept_steps(run: Path) -> list[int]:
-    """The steps `run` kept snapshots of, in order (a pipelined run's stages
-    keep the same steps: its first stage's)."""
-    d = distill_train.stage_runs(run)[0] / distill_train.SNAPSHOT_DIR
-    found = (_SNAPSHOT.fullmatch(f.name) for f in d.iterdir()) if d.is_dir() else ()
-    return sorted(int(m.group(1)) for m in found if m)
 
 
 def export_dir(run: Path, step: int) -> Path:

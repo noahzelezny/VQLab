@@ -257,16 +257,31 @@ def apply_tuned(model, model_dir: Path, run: Path, step: int) -> dict:
     base's fingerprint it trained on), so a score of a snapshot names the
     run it measured after the run dir is gone."""
     run = Path(run)
-    rec = check_tuned(model_dir, run)
-    dtypes = {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
+    rec, dtypes = prepare_tuned(model, model_dir, run)
     params = distill_train.tuned_params(run, step, checkpointer(run))
+    model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
+    return tuned_record(rec, run, step, len(params))
+
+
+def prepare_tuned(model, model_dir: Path, run: Path) -> tuple[dict, dict]:
+    """`model` (loaded from `model_dir`) made ready to take `run`'s params:
+    the run checked (check_tuned) and, for a LoRA run, its adapters added
+    at their initial (zero-update) values -> (run record, storage dtype per
+    trainable key). Done once per model: every step's params then load
+    with a plain update (apply_tuned, fit distill eval)."""
+    rec = check_tuned(model_dir, Path(run))
     if lora_run(rec):
         cfg = rec["config"]
         vq_train.add_lora(model, frozenset(map(vq_train.Group, cfg["groups"])),
                           cfg["lora_rank"], cfg["lora_alpha"], cfg.get("seed", 0),
                           cfg.get("lora_rank_experts", 0))
-    model.update(tree_unflatten(list(distill_train.storage_cast(params, dtypes).items())))
-    return {"run": str(run.resolve()), "step": step, "tensors": len(params),
+    return rec, {k: getattr(mx, v) for k, v in rec["dtypes"].items()}
+
+
+def tuned_record(rec: dict, run: Path, step: int, n_tensors: int) -> dict:
+    """What applying `run`'s params at `step` measured, for a score's record
+    (apply_tuned's return)."""
+    return {"run": str(Path(run).resolve()), "step": step, "tensors": n_tensors,
             "groups": sorted(_groups(rec)),
             "run_identity": run_identity(rec),
             "artifact_fingerprint": rec["artifact_fingerprint"]}

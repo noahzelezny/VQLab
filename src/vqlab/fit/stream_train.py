@@ -322,6 +322,28 @@ class DiskPages:
             save_tensors(page_file(self.root, i, step), pack_page(*state))
 
 
+class SnapshotPages:
+    """Disk-mode weights (a DiskPages) with no page store: a layer's params
+    are always the Pager's initial values at step 0, which `fit distill
+    eval` sets to the snapshot it scores. Reads none, writes none."""
+    resident = False
+
+    def __init__(self, disk: DiskPages) -> None:
+        self.disk = disk
+
+    def weights_in(self, i: int) -> None:
+        self.disk.weights_in(i)
+
+    def weights_out(self, i: int) -> None:
+        self.disk.weights_out(i)
+
+    def read(self, _i: int, _step: int) -> LayerState | None:
+        return None
+
+    def write(self, i: int, step: int, _state: LayerState) -> None:
+        raise DistillError(f"snapshot pages are read-only (layer {i}, step {step})")
+
+
 class Pager:
     """Pages one layer stage in and out of `Pages`: weights, fp32 masters,
     Adam state, a latent module's codes; fresh masters from the run's

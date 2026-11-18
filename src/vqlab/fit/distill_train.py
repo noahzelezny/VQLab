@@ -67,6 +67,7 @@ import functools
 import hashlib
 import json
 import math
+import re
 import time
 import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -854,11 +855,14 @@ class Canaries:
         return [pooled, parts] if len(parts) > len(pooled) else [pooled]
 
 
-def canary_batch(sched: BucketSchedule | None, batch_size: int) -> int:
+def canary_batch(sched: BucketSchedule | Mapping | None, batch_size: int) -> int:
     """Rows a canary forward takes: the run's batch, or a bucketed run's
     longest bucket's rows (no canary forward holds more rows of that
-    length than a training step does)."""
-    return batch_size if sched is None else sched.rows[-1]
+    length than a training step does). `sched` is the schedule, or its
+    `as_json` as a run record keeps it (`data`)."""
+    if sched is None:
+        return batch_size
+    return (sched.rows if isinstance(sched, BucketSchedule) else sched["rows_per_step"])[-1]
 
 
 def canary_bytes(artifact_bytes: int, rows: int, seq: int, vocab: int, cfg: dict,
@@ -904,6 +908,17 @@ def snapshot(run: Path, step: int) -> Path:
     """Where the tuned params of `step` are kept (`snapshot_every`): small
     (only the trainable tensors), never pruned, exportable at any time."""
     return run / SNAPSHOT_DIR / f"step_{step:06d}.safetensors"
+
+
+_SNAPSHOT = re.compile(r"step_(\d+)\.safetensors")   # snapshot()'s file name
+
+
+def kept_steps(run: Path) -> list[int]:
+    """The steps `run` kept snapshots of, in order (a pipelined run's stages
+    keep the same steps: its first stage's)."""
+    d = stage_runs(run)[0] / SNAPSHOT_DIR
+    found = (_SNAPSHOT.fullmatch(f.name) for f in d.iterdir()) if d.is_dir() else ()
+    return sorted(int(m.group(1)) for m in found if m)
 
 
 CODES_PREFIX = "c:"     # a checkpoint's bound vq-latent codes, beside p: and o:

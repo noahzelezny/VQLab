@@ -86,6 +86,7 @@ from vqlab.core.box.device import default_device
 from vqlab.core.source import mem_estimate, topk_cache
 from vqlab.fit import (
     cross_template,
+    distill_eval,
     distill_export,
     distill_seen,
     distill_train,
@@ -1259,6 +1260,65 @@ def cmd_export(a) -> int:
     return 0
 
 
+def cmd_eval(a) -> int:
+    """distill_eval: the run's steps scored on held-out targets with its
+    base loaded once, one table row per step and a JSON record."""
+    from vqlab.family.model_loader import load_artifact
+    run = Path(a.run)
+    distill_train.require_saved(run)
+    rec = read_json(run / distill_train.RUN_JSON)
+    artifact = Path(a.artifact or rec["artifact"])
+    stream = a.stream or ("disk" if rec["config"].get("stream") == "disk" else "resident")
+    caches = [Path(c) for c in a.cache] or distill_eval.default_caches(rec)
+    prefix = rec["config"].get("prefix", 0)
+    rows = a.rows or rec["config"].get("canary_rows", distill_train.TrainConfig.canary_rows)
+    batch = a.batch_size or distill_train.canary_batch(rec.get("data"),
+                                                      rec["config"].get("batch_size", 1))
+    steps = distill_eval.eval_steps(run, a.steps)
+    canaries = distill_eval.open_canaries(caches, rows, prefix)
+    distill_export.check_tuned(artifact, run)        # refuse before the load
+    model, _ = load_artifact(artifact, lazy=stream == "disk")
+    _, dtypes = distill_export.prepare_tuned(model, artifact, run)
+    cfg = distill_eval.eval_config(rec)
+    strategy, base = distill_eval.snapshot_strategy(model, artifact, cfg, dtypes, stream)
+    canary = distill_train.Canaries(tuple(canaries), strategy, batch)
+    _log(f"{run}: steps {','.join(map(str, steps))} on {len(caches)} cache(s), "
+         f"{rows} rows, batch {batch}, {stream}")
+    with strategy.graph():
+        scored = distill_eval.score_steps(
+            strategy, canary, distill_eval.snapshot_loader(run, dtypes, base), steps)
+    out = Path(a.out) if a.out else run / distill_eval.EVAL_JSON
+    write_json_atomic(out, distill_eval.record(
+        scored, rec, run, caches, {"artifact": str(artifact.resolve()), "rows": rows,
+                                   "batch_size": batch, "stream": stream, "prefix": prefix}))
+    print(distill_eval.format_table(scored, [c.name for c in caches]))
+    _log(f"-> {out}")
+    return 0
+
+
+def _eval_args(e: argparse.ArgumentParser) -> None:
+    """`fit distill eval`'s flags."""
+    e.add_argument("--run", required=True, help="run dir from `train` (its run.json)")
+    e.add_argument("--steps", default=None,
+                   help="comma-separated steps (each a snapshot or retained checkpoint); "
+                        "default 0 and every kept snapshot. 0 is the base, unadapted")
+    e.add_argument("--rows", type=int, default=None,
+                   help="held-out rows per cache (default: the run's --canary-rows)")
+    e.add_argument("--cache", action="append", default=[],
+                   help="a held-out targets cache or bucketed split (repeatable; default: "
+                        "the run's targets' valid/ split)")
+    e.add_argument("--artifact", default=None,
+                   help="the base (default: the run's; a pin of it is accepted by bytes)")
+    e.add_argument("--stream", choices=["resident", "disk"], default=None,
+                   help="disk pages one layer at a time from the base's shards (a base "
+                        "larger than RAM); default: disk for a disk-mode run, else resident")
+    e.add_argument("--batch-size", type=int, default=None,
+                   help="rows per canary forward (default: the run's canary batch)")
+    e.add_argument("--out", default=None,
+                   help=f"JSON record (default: <run>/{distill_eval.EVAL_JSON})")
+    e.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+
+
 # =================================================================== main
 # generate's temperature unless told: a sampled writer (calibration text, not a score)
 GENERATE_TEMP = 0.7
@@ -1690,6 +1750,8 @@ def parser() -> argparse.ArgumentParser:
     la.add_argument("train_args", nargs=argparse.REMAINDER,
                     help="-- then the `train` args (with --pipeline-cut)")
     la.set_defaults(device="gpu")             # the ranks pick their own; launch has none
+    _eval_args(sub.add_parser(
+        "eval", help="score a run's snapshots on held-out targets (no export, no generation)"))
     sub.add_parser("selftest", help="CPU synthetic check (no model, no GPU)")
     return ap
 
@@ -1724,6 +1786,7 @@ def cmd_launch(a) -> int:
 
 COMMANDS = {"generate": cmd_generate, "targets": cmd_targets,
             "targets-merge": cmd_targets_merge, "train": cmd_train, "export": cmd_export,
+            "eval": cmd_eval,
             "launch": cmd_launch}
 
 
