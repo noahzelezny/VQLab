@@ -276,6 +276,9 @@ def main(argv=None):
         config.require_storage(out.parent)
     if str(out).startswith(str(src) + os.sep):
         ap.error("--out may not be inside the source artifact")
+    mf = cfg.get("model_file") or "model.py"
+    if not (src / mf).is_file():
+        ap.error(f"{src / mf} missing: bundle the source first (vqlab bundle moe)")
     free = shutil.disk_usage(out.parent).free
     if new_bytes + 5 * GIB > free:
         ap.error(f"needs {new_bytes / GIB:.1f} GiB + 5 GiB margin, only {free / GIB:.1f} GiB free")
@@ -304,7 +307,6 @@ def main(argv=None):
     # file sizes, headers included, and went stale by the headers on every pack.
     write_index(out, dict(sorted(wmap.items())))
     shutil.copyfile(HERE / "skipzero_load.py", out / "skipzero_load.py")
-    mf = cfg.get("model_file") or "model.py"
     src_model = (src / mf).read_bytes()
     # A source that is already skipzero carries a runtime that serves it
     # (the appended stage-1 hook, or the native row-table switch driven by
