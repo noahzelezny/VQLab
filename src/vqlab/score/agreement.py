@@ -377,8 +377,8 @@ def compare_main(a: argparse.Namespace) -> int:
                         "b": {"dir": a.cache_b, "model": mb.get("model") or mb.get("teacher")}}
     report["spans"] = a.spans
     _print(report)
-    if a.json:
-        write_json_atomic(Path(a.json), report)
+    if a.json_out:
+        write_json_atomic(Path(a.json_out), report)
     return 0
 
 
@@ -402,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--verify-cost", type=float, default=VERIFY_COST_PLACEHOLDER,
                    help="one verify pass over a block, in big-model tokens "
                         "(default: unmeasured placeholder)")
-    c.add_argument("--json", help="write the report here")
+    c.add_argument("--json-out", help="write the report here")
     a = ap.parse_args(argv)
     return texts_main(a) if a.cmd == "texts" else compare_main(a)
 
