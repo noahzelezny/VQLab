@@ -97,13 +97,17 @@ def test_a_nonpositive_chunk_is_rejected(bad):
         prefill_chunk_size(bad)
 
 
+# --- the env_reaches_the_loop test ------------------------------------------
+
+
 def test_the_env_reaches_the_loop(monkeypatch):
     monkeypatch.setenv("VQLAB_PREFILL_CHUNK", "3")
     ref, _ = run(prompt_of(11), 10_000)
     got, head = run(prompt_of(11), None)
     assert got == ref
-    # 11 prompt tokens, 10 seeded positions, chunk 3 -> 4 advance calls.
-    assert len(head.seed_hidden) == 4
+    # 11 prompt tokens, 10 seeded positions, one advance per seeded token
+    # (the head is seeded one committed token at a time, not per chunk).
+    assert len(head.seed_hidden) == 10
 
 
 # --- the identical-tokens gate ----------------------------------------------

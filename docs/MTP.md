@@ -180,19 +180,24 @@ insufficient. What is established is that it is not the head: seeding is
 controlled separately above. Total MTP prefill overhead against stock mlx-lm
 is 7-15%, of which seeding is the smaller half.
 
-**Prefill is chunked, and the head is seeded inside the chunk loop.** The
-chunk width is `prefill_step_size` (default 2048, override
-`VQLAB_PREFILL_CHUNK`); it exists to bound the prefill MEMORY TRANSIENT, which
-is what OOMs a fat trunk on a long prompt (GLM-5.3: 102G of weights on a 128G
-box). Each chunk is forced with `mx.eval` on the cache state and the captured
-hidden, then `mx.clear_cache()` — the same semantics exo's generator uses.
-Because the head's input at position j is `(h_j, x_{j+1})` for every prompt
-position, the head is advanced PER CHUNK over `(h_i..h_{end-1},
-x_{i+1}..x_{end})` rather than over a concatenation of every chunk's hidden
-states: `head.advance` appends to the head cache in order, so the two are
-identical, and the per-chunk form keeps nothing of size O(prompt) resident.
-The width changes memory only, never the tokens
-(`tests/test_mtp_prefill.py`).
+**Prefill is chunked, and the head is seeded one committed token at a time inside
+the chunk loop.** The chunk width is `prefill_step_size` (the flat default 2048,
+override `VQLAB_PREFILL_CHUNK`; also a `--prefill-chunk` flag on `mtp-accept`);
+it exists to bound the prefill MEMORY TRANSIENT, which is what OOMs a fat trunk
+on a long prompt (GLM-5.3: 102G of weights on a 128G box). Each chunk is forced
+with `mx.eval` on the cache state, then `mx.clear_cache()` — the same semantics
+exo's generator uses (the captured hidden is fed to the head one position at a
+time, so it is not itself a whole-chunk transient). The head is advanced one
+committed token at a time -- `(h_i, x_{i+1})` per position -- rather than by a
+single full-attention `head.advance` over the whole chunk: on the 397B VQ trunk
+(measured, 2026-11-21) a single full-chunk seed hung inside `mx.eval` at 2048,
+so seeding one token at a time keeps the prefill running to completion; a
+head cache gets the same rows, order and rotary offsets either way (at chunk 128
+the per-token seed gives the old seed's acceptance on all 11 prompts, 0.9318
+pooled; at 2048 it completes, 0.9119), and nothing of size O(prompt) stays
+resident. On a toy model the width never changes the tokens
+(`tests/test_mtp_prefill.py`); on a real trunk it shifts the prefill numerics
+(F111), so compare acceptance at one width.
 
 **The VQ prefill tax remains unquantified.** Decoding codebooks costs more per
 token at prefill than an affine kernel. The obvious comparison —

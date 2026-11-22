@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- MTP: the Qwen3.5-397B VQ-2.2 prefill no longer times out at the first chunk.
+  The drafting head is now seeded one committed token at a time (previously a
+  single full-attention forward over the whole 2048-token chunk built a graph
+  that hung inside `mx.eval`; measured on the 397B VQ trunk, 2026-11-21, chunk
+  128 gives the old seed's acceptance on every prompt, 0.9318, and at 2048 the
+  generation completes, 0.9119).
+  The default prefill chunk is the flat 2048; `vqlab mtp-accept` gained a
+  `--prefill-chunk` flag; `VQLAB_PREFILL_CHUNK` still overrides. The width
+  shifts a real trunk's prefill numerics, so compare acceptance at one width.
+
 ## 0.1.0 — 2026-10-19
 
 First release. VQLab fits size-targeted, data-free vector-quantization

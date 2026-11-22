@@ -89,30 +89,37 @@ from vqlab.util.fs import GIB
 __all__ = ["MTPResponse", "load_mtp_head", "mtp_generate", "mtp_stream_generate",
            "prefill_chunk_size", "DEFAULT_PREFILL_CHUNK"]
 
+# The 397B VQ trunk (measured 2026-11-21) hung at a 2048-token chunk only with
+# the old whole-chunk head seed; with the per-token seed below it completes at
+# 2048, so the default stays flat. Shrink it (arg or env) for a trunk whose own
+# prefill transient does not fit.
 DEFAULT_PREFILL_CHUNK = 2048
 PREFILL_CHUNK_ENV = "VQLAB_PREFILL_CHUNK"
 
 
 def prefill_chunk_size(requested: Optional[int] = None) -> int:
-    """Resolve the prefill chunk width: explicit argument > env > default.
+    """Resolve the prefill chunk width: explicit argument > VQLAB_PREFILL_CHUNK
+    env > DEFAULT_PREFILL_CHUNK (a flat 2048).
 
-    The chunk bounds the prefill TRANSIENT, which is what OOMs a fat trunk
-    (GLM-5.3: a 102G trunk on a 128G box, where an unchunked prefill's lazy
-    graph adds tens of GiB). Per-family chunk tables belong to the runtime
-    that knows the topology (exo has one); vqlab exposes a plain default and
-    an override so an operator can shrink it without a code change.
-    """
+    The chunk bounds the prefill MEMORY TRANSIENT, which is what OOMs a fat
+    trunk (GLM-5.3: a 102G trunk on a 128G box, where an unchunked prefill's
+    lazy graph adds tens of GiB). Per-family chunk tables belong to the runtime
+    that knows the topology; vqlab exposes a flat default and an override. The
+    width is not arithmetic-neutral: it changes the trunk's prefill numerics
+    (F111), so acceptance moves slightly with it. A blank
+    ``VQLAB_PREFILL_CHUNK`` is treated as unset."""
     if requested is not None:
         n = int(requested)
     else:
         raw = os.environ.get(PREFILL_CHUNK_ENV)
-        if raw is None or not raw.strip():
-            return DEFAULT_PREFILL_CHUNK
-        try:
-            n = int(raw)
-        except ValueError:
-            raise ValueError(
-                f"{PREFILL_CHUNK_ENV}={raw!r} is not an integer") from None
+        if raw is not None and raw.strip():
+            try:
+                n = int(raw)
+            except ValueError:
+                raise ValueError(
+                    f"{PREFILL_CHUNK_ENV}={raw!r} is not an integer") from None
+        else:
+            n = DEFAULT_PREFILL_CHUNK
     if n < 1:
         raise ValueError(f"prefill chunk must be >= 1, got {n}")
     return n
@@ -384,11 +391,25 @@ def mtp_stream_generate(
                 # logits.
                 want = [c.state for c in cache if hasattr(c, "state")]
                 if seed:
-                    # (h_i..h_{end-1}, x_{i+1}..x_{end}) -- the head rows for
-                    # this chunk's positions, and only this chunk's.
+                    # Seed the head ONE committed token at a time (T == 1 per
+                    # advance) instead of over the whole chunk at once. On the
+                    # 397B VQ trunk (measured, 2026-11-21) a single
+                    # full-attention head seed at the old 2048-token chunk
+                    # hung inside mx.eval; seeding one token at a time keeps
+                    # the prefill running to completion. The head cache is
+                    # seeded with the same rows, order and rotary offsets
+                    # either way: at chunk 128 the per-token seed gives the old
+                    # seed's acceptance on every one of 11 prompts (0.9318
+                    # pooled), and at 2048 it completes (0.9119; the width
+                    # moves the trunk's numerics, F111). The
+                    # captured chunk hidden h is fed one position per advance
+                    # and is never appended to `want`, so it is only
+                    # materialized incrementally, not as one whole-chunk
+                    # transient.
                     h = get_h()
-                    head.advance(h, ids[:, i + 1:end + 1], dcache)
-                    want.append(h)
+                    for j in range(end - i):
+                        head.advance(
+                            h[:, j:j + 1], ids[:, i + 1 + j:i + 2 + j], dcache)
                     dstate = getattr(dcache, "state", None)
                     if dstate is not None:
                         want.append(dstate)

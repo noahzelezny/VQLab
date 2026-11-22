@@ -50,12 +50,15 @@ It is also FASTER small -- steady-state ms/bucket, M4, weights resident:
 The knee is identical across K128/K256/K2048, so codebook size does not move
 it. Default 32, auto-sized down from free memory at import.
 
-### `VQLAB_PREFILL_CHUNK` -- prompt chunk width (default 2048)
+### `VQLAB_PREFILL_CHUNK` -- prompt prefill chunk width
 
-Bounds the prefill transient for the trunk. mlx-lm's server does not expose
-it, so this env var is the operator's only handle, and in `serve.py` it
-deliberately WINS over the caller's value. Token-identical at every width
-(`tests/test_mtp_prefill.py` gates this) -- it is purely a memory knob.
+Bounds the prefill transient for the trunk. `mtp-accept` also exposes it as a
+`--prefill-chunk` flag (explicit value wins); otherwise this env var overrides,
+and in `serve.py` it deliberately WINS over the caller's value. With no
+override the width is the flat default 2048. On a toy model the tokens are
+identical at every width (`tests/test_mtp_prefill.py`); on a real bf16/VQ trunk
+the width shifts the prefill numerics (F111), so acceptance moves slightly
+(397B VQ-2.2: 0.9318 at 128, 0.9119 at 2048). Compare runs at one width.
 
 ### `VQ_CACHE_LIMIT_GB` -- buffer cache cap (default 4.0; old name `VQLAB_CACHE_LIMIT_GB` still read)
 

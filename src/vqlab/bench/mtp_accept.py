@@ -2,7 +2,8 @@
 
     python -m vqlab.cli mtp-accept --model <artifact>
         --head q6=<sidecar> [--head e4q8=<sidecar> ...]
-        [--aligns committed,legacy] [--tokens 256] [--out rec.json]
+        [--aligns committed,legacy] [--tokens 256] [--prefill-chunk 128]
+        [--out rec.json]
 
 This is the RELIABLE instrument in this package, and `mtp-bench` is not.
 Acceptance is a property of the model and the head; greedy decoding is
@@ -99,6 +100,12 @@ def main():
     ap.add_argument("--family", default=None)
     ap.add_argument("--aligns", default="committed")
     ap.add_argument("--tokens", type=int, default=256)
+    ap.add_argument("--prefill-chunk", type=int, default=None,
+                    help="prompt prefill chunk width; an explicit value wins, "
+                         "otherwise VQLAB_PREFILL_CHUNK, otherwise the flat "
+                         "default 2048. Smaller widths cut the prefill "
+                         "memory transient; the width also shifts the trunk's "
+                         "prefill numerics, so compare acceptance at one width.")
     ap.add_argument("--prompts", default=None,
                     help="JSON file with a list of prompt strings")
     ap.add_argument("--out", default=None)
@@ -108,7 +115,7 @@ def main():
                          "drafts at ~0.00)")
     a = ap.parse_args()
 
-    from vqlab.mtp import load_mtp_head, mtp_stream_generate
+    from vqlab.mtp import load_mtp_head, mtp_stream_generate, prefill_chunk_size
     from vqlab.mtp.runtime import load_trunk
 
     prompts = (json.loads(pathlib.Path(a.prompts).read_text())
@@ -123,6 +130,9 @@ def main():
         mx.clear_cache()
     if not heads:
         raise SystemExit("pass at least one --head label=path")
+    # Explicit --prefill-chunk wins, else VQLAB_PREFILL_CHUNK, else the flat
+    # 2048 default.
+    prefill_step_size = prefill_chunk_size(a.prefill_chunk)
     print(f"resident {mx.get_active_memory()/GIB:.2f} GiB | "
           f"{len(heads)} heads x {len(aligns)} schemes x {len(prompts)} prompts",
           flush=True)
@@ -136,7 +146,8 @@ def main():
                 last = None
                 for last in mtp_stream_generate(model, tok, ids, head,
                                                 max_tokens=a.tokens,
-                                                align=align, family=a.family):
+                                                align=align, family=a.family,
+                                                prefill_step_size=prefill_step_size):
                     pass
                 rows.append({"prompt": pi, "head": label, "align": align,
                              "acceptance": last.acceptance, "steps": last.steps,
