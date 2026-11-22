@@ -411,7 +411,7 @@ def cmd_text(argv: list[str], applied: dict[str, str]) -> str:
     """The `cmd` file body: one `KEY=value` line per applied env entry, then
     the quoted command."""
     lines = [f"{k}={shlex.quote(v)}" for k, v in applied.items()]
-    return "\n".join(lines + [" ".join(shlex.quote(a) for a in argv)]) + "\n"
+    return "\n".join([*lines, " ".join(shlex.quote(a) for a in argv)]) + "\n"
 
 
 def env(st, state, outs: dict[str, str] | None = None, *, pfenv=None):

@@ -159,7 +159,8 @@ def test_a_preflight_env_overrides_the_step_env():
     st = {"name": "s", "cmd": "smoke", "args": ["--n", "1"],
           "preflight": {"args": ["--n", "2"], "env": {"VQLAB_PREFILL_CHUNK": "64"}},
           "env": {"VQLAB_PREFILL_CHUNK": "128"}}
-    e = steps.env(st, {"tree": "t", "qdir": "q", "commit": "c"}, pfenv={"VQLAB_PREFILL_CHUNK": "64"})
+    e = steps.env(st, {"tree": "t", "qdir": "q", "commit": "c"},
+                  pfenv={"VQLAB_PREFILL_CHUNK": "64"})
     assert e["VQLAB_PREFILL_CHUNK"] == "64"
 
 

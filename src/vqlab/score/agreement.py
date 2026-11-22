@@ -62,14 +62,16 @@ class Span(IntEnum):
 EXCLUDED = frozenset({Span.PROMPT, Span.TOOL_RESULT})
 
 # Qwen3.5 / 3.6 chat-template markers (both families' templates).
-_TURN = re.compile(r"<\|im_start\|>(\w+)\n(.*?)(?:<\|im_end\|>|\Z)", re.S)
-_INNER = {"assistant": ((re.compile(r"<think>.*?(?:</think>|\Z)", re.S), Span.THINKING),
-                        (re.compile(r"<tool_call>.*?(?:</tool_call>|\Z)", re.S), Span.TOOL_ARGS)),
-          "user": ((re.compile(r"<tool_response>.*?(?:</tool_response>|\Z)", re.S),
+_TURN = re.compile(r"<\|im_start\|>(\w+)\n(.*?)(?:<\|im_end\|>|\Z)", re.DOTALL)
+_INNER = {"assistant": ((re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL),
+                         Span.THINKING),
+                        (re.compile(r"<tool_call>.*?(?:</tool_call>|\Z)", re.DOTALL),
+                         Span.TOOL_ARGS)),
+          "user": ((re.compile(r"<tool_response>.*?(?:</tool_response>|\Z)", re.DOTALL),
                     Span.TOOL_RESULT),),
-          "tool": ((re.compile(r"<tool_response>.*?(?:</tool_response>|\Z)", re.S),
+          "tool": ((re.compile(r"<tool_response>.*?(?:</tool_response>|\Z)", re.DOTALL),
                     Span.TOOL_RESULT),)}
-_PLAN_LINE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*]|Step \d+:?)[ \t]+.*$", re.M)
+_PLAN_LINE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*]|Step \d+:?)[ \t]+.*$", re.MULTILINE)
 
 
 def classify(text: str) -> np.ndarray:
@@ -98,12 +100,15 @@ def _tool_schema(t: dict) -> dict:
     """A Chuck (Anthropic-style) tool definition as the OpenAI form chat
     templates render."""
     return {"type": "function",
-            "function": {"name": t["name"], "description": t.get("description", ""),
-                         "parameters": t.get("input_schema") or t.get("parameters") or {}}}
+            "function": {"name": t["name"],
+                         "description": t.get("description", ""),
+                         "parameters": (t.get("input_schema") or t.get("parameters")
+                                        or {})}}
 
 
 def _assistant(parts: list[dict]) -> dict:
-    thinking = "".join(p.get("thinking", "") for p in parts if p.get("type") == "thinking")
+    thinking = "".join(p.get("thinking", "") for p in parts
+                       if p.get("type") == "thinking")
     text = "".join(p.get("text", "") for p in parts if p.get("type") == "text")
     calls = [{"type": "function",
               "function": {"name": p["name"], "arguments": p.get("input") or {}}}
@@ -118,7 +123,8 @@ def _assistant(parts: list[dict]) -> dict:
 
 def _result_text(content: object) -> str:
     if isinstance(content, list):
-        return "".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in content)
+        return "".join(c.get("text", "") if isinstance(c, dict) else str(c)
+                       for c in content)
     return str(content)
 
 
@@ -186,17 +192,19 @@ def render(tok, files: list[Path]) -> str:
     """The traces through `tok`'s own chat template, one after another."""
     parts = []
     for f in files:
-        records = [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+        records = [json.loads(line) for line in f.read_text().splitlines()
+                   if line.strip()]
         messages, tools = trace_messages(records)
         if not messages:
             _log.warning("%s: no conversation, skipped", f)
             continue
-        parts.append(tok.apply_chat_template(messages, tools=tools or None, tokenize=False))
+        parts.append(tok.apply_chat_template(messages, tools=tools or None,
+                                             tokenize=False))
     return "".join(parts)
 
 
 def texts_main(a: argparse.Namespace) -> int:
-    from transformers import AutoTokenizer   # CPU only: no model is loaded
+    from transformers import AutoTokenizer  # CPU only: no model is loaded
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
     files = trace_files(Path(a.traces), a.max)
     if not files:
@@ -209,7 +217,7 @@ def texts_main(a: argparse.Namespace) -> int:
     tok_json = Path(a.tokenizer) / "tokenizer.json"
     np.savez(str(out) + SPANS_SUFFIX, ids=ids, spans=spans)
     write_json_atomic(Path(str(out) + ".json"), {
-        "corpus": str(out), "traces": [str(f) for f in files], "tokens": int(len(ids)),
+        "corpus": str(out), "traces": [str(f) for f in files], "tokens": len(ids),
         "tokenizer": str(a.tokenizer),
         "tokenizer_sha256": sha256_file(tok_json) if tok_json.is_file() else None,
         "span_counts": {s.name: int((spans == s).sum()) for s in Span}})
@@ -222,7 +230,8 @@ def texts_main(a: argparse.Namespace) -> int:
 
 def top1(indices: np.ndarray, logprobs: np.ndarray) -> np.ndarray:
     """The argmax id of each position of an (unsorted) top-k: [S, k] -> [S]."""
-    return np.take_along_axis(indices, np.argmax(logprobs, axis=-1)[:, None], axis=-1)[:, 0]
+    best = np.argmax(logprobs, axis=-1)[:, None]
+    return np.take_along_axis(indices, best, axis=-1)[:, 0]
 
 
 def runs(match: np.ndarray) -> np.ndarray:
@@ -276,13 +285,15 @@ def speedup(blocks: Blocks, block: int, draft_cost: float, verify_cost: float) -
 
 def _histogram(lengths: np.ndarray) -> dict[str, int]:
     h = np.bincount(np.minimum(lengths, HIST_MAX), minlength=HIST_MAX + 1)
-    return {(f"{i}+" if i == HIST_MAX else str(i)): int(c) for i, c in enumerate(h) if c and i}
+    return {(f"{i}+" if i == HIST_MAX else str(i)): int(c)
+            for i, c in enumerate(h) if c and i}
 
 
 def _summary(match: np.ndarray, keep: np.ndarray) -> dict:
     """Agreement and run lengths over the kept positions, runs split at
     every gap in `keep`."""
-    lengths = np.concatenate([runs(match[s]) for s in segments(keep)] or [np.zeros(0, int)])
+    lengths = np.concatenate([runs(match[s]) for s in segments(keep)]
+                             or [np.zeros(0, int)])
     n = int(keep.sum())
     return {"positions": n,
             "agreement": float(match[keep].mean()) if n else float("nan"),
@@ -308,23 +319,29 @@ def agreement(a_top1: np.ndarray, b_top1: np.ndarray, spans: np.ndarray | None,
             total = Blocks(total.blocks + r.blocks, total.accepted + r.accepted,
                            total.emitted + r.emitted)
         spec[str(b)] = {"blocks": total.blocks,
-                        "accepted_per_block": total.accepted / total.blocks if total.blocks else 0.0,
-                        "emitted_per_block": total.emitted / total.blocks if total.blocks else 0.0,
+                        "accepted_per_block": (total.accepted / total.blocks
+                                               if total.blocks else 0.0),
+                        "emitted_per_block": (total.emitted / total.blocks
+                                              if total.blocks else 0.0),
                         "speedup": speedup(total, b, draft_cost, verify_cost)}
-    return {"headline": _summary(match, headline), "all_positions": _summary(match, np.ones_like(match)),
-            "by_span": by_span, "excluded_from_headline": sorted(s.name for s in EXCLUDED),
+    return {"headline": _summary(match, headline),
+            "all_positions": _summary(match, np.ones_like(match)),
+            "by_span": by_span,
+            "excluded_from_headline": sorted(s.name for s in EXCLUDED),
             "speculative": spec,
             "costs": {"draft_cost": draft_cost, "verify_cost": verify_cost,
-                      "placeholder": (draft_cost, verify_cost) == (DRAFT_COST_PLACEHOLDER,
-                                                                   VERIFY_COST_PLACEHOLDER)}}
+                      "placeholder": ((draft_cost, verify_cost)
+                                      == (DRAFT_COST_PLACEHOLDER,
+                                          VERIFY_COST_PLACEHOLDER))}}
 
 
 def check_same_tokens(a: np.ndarray, b: np.ndarray) -> None:
     """Refuse two caches over different token ids (another corpus, length
     or tokenizer)."""
     if a.shape != b.shape or not np.array_equal(a, b):
-        raise SystemExit(f"FAIL: the caches hold different token ids (shapes {a.shape} vs "
-                         f"{b.shape}): same corpus, --tokens and tokenizer required")
+        raise SystemExit(f"FAIL: the caches hold different token ids (shapes "
+                         f"{a.shape} vs {b.shape}): same corpus, --tokens and "
+                         f"tokenizer required")
 
 
 def position_spans(sidecar: Path, tokens: np.ndarray) -> np.ndarray:
@@ -346,25 +363,28 @@ def _cache_top1(cache: Path) -> tuple[np.ndarray, np.ndarray, dict]:
     idx = tc.mapped(cache / tc.TOPK, "indices")
     lp = tc.mapped(cache / tc.TOPK, "logprobs")
     if tokens.shape[0] != 1:
-        raise SystemExit(f"FAIL: {cache} holds {tokens.shape[0]} rows; agreement reads a "
-                         f"one-row corpus cache")
-    return tokens[0], top1(np.asarray(idx[0]), np.asarray(lp[0], dtype=np.float32)), meta
+        raise SystemExit(f"FAIL: {cache} holds {tokens.shape[0]} rows; agreement "
+                         f"reads a one-row corpus cache")
+    return (tokens[0],
+            top1(np.asarray(idx[0]), np.asarray(lp[0], dtype=np.float32)), meta)
 
 
 def _print(report: dict) -> None:
     h = report["headline"]
     print(f"headline (model output only): agreement {h['agreement']:.4f} over "
-          f"{h['positions']} positions, mean accepted run {h['mean_run']:.2f} ({h['runs']} runs)")
+          f"{h['positions']} positions, mean accepted run {h['mean_run']:.2f} "
+          f"({h['runs']} runs)")
     for name, s in report["by_span"].items():
         tag = " [excluded]" if name in report["excluded_from_headline"] else ""
-        print(f"  {name:<12} agreement {s['agreement']:.4f}  mean run {s['mean_run']:6.2f}  "
-              f"positions {s['positions']}{tag}")
+        print(f"  {name:<12} agreement {s['agreement']:.4f}  "
+              f"mean run {s['mean_run']:6.2f}  positions {s['positions']}{tag}")
     c = report["costs"]
     print(f"speculative (draft {c['draft_cost']}, verify {c['verify_cost']}"
           f"{', UNMEASURED placeholders' if c['placeholder'] else ''}):")
     for b, s in report["speculative"].items():
-        print(f"  B={b:>2}: accepted/block {s['accepted_per_block']:.2f}  emitted/block "
-              f"{s['emitted_per_block']:.2f}  predicted speedup {s['speedup']:.2f}x")
+        print(f"  B={b:>2}: accepted/block {s['accepted_per_block']:.2f}  "
+              f"emitted/block {s['emitted_per_block']:.2f}  "
+              f"predicted speedup {s['speedup']:.2f}x")
 
 
 def compare_main(a: argparse.Namespace) -> int:
@@ -373,8 +393,9 @@ def compare_main(a: argparse.Namespace) -> int:
     check_same_tokens(ta, tb)
     spans = position_spans(Path(a.spans), ta) if a.spans else None
     report = agreement(pa, pb, spans, a.draft_cost, a.verify_cost)
-    report["caches"] = {"a": {"dir": a.cache_a, "model": ma.get("model") or ma.get("teacher")},
-                        "b": {"dir": a.cache_b, "model": mb.get("model") or mb.get("teacher")}}
+    report["caches"] = {
+        "a": {"dir": a.cache_a, "model": ma.get("model") or ma.get("teacher")},
+        "b": {"dir": a.cache_b, "model": mb.get("model") or mb.get("teacher")}}
     report["spans"] = a.spans
     _print(report)
     if a.json_out:
@@ -386,19 +407,23 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("texts", help="render Chuck traces into one chat-templated corpus "
-                                     "+ a span sidecar")
-    t.add_argument("--traces", required=True, help="a folder searched for *.jsonl traces")
+    t = sub.add_parser("texts",
+                       help="render Chuck traces into one chat-templated corpus "
+                            "+ a span sidecar")
+    t.add_argument("--traces", required=True,
+                   help="a folder searched for *.jsonl traces")
     t.add_argument("--tokenizer", required=True,
                    help="a model dir holding tokenizer.json / tokenizer_config.json")
     t.add_argument("--out", required=True, help="the corpus .txt to write")
-    t.add_argument("--max", type=int, default=8, help="traces to render (sorted by path)")
+    t.add_argument("--max", type=int, default=8,
+                   help="traces to render (sorted by path)")
     c = sub.add_parser("compare", help="top-1 agreement of two top-k caches")
     c.add_argument("cache_a")
     c.add_argument("cache_b")
     c.add_argument("--spans", help=f"the `texts` sidecar (<corpus>{SPANS_SUFFIX})")
     c.add_argument("--draft-cost", type=float, default=DRAFT_COST_PLACEHOLDER,
-                   help="one draft token, in big-model tokens (default: unmeasured placeholder)")
+                   help="one draft token, in big-model tokens "
+                        "(default: unmeasured placeholder)")
     c.add_argument("--verify-cost", type=float, default=VERIFY_COST_PLACEHOLDER,
                    help="one verify pass over a block, in big-model tokens "
                         "(default: unmeasured placeholder)")

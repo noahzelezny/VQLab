@@ -160,8 +160,8 @@ def _gate(st, tree, args, force) -> tuple[dict | None, list[str]]:
     if _steps.needs_gpu(st) and not force:
         placed = exo.exo_instances()
         if placed:
-            return {"verdict": "fail", "reasons": [f"exo instance placed on this cluster: {placed}"],
-                    "warnings": warns}, warns
+            reason = f"exo instance placed on this cluster: {placed}"
+            return {"verdict": "fail", "reasons": [reason], "warnings": warns}, warns
     return None, warns
 
 

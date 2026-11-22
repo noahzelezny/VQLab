@@ -36,25 +36,33 @@ def test_classify_unclosed_think_runs_to_turn_end():
 
 def test_trace_messages_maps_chuck_records():
     recs = [{"kind": "session_start",
-             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
-             "tools": [{"name": "f", "description": "d", "input_schema": {"type": "object"}}]},
+             "messages": [{"role": "system", "content": "s"},
+                          {"role": "user", "content": "u"}],
+             "tools": [{"name": "f", "description": "d",
+                        "input_schema": {"type": "object"}}]},
             {"kind": "model"},
             {"kind": "message", "role": "assistant",
-             "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "x"},
-                         {"type": "tool_use", "id": "1", "name": "f", "input": {"a": 1}}]},
+             "content": [{"type": "thinking", "thinking": "t"},
+                         {"type": "text", "text": "x"},
+                         {"type": "tool_use", "id": "1", "name": "f",
+                          "input": {"a": 1}}]},
             {"kind": "message", "role": "user",
-             "content": [{"type": "tool_result", "tool_use_id": "1", "content": "r"}]}]
+             "content": [{"type": "tool_result", "tool_use_id": "1",
+                          "content": "r"}]}]
     msgs, tools = ag.trace_messages(recs)
     assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool"]
-    assert msgs[2] == {"role": "assistant", "content": "x", "reasoning_content": "t",
+    assert msgs[2] == {"role": "assistant", "content": "x",
+                       "reasoning_content": "t",
                        "tool_calls": [{"type": "function",
-                                       "function": {"name": "f", "arguments": {"a": 1}}}]}
+                                       "function": {"name": "f",
+                                                    "arguments": {"a": 1}}}]}
     assert msgs[3]["content"] == "r"
     assert tools[0]["function"]["parameters"] == {"type": "object"}
 
 
 def test_token_spans_take_first_character():
-    chars = np.array([Span.PROMPT, Span.THINKING, Span.THINKING, Span.TEXT], dtype=np.int8)
+    chars = np.array([Span.PROMPT, Span.THINKING, Span.THINKING, Span.TEXT],
+                     dtype=np.int8)
     got = ag.token_spans(chars, [(0, 1), (1, 3), (3, 4), (4, 4)])
     assert got.tolist() == [Span.PROMPT, Span.THINKING, Span.TEXT, Span.PROMPT]
 
