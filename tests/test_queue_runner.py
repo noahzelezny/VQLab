@@ -372,3 +372,22 @@ def test_a_tree_gone_during_the_wait_fails_with_an_alert(chain, monkeypatch):
     s = _state(me)
     assert s["status"] == "failed" and "pid" not in s and "not a git repository" in s["note"]
     assert chain.events and chain.events[0][0] == "alert"
+
+
+def test_a_preflight_records_its_own_env_in_cmd_and_verdict(tmp_path, monkeypatch):
+    rec = {"name": "s", "status": "pending"}
+    state = {"tree": str(tmp_path), "qdir": str(tmp_path), "steps": [rec]}
+    st = {"name": "s", "env": {"K": "step"}, "preflight": {"env": {"K": "pre"}}}
+    monkeypatch.setattr(runner, "_step_args", lambda *a: (["--n"], None))
+    monkeypatch.setattr(runner, "_gate", lambda *a: (None, []))
+    monkeypatch.setattr(runner._steps, "argv", lambda *a: ["true"])
+    monkeypatch.setattr(runner._steps, "expect", lambda *a: {})
+    monkeypatch.setattr(runner._steps, "retries", lambda *a: 0)
+    monkeypatch.setattr(runner._steps, "env", lambda st, state, outs=None, pfenv=None: {})
+    monkeypatch.setattr(runner, "_spawn", lambda *a: 0)
+    v = runner.run_step(tmp_path, st, rec, tmp_path, state, True, False)
+    assert v["env"] == {"K": "pre"}
+    assert (tmp_path / "cmd").read_text() == "K=pre\ntrue\n"
+    v = runner.run_step(tmp_path, st, rec, tmp_path, state, False, False)
+    assert v["env"] == {"K": "step"}
+    assert (tmp_path / "cmd").read_text() == "K=step\ntrue\n"

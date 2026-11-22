@@ -45,7 +45,8 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
   declare an `env` map (string keys to strings; not one the runner owns:
   PYTHONPATH, VQLAB_QUEUE*, PREFLIGHT_OUTS_ENV); `env()` applies it, then the
   runner's keys win. A preflight inherits the step's env unless `preflight.env`
-  sets its own (validated the same way).
+  sets its own (validated the same way). The map a run applied is written as
+  `KEY=value` lines above the command in `cmd` and as `env` in the verdict.
 - `files.py` — queue dirs (`queues_dir()` = `config.queues_dir()`),
   state.json (`load_state`, `save_state`), `create()` (pin a worktree, or
   an installed package by version + hash). Schema string `"vqlab.queue/1"`

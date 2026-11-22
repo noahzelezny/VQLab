@@ -109,7 +109,6 @@ import argparse
 import json
 import os
 import pathlib
-import shlex
 import shutil
 import signal
 import subprocess
@@ -270,7 +269,7 @@ def _attempts(st, rec, sdir, state, argv, expect, retries,
             break
         if attempt <= retries:
             time.sleep(int(os.environ.get("VQLAB_QUEUE_RETRY_SLEEP", "60")))
-    verdict["env"] = st.get("env") or {}
+    verdict["env"] = _steps.applied_env(st, pfenv)
     return verdict
 
 
@@ -284,8 +283,8 @@ def run_step(q, st, rec, sdir, state, preflight, force, outmap=None) -> dict:
     if bad:
         return bad
     argv = _steps.argv(q, st, args, tree)
-    (sdir / "cmd").write_text(" ".join(shlex.quote(a) for a in argv) + "\n")
     pfenv = st.get("preflight", {}).get("env") if preflight else None
+    (sdir / "cmd").write_text(_steps.cmd_text(argv, _steps.applied_env(st, pfenv)))
     verdict = _attempts(st, rec, sdir, state, argv, _steps.expect(st, tree, preflight),
                         _steps.retries(st, preflight),
                         _steps.preflight_outs(args, outmap) if preflight and outmap else None,

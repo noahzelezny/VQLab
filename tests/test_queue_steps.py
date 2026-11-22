@@ -1,4 +1,6 @@
 """queue/steps: which step args are inputs and outputs, and the preflight redirect."""
+import os
+
 from vqlab import config
 from vqlab.queue import steps
 
@@ -139,7 +141,7 @@ def test_env_applies_the_step_map_but_keeps_the_runner_keys(tmp_path):
     assert e["VQLAB_PREFILL_CHUNK"] == "256"
     # the runner's keys still win over the step's map
     assert "VQLAB_QUEUE" in e and e["VQLAB_QUEUE"] == "q"
-    assert e["PYTHONPATH"].endswith(str(tmp_path / "src"))
+    assert e["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "src")
 
 
 def test_a_preflight_inherits_its_step_env_when_it_sets_none(tmp_path):
@@ -173,3 +175,11 @@ def test_a_preflight_env_shapes_are_validated():
           "preflight": {"args": ["--n", "2"], "env": ["not-a-mapping"]}}
     assert steps.validate({"steps": [st]}) == [
         "step 0 (s): preflight: env must be a mapping of string keys to string values"]
+
+
+def test_cmd_text_lists_the_applied_env_before_the_command():
+    st = {"env": {"A": "1"}}
+    assert steps.cmd_text(["x", "a b"], steps.applied_env(st)) == "A=1\nx 'a b'\n"
+    assert steps.cmd_text(["x"], steps.applied_env({})) == "x\n"
+    # a preflight's own map replaces the step's
+    assert steps.applied_env(st, {"B": "2"}) == {"B": "2"}

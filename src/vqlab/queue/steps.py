@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sys
 
@@ -400,6 +401,19 @@ def preflight_outs(args, outmap: dict) -> dict[str, str]:
     return {new: real for real, new in outmap.items() if new in named}
 
 
+def applied_env(st, pfenv=None) -> dict[str, str]:
+    """The step-declared env map a run applies: the preflight's own (`pfenv`)
+    when it has one, else the step's. Recorded in `cmd` and the verdict."""
+    return dict((pfenv if pfenv is not None else st.get("env")) or {})
+
+
+def cmd_text(argv: list[str], applied: dict[str, str]) -> str:
+    """The `cmd` file body: one `KEY=value` line per applied env entry, then
+    the quoted command."""
+    lines = [f"{k}={shlex.quote(v)}" for k, v in applied.items()]
+    return "\n".join(lines + [" ".join(shlex.quote(a) for a in argv)]) + "\n"
+
+
 def env(st, state, outs: dict[str, str] | None = None, *, pfenv=None):
     """The environment a step (or its preflight) runs with. A preflight's map
     is `pfenv` when the step declares `preflight.env`, else the step's own
@@ -409,7 +423,7 @@ def env(st, state, outs: dict[str, str] | None = None, *, pfenv=None):
     the preflight-outs variable, and VQLAB_QUEUE*). `outs` is the preflight's
     `preflight_outs` (read back by config.preflight_real_out)."""
     e = dict(os.environ)
-    e.update((pfenv if pfenv is not None else st.get("env")) or {})
+    e.update(applied_env(st, pfenv))
     e.pop(_config.PREFLIGHT_OUTS_ENV, None)
     if outs:
         e[_config.PREFLIGHT_OUTS_ENV] = json.dumps(outs)
