@@ -48,7 +48,7 @@ def test_a_rerun_step_drops_the_last_attempts_verdict(tmp_path, monkeypatch):
         seen.update(rec)
         return 0
     monkeypatch.setattr(runner, "_spawn", spawn)
-    monkeypatch.setattr(runner._steps, "env", lambda state, outs=None: {})
+    monkeypatch.setattr(runner._steps, "env", lambda st, state, outs=None, pfenv=None: {})
     runner._attempts({}, rec, tmp_path, state, ["true"], {}, 0)
     assert seen["status"] == "running"
     assert not {"rc", "seconds", "attempts", "finished", "reasons", "warnings"} & seen.keys()
@@ -63,7 +63,7 @@ def test_a_memory_pause_relaunches_without_spending_a_retry(tmp_path, monkeypatc
         seen.append(rec["status"])
         return rcs.pop(0)
     monkeypatch.setattr(runner, "_spawn", spawn)
-    monkeypatch.setattr(runner._steps, "env", lambda state, outs=None: {})
+    monkeypatch.setattr(runner._steps, "env", lambda st, state, outs=None, pfenv=None: {})
     monkeypatch.setattr(runner.memory, "wait_for_room", lambda need, s, stopped: True)
     monkeypatch.setattr(runner.alerts, "alert", lambda step, why: rang.append(step))
     v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 0)
@@ -77,11 +77,26 @@ def test_pauses_past_the_cap_end_the_step_paused(tmp_path, monkeypatch):
     state = {"tree": str(tmp_path), "qdir": str(tmp_path), "steps": [rec]}
     monkeypatch.setattr(runner, "_spawn", lambda *a: 75)
     monkeypatch.setattr(runner.memory, "MAX_PAUSES", 2)
-    monkeypatch.setattr(runner._steps, "env", lambda state, outs=None: {})
+    monkeypatch.setattr(runner._steps, "env", lambda st, state, outs=None, pfenv=None: {})
     monkeypatch.setattr(runner.memory, "wait_for_room", lambda need, s, stopped: True)
     monkeypatch.setattr(runner.alerts, "alert", lambda step, why: None)
     v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 5)
     assert v["verdict"] == "paused" and rec["pauses"] == 3
+
+
+def test_a_step_records_its_declared_env_in_the_verdict(tmp_path, monkeypatch):
+    """The env a step declares is recorded in the verdict, machine-independent
+    (only what the step asked for): a runner can see which env a step ran with
+    without a machine-specific resolved map."""
+    rec = {"name": "s", "status": "pending"}
+    state = {"tree": str(tmp_path), "qdir": str(tmp_path), "steps": [rec]}
+    monkeypatch.setattr(runner, "_spawn", lambda *a: 0)
+    monkeypatch.setattr(runner._steps, "env", lambda st, state, outs=None, pfenv=None: {})
+    v = runner._attempts({"name": "s", "env": {"VQLAB_PREFILL_CHUNK": "512"}},
+                         rec, tmp_path, state, ["true"], {}, 0)
+    assert v["env"] == {"VQLAB_PREFILL_CHUNK": "512"}
+    v = runner._attempts({"name": "s"}, rec, tmp_path, state, ["true"], {}, 0)
+    assert v["env"] == {}
 
 
 FOREGROUND = "python -m vqlab.cli queue run night.json --preflight"   # names no dir

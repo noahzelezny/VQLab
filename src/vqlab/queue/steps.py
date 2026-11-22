@@ -40,8 +40,36 @@ def out_flags(cmd: str | None = None) -> set[str]:
 
 
 # ------------------------------------------------------------------ schema
+def _owns_env(k: str) -> bool:
+    """True if the runner owns env key `k`: it sets this into every step's
+    environment (PYTHONPATH, the preflight-outs variable, VQLAB_QUEUE*)."""
+    return (k == "PYTHONPATH" or k.startswith("VQLAB_QUEUE")
+            or k == _config.PREFLIGHT_OUTS_ENV)
+
+
+def _env_problems(tag: str, env) -> list[str]:
+    """Validation for a step's declared `env`, tagged `tag`: a mapping of
+    string keys to string values, none of which the runner owns."""
+    if env is None or env == {}:
+        return []
+    if not isinstance(env, dict):
+        return [f"{tag}: env must be a mapping of string keys to string values"]
+    errs = []
+    for k, v in env.items():
+        if not isinstance(k, str):
+            errs.append(f"{tag}: env key must be a string, got {k!r}")
+        elif not isinstance(v, str):
+            errs.append(f"{tag}: env value for {k!r} must be a string, got {v!r}")
+        elif _owns_env(k):
+            errs.append(f"{tag}: env key {k!r} is set by the runner, not a step")
+    return errs
+
+
 def _preflight_problem(st) -> str | None:
     pf = st.get("preflight")
+    # `env` is a preflight env override, not a preflight shape: strip it so a
+    # block may carry both a shape key (args/append/full/skip) and an env.
+    pf = {k: v for k, v in (pf or {}).items() if k != "env"}
     pfk = [k for k in (pf or {}) if k != "writes_gib"]
     if pf is not None and not (isinstance(pf, dict) and len(pfk) == 1
                                and pfk[0] in ("args", "append", "skip", "full")
@@ -89,6 +117,12 @@ def validate(q) -> list[str]:
         why = _preflight_problem(st)
         if why:
             errs.append(f"{tag}: {why}")
+        errs += _env_problems(tag, st.get("env"))
+        # a preflight may override the step's env; its own `env` is validated
+        # against the same rules (a preflight may not set what the runner owns)
+        pf = st.get("preflight")
+        if isinstance(pf, dict):
+            errs += _env_problems(f"{tag}: preflight", pf.get("env"))
     return errs + _after_problems(q)
 
 
@@ -312,6 +346,7 @@ def preflight_args(st, args, state, outmap) -> tuple[list[str] | None, dict | No
     """(args, None) to run the step's preflight version, or (None, verdict)
     when it must not run: no preflight block, skipped, or too little scratch."""
     pf = st.get("preflight")
+    pf = {k: v for k, v in (pf or {}).items() if k != "env"}
     if pf is None:
         return None, {"verdict": "fail", "reasons": [
             "no preflight defined: add preflight.args / preflight.append (a small REAL "
@@ -365,10 +400,16 @@ def preflight_outs(args, outmap: dict) -> dict[str, str]:
     return {new: real for real, new in outmap.items() if new in named}
 
 
-def env(state, outs: dict[str, str] | None = None):
-    """The step's environment; `outs` is its preflight's `preflight_outs`
-    (read back by config.preflight_real_out)."""
+def env(st, state, outs: dict[str, str] | None = None, *, pfenv=None):
+    """The environment a step (or its preflight) runs with. A preflight's map
+    is `pfenv` when the step declares `preflight.env`, else the step's own
+    `st["env"]` — so a preflight inherits its step's env unless it sets its
+    own. The chosen map is applied first (so a step may set e.g.
+    VQLAB_PREFILL_CHUNK), then the runner's keys, which always win (PYTHONPATH,
+    the preflight-outs variable, and VQLAB_QUEUE*). `outs` is the preflight's
+    `preflight_outs` (read back by config.preflight_real_out)."""
     e = dict(os.environ)
+    e.update((pfenv if pfenv is not None else st.get("env")) or {})
     e.pop(_config.PREFLIGHT_OUTS_ENV, None)
     if outs:
         e[_config.PREFLIGHT_OUTS_ENV] = json.dumps(outs)

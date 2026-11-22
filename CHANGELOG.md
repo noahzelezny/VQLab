@@ -71,3 +71,6 @@ licenses.
 - `vqlab queue run` pins the code, holds the GPU lease, runs a small real
   preflight of every step, retries resumable builds and fails loudly;
   `vqlab queue wait` blocks until a queue finishes.
+- A step may declare an `env` map, set into its environment before the
+  runner's keys (which always win). A preflight inherits the step's env
+  unless it sets its own in `preflight.env`.

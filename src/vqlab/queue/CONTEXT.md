@@ -41,7 +41,11 @@ A queue file (JSON: `name`, `commit`, `python`, `steps` of `cmd`|`script`,
 - `steps.py` — the step schema (`validate`), the args a step runs with
   (`preflight_args`, `redirect_outs`), the checks before it may run
   (`static_check`: input paths exist IN THE PINNED TREE; `pin_check`:
-  scoring steps refuse an unsmoked pin), its argv and env.
+  scoring steps refuse an unsmoked pin), its argv and env. A step may
+  declare an `env` map (string keys to strings; not one the runner owns:
+  PYTHONPATH, VQLAB_QUEUE*, PREFLIGHT_OUTS_ENV); `env()` applies it, then the
+  runner's keys win. A preflight inherits the step's env unless `preflight.env`
+  sets its own (validated the same way).
 - `files.py` — queue dirs (`queues_dir()` = `config.queues_dir()`),
   state.json (`load_state`, `save_state`), `create()` (pin a worktree, or
   an installed package by version + hash). Schema string `"vqlab.queue/1"`

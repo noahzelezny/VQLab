@@ -43,7 +43,7 @@ def test_launched_runs_cache_bytecode_in_scratch_not_home(cfg, tmp_path, monkeyp
     assert C.pycache_dir() == tmp_path / "s" / "pycache"
     from vqlab.queue import steps
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
-    e = steps.env({"tree": str(tmp_path), "qdir": "q", "commit": "c"})
+    e = steps.env({}, {"tree": str(tmp_path), "qdir": "q", "commit": "c"})
     assert e["PYTHONPYCACHEPREFIX"] == str(tmp_path / "s" / "pycache")
 
 def test_records_accessors_default_and_env(cfg, tmp_path, monkeypatch):
