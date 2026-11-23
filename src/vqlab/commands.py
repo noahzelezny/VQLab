@@ -155,6 +155,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
        'DeepSeek-V4-Flash draft head for a VQ trunk: exact mtp.0 via the runtime sanitize, VQ experts at trunk geometry, affine dense (the shipped q6 recipe)'),
     _C('mtp-pack', 'vqlab.build.mtp_pack', 'mtp_pack.py', 'build', False, True,
        'pack a bf16 MTP graft into a quantized drafting sidecar'),
+    _C('mtp-dspark-init', 'vqlab.build.mtp_dspark_init', 'mtp_dspark_init.py', 'build',
+       False, False, 'an UNTRAINED (random-init, seeded) DSpark drafter sidecar for a '
+       'qwen3_5_moe trunk (CPU only)'),
     _C('mtp-graft', 'vqlab.build.mtp_graft', 'mtp_graft.py', 'build', False, True,
        "emit the MTP head in a native runtime's layout (language_model.mtp.*)"),
     _C('bundle', 'vqlab.bundle.add_model_file', 'add_model_file.py', 'bundle', False, True,
@@ -354,6 +357,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'mtp-pack': 'mtp-pack',
         'mtp-graft': 'mtp-graft',
         'mtp-head-ds4': 'mtp-head-ds4',
+        'mtp-dspark-init': 'mtp-dspark-init',
         'mtp-arms': 'mtp-arms',
         'sz-pack': 'sz-pack',
         'sz-resident': 'sz-resident',

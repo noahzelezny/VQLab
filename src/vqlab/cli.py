@@ -71,7 +71,7 @@ BUILD_OUTPUTS = {
     "bundle": ("--artifact",), "rebundle-dense": ("--artifact",),
     "patch-arch": ("--out",), "vision-layout": ("--out", 0),
     "mtp-pack": ("--out",), "mtp-extract": ("--out",),
-    "mtp-graft": ("--out",),
+    "mtp-graft": ("--out",), "mtp-dspark-init": ("--out",),
 }
 
 

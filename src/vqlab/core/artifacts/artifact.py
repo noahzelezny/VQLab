@@ -25,6 +25,8 @@ from collections.abc import Callable, Iterable
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
+from vqlab.util.fs import atomic_path
+
 if TYPE_CHECKING:
     import mlx.core as mx
 
@@ -105,6 +107,26 @@ def read_tensor_bytes(path, header: dict, base: int, key: str) -> bytes:
     with pathlib.Path(path).open("rb") as fh:
         fh.seek(base + a)
         return fh.read(b - a)
+
+
+def write_safetensors_bytes(path: str | os.PathLike, tensors: dict[str, tuple[str, list[int], bytes]],
+                            metadata: dict[str, str] | None = None) -> None:
+    """Write a safetensors file from raw tensor bytes, {name: (dtype, shape,
+    data)}, in sorted name order, atomically: the inverse of `read_header` +
+    `read_tensor_bytes`, for writers that hold bytes rather than mx arrays
+    (bf16 from numpy, with no mlx import)."""
+    header: dict = {"__metadata__": dict(metadata)} if metadata else {}
+    off = 0
+    for k in sorted(tensors):
+        dtype, shape, data = tensors[k]
+        header[k] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + len(data)]}
+        off += len(data)
+    blob = json.dumps(header, separators=(",", ":")).encode()
+    blob += b" " * (-len(blob) % 8)
+    with atomic_path(path) as tmp, pathlib.Path(tmp).open("wb") as fh:
+        fh.write(struct.pack("<Q", len(blob)) + blob)
+        for k in sorted(tensors):
+            fh.write(tensors[k][2])
 
 
 class StoredLinear(NamedTuple):

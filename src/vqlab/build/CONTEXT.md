@@ -4,7 +4,7 @@
 Fit outputs, a quantized base / struct skeleton.
 
 ## Process
-`vqlab pack` (or `fit-moe --pack`, which packs as each shard is written, byte for byte the same), `pack-dense`, `pack-ple`, `unpack-dense` (diagnostic twin), `splice-ple`, `stream-convert`, `build-dense`, `graft`, `ple-swap`, `mtp-extract` / `mtp-head-ds4` / `mtp-pack` / `mtp-graft` (draft heads), `slice` (a few real teacher layers + embeddings/norm/head, config adjusted, for preflighting a writer).
+`vqlab pack` (or `fit-moe --pack`, which packs as each shard is written, byte for byte the same), `pack-dense`, `pack-ple`, `unpack-dense` (diagnostic twin), `splice-ple`, `stream-convert`, `build-dense`, `graft`, `ple-swap`, `mtp-extract` / `mtp-head-ds4` / `mtp-pack` / `mtp-graft` / `mtp-dspark-init` (draft heads), `slice` (a few real teacher layers + embeddings/norm/head, config adjusted, for preflighting a writer).
 
 ## Outputs
 A new artifact directory with shards, `config.json` (`vq_modules` + `pack_bits`) and an index.
@@ -24,6 +24,7 @@ A new artifact directory with shards, `config.json` (`vq_modules` + `pack_bits`)
 - `loo_bands.py`: `plan loo-bands`: leave-one-out band hybrids of a VQ build, plus the KL queue
 - `minibase.py`: `build minibase`: a fit base holding only one layer band's shards (symlinks)
 - `mix.py`: `build mix`: an artifact from per-layer-band sources, shard by shard
+- `mtp_dspark_init.py`: `build mtp-dspark-init`: an untrained, seeded DSpark drafter sidecar for a qwen3_5_moe trunk
 - `mtp_extract.py`: `build mtp-extract`: a model's MTP head from its source checkpoint into one graft file
 - `mtp_graft.py`: `build mtp-graft`: an MTP head in the layout a native qwen4_exp runtime expects
 - `mtp_head_ds4.py`: `build mtp-head-ds4`: DeepSeek-V4-Flash's draft head for a VQ trunk
