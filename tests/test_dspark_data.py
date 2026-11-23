@@ -85,3 +85,10 @@ def test_model_filter_and_template_mismatch(tmp_path):
     assert done.rows == 0
     assert dict(done.skipped or {}) == {"template_mismatch": 1, "model": 1}
     assert np.load(tmp_path / data.TOKENS).size == 0
+
+
+def test_call_with_no_completion_is_skipped_and_counted(tmp_path):
+    empty = {**_call("a"), "completion": None}
+    done = data.write(CharTok(), [empty, _call("b")], tmp_path)
+    assert done.rows == 1
+    assert dict(done.skipped or {}) == {"no_completion": 1}

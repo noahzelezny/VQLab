@@ -141,6 +141,9 @@ def write(tok, calls: Iterable[dict], out: Path, holdout: frozenset[str] = froze
         if models and not any(m in model for m in models):
             skipped["model"] += 1
             continue
+        if not call.get("completion"):     # a call that left no completion on record
+            skipped["no_completion"] += 1
+            continue
         r = render(tok, call)
         completion = r.completion
         if completion is None:
