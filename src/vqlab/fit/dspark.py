@@ -5,12 +5,17 @@ qwen3_5_moe trunk on the trunk's own agent calls (lab/docs plan of
     data   `chuck export calls` JSONL -> token rows under --out
            (fit/dspark_data.py): ids, completion span, span kinds, run id,
            model, train/valid split by run id. CPU, tokenizer only.
-    train  per step one train row: the frozen trunk's no-grad forward over
+    train  per row: the frozen trunk's no-grad forward over
            the request (clipped to its last --max-request tokens) + the
            completion, capturing the target layers' outputs and its top-64
            at completion positions (nothing written to disk), then the
            drafter's loss over every completion anchor in groups of
-           --anchor-group, gradients summed over the row, one Adam step.
+           --anchor-group, gradients summed over the row; one Adam step
+           per --accum-rows consecutive rows on the gradient of the mean
+           loss per anchor over all of them (anchor-weighted, so its scale
+           does not depend on N). Every step count (--max-steps,
+           --warmup-steps, --ckpt-every, --snapshot-every, the lr schedule)
+           is OPTIMIZER steps; --epochs E is ceil(E x rows / N) of them.
            Checkpoints (fp32 params + Adam, distill_train.WholeCheckpointer)
            every --ckpt-every steps, --resume continues from the newest;
            sidecar snapshots in the mtp-dspark-init layout (trained=true,
@@ -38,7 +43,7 @@ from typing import NamedTuple
 import mlx.core as mx
 import numpy as np
 from mlx import nn
-from mlx.utils import tree_flatten, tree_map, tree_unflatten
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.build import mtp_dspark_init as init
 from vqlab.fit import distill_train as dt
@@ -147,6 +152,7 @@ class TrainConfig:
     lr_schedule: str = "constant"
     warmup_steps: int = 0
     epochs: int = 1
+    accum_rows: int = 1
     max_steps: int | None = None
     max_request: int = MAX_REQUEST
     anchor_group: int = ANCHOR_GROUP
@@ -159,7 +165,11 @@ class TrainConfig:
     snapshot_every: int = 200
 
     def steps(self, n_rows: int) -> int:
-        return self.max_steps if self.max_steps is not None else self.epochs * n_rows
+        """Optimizer steps of the run: --max-steps, else enough to draw
+        --epochs x n_rows rows at accum_rows per step."""
+        if self.max_steps is not None:
+            return self.max_steps
+        return -(-self.epochs * n_rows // self.accum_rows)
 
 
 class DrafterState:
@@ -187,19 +197,26 @@ class DrafterState:
 
 
 def row_step(drafter: dd.Drafter, trunk: dd.Trunk, batches: list[dd.Batch],
-             conf_weight: float) -> tuple[float, dict[str, mx.array]]:
-    """(mean loss per anchor, the matching flat gradient) over a row's
-    anchor groups, gradients summed group by group."""
+             conf_weight: float, acc: dict[str, mx.array]) -> tuple[float, int]:
+    """Add a row's summed loss gradient over its anchor groups into `acc`
+    (one flat tree for the whole optimizer step, no per-row copy) ->
+    (the row's summed loss, its anchors)."""
     vg = nn.value_and_grad(drafter, lambda b: dd.loss_sum(drafter, trunk, b, conf_weight))
-    total, acc = 0.0, None
-    n = sum(int(b.anchors.shape[0]) for b in batches)
+    total = 0.0
     for b in batches:
         loss, g = vg(b)  # type: ignore[misc]
-        acc = g if acc is None else tree_map(mx.add, acc, g)
-        mx.eval(loss, acc)
+        dt.accumulate(acc, dict(tree_flatten(g)), 1.0)
         total += float(loss.item())
-    grads = {k: v / n for k, v in dict(tree_flatten(acc)).items()}
-    return total / n, grads
+    return total, sum(int(b.anchors.shape[0]) for b in batches)
+
+
+def row_batches(trunk: dd.Trunk, drafter: dd.Drafter, ds: data.Dataset, r: data.Row,
+                cfg: TrainConfig) -> list[dd.Batch]:
+    """A train row's anchor groups, from the trunk's no-grad pass over it."""
+    ids, c0 = clip_request(ds.ids(r), r.completion[0], cfg.max_request)
+    tp = trunk_pass(trunk, ids, c0, drafter.target_layers)
+    return groups(drafter.window, tp, anchors_of(ids, c0, len(ids), drafter.block_size),
+                  cfg.anchor_group)
 
 
 def new_drafter(trunk: dd.Trunk, run: Path, cfg: TrainConfig) -> tuple[dd.Drafter, dict]:
@@ -222,7 +239,10 @@ def check_run(run: Path, cfg: TrainConfig, resume: bool) -> None:
     if f.exists():
         if not resume and (dt.State.read(run) or dt.State()).step:
             raise SystemExit(f"{run}: a run is there; give --resume or a new --out")
-        old = read_json(f)
+        # a field added since the run was written holds its default there
+        added = {fl.name: fl.default for fl in dataclasses.fields(cfg)
+                 if fl.default is not dataclasses.MISSING}
+        old = json.loads(json.dumps(added)) | read_json(f)
         diff = sorted(k for k in rec if old.get(k) != rec[k])
         if diff:
             raise SystemExit(f"{run}: --resume with a different config ({', '.join(diff)})")
@@ -231,8 +251,9 @@ def check_run(run: Path, cfg: TrainConfig, resume: bool) -> None:
 
 
 def train(trunk: dd.Trunk, ds: data.Dataset, run: Path, cfg: TrainConfig) -> dt.State:
-    """The loop (module docstring). Row order is distill_train.batch_rows of
-    (seed, step), so a resumed run draws exactly the rows it would have."""
+    """The loop (module docstring). Step s's rows are distill_train.batch_rows
+    of (seed, s) at accum_rows per batch, so a resumed run (checkpoints fall
+    on optimizer steps) draws exactly the rows it would have."""
     drafter, info = new_drafter(trunk, run, cfg)
     opt = dt.make_adam(cfg.lr, dict(tree_flatten(drafter.parameters())))
     ckpt = dt.WholeCheckpointer(run, DrafterState(drafter, opt))
@@ -243,21 +264,24 @@ def train(trunk: dd.Trunk, ds: data.Dataset, run: Path, cfg: TrainConfig) -> dt.
         raise SystemExit(f"{ds.dir}: no train rows (models {list(cfg.models) or 'any'})")
     total = cfg.steps(len(rows))
     for step in range(state.step, total):
-        r = rows[int(dt.batch_rows(len(rows), 1, cfg.seed, step)[0])]
-        ids, c0 = clip_request(ds.ids(r), r.completion[0], cfg.max_request)
-        tp = trunk_pass(trunk, ids, c0, drafter.target_layers)
-        batches = groups(drafter.window, tp, anchors_of(ids, c0, len(ids), drafter.block_size),
-                         cfg.anchor_group)
-        loss, grads = row_step(drafter, trunk, batches, cfg.conf_weight)
+        acc: dict[str, mx.array] = {}
+        loss_sum, anchors = 0.0, 0
+        for i in dt.batch_rows(len(rows), cfg.accum_rows, cfg.seed, step):
+            ls, n = row_step(drafter, trunk, row_batches(trunk, drafter, ds, rows[int(i)], cfg),
+                             cfg.conf_weight, acc)
+            loss_sum, anchors = loss_sum + ls, anchors + n
+        loss, grads = loss_sum / anchors, {k: v / anchors for k, v in acc.items()}
+        del acc
         opt.learning_rate = cfg.lr * dt.lr_multiplier(step + 1, total, cfg.warmup_steps,
                                                       cfg.lr_schedule)
         params = dt.adam_step(dict(tree_flatten(drafter.parameters())), grads, opt)
         drafter.update(tree_unflatten(list(params.items())))
-        dt.append_losses(run, [(step + 1, loss, None, None)])
+        dt.append_losses(run, [(step + 1, loss, None, None)],
+                         {"rows": cfg.accum_rows, "anchors": anchors})
         state = dataclasses.replace(state, step=step + 1, last_loss=loss,
                                     done=step + 1 == total)
-        _log.info("step %d/%d  loss %.4f  anchors %d", step + 1, total, loss,
-                  sum(int(b.anchors.shape[0]) for b in batches))
+        _log.info("step %d/%d  loss %.4f  rows %d  anchors %d", step + 1, total, loss,
+                  cfg.accum_rows, anchors)
         last = step + 1 == total
         if last or (step + 1) % cfg.snapshot_every == 0:
             dd.save_sidecar(dt.snapshot(run, step + 1), params, info["dtypes"],
@@ -371,7 +395,8 @@ def _guard(model: str, drafter_bytes: int, force: bool) -> None:
 
 
 def train_bytes(model: str, n_targets: int) -> int:
-    """The drafter's fp32 params, grads and two Adam moments (16 B/param;
+    """The drafter's fp32 params, ONE accumulated gradient tree (whatever
+    --accum-rows is) and two Adam moments (16 B/param;
     ~0.27 B params at the 35B shape)."""
     from vqlab.core.artifacts.artifact import Artifact, text_config
     cfg = text_config(Artifact.open(model).config)
@@ -397,8 +422,11 @@ def cmd_data(a: argparse.Namespace) -> int:
 
 
 def _config(a: argparse.Namespace) -> TrainConfig:
+    if a.accum_rows < 1:
+        raise SystemExit(f"--accum-rows {a.accum_rows}: give at least 1")
     return TrainConfig(model=a.model, data=a.data, seed=a.seed, lr=a.lr,
                        lr_schedule=a.lr_schedule, warmup_steps=a.warmup_steps, epochs=a.epochs,
+                       accum_rows=a.accum_rows,
                        max_steps=a.max_steps, max_request=a.max_request,
                        anchor_group=a.anchor_group, conf_weight=a.conf_weight, window=a.window,
                        target_layers=tuple(int(t) for t in a.target_layers.split(",")),
@@ -479,7 +507,10 @@ def _train_args(t: argparse.ArgumentParser) -> None:
     t.add_argument("--lr-schedule", choices=dt.LR_SCHEDULES, default="constant")
     t.add_argument("--warmup-steps", type=int, default=0)
     t.add_argument("--epochs", type=int, default=1, help="passes over the train rows")
-    t.add_argument("--max-steps", type=int, help="stop here (default: --epochs x rows)")
+    t.add_argument("--accum-rows", type=int, default=1,
+                   help="rows per optimizer step (every step count counts optimizer steps)")
+    t.add_argument("--max-steps", type=int,
+                   help="optimizer steps (default: ceil(--epochs x rows / --accum-rows))")
     t.add_argument("--max-request", type=int, default=MAX_REQUEST,
                    help="request tokens kept (its last ones)")
     t.add_argument("--anchor-group", type=int, default=ANCHOR_GROUP,

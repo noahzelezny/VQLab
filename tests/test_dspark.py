@@ -5,11 +5,14 @@ and eval over our sidecars and a published head on one table."""
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from dspark_fixtures import BLOCK, NOISE, TARGETS, WINDOW, dataset, tiny
+from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import read_header
 from vqlab.fit import distill_train as dt
@@ -162,3 +165,60 @@ def test_eval_targets_put_every_drafter_on_one_table(setup, tmp_path):
     got = dspark.eval_targets(a)
     assert [(lbl, k) for lbl, _, k in got] == [("run@1", "sidecar"), ("run@2", "sidecar"),
                                               (t.init.name, "sidecar"), ("pub", "qwen3")]
+
+
+def test_accum_rows_take_one_step_on_the_mean_anchor_gradient(setup, tmp_path):
+    t, ds = setup
+    cfg = _cfg(t, ds, max_steps=1, accum_rows=2)
+    run = tmp_path / "run"
+    _run(t, ds, run, cfg)
+    # by hand: the two rows' groups, gradients summed, / every anchor, one Adam step
+    drafter, info = dspark.new_drafter(t.trunk, run, cfg)
+    d = data.Dataset(ds)
+    rows = d.split(data.TRAIN)
+    vg = nn.value_and_grad(
+        drafter, lambda b: dd.loss_sum(drafter, t.trunk, b, cfg.conf_weight))
+    total, n, acc = 0.0, 0, None
+    for i in dt.batch_rows(len(rows), 2, cfg.seed, 0):
+        for b in dspark.row_batches(t.trunk, drafter, d, rows[int(i)], cfg):
+            loss, g = vg(b)
+            g = dict(tree_flatten(g))
+            acc = g if acc is None else {k: acc[k] + g[k] for k in acc}
+            total, n = total + float(loss.item()), n + int(b.anchors.shape[0])
+    opt = dt.make_adam(cfg.lr, dict(tree_flatten(drafter.parameters())))
+    params = dt.adam_step(dict(tree_flatten(drafter.parameters())),
+                          {k: v / n for k, v in acc.items()}, opt)
+    drafter.update(tree_unflatten(list(params.items())))
+    want = tmp_path / "want.safetensors"
+    dd.save_sidecar(want, params, info["dtypes"], dd.trained_metadata(info["meta"], 1, None))
+    got = _snap(run, 1)
+    ref = {k: np.array(v.astype(mx.float32)) for k, v in dd.read_sidecar(want)[0].items()}
+    assert all(np.allclose(got[k], ref[k], atol=1e-6) for k in ref)
+    # loss.jsonl: one record per optimizer step, its rows and anchors
+    recs = [json.loads(ln) for ln in (run / dt.LOSS_LOG).read_text().splitlines()]
+    assert len(recs) == 1 and set(recs[0]) == {"step", "loss", "rows", "anchors"}
+    assert (recs[0]["step"], recs[0]["rows"], recs[0]["anchors"]) == (1, 2, n)
+    assert recs[0]["loss"] == pytest.approx(total / n, rel=1e-6)
+
+
+def test_accum_rows_count_optimizer_steps():
+    cfg = dspark.TrainConfig(model="m", data="d", epochs=3, accum_rows=4)
+    assert cfg.steps(10) == 8                      # ceil(3 x 10 / 4)
+    assert dataclasses.replace(cfg, max_steps=5).steps(10) == 5
+
+
+def test_resume_with_accum_rows_gives_the_same_next_step(setup, tmp_path):
+    t, ds = setup
+    whole = tmp_path / "whole"
+    _run(t, ds, whole, _cfg(t, ds, max_steps=2, accum_rows=2))
+    part = tmp_path / "part"
+    part.mkdir()
+    dspark.check_run(part, _cfg(t, ds, max_steps=1, accum_rows=2), resume=False)
+    _run(t, ds, part, _cfg(t, ds, max_steps=1, accum_rows=2))
+    with pytest.raises(SystemExit, match="different config.*accum_rows"):
+        dspark.check_run(part, _cfg(t, ds, max_steps=1, accum_rows=3), resume=True)
+    state = _run(t, ds, part, _cfg(t, ds, max_steps=2, accum_rows=2))
+    assert state.step == 2 and len(dt.losses(part)) == 2
+    a, b = _snap(whole, 2), _snap(part, 2)
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    assert dt.losses(whole) == dt.losses(part)

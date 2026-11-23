@@ -315,13 +315,15 @@ class State:
 Logged = tuple[int, float, float | None, int | None]
 
 
-def append_losses(run: Path, losses: Iterable[Logged]) -> None:
+def append_losses(run: Path, losses: Iterable[Logged],
+                  extra: Mapping[str, int | float] | None = None) -> None:
     """Append loss.jsonl records; a vq-latent step's carries `latent_moved`,
     the fraction of latent elements its update changed, and a bucketed
-    run's `seq_len`, the row length of the bucket the step drew."""
+    run's `seq_len`, the row length of the bucket the step drew. `extra`'s
+    fields go on every record (a caller's own per-step counts)."""
     with (run / LOSS_LOG).open("a") as f:
         for step, loss, moved, seq in losses:
-            rec = {"step": step, "loss": loss}
+            rec: dict[str, object] = {"step": step, "loss": loss, **(extra or {})}
             if moved is not None:
                 rec["latent_moved"] = moved
             if seq is not None:
