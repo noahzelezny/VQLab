@@ -109,7 +109,8 @@ def read_tensor_bytes(path, header: dict, base: int, key: str) -> bytes:
         return fh.read(b - a)
 
 
-def write_safetensors_bytes(path: str | os.PathLike, tensors: dict[str, tuple[str, list[int], bytes]],
+def write_safetensors_bytes(path: str | os.PathLike,
+                            tensors: dict[str, tuple[str, list[int], bytes]],
                             metadata: dict[str, str] | None = None) -> None:
     """Write a safetensors file from raw tensor bytes, {name: (dtype, shape,
     data)}, in sorted name order, atomically: the inverse of `read_header` +

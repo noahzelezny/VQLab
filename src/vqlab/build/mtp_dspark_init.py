@@ -3,7 +3,7 @@ qwen3_5_moe trunk.
 
     vqlab mtp-dspark-init --model <trunk artifact> [--out <file>] [--seed 1234]
         [--block-size 8] [--target-layers 11,23,35,39] [--markov-rank 256]
-        [--noise-token-id 248319] [--intermediate-size 4096]
+        [--noise-token-id 248319] [--intermediate-size 4096] [--window 128]
 
 Why: the serving side (knurlogic, docs/design/qwen-dspark.md section 2) has to
 prove a sidecar loads, drafts and verifies -- the emitted tokens equal plain
@@ -52,6 +52,9 @@ DEFAULT_TARGET_LAYERS = (11, 23, 35, 39)
 DEFAULT_MARKOV_RANK = 256
 DEFAULT_NOISE_TOKEN_ID = 248319
 DEFAULT_INTERMEDIATE = 4096      # the stages' dense SwiGLU width (spec)
+# committed positions each stage's window holds: DeepSeek's sliding_window carried over (a
+# setting: `dspark_window`; knurlogic's Qwen head reads it from the sidecar)
+DEFAULT_WINDOW = 128
 NORM_GAIN = 1.0                  # identity for a stored gain (see docstring)
 
 
@@ -147,13 +150,15 @@ def init_tensors(shapes: dict[str, tuple[list[int], bool]], std: float,
 
 
 def dspark_metadata(block_size: int, targets: list[int], rank: int, noise_id: int,
-                    seed: int, std: float, intermediate: int) -> dict[str, str]:
+                    seed: int, std: float, intermediate: int,
+                    window: int = DEFAULT_WINDOW) -> dict[str, str]:
     """The sidecar's `__metadata__` (strings only): the four spec config keys
     plus how the bytes were made."""
     return {"format": "mlx", "built_by": "vqlab mtp-dspark-init", "trained": "false",
             "dspark_block_size": str(block_size), "dspark_target_layer_ids": json.dumps(targets),
             "dspark_markov_rank": str(rank), "dspark_noise_token_id": str(noise_id),
             "dspark_num_stages": str(N_STAGES), "dspark_intermediate_size": str(intermediate),
+            "dspark_window": str(window),
             "seed": str(seed), "init": f"linears bf16 normal(0, {std}); norms F32 gain {NORM_GAIN}",
             "norm_convention": "gain (post-sanitize, identity at 1.0; no +1 shift)"}
 
@@ -162,7 +167,8 @@ def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
           block_size: int = DEFAULT_BLOCK_SIZE,
           targets: tuple[int, ...] = DEFAULT_TARGET_LAYERS,
           rank: int = DEFAULT_MARKOV_RANK, noise_id: int = DEFAULT_NOISE_TOKEN_ID,
-          intermediate: int = DEFAULT_INTERMEDIATE) -> dict[str, str]:
+          intermediate: int = DEFAULT_INTERMEDIATE,
+          window: int = DEFAULT_WINDOW) -> dict[str, str]:
     """Write the sidecar to `out`; returns its metadata."""
     art = Artifact.open(model)
     g = trunk_geometry(art)
@@ -173,8 +179,10 @@ def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
         raise SystemExit(f"--noise-token-id {noise_id} outside the vocab ({g.vocab})")
     shapes = sidecar_shapes(g, len(targets), rank, intermediate)
     log.info("%s: %d tensors at D=%d V=%d", out, len(shapes), g.hidden, g.vocab)
+    if window < block_size:
+        raise SystemExit(f"--window {window} < --block-size {block_size}")
     meta = dspark_metadata(block_size, list(targets), rank, noise_id, seed, g.init_std,
-                           intermediate)
+                           intermediate, window)
     write_safetensors_bytes(out, init_tensors(shapes, g.init_std, seed), meta)
     return meta
 
@@ -189,13 +197,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--markov-rank", type=int, default=DEFAULT_MARKOV_RANK)
     ap.add_argument("--noise-token-id", type=int, default=DEFAULT_NOISE_TOKEN_ID)
     ap.add_argument("--intermediate-size", type=int, default=DEFAULT_INTERMEDIATE)
+    ap.add_argument("--window", type=int, default=DEFAULT_WINDOW,
+                    help="committed positions per stage window (`dspark_window`)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     model = pathlib.Path(a.model)
     out = pathlib.Path(a.out) if a.out else model / SIDECAR
     meta = build(model, out, seed=a.seed, block_size=a.block_size,
                  targets=tuple(int(t) for t in a.target_layers.split(",")),
-                 rank=a.markov_rank, noise_id=a.noise_token_id, intermediate=a.intermediate_size)
+                 rank=a.markov_rank, noise_id=a.noise_token_id, intermediate=a.intermediate_size,
+                 window=a.window)
     print(f"{out}: {out.stat().st_size / GIB:.3f} GiB")
     for k, v in meta.items():
         print(f"  {k} = {v}")

@@ -26,8 +26,20 @@ def _resolve(root, path: str):
     obj = root
     parts = path.split(".")
     for part in parts[:-1]:
-        obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
+        obj = _get(obj, part)
     return obj, parts[-1]
+
+
+def _get(owner, attr: str):
+    """owner.attr, or owner[i] for a list element (`layers.12`)."""
+    return owner[int(attr)] if attr.isdigit() else getattr(owner, attr)
+
+
+def _set(owner, attr: str, value) -> None:
+    if attr.isdigit():
+        owner[int(attr)] = value
+    else:
+        setattr(owner, attr, value)
 
 
 def _spy(inner, sink):
@@ -35,6 +47,18 @@ def _spy(inner, sink):
         def __init__(self):
             super().__init__()
             self.inner = inner
+
+        def __getattr__(self, key):
+            # the wrapped module's own attributes stay readable (a decoder
+            # layer's `is_linear` picks its mask in the trunk's loop)
+            try:
+                return super().__getattr__(key)
+            except AttributeError:
+                try:
+                    inner = self["inner"]
+                except KeyError:     # not set yet (inside __init__)
+                    raise AttributeError(key) from None
+                return getattr(inner, key)
 
         def __call__(self, x, *args, **kwargs):
             sink[:] = [x]
@@ -51,9 +75,9 @@ def capture_input(core, path: str):
     failure for a registry entry that names the wrong module: a silently stale
     hidden state would show up only as degraded acceptance."""
     owner, attr = _resolve(core, path)
-    inner = getattr(owner, attr)
+    inner = _get(owner, attr)
     sink: list = []
-    setattr(owner, attr, _spy(inner, sink))
+    _set(owner, attr, _spy(inner, sink))
     try:
         def get():
             if not sink:
@@ -65,4 +89,4 @@ def capture_input(core, path: str):
 
         yield get
     finally:
-        setattr(owner, attr, inner)
+        _set(owner, attr, inner)

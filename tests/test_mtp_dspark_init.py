@@ -100,3 +100,14 @@ def test_refuses_target_layer_past_the_trunk(tmp_path):
 
 def test_bf16_rounds_to_nearest():
     assert M.to_bf16_bytes(np.array([1.0, -2.0], np.float32)) == bytes.fromhex("803f00c0")
+
+
+def test_window_is_metadata(tmp_path):
+    trunk = _trunk(tmp_path)
+    meta = M.build(trunk, tmp_path / "w.safetensors", targets=(0, 3), rank=R, noise_id=V - 1,
+                   intermediate=INTER, window=4096)
+    assert meta["dspark_window"] == "4096"
+    assert read_header(tmp_path / "w.safetensors")["mtp.0.main_proj.weight"]["shape"] == [D, 2 * D]
+    with pytest.raises(SystemExit, match="--window"):
+        M.build(trunk, tmp_path / "x.safetensors", targets=(0,), rank=R, noise_id=V - 1,
+                window=4)

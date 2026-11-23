@@ -1,0 +1,164 @@
+"""fit/dspark: anchors cover only completion positions, request clipping,
+the online trunk pass, accepted-run counting, the train loop (seeded,
+resumable to the same next step, snapshots in the mtp-dspark-init layout)
+and eval over our sidecars and a published head on one table."""
+from __future__ import annotations
+
+import dataclasses
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from dspark_fixtures import BLOCK, NOISE, TARGETS, WINDOW, dataset, tiny
+
+from vqlab.core.artifacts.artifact import read_header
+from vqlab.fit import distill_train as dt
+from vqlab.fit import dspark
+from vqlab.fit import dspark_data as data
+from vqlab.fit import dspark_drafter as dd
+
+
+def test_anchors_only_draft_completion_tokens():
+    ids = np.arange(20)
+    a = dspark.anchors_of(ids, 12, 20, BLOCK)
+    assert a.pos.tolist() == list(range(11, 18))           # p in [c0-1, c1-3]
+    assert a.first.tolist() == list(range(12, 19))         # t_{p+1}
+    assert np.array_equal(a.prev[:, 0], a.first)           # id_0 = t_{p+1}
+    q = a.pos[:, None] + 1 + np.arange(BLOCK)              # the trunk position scored
+    assert np.all(q[a.valid > 0] + 1 >= 13)                # predicts a completion token
+    assert np.all(q[a.valid > 0] + 1 <= 19)                # ... never past the row
+    assert a.valid[-1].tolist() == [1, 0, 0, 0]
+    assert a.tpos.min() == 1 and a.tpos.max() == 20 - 12 - 1
+
+
+def test_clip_request_keeps_its_last_tokens():
+    ids, c0 = dspark.clip_request(np.arange(30), 20, 8)
+    assert ids[0] == 12 and c0 == 8 and ids[c0] == 20
+    assert dspark.clip_request(np.arange(30), 5, 8)[1] == 5
+
+
+def test_accepted_runs():
+    top1 = np.array([[1, 2, 3, 4]] * 3)
+    nxt = np.array([[1, 2, 3, 4], [1, 9, 3, 4], [1, 2, 3, 4]])
+    drafted = np.array([[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 0, 4]])
+    runs = dspark.accepted_runs(drafted, top1, nxt, np.ones((3, 4)))
+    # all four; the real token left the trunk's argmax after depth 1; a miss at depth 2
+    assert runs.tolist() == [4, 2, 2]
+
+
+def test_trunk_pass_shapes_and_targets(tmp_path, cpu):
+    t = tiny(tmp_path)
+    ids = np.random.default_rng(0).integers(0, NOISE, 16)
+    tp = dspark.trunk_pass(t.trunk, ids, 10, TARGETS, top_k=8)
+    assert tp.main_h.shape == (16, 2 * 32) and tp.t_idx.shape == (6, 8)
+    lp = t.trunk.text(mx.array(ids[None]))[0, 9:15].astype(mx.float32)
+    assert np.array_equal(np.array(dd.trunk_top1(tp.t_idx, tp.t_lp)),
+                          np.array(mx.argmax(lp, axis=-1)))
+    # the last target layer's output is the final norm's input
+    core = t.trunk.core
+    h = core.embed_tokens(mx.array(ids[None]))
+    for lay in core.layers:
+        h = lay(h, mask="causal" if not lay.is_linear else None)
+    assert np.allclose(np.array(tp.main_h[:, 32:]), np.array(h[0]), atol=1e-4)
+
+
+def _cfg(t, ds, **kw) -> dspark.TrainConfig:
+    base = {"window": WINDOW, "target_layers": TARGETS, "anchor_group": 3, "ckpt_every": 1,
+            "snapshot_every": 1, "lr": 1e-3}
+    return dspark.TrainConfig(model=str(t.artifact), data=str(ds), **(base | kw))
+
+
+@pytest.fixture
+def setup(tmp_path, cpu):
+    t = tiny(tmp_path)
+    ds = dataset(tmp_path / "data", [(f"r{i}", 6, 7) for i in range(6)])
+    return t, ds
+
+
+def _run(t, ds, run, cfg):
+    run.mkdir(parents=True, exist_ok=True)
+    dd.init_sidecar(t.artifact, run / dspark.INIT, cfg.seed, BLOCK, cfg.target_layers,
+                    cfg.window, NOISE, 4, 24)
+    return dspark.train(t.trunk, data.Dataset(ds), run, cfg)
+
+
+def _snap(run, step):
+    tensors = dd.read_sidecar(dt.snapshot(run, step))[0]
+    return {k: np.array(v.astype(mx.float32)) for k, v in tensors.items()}
+
+
+def test_resume_gives_the_same_next_step(setup, tmp_path):
+    t, ds = setup
+    whole = tmp_path / "whole"
+    _run(t, ds, whole, _cfg(t, ds, max_steps=2))
+    part = tmp_path / "part"
+    _run(t, ds, part, _cfg(t, ds, max_steps=1))
+    state = _run(t, ds, part, _cfg(t, ds, max_steps=2))
+    assert state.step == 2 and len(dt.losses(part)) == 2
+    a, b = _snap(whole, 2), _snap(part, 2)
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    assert dt.losses(whole) == dt.losses(part)
+
+
+def test_seed_fixes_the_run(setup, tmp_path):
+    t, ds = setup
+    for name, seed in (("a", 1234), ("b", 1234), ("c", 7)):
+        _run(t, ds, tmp_path / name, _cfg(t, ds, max_steps=1, seed=seed))
+    a, b, c = (_snap(tmp_path / n, 1) for n in "abc")
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    assert any(not np.array_equal(a[k], c[k]) for k in a)
+
+
+def test_training_lowers_the_loss_and_snapshots_the_layout(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "run"
+    _run(t, ds, run, _cfg(t, ds, max_steps=12, lr=3e-3))
+    losses = [x for _, x in dt.losses(run)]
+    assert np.mean(losses[-3:]) < np.mean(losses[:3])
+    h0 = read_header(run / dspark.INIT, metadata=True)
+    h1 = read_header(dt.snapshot(run, 12), metadata=True)
+    assert {k: v["shape"] for k, v in h0.items() if k != "__metadata__"} == \
+        {k: v["shape"] for k, v in h1.items() if k != "__metadata__"}
+    meta = h1["__metadata__"]
+    assert (meta["trained"], meta["step"], meta["dspark_window"]) == ("true", "12", str(WINDOW))
+
+
+def test_check_run_refuses_a_changed_resume(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "r"
+    run.mkdir()
+    cfg = _cfg(t, ds, max_steps=1)
+    dspark.check_run(run, cfg, resume=False)
+    dt.State(step=1).write(run)
+    with pytest.raises(SystemExit, match="give --resume"):
+        dspark.check_run(run, cfg, resume=False)
+    with pytest.raises(SystemExit, match="different config"):
+        dspark.check_run(run, dataclasses.replace(cfg, window=8), resume=True)
+    dspark.check_run(run, cfg, resume=True)
+
+
+def test_eval_scores_any_drafter_on_the_held_out_rows(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "run"
+    _run(t, ds, run, _cfg(t, ds, max_steps=1))
+    d = data.Dataset(ds)
+    ev = dspark.EvalSet(d, d.split(data.VALID), 64, 3, 1)
+    rep = dspark.score(dd.from_sidecar(t.trunk, dt.snapshot(run, 1)), t.trunk, ev)
+    n = sum(r.length - r.completion[0] - 1 for r in ev.rows)
+    assert rep["all"]["anchors"] == n
+    assert len(rep["all"]["per_depth"]) == BLOCK
+    assert set(rep) - {"all"} <= {"thinking", "tool_args", "text", "prompt", "plan",
+                                  "tool_result"}
+    assert 0 <= rep["all"]["mean_run"] <= BLOCK
+
+
+def test_eval_targets_put_every_drafter_on_one_table(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "run"
+    _run(t, ds, run, _cfg(t, ds, max_steps=2))
+    a = dspark.parser().parse_args(["eval", "--model", "m", "--data", "d", "--json-out", "j",
+                                    "--run", str(run), "--sidecar", str(t.init),
+                                    "--qwen3-dspark", str(tmp_path / "pub")])
+    got = dspark.eval_targets(a)
+    assert [(lbl, k) for lbl, _, k in got] == [("run@1", "sidecar"), ("run@2", "sidecar"),
+                                              (t.init.name, "sidecar"), ("pub", "qwen3")]

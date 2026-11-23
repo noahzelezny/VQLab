@@ -105,6 +105,14 @@ def topk_scores(logits: mx.array, t_idx: mx.array, t_lp: mx.array
     return mx.concatenate(kls, axis=1), mx.concatenate(agree, axis=1)
 
 
+def slice_topk(logprobs: mx.array, top_k: int) -> tuple[mx.array, mx.array]:
+    """[..., V] fp32 logprobs -> (int32 indices, fp32 logprobs) of each
+    position's top-k, unsorted (argpartition): the one top-k reduction of
+    every targets writer."""
+    idx = mx.argpartition(-logprobs, kth=top_k - 1, axis=-1)[..., :top_k]
+    return idx.astype(mx.int32), mx.take_along_axis(logprobs, idx, axis=-1)
+
+
 def prompt_cache(model) -> list:
     """The model's own prefill cache: its `make_cache` when it has one,
     else mlx-lm's `make_prompt_cache` (a KVCache per full-attention layer,
@@ -140,9 +148,8 @@ def _batch_topk(model, batch: np.ndarray, top_k: int, chunk: int = 0
             logits = model(x)
             mx.eval(logits)
         for _, lp in logprob_slices(logits):
-            idx = mx.argpartition(-lp, kth=top_k - 1, axis=-1)[..., :top_k]
-            top = mx.take_along_axis(lp, idx, axis=-1)
-            parts_idx.append(idx.astype(mx.int32))
+            idx, top = slice_topk(lp, top_k)
+            parts_idx.append(idx)
             parts_lp.append(top.astype(mx.float16))
             # every position weighs the same: a short last slice is not a
             # whole slice's worth of the mean

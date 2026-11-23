@@ -96,7 +96,7 @@ def classify(text: str) -> np.ndarray:
 
 # ---------------------------------------------------------------- traces -> messages
 
-def _tool_schema(t: dict) -> dict:
+def tool_schema(t: dict) -> dict:
     """A Chuck (Anthropic-style) tool definition as the OpenAI form chat
     templates render."""
     return {"type": "function",
@@ -139,22 +139,29 @@ def trace_messages(records: Iterable[dict]) -> tuple[list[dict], list[dict]]:
         kind = r.get("kind")
         if kind == "session_start":
             messages = [dict(m) for m in r.get("messages") or []]
-            tools = [_tool_schema(t) for t in r.get("tools") or []]
+            tools = [tool_schema(t) for t in r.get("tools") or []]
         elif kind == "message":
-            content = r.get("content") or ""
-            if isinstance(content, str):
-                messages.append({"role": r.get("role", "user"), "content": content})
-            elif r.get("role") == "assistant":
-                messages.append(_assistant(content))
-            else:
-                for p in content:
-                    if p.get("type") == "tool_result":
-                        messages.append({"role": "tool",
-                                         "content": _result_text(p.get("content"))})
-                    elif p.get("type") == "text":
-                        messages.append({"role": r.get("role", "user"),
-                                         "content": p.get("text", "")})
+            messages += chat_messages(r.get("role", "user"), r.get("content") or "")
     return messages, tools
+
+
+def chat_messages(role: str, content: str | list[dict]) -> list[dict]:
+    """One Chuck message (a string, or Anthropic-style parts) as the
+    chat-template messages it renders as: assistant parts -> one message
+    with reasoning_content / content / tool_calls, each tool_result part ->
+    a `tool` message, each text part -> a `role` message. The one converter
+    of Chuck messages (traces here, `chuck export calls` rows in fit dspark)."""
+    if isinstance(content, str):
+        return [{"role": role, "content": content}]
+    if role == "assistant":
+        return [_assistant(content)]
+    out = []
+    for p in content:
+        if p.get("type") == "tool_result":
+            out.append({"role": "tool", "content": _result_text(p.get("content"))})
+        elif p.get("type") == "text":
+            out.append({"role": role, "content": p.get("text", "")})
+    return out
 
 
 def trace_files(root: Path, limit: int) -> list[Path]:

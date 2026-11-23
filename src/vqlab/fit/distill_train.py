@@ -303,7 +303,7 @@ class State:
         d = read_json(f)
         old = d.pop("loss", None)
         if old and not (Path(run) / LOSS_LOG).exists():
-            _append_losses(Path(run), [(x[0], x[1], None, None) for x in old])
+            append_losses(Path(run), [(x[0], x[1], None, None) for x in old])
             d["last_loss"] = old[-1][1]
         return cls(**{k: v for k, v in d.items() if k in {f.name for f in dataclasses.fields(cls)}})
 
@@ -315,7 +315,7 @@ class State:
 Logged = tuple[int, float, float | None, int | None]
 
 
-def _append_losses(run: Path, losses: Iterable[Logged]) -> None:
+def append_losses(run: Path, losses: Iterable[Logged]) -> None:
     """Append loss.jsonl records; a vq-latent step's carries `latent_moved`,
     the fraction of latent elements its update changed, and a bucketed
     run's `seq_len`, the row length of the bucket the step drew."""
@@ -329,7 +329,7 @@ def _append_losses(run: Path, losses: Iterable[Logged]) -> None:
             f.write(json.dumps(rec) + "\n")
 
 
-def _trim_log(run: Path, step: int, name: str = LOSS_LOG) -> None:
+def trim_log(run: Path, step: int, name: str = LOSS_LOG) -> None:
     """Drop the per-step log `name`'s records past `step` (written before a
     crash that lost their checkpoint; the resumed run logs them again)."""
     f = run / name
@@ -888,10 +888,12 @@ def canary_kl(model: Callable[[mx.array], mx.array], t: Targets, batch_size: int
 
 
 # ------------------------------------------------------------- files
-def save_tensors(path: Path, tensors: dict[str, mx.array]) -> None:
-    """Write a safetensors file whole: a reader sees the old one or the new."""
+def save_tensors(path: Path, tensors: dict[str, mx.array],
+                 metadata: dict[str, str] | None = None) -> None:
+    """Write a safetensors file whole: a reader sees the old one or the new.
+    `metadata` is the file's string `__metadata__` (a sidecar's config keys)."""
     tmp = path.with_name(f"{path.stem}{PARTIAL_SUFFIX}")   # mlx keeps this suffix
-    mx.save_safetensors(str(tmp), tensors)
+    mx.save_safetensors(str(tmp), tensors, metadata=metadata or {})
     tmp.replace(path)
 
 
@@ -1284,11 +1286,11 @@ def _trim_logs(run: Path, state: State, ckpt: Checkpointer, log: Callable[..., N
     it, the code log past it by the records the checkpoint's codes were
     chosen (and logged) ahead for; a checkpoint that kept no codes (pre-
     eda896c) has its next step re-choose and re-log them, so none survive."""
-    _trim_log(run, state.step)
+    trim_log(run, state.step)
     if not ckpt.kept_codes:
         log(f"legacy checkpoint at step {state.step}: it kept no vq-latent codes, so step "
             f"{state.step + 1} re-chooses them and its code log record is rewritten")
-    _trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
+    trim_log(run, state.step + (ckpt.code_log_ahead if ckpt.kept_codes else 0), CODE_LOG)
 
 
 def _join_memory_record(state: State, record: dict) -> None:
@@ -1404,7 +1406,7 @@ def train(model: nn.Module, targets: Targets | Bucketed, run: Path, cfg: TrainCo
                 keep(cfg, snapshot(run, state.step), strategy.kept)
             if (ckpt.every_step or state.step % cfg.ckpt_every == 0 or last
                     or state.stopped is not None):
-                _append_losses(run, pending)
+                append_losses(run, pending)
                 pending.clear()
                 ckpt.save(state)
     keep(cfg, run / FINAL, (lambda: dict(mx.load(str(run / BEST)))) if state.stopped
@@ -1424,7 +1426,7 @@ def _pause_check(watchdog: Callable[[], None], state: State, ckpt: Checkpointer,
         watchdog()
     except memory.MemoryPressure:
         if state.step:
-            _append_losses(run, pending)
+            append_losses(run, pending)
             pending.clear()
             ckpt.save(state)
         raise
