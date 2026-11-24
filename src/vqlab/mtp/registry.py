@@ -197,7 +197,9 @@ register(FamilySpec(
 # 5.16 ms. NO end-to-end speedup is banked for the 397B: the trunk's
 # T=2/T=1 verification ratio is unmeasured there, and it is the ratio,
 # not acceptance, that decided GLM's 1.05x.
-for _qwen35_name in ("qwen3_5", "qwen3_5_moe"):
+# The `_text` names are the bound text model's own (its TextModelArgs), for
+# a caller that holds only that half (fit/dspark_mtp.py), as for GLM below.
+for _qwen35_name in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
     register(FamilySpec(
         name=_qwen35_name,
         head="vqlab.mtp.mtp_head_qwen35:MTPHeadQwen35",

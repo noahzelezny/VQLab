@@ -38,9 +38,10 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, Protocol, cast
+from typing import NamedTuple, Protocol, cast, runtime_checkable
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
@@ -257,12 +258,27 @@ class Batch(NamedTuple):
 
 
 class BlockDrafter(Protocol):
-    """What eval scores: a drafter's shape and its greedy block draft."""
+    """A drafter eval scores an anchor group at a time: its shape and its
+    greedy block draft."""
     block_size: int
     target_layers: tuple[int, ...]
     window: int
 
     def draft(self, trunk: Trunk, b: Batch) -> mx.array: ...
+
+
+@runtime_checkable
+class RowDrafter(Protocol):
+    """A drafter eval scores a whole row at a time (its context is every
+    earlier position, not a window): fit/dspark_mtp.py."""
+    block_size: int
+    target_layers: tuple[int, ...]
+
+    def draft_row(self, trunk: Trunk, main_h: mx.array, ids: np.ndarray,
+                  anchors: np.ndarray) -> mx.array: ...
+
+
+Scored = BlockDrafter | RowDrafter      # what `fit dspark eval` scores
 
 
 # ---------------------------------------------------------------- the drafter

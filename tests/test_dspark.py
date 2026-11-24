@@ -47,6 +47,8 @@ def test_accepted_runs():
     runs = dspark.accepted_runs(drafted, top1, nxt, np.ones((3, 4)))
     # all four; the real token left the trunk's argmax after depth 1; a miss at depth 2
     assert runs.tolist() == [4, 2, 2]
+    # the ceiling: a drafter that drafts the argmax still stops where the row left it
+    assert dspark.accepted_runs(top1, top1, nxt, np.ones((3, 4))).tolist() == [4, 2, 4]
 
 
 def test_trunk_pass_shapes_and_targets(tmp_path, cpu):
@@ -152,7 +154,7 @@ def test_eval_scores_any_drafter_on_the_held_out_rows(setup, tmp_path):
     assert len(rep["all"]["per_depth"]) == BLOCK
     assert set(rep) - {"all"} <= {"thinking", "tool_args", "text", "prompt", "plan",
                                   "tool_result"}
-    assert 0 <= rep["all"]["mean_run"] <= BLOCK
+    assert 0 <= rep["all"]["mean_run"] <= rep["all"]["ceiling_run"] <= BLOCK
 
 
 def test_eval_targets_put_every_drafter_on_one_table(setup, tmp_path):
@@ -161,10 +163,12 @@ def test_eval_targets_put_every_drafter_on_one_table(setup, tmp_path):
     _run(t, ds, run, _cfg(t, ds, max_steps=2))
     a = dspark.parser().parse_args(["eval", "--model", "m", "--data", "d", "--json-out", "j",
                                     "--run", str(run), "--sidecar", str(t.init),
-                                    "--qwen3-dspark", str(tmp_path / "pub")])
+                                    "--qwen3-dspark", str(tmp_path / "pub"),
+                                    "--mtp-head", str(tmp_path / "mtp.safetensors")])
     got = dspark.eval_targets(a)
     assert [(lbl, k) for lbl, _, k in got] == [("run@1", "sidecar"), ("run@2", "sidecar"),
-                                              (t.init.name, "sidecar"), ("pub", "qwen3")]
+                                              (t.init.name, "sidecar"),
+                                              ("pub", "qwen3"), ("mtp.safetensors", "mtp")]
 
 
 def test_accum_rows_take_one_step_on_the_mean_anchor_gradient(setup, tmp_path):

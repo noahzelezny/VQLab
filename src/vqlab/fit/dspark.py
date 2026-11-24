@@ -25,8 +25,10 @@ qwen3_5_moe trunk on the trunk's own agent calls (lab/docs plan of
            --target-norm shape the drafter (sidecar `dspark_num_stages`,
            `dspark_target_norm`).
     eval   each snapshot, offline on held-out rows: per-depth greedy
-           agreement with the trunk's argmax and mean accepted run length,
-           overall and by the span kind of the first drafted token.
+           agreement with the trunk's argmax and mean accepted run length
+           beside its ceiling (a drafter that always drafts the argmax),
+           overall and by the span kind of the first drafted token. An
+           MTP head (--mtp-head) is scored on the same rows at block 1.
 
 Positions: the trunk's logits at position q predict token q+1. An anchor p
 is a committed position whose next token t_{p+1} is known (the bonus token),
@@ -308,7 +310,8 @@ def accepted_runs(drafted: np.ndarray, top1: np.ndarray, nxt: np.ndarray,
     """Greedy accepted run per anchor: depth k is accepted while the draft
     equals the trunk's argmax, and the run also stops after a depth whose
     argmax is not the row's real next token (past it the trunk's targets
-    were conditioned on a different prefix)."""
+    were conditioned on a different prefix). `drafted` = `top1` gives the
+    metric's ceiling: the run of a drafter that always drafts the argmax."""
     match = (drafted == top1) & (valid > 0)
     ctx = top1 == nxt
     run = np.zeros(len(drafted), np.int64)
@@ -324,35 +327,43 @@ class RowEval(NamedTuple):
     match: np.ndarray      # [A, K] draft == trunk argmax
     valid: np.ndarray      # [A, K]
     runs: np.ndarray       # [A]
+    ceiling: np.ndarray    # [A] the runs of a drafter that drafts the trunk's argmax
     kind: np.ndarray       # [A] span kind of the first drafted token
 
 
-def eval_row(drafter: dd.BlockDrafter, trunk: dd.Trunk, ids: np.ndarray, kinds: np.ndarray,
+def eval_row(drafter: dd.Scored, trunk: dd.Trunk, ids: np.ndarray, kinds: np.ndarray,
              c0: int, group: int, stride: int = 1) -> RowEval:
     """One held-out row's greedy drafts at every `stride`-th anchor."""
     a = anchors_of(ids, c0, len(ids), drafter.block_size)
     a = Anchors(*(x[::stride] for x in a))
     tp = trunk_pass(trunk, ids, c0, drafter.target_layers)
-    d = np.concatenate([np.array(drafter.draft(trunk, b))
-                        for b in groups(drafter.window, tp, a, group)])
+    if isinstance(drafter, dd.RowDrafter):
+        d = np.array(drafter.draft_row(trunk, tp.main_h, ids, a.pos))
+    else:
+        d = np.concatenate([np.array(drafter.draft(trunk, b))
+                            for b in groups(drafter.window, tp, a, group)])
     top1 = np.array(dd.trunk_top1(tp.t_idx[mx.array(a.tpos)], tp.t_lp[mx.array(a.tpos)]))
     q = a.pos[:, None] + 2 + np.arange(d.shape[1])[None, :]
     nxt = ids[np.minimum(q, len(ids) - 1)]
     return RowEval((d == top1) & (a.valid > 0), a.valid, accepted_runs(d, top1, nxt, a.valid),
+                   accepted_runs(top1, top1, nxt, a.valid),
                    kinds[np.minimum(a.pos + 2, len(ids) - 1)])
 
 
 def summarize(evals: list[RowEval]) -> dict:
-    """Per-depth agreement, mean accepted run and anchors, overall and per
-    span kind of the first drafted token."""
+    """Per-depth agreement, mean accepted run, its ceiling at this block
+    size (RowEval.ceiling) and anchors, overall and per span kind of the
+    first drafted token."""
     if not evals:
         return {}
     match, valid = (np.concatenate([getattr(e, f) for e in evals]) for f in ("match", "valid"))
-    runs, kind = (np.concatenate([getattr(e, f) for e in evals]) for f in ("runs", "kind"))
+    runs, ceiling, kind = (np.concatenate([getattr(e, f) for e in evals])
+                           for f in ("runs", "ceiling", "kind"))
 
     def one(sel: np.ndarray) -> dict:
         v = valid[sel].sum(axis=0)
         return {"anchors": int(sel.sum()), "mean_run": float(runs[sel].mean()),
+                "ceiling_run": float(ceiling[sel].mean()),
                 "per_depth": [round(float(m / n), 4) if n else None
                               for m, n in zip(match[sel].sum(axis=0), v, strict=True)]}
     out = {"all": one(np.ones(len(runs), bool))}
@@ -370,7 +381,7 @@ class EvalSet(NamedTuple):
     stride: int
 
 
-def score(drafter: dd.BlockDrafter, trunk: dd.Trunk, ev: EvalSet) -> dict:
+def score(drafter: dd.Scored, trunk: dd.Trunk, ev: EvalSet) -> dict:
     """summarize(eval_row) of one drafter over the held-out rows."""
     evals = []
     for r in ev.rows:
@@ -474,22 +485,27 @@ def cmd_train(a: argparse.Namespace) -> int:
 
 def eval_targets(a: argparse.Namespace) -> list[tuple[str, Path, str]]:
     """(label, path, kind) of every drafter `eval` scores: each run's kept
-    snapshots (or --steps), each --sidecar, each --qwen3-dspark head."""
+    snapshots (or --steps), each --sidecar, each --qwen3-dspark head, each
+    --mtp-head (the one-token drafter of fit/dspark_mtp.py)."""
     out = []
     for run in map(Path, a.run or ()):
         steps = [int(s) for s in a.steps.split(",")] if a.steps else dt.kept_steps(run)
         out += [(f"{run.name}@{st}", dt.snapshot(run, st), "sidecar") for st in steps]
     out += [(Path(f).name, Path(f), "sidecar") for f in a.sidecar or ()]
     out += [(Path(d).name, Path(d), "qwen3") for d in a.qwen3_dspark or ()]
+    out += [(Path(f).name, Path(f), "mtp") for f in a.mtp_head or ()]
     if not out:
-        raise SystemExit("give --run, --sidecar or --qwen3-dspark")
+        raise SystemExit("give --run, --sidecar, --qwen3-dspark or --mtp-head")
     return out
 
 
-def load_drafter(trunk: dd.Trunk, path: Path, kind: str) -> dd.BlockDrafter:
+def load_drafter(trunk: dd.Trunk, path: Path, kind: str) -> dd.Scored:
     if kind == "qwen3":
         from vqlab.fit.dspark_qwen3 import Qwen3DSpark
         return Qwen3DSpark.load(path)
+    if kind == "mtp":
+        from vqlab.fit.dspark_mtp import MtpDrafter
+        return MtpDrafter.load(trunk, path)
     return dd.from_sidecar(trunk, path)
 
 
@@ -514,7 +530,8 @@ def cmd_eval(a: argparse.Namespace) -> int:
         for kind, v in s.items():
             if isinstance(v, dict):
                 print(f"{label:<28} {kind:<12} anchors {v['anchors']:>7}  mean run "
-                      f"{v['mean_run']:.3f}  per depth {v['per_depth']}")
+                      f"{v['mean_run']:.3f} of {v['ceiling_run']:.3f}  per depth "
+                      f"{v['per_depth']}")
     return 0
 
 
@@ -578,6 +595,8 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--sidecar", nargs="*", help="DSpark sidecars (mtp-dspark-init layout)")
     e.add_argument("--qwen3-dspark", nargs="*",
                    help="published Qwen3DSparkModel dirs (fit/dspark_qwen3.py)")
+    e.add_argument("--mtp-head", nargs="*",
+                   help="the trunk's MTP head sidecars, each a one-token drafter")
     e.add_argument("--models", nargs="*", help="keep rows whose model contains one of these")
     e.add_argument("--max-request", type=int, default=MAX_REQUEST)
     e.add_argument("--anchor-group", type=int, default=ANCHOR_GROUP)

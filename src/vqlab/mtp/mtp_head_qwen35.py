@@ -250,6 +250,11 @@ class MTPHeadQwen35:
                 if hin.shape[1] > 1 else None)
         return self.norm_out(self.block(hin, mask, cache))
 
+    def draft_hidden(self, h_row, nxt_id, cache=None):
+        """draft_logits before the vocabulary projection, for a caller that
+        projects only some of the positions."""
+        return self._trunk(h_row, nxt_id, cache)
+
     def draft_logits(self, h_row, nxt_id, cache=None):
         """(trunk hidden at t, token t+1) -> logits for token t+2."""
         out = self._trunk(h_row, nxt_id, cache)
