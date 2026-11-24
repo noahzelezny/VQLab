@@ -142,6 +142,21 @@ def test_check_run_refuses_a_changed_resume(setup, tmp_path):
     dspark.check_run(run, cfg, resume=True)
 
 
+def test_a_constant_lr_run_resumes_longer(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "run"
+    cfg = _cfg(t, ds, max_steps=1)
+    run.mkdir()
+    dspark.check_run(run, cfg, resume=False)
+    _run(t, ds, run, cfg)
+    longer = dataclasses.replace(cfg, max_steps=2)
+    with pytest.raises(SystemExit, match="max_steps"):     # a decaying lr: its curve is fixed
+        dspark.check_run(run, dataclasses.replace(longer, lr_schedule="cosine"), resume=True)
+    dspark.check_run(run, longer, resume=True)
+    assert json.loads((run / dspark.RUN_JSON).read_text())["max_steps"] == 2
+    assert _run(t, ds, run, longer).step == 2
+
+
 def test_eval_scores_any_drafter_on_the_held_out_rows(setup, tmp_path):
     t, ds = setup
     run = tmp_path / "run"

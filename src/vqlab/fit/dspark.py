@@ -19,7 +19,8 @@ qwen3_5_moe trunk on the trunk's own agent calls (lab/docs plan of
            --warmup-steps, --ckpt-every, --snapshot-every, the lr schedule)
            is OPTIMIZER steps; --epochs E is ceil(E x rows / N) of them.
            Checkpoints (fp32 params + Adam, distill_train.WholeCheckpointer)
-           every --ckpt-every steps, --resume continues from the newest;
+           every --ckpt-every steps, --resume continues from the newest
+           (with a new --epochs / --max-steps too when the lr is constant);
            sidecar snapshots in the mtp-dspark-init layout (trained=true,
            the step) every --snapshot-every steps. --stages and
            --target-norm shape the drafter (sidecar `dspark_num_stages`,
@@ -64,6 +65,7 @@ MAX_REQUEST = 8192                  # plan: the request clipped to its last 8k t
 # anchors per drafter forward: 64 x K=8 x V=248k fp32 logits ~0.5 GB
 ANCHOR_GROUP = 64
 RUN_JSON = "dspark_run.json"
+LENGTH = ("epochs", "max_steps")   # the config fields that only say how long a run is
 RUN_SCHEMA = "vqlab.dspark.run/1"
 INIT = "init.safetensors"           # the seeded mtp-dspark-init sidecar the run starts from
 
@@ -150,7 +152,8 @@ def groups(window: int, tp: TrunkPass, a: Anchors, size: int) -> list[dd.Batch]:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """What a run is; run.json holds it and --resume refuses a change."""
+    """What a run is; run.json holds it and --resume refuses a change (but
+    LENGTH's, check_run)."""
     model: str
     data: str
     seed: int = DEFAULT_SEED
@@ -243,7 +246,8 @@ def new_drafter(trunk: dd.Trunk, run: Path, cfg: TrainConfig) -> tuple[dd.Drafte
 
 
 def check_run(run: Path, cfg: TrainConfig, resume: bool) -> None:
-    """Write run.json on a new run; on --resume refuse a different config,
+    """Write run.json on a new run; on --resume refuse a different config
+    (a constant-lr run's length may change, and run.json then records it),
     and without it refuse a run that already took steps."""
     f = run / RUN_JSON
     # through JSON once, so tuples compare as the lists run.json holds
@@ -256,7 +260,10 @@ def check_run(run: Path, cfg: TrainConfig, resume: bool) -> None:
                  if fl.default is not dataclasses.MISSING}
         old = json.loads(json.dumps(added)) | read_json(f)
         diff = sorted(k for k in rec if old.get(k) != rec[k])
-        if diff:
+        # a constant-lr run may resume at another length: no step's lr depends on it
+        if diff and set(diff) <= set(LENGTH) and rec["lr_schedule"] == "constant":
+            write_json_atomic(f, rec)
+        elif diff:
             raise SystemExit(f"{run}: --resume with a different config ({', '.join(diff)})")
         return
     write_json_atomic(f, rec)
