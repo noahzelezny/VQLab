@@ -8,10 +8,10 @@ import dataclasses
 import json
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
 from dspark_fixtures import BLOCK, NOISE, TARGETS, WINDOW, dataset, tiny
+from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import read_header
@@ -215,7 +215,7 @@ def test_resume_with_accum_rows_gives_the_same_next_step(setup, tmp_path):
     part.mkdir()
     dspark.check_run(part, _cfg(t, ds, max_steps=1, accum_rows=2), resume=False)
     _run(t, ds, part, _cfg(t, ds, max_steps=1, accum_rows=2))
-    with pytest.raises(SystemExit, match="different config.*accum_rows"):
+    with pytest.raises(SystemExit, match=r"different config.*accum_rows"):
         dspark.check_run(part, _cfg(t, ds, max_steps=1, accum_rows=3), resume=True)
     state = _run(t, ds, part, _cfg(t, ds, max_steps=2, accum_rows=2))
     assert state.step == 2 and len(dt.losses(part)) == 2

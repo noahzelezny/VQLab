@@ -5,7 +5,7 @@ by run id.
 One input row is one model call (`chuck export calls`: `messages`, the
 request exactly as sent; `completion`, the assistant message it produced;
 `tools`; `meta` with `run_id` and `model`). Each renders through the trunk's
-own chat template (score/agreement.py owns the Chuck -> template message
+own chat template (core/source/chat_spans.py owns the Chuck -> template message
 mapping and the span classifier): the request with the generation prompt,
 then the completion as the rest of the same rendering, so the ids are the
 request's ids followed by the completion's, as the server saw and emitted
@@ -25,7 +25,7 @@ counted (`retokenize_mismatch`), never guessed.
 Written under --out (configured storage):
 
     tokens.npy  int32, every row's ids back to back
-    spans.npy   int8, each id's agreement.Span (PROMPT for the request)
+    spans.npy   int8, each id's chat_spans.Span (PROMPT for the request)
     rows.jsonl  per row: run_id, model, split, start, length, completion
                 [c0, c1) (row-local), kind counts
     data.json   the inputs, counts and the split rule
@@ -47,7 +47,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from vqlab.score.agreement import Span, chat_messages, classify, token_spans, tool_schema
+from vqlab.core.source.chat_spans import Span, chat_messages, classify, token_spans, tool_schema
 from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 
 _log = logging.getLogger(__name__)
@@ -166,7 +166,7 @@ def call_examples(tok, calls: Iterable[dict], models: tuple[str, ...] = ()) -> S
 def answer_writer(answers: Path) -> str:
     """The writer an answer file's record names: the served name, else the
     model dir's name."""
-    from vqlab.fit import selfgen   # its imports load mlx; this path stays tokenizer-only
+    from vqlab.fit import selfgen  # its imports load mlx; this path stays tokenizer-only
     f = selfgen.answer_record_path(answers)
     if not f.exists():
         raise SystemExit(f"{answers} has no record ({f}): its writer is unknown")

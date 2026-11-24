@@ -31,6 +31,7 @@ Tokens. The MTP TOOLS live in the stage folders like every other tool:
 - `mtp_head.py`: the qwen4_exp MTP head: build, quantize, save, load
 - `mtp_head_glm5.py`: the glm5_next MTP head
 - `mtp_head_qwen35.py`: the qwen3_5 / qwen3_5_moe MTP head
+- `dspark_sidecar.py`: the DSpark drafter sidecar of a qwen3_5_moe trunk: layout, metadata and the seeded init writer, shared by `build mtp-dspark-init` and `fit dspark`
 - `registry.py`: one `FamilySpec` per model family
 - `runtime.py`: trunk loading for the MTP tools, across both runtimes
 - `sampling.py`: sampling and exact rejection sampling with residual correction

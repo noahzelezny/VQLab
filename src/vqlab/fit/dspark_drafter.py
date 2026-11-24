@@ -3,7 +3,7 @@
 The serving contract is knurlogic's (docs/design/qwen-dspark.md section 2;
 the reference forward is DeepSeek's heads/deepseek_v4_dspark.py), with
 qwen3_5_moe-shaped stages. The bytes live in the `vqlab mtp-dspark-init`
-sidecar layout (build/mtp_dspark_init.py owns the key names, shapes and
+sidecar layout (build/dspark_sidecar.py owns the key names, shapes and
 metadata, `dspark_window` and the target layers included; this module only
 fills them):
 
@@ -44,14 +44,14 @@ import mlx.core as mx
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.build import mtp_dspark_init
 from vqlab.core.source.topk_cache import topk_kl
 from vqlab.fit.distill_train import save_tensors
+from vqlab.mtp import dspark_sidecar
 
 # ---- what knurlogic's Qwen DSpark head MUST agree on (it does not exist yet;
 # tests/test_dspark_drafter.py::test_parity_with_knurlogic runs both forwards
 # once it does). Change one only together with the serving head.
-# The window is `dspark_window` (default mtp_dspark_init.DEFAULT_WINDOW): a
+# The window is `dspark_window` (default dspark_sidecar.DEFAULT_WINDOW): a
 # block query sees the committed positions p-W+1..p, the same set at every
 # block depth (DeepSeek's DSparkCache window).
 # The window's keys/values project main_x DIRECTLY (no input_layernorm), as
@@ -86,7 +86,7 @@ class Spec:
                    tuple(json.loads(meta["dspark_target_layer_ids"])),
                    int(meta["dspark_markov_rank"]), int(meta["dspark_noise_token_id"]),
                    int(meta["dspark_intermediate_size"]), int(meta["dspark_num_stages"]),
-                   int(meta.get("dspark_window", mtp_dspark_init.DEFAULT_WINDOW)),
+                   int(meta.get("dspark_window", dspark_sidecar.DEFAULT_WINDOW)),
                    meta.get("dspark_target_norm") == "true")
 
 
@@ -269,7 +269,7 @@ class BlockDrafter(Protocol):
 
 class Stage(nn.Module):
     """One drafter stage: the trunk's attention + a dense SwiGLU; the first
-    also reads main_h, the last also drafts (mtp_dspark_init's layout)."""
+    also reads main_h, the last also drafts (dspark_sidecar's layout)."""
 
     def __init__(self, args, attn_cls: type, spec: Spec, stage: int) -> None:
         super().__init__()
@@ -426,7 +426,7 @@ def save_sidecar(path: Path, params: Mapping[str, mx.array], dtypes: Mapping[str
 
 def trained_metadata(init_meta: Mapping[str, str], step: int,
                      warm_start: str | None) -> dict[str, str]:
-    """The init sidecar's metadata (mtp_dspark_init.dspark_metadata, its
+    """The init sidecar's metadata (dspark_sidecar.dspark_metadata, its
     window and target layers kept) marked trained at `step`."""
     return {**init_meta, "built_by": "vqlab fit dspark", "trained": "true", "step": str(step),
             "warm_start": warm_start or "none"}
@@ -483,15 +483,15 @@ def warm_start(drafter: Drafter, mtp: Mapping[str, mx.array] | None) -> None:
 
 
 def init_sidecar(model: Path, out: Path, seed: int, block_size: int, targets: tuple[int, ...],
-                 window: int, noise_id: int = mtp_dspark_init.DEFAULT_NOISE_TOKEN_ID,
-                 rank: int = mtp_dspark_init.DEFAULT_MARKOV_RANK,
-                 intermediate: int = mtp_dspark_init.DEFAULT_INTERMEDIATE,
-                 stages: int = mtp_dspark_init.DEFAULT_STAGES,
+                 window: int, noise_id: int = dspark_sidecar.DEFAULT_NOISE_TOKEN_ID,
+                 rank: int = dspark_sidecar.DEFAULT_MARKOV_RANK,
+                 intermediate: int = dspark_sidecar.DEFAULT_INTERMEDIATE,
+                 stages: int = dspark_sidecar.DEFAULT_STAGES,
                  target_norm: bool = False) -> Path:
     """The seeded untrained sidecar a run starts from, written once into the
     run dir by mtp-dspark-init's own build (the layout has one home)."""
     if not out.exists():
-        mtp_dspark_init.build(model, out, seed=seed, block_size=block_size, targets=targets,
+        dspark_sidecar.build(model, out, seed=seed, block_size=block_size, targets=targets,
                               rank=rank, noise_id=noise_id, intermediate=intermediate,
                               window=window, stages=stages, target_norm=target_norm)
     return out

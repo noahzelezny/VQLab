@@ -9,8 +9,8 @@ import json
 import numpy as np
 import pytest
 
+from vqlab.core.source.chat_spans import Span
 from vqlab.fit import dspark_data as data
-from vqlab.score.agreement import Span
 
 
 class CharTok:

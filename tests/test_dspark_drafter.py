@@ -16,10 +16,10 @@ from dspark_fixtures import BLOCK, NOISE, RANK, TARGETS, VOCAB, drafter, tiny
 from mlx import nn
 from mlx.utils import tree_flatten
 
-from vqlab.build import mtp_dspark_init
 from vqlab.core.artifacts.artifact import read_header
 from vqlab.core.source.topk_cache import slice_topk
 from vqlab.fit import dspark_drafter as dd
+from vqlab.mtp import dspark_sidecar
 
 
 @pytest.fixture
@@ -173,7 +173,7 @@ def test_spec_reads_init_metadata(t):
     s = dd.Spec.of(dd.read_sidecar(t.init)[1])
     assert (s.block_size, s.target_layers, s.rank, s.noise_id, s.window) == \
         (BLOCK, TARGETS, RANK, NOISE, 4)
-    assert s.n_stages == mtp_dspark_init.DEFAULT_STAGES and not s.target_norm
+    assert s.n_stages == dspark_sidecar.DEFAULT_STAGES and not s.target_norm
 
 
 # written by the code before --stages / --target-norm existed (e74ec1e1), on

@@ -49,10 +49,10 @@ import numpy as np
 from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from vqlab.build import mtp_dspark_init as init
 from vqlab.fit import distill_train as dt
 from vqlab.fit import dspark_data as data
 from vqlab.fit import dspark_drafter as dd
+from vqlab.mtp import dspark_sidecar as init
 from vqlab.util.fs import read_json, write_json_atomic
 
 _log = logging.getLogger(__name__)

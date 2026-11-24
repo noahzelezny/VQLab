@@ -1,4 +1,5 @@
-"""build/mtp_dspark_init: an untrained DSpark sidecar for a tiny fake
+"""mtp/dspark_sidecar (and the mtp-dspark-init CLI that drives it): the DSpark
+sidecar layout, init writer and metadata for a
 qwen3_5_moe trunk -- key names, shapes, dtypes, metadata, seeded bytes."""
 from __future__ import annotations
 
@@ -7,8 +8,8 @@ import json
 import numpy as np
 import pytest
 
-from vqlab.build import mtp_dspark_init as M
 from vqlab.core.artifacts.artifact import read_header, write_safetensors_bytes
+from vqlab.mtp import dspark_sidecar as M
 
 D, H, KV, HD, V, LAYERS, R, INTER = 16, 2, 1, 8, 64, 4, 4, 32
 

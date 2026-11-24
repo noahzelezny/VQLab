@@ -15,5 +15,6 @@ def test_a_refusal_carries_the_servers_reason(monkeypatch):
         raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(body))
 
     monkeypatch.setattr(kc.urllib.request, "urlopen", refuse)
-    with pytest.raises(RuntimeError, match=r"400 from http://fake/v1/chat/completions: .*reasoning_effort 'auto'"):
+    want = r"400 from http://fake/v1/chat/completions: .*reasoning_effort 'auto'"
+    with pytest.raises(RuntimeError, match=want):
         kc.post("http://fake", {"model": "m"})
