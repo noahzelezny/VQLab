@@ -38,7 +38,8 @@ from vqlab.core.artifacts.artifact import Artifact, text_config, write_safetenso
 log = logging.getLogger(__name__)
 
 FAMILIES = ("qwen3_5_moe", "qwen3_5_moe_text")
-SIDECAR = "dspark-head.safetensors"
+# Knurlogic finds every head by `mtp-head*.safetensors` (qwen-dspark.md, 2026-11-24)
+SIDECAR = "mtp-head-dspark.safetensors"
 DEFAULT_STAGES = 2               # the spec's stage count (`dspark_num_stages`)
 DEFAULT_SEED = 1234              # lab rule: nothing random unless asked; -1 opts in
 # the spec's 35B values (qwen-dspark.md section 2, config-keys table)
@@ -153,11 +154,13 @@ def init_tensors(shapes: dict[str, tuple[list[int], bool]], std: float,
 def dspark_metadata(block_size: int, targets: list[int], rank: int, noise_id: int,
                     seed: int, std: float, intermediate: int,
                     window: int = DEFAULT_WINDOW, stages: int = DEFAULT_STAGES,
-                    target_norm: bool = False) -> dict[str, str]:
-    """The sidecar's `__metadata__` (strings only): the four spec config keys
-    plus how the bytes were made. `dspark_target_norm` is written only when
-    on, so a sidecar without it is byte-for-byte the one before it existed."""
+                    target_norm: bool = False, *, family: str) -> dict[str, str]:
+    """The sidecar's `__metadata__` (strings only): the spec config keys,
+    how the bytes were made, and `vqlab_mtp` naming the trunk's `family`
+    (the label Knurlogic shows for the head: its key layout alone reads as
+    another family's). `dspark_target_norm` is written only when on."""
     meta = {"format": "mlx", "built_by": "vqlab mtp-dspark-init", "trained": "false",
+            "vqlab_mtp": json.dumps({"family": family, "kind": "dspark"}),
             "dspark_block_size": str(block_size), "dspark_target_layer_ids": json.dumps(targets),
             "dspark_markov_rank": str(rank), "dspark_noise_token_id": str(noise_id),
             "dspark_num_stages": str(stages), "dspark_intermediate_size": str(intermediate),
@@ -187,6 +190,7 @@ def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
     if window < block_size:
         raise SystemExit(f"--window {window} < --block-size {block_size}")
     meta = dspark_metadata(block_size, list(targets), rank, noise_id, seed, g.init_std,
-                           intermediate, window, stages, target_norm)
+                           intermediate, window, stages, target_norm,
+                           family=str(art.config.get("model_type", "")))
     write_safetensors_bytes(out, init_tensors(shapes, g.init_std, seed), meta)
     return meta

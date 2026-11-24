@@ -177,17 +177,25 @@ def test_spec_reads_init_metadata(t):
 
 
 # written by the code before --stages / --target-norm existed (e74ec1e1), on
-# this fixture: its init sidecar's sha256 and the warm-started drafts of
-# _batch(default_rng(0)) on the CPU
-OLD_INIT_SHA256 = "5cb7f243f17ccbce1e64c4f2b37a01009557d0983decb8d6b41b5d9255fdaf73"
+# this fixture: the sha256 of its init sidecar's tensors (name, dtype, shape,
+# values; the header also carries `vqlab_mtp` since 2026-11-24) and the
+# warm-started drafts of _batch(default_rng(0)) on the CPU
+OLD_INIT_TENSORS_SHA256 = "c73c7bd7156f3551b15109f577ff0c615b7ffac51bf4deca5567897749032168"
 OLD_DRAFTS = [[11, 21, 21, 21], [39, 21, 21, 21], [20, 21, 21, 21]]
 
 
 def test_a_sidecar_from_before_the_settings_loads_and_drafts_unchanged(t):
     import hashlib
-    assert hashlib.sha256(t.init.read_bytes()).hexdigest() == OLD_INIT_SHA256
-    meta = dd.read_sidecar(t.init)[1]
+    tensors, meta = dd.read_sidecar(t.init)
+    h = hashlib.sha256()
+    for k in sorted(tensors):
+        a = np.array(tensors[k].astype(mx.float32))
+        for part in (k, str(tensors[k].dtype), str(a.shape)):
+            h.update(part.encode())
+        h.update(a.tobytes())
+    assert h.hexdigest() == OLD_INIT_TENSORS_SHA256
     assert "dspark_target_norm" not in meta and meta["dspark_num_stages"] == "2"
+    assert json.loads(meta["vqlab_mtp"]) == {"family": "qwen3_5_moe", "kind": "dspark"}
     d = drafter(t)
     assert np.array(d.draft(t.trunk, _batch(d, np.random.default_rng(0)))).tolist() == OLD_DRAFTS
 
