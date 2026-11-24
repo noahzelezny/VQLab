@@ -47,8 +47,13 @@ def post(url, doc, timeout=1800, headers: dict[str, str] | None = None):
                                  data=json.dumps(doc).encode(),
                                  headers={"Content-Type": "application/json",
                                           **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        # the server says why it refused; urllib's message alone ("Bad Request") does not
+        raise RuntimeError(f"{e.code} from {req.full_url}: "
+                           f"{e.read()[:1000].decode(errors='replace')}") from e
 
 
 # Request fields that keep a reasoning model's answer in `content`: thinking
