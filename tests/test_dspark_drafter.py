@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from dspark_fixtures import BLOCK, NOISE, RANK, TARGETS, VOCAB, drafter, tiny
+from mlx import nn
 from mlx.utils import tree_flatten
 
 from vqlab.build import mtp_dspark_init
@@ -172,7 +173,68 @@ def test_spec_reads_init_metadata(t):
     s = dd.Spec.of(dd.read_sidecar(t.init)[1])
     assert (s.block_size, s.target_layers, s.rank, s.noise_id, s.window) == \
         (BLOCK, TARGETS, RANK, NOISE, 4)
-    assert s.n_stages == mtp_dspark_init.N_STAGES
+    assert s.n_stages == mtp_dspark_init.DEFAULT_STAGES and not s.target_norm
+
+
+# written by the code before --stages / --target-norm existed (e74ec1e1), on
+# this fixture: its init sidecar's sha256 and the warm-started drafts of
+# _batch(default_rng(0)) on the CPU
+OLD_INIT_SHA256 = "5cb7f243f17ccbce1e64c4f2b37a01009557d0983decb8d6b41b5d9255fdaf73"
+OLD_DRAFTS = [[11, 21, 21, 21], [39, 21, 21, 21], [20, 21, 21, 21]]
+
+
+def test_a_sidecar_from_before_the_settings_loads_and_drafts_unchanged(t):
+    import hashlib
+    assert hashlib.sha256(t.init.read_bytes()).hexdigest() == OLD_INIT_SHA256
+    meta = dd.read_sidecar(t.init)[1]
+    assert "dspark_target_norm" not in meta and meta["dspark_num_stages"] == "2"
+    d = drafter(t)
+    assert np.array(d.draft(t.trunk, _batch(d, np.random.default_rng(0)))).tolist() == OLD_DRAFTS
+
+
+def test_stage_count_is_a_setting(tmp_path, cpu):
+    three = tiny(tmp_path, stages=3)
+    keys = set(read_header(three.init))
+    assert {k.split(".")[1] for k in keys} == {"0", "1", "2"}
+    middle = {k.removeprefix("mtp.1.") for k in keys if k.startswith("mtp.1.")}
+    assert middle == {k.removeprefix("mtp.0.") for k in keys if k.startswith("mtp.0.")} - {
+        "main_proj.weight", "main_norm.weight"}
+    assert "mtp.2.markov_head.markov_w1.weight" in keys and "mtp.1.norm.weight" not in keys
+    d = drafter(three)
+    assert len(d.mtp) == 3 and d.spec.n_stages == 3
+    assert set(dict(tree_flatten(d.parameters()))) == keys
+    b = _batch(d, np.random.default_rng(0))
+    assert d.block(three.trunk, b).shape == (3, BLOCK, 32)
+    assert d.draft(three.trunk, b).shape == (3, BLOCK)
+    assert np.isfinite(float(dd.loss_sum(d, three.trunk, b, 1.0)))
+
+
+def test_target_norm_off_is_the_old_layout(t, tmp_path, cpu):
+    on = tiny(tmp_path, target_norm=True)
+    h0, h1 = read_header(t.init, metadata=True), read_header(on.init, metadata=True)
+    m0, m1 = h0.pop("__metadata__"), h1.pop("__metadata__")
+    gains = {f"mtp.0.target_norms.{i}.weight" for i in range(len(TARGETS))}
+    assert set(h1) - set(h0) == gains and set(h0) <= set(h1)
+    assert all(h1[k]["dtype"] == "F32" and h1[k]["shape"] == [32] for k in gains)
+    assert m1 == m0 | {"dspark_target_norm": "true"}
+    a, b = dd.read_sidecar(t.init)[0], dd.read_sidecar(on.init)[0]
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)          # same seeded bytes
+    assert all(np.all(np.array(b[k]) == 1.0) for k in gains)
+
+
+def test_target_norm_normalizes_each_target_and_trains(tmp_path, cpu):
+    on = tiny(tmp_path, target_norm=True)
+    d = drafter(on)
+    assert d.spec.target_norm and len(d.mtp[0].target_norms) == len(TARGETS)
+    b = _batch(d, np.random.default_rng(0))
+    # scaling one target's slice leaves main_x unchanged: each is normalized on its own
+    h = np.array(b.main_h)
+    h[:, 32:] *= 50.0
+    assert np.allclose(np.array(d.main_x(mx.array(h))), np.array(d.main_x(b.main_h)), atol=1e-4)
+    _, g = nn.value_and_grad(d, lambda x: dd.loss_sum(d, on.trunk, x, 1.0))(b)
+    grads = dict(tree_flatten(g))
+    assert all(np.any(np.array(grads[f"mtp.0.target_norms.{i}.weight"]))
+               for i in range(len(TARGETS)))
 
 
 _QWEN_HEAD = "knurlogic.engine.families.qwen3_5.heads.qwen3_5_dspark"

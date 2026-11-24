@@ -29,7 +29,8 @@ class Tiny(NamedTuple):
     init: Path
 
 
-def tiny(root: Path, window: int = WINDOW, targets: tuple[int, ...] = TARGETS) -> Tiny:
+def tiny(root: Path, window: int = WINDOW, targets: tuple[int, ...] = TARGETS,
+         stages: int = 2, target_norm: bool = False) -> Tiny:
     """The trunk (frozen, CPU) + its artifact dir + a seeded init sidecar."""
     mx.set_default_device(mx.cpu)
     cfg, build, weights = tiny_factory(True)
@@ -38,8 +39,9 @@ def tiny(root: Path, window: int = WINDOW, targets: tuple[int, ...] = TARGETS) -
         tiny_artifact(art, cfg, weights)
     model = build()
     model.freeze()
-    init = dd.init_sidecar(art, root / f"init-{window}-{len(targets)}.safetensors", 1234, BLOCK,
-                           targets, window, NOISE, RANK, INTER)
+    name = f"init-{window}-{len(targets)}-{stages}{'-tn' if target_norm else ''}.safetensors"
+    init = dd.init_sidecar(art, root / name, 1234, BLOCK, targets, window, NOISE, RANK, INTER,
+                           stages, target_norm)
     return Tiny(dd.Trunk.of(model), art, init)
 
 

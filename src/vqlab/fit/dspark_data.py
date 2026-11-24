@@ -1,5 +1,6 @@
-"""DSpark training rows: `chuck export calls` rows -> token ids + completion
-span + span kinds, split by run id.
+"""DSpark training rows: `chuck export calls` rows, or a `fit distill
+generate` answer file, -> token ids + completion span + span kinds, split
+by run id.
 
 One input row is one model call (`chuck export calls`: `messages`, the
 request exactly as sent; `completion`, the assistant message it produced;
@@ -10,6 +11,16 @@ then the completion as the rest of the same rendering, so the ids are the
 request's ids followed by the completion's, as the server saw and emitted
 them. A call whose full rendering does not begin with its request rendering
 cannot be split and is counted, never guessed.
+
+A `generate` answer (fit/selfgen.answer_row) already holds the writer's
+ids: `tokens`, the first `prompt_tokens` of them the rendered prompt, the
+rest the answer, thinking included. Its row is those ids as they are:
+run_id the prompt's id, model the answer file's recorded writer (its
+record's served name, else its model dir's name), and a prompt marked
+`holdout` always valid. The span kinds come from the same tokenize() as a
+call's, over the decoded prompt and answer; an answer whose decoded text
+does not re-encode to its own ids cannot be span-tagged per id and is
+counted (`retokenize_mismatch`), never guessed.
 
 Written under --out (configured storage):
 
@@ -32,11 +43,12 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from vqlab.score.agreement import Span, chat_messages, classify, token_spans, tool_schema
-from vqlab.util.fs import write_json_atomic
+from vqlab.util.fs import read_json, read_jsonl, write_json_atomic
 
 _log = logging.getLogger(__name__)
 
@@ -117,6 +129,77 @@ def read_calls(files: Iterable[Path]) -> Iterator[dict]:
             yield from (json.loads(line) for line in fh if line.strip())
 
 
+class Example(NamedTuple):
+    """One tokenized row before it is placed and split."""
+    run_id: str
+    model: str
+    ids: list[int]
+    c0: int
+    spans: np.ndarray
+
+
+# a source yields an Example, or the reason it skipped one (counted by `write`)
+Source = Iterator[Example | str]
+
+
+def call_examples(tok, calls: Iterable[dict], models: tuple[str, ...] = ()) -> Source:
+    """`chuck export calls` rows through the template (module docstring).
+    `models`: keep only calls whose meta.model contains one of them."""
+    for call in calls:
+        meta = call.get("meta") or {}
+        model, run_id = str(meta.get("model") or ""), str(meta.get("run_id") or "")
+        if models and not any(m in model for m in models):
+            yield "model"
+            continue
+        if not call.get("completion"):     # a call that left no completion on record
+            yield "no_completion"
+            continue
+        r = render(tok, call)
+        completion = r.completion
+        if completion is None:
+            yield "template_mismatch"
+            continue
+        ids, c0, spans = tokenize(tok, r, completion)
+        yield Example(run_id, model, ids, c0, spans)
+
+
+def answer_writer(answers: Path) -> str:
+    """The writer an answer file's record names: the served name, else the
+    model dir's name."""
+    from vqlab.fit import selfgen   # its imports load mlx; this path stays tokenizer-only
+    f = selfgen.answer_record_path(answers)
+    if not f.exists():
+        raise SystemExit(f"{answers} has no record ({f}): its writer is unknown")
+    rec = read_json(f)
+    return str(rec.get("served_name") or Path(rec["model"]).name)
+
+
+def held_out_prompts(prompts: Path) -> frozenset[str]:
+    """The ids of a prompt file's `holdout: true` prompts."""
+    return frozenset(str(r["id"]) for r in read_jsonl(prompts, strict=True) if r.get("holdout"))
+
+
+def answer_examples(tok, answers: Path, prompts: Path, models: tuple[str, ...] = ()) -> Source:
+    """A `generate` file's answers as rows (module docstring); an answer to
+    no prompt of `prompts` is refused (the wrong prompt file)."""
+    from vqlab.fit import selfgen
+    model = answer_writer(answers)
+    asked = {str(r["id"]) for r in read_jsonl(prompts, strict=True)}
+    for rec in selfgen.read_answers(answers):
+        if str(rec["id"]) not in asked:
+            raise SystemExit(f"{answers}: answer {rec['id']!r} answers no prompt of {prompts}")
+        if models and not any(m in model for m in models):
+            yield "model"
+            continue
+        stored, n = [int(t) for t in rec["tokens"]], int(rec["prompt_tokens"])
+        prompt, completion = tok.decode(stored[:n]), tok.decode(stored[n:])
+        ids, c0, spans = tokenize(tok, Rendered(prompt, prompt + completion), completion)
+        if ids != stored or c0 != n:
+            yield "retokenize_mismatch"
+            continue
+        yield Example(str(rec["id"]), model, ids, c0, spans)
+
+
 @dataclass
 class Written:
     """What `write` wrote and skipped."""
@@ -125,40 +208,30 @@ class Written:
     skipped: Counter | None = None
 
 
-def write(tok, calls: Iterable[dict], out: Path, holdout: frozenset[str] = frozenset(),
+def write(examples: Source, out: Path, holdout: frozenset[str] = frozenset(),
           models: tuple[str, ...] = (), frac: float = HOLDOUT_FRAC) -> Written:
-    """Render, tokenize and split every call into `out` (module docstring).
-    `models`: keep only calls whose meta.model contains one of them."""
+    """Split every example of a source (call_examples, answer_examples) into
+    `out` (module docstring), counting what it skipped; `models` is the
+    source's filter, recorded."""
     out.mkdir(parents=True, exist_ok=True)
     ids_all: list[np.ndarray] = []
     spans_all: list[np.ndarray] = []
     rows: list[Row] = []
     skipped: Counter = Counter()
     pos = 0
-    for call in calls:
-        meta = call.get("meta") or {}
-        model, run_id = str(meta.get("model") or ""), str(meta.get("run_id") or "")
-        if models and not any(m in model for m in models):
-            skipped["model"] += 1
+    for ex in examples:
+        if isinstance(ex, str):
+            skipped[ex] += 1
             continue
-        if not call.get("completion"):     # a call that left no completion on record
-            skipped["no_completion"] += 1
-            continue
-        r = render(tok, call)
-        completion = r.completion
-        if completion is None:
-            skipped["template_mismatch"] += 1
-            continue
-        ids, c0, spans = tokenize(tok, r, completion)
-        if len(ids) - c0 < 2:
+        if len(ex.ids) - ex.c0 < 2:
             skipped["short_completion"] += 1
             continue
-        kinds = Counter(Span(int(s)).name for s in spans[c0:])
-        rows.append(Row(run_id, model, split_of(run_id, holdout, frac), pos, len(ids),
-                        (c0, len(ids)), dict(kinds)))
-        ids_all.append(np.asarray(ids, np.int32))
-        spans_all.append(spans)
-        pos += len(ids)
+        kinds = Counter(Span(int(s)).name for s in ex.spans[ex.c0:])
+        rows.append(Row(ex.run_id, ex.model, split_of(ex.run_id, holdout, frac), pos,
+                        len(ex.ids), (ex.c0, len(ex.ids)), dict(kinds)))
+        ids_all.append(np.asarray(ex.ids, np.int32))
+        spans_all.append(ex.spans)
+        pos += len(ex.ids)
     np.save(out / TOKENS, np.concatenate(ids_all) if ids_all else np.zeros(0, np.int32))
     np.save(out / SPANS, np.concatenate(spans_all) if spans_all else np.zeros(0, np.int8))
     (out / ROWS).write_text("".join(json.dumps(asdict(r)) + "\n" for r in rows))
@@ -167,7 +240,8 @@ def write(tok, calls: Iterable[dict], out: Path, holdout: frozenset[str] = froze
         "rows": done.rows, "tokens": done.tokens, "skipped": dict(skipped),
         "splits": dict(Counter(r.split for r in rows)), "holdout_frac": frac,
         "holdout_runs": sorted(holdout), "models": list(models),
-        "split_rule": "sha256(run_id)[:8] < frac * 2**32, or a --holdout-runs id"})
+        "split_rule": "sha256(run_id)[:8] < frac * 2**32, or a --holdout-runs id "
+                      "(or a holdout prompt)"})
     return done
 
 

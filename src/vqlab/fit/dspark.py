@@ -2,9 +2,11 @@
 qwen3_5_moe trunk on the trunk's own agent calls (lab/docs plan of
 2026-11-22; the drafter and its sidecar layout: fit/dspark_drafter.py).
 
-    data   `chuck export calls` JSONL -> token rows under --out
-           (fit/dspark_data.py): ids, completion span, span kinds, run id,
-           model, train/valid split by run id. CPU, tokenizer only.
+    data   `chuck export calls` JSONL (--calls), or a `fit distill
+           generate` answer file and its prompt file (--answers --prompts),
+           -> token rows under --out (fit/dspark_data.py): ids, completion
+           span, span kinds, run id, model, train/valid split by run id.
+           CPU, tokenizer only.
     train  per row: the frozen trunk's no-grad forward over
            the request (clipped to its last --max-request tokens) + the
            completion, capturing the target layers' outputs and its top-64
@@ -19,7 +21,9 @@ qwen3_5_moe trunk on the trunk's own agent calls (lab/docs plan of
            Checkpoints (fp32 params + Adam, distill_train.WholeCheckpointer)
            every --ckpt-every steps, --resume continues from the newest;
            sidecar snapshots in the mtp-dspark-init layout (trained=true,
-           the step) every --snapshot-every steps.
+           the step) every --snapshot-every steps. --stages and
+           --target-norm shape the drafter (sidecar `dspark_num_stages`,
+           `dspark_target_norm`).
     eval   each snapshot, offline on held-out rows: per-depth greedy
            agreement with the trunk's argmax and mean accepted run length,
            overall and by the span kind of the first drafted token.
@@ -159,6 +163,8 @@ class TrainConfig:
     conf_weight: float = 1.0
     window: int = init.DEFAULT_WINDOW
     target_layers: tuple[int, ...] = init.DEFAULT_TARGET_LAYERS
+    stages: int = init.DEFAULT_STAGES
+    target_norm: bool = False
     warm_start: str | None = None
     models: tuple[str, ...] = ()
     ckpt_every: int = 50
@@ -223,7 +229,11 @@ def new_drafter(trunk: dd.Trunk, run: Path, cfg: TrainConfig) -> tuple[dd.Drafte
     """The run's drafter from its init sidecar, warm-started -> (drafter,
     the init file's dtypes and metadata)."""
     tensors, meta = dd.read_sidecar(run / INIT)
-    drafter = dd.Drafter(trunk, dd.Spec.of(meta))
+    spec = dd.Spec.of(meta)
+    if (spec.n_stages, spec.target_norm) != (cfg.stages, cfg.target_norm):
+        raise SystemExit(f"{run / INIT}: {spec.n_stages} stages, target_norm "
+                         f"{spec.target_norm}; the run says {cfg.stages}, {cfg.target_norm}")
+    drafter = dd.Drafter(trunk, spec)
     dd.load_into(drafter, tensors)
     dd.warm_start(drafter, dd.mtp_attention(Path(cfg.warm_start)) if cfg.warm_start else None)
     mx.eval(drafter.parameters())
@@ -394,7 +404,7 @@ def _guard(model: str, drafter_bytes: int, force: bool) -> None:
     memory.guard(art.size() + drafter_bytes + logits, "fit dspark", force, _log.info)
 
 
-def train_bytes(model: str, n_targets: int) -> int:
+def train_bytes(model: str, n_targets: int, stages: int = init.DEFAULT_STAGES) -> int:
     """The drafter's fp32 params, ONE accumulated gradient tree (whatever
     --accum-rows is) and two Adam moments (16 B/param;
     ~0.27 B params at the 35B shape)."""
@@ -402,11 +412,13 @@ def train_bytes(model: str, n_targets: int) -> int:
     cfg = text_config(Artifact.open(model).config)
     D, V = cfg["hidden_size"], cfg["vocab_size"]
     # a stage: ~7 D^2 of attention at the 35B shape (gated q 4D, o 2D, k/v D/4) + the SwiGLU
-    stages = init.N_STAGES * (7 * D * D + 3 * init.DEFAULT_INTERMEDIATE * D)
-    return 16 * (stages + n_targets * D * D + 2 * V * init.DEFAULT_MARKOV_RANK)
+    layers = stages * (7 * D * D + 3 * init.DEFAULT_INTERMEDIATE * D)
+    return 16 * (layers + n_targets * D * D + 2 * V * init.DEFAULT_MARKOV_RANK)
 
 
 def cmd_data(a: argparse.Namespace) -> int:
+    if bool(a.calls) == bool(a.answers) or bool(a.answers) != bool(a.prompts):
+        raise SystemExit("give --calls, or --answers with --prompts")
     from transformers import AutoTokenizer  # CPU only: no model is loaded
 
     from vqlab import config
@@ -414,8 +426,14 @@ def cmd_data(a: argparse.Namespace) -> int:
     config.require_storage(out.parent)
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
     holdout = frozenset(Path(a.holdout_runs).read_text().split()) if a.holdout_runs else frozenset()
-    done = data.write(tok, data.read_calls(map(Path, a.calls)), out, holdout,
-                      tuple(a.models or ()), a.holdout_frac)
+    models = tuple(a.models or ())
+    if a.calls:
+        examples = data.call_examples(tok, data.read_calls(map(Path, a.calls)), models)
+    else:
+        answers, prompts = Path(a.answers), Path(a.prompts)
+        holdout |= data.held_out_prompts(prompts)
+        examples = data.answer_examples(tok, answers, prompts, models)
+    done = data.write(examples, out, holdout, models, a.holdout_frac)
     print(f"{out}: {done.rows} rows, {done.tokens} tokens; skipped {dict(done.skipped or {})}")
     print(json.dumps(read_json(out / data.DATA)["splits"]))
     return 0
@@ -430,6 +448,7 @@ def _config(a: argparse.Namespace) -> TrainConfig:
                        max_steps=a.max_steps, max_request=a.max_request,
                        anchor_group=a.anchor_group, conf_weight=a.conf_weight, window=a.window,
                        target_layers=tuple(int(t) for t in a.target_layers.split(",")),
+                       stages=a.stages, target_norm=a.target_norm,
                        warm_start=a.mtp_head, models=tuple(a.models or ()),
                        ckpt_every=a.ckpt_every, snapshot_every=a.snapshot_every)
 
@@ -442,8 +461,10 @@ def cmd_train(a: argparse.Namespace) -> int:
     run.mkdir(parents=True, exist_ok=True)
     check_run(run, cfg, a.resume)
     dd.init_sidecar(Path(cfg.model), run / INIT, cfg.seed, init.DEFAULT_BLOCK_SIZE,
-                    cfg.target_layers, cfg.window)
-    _guard(cfg.model, train_bytes(cfg.model, len(cfg.target_layers)), a.force_memory)
+                    cfg.target_layers, cfg.window, stages=cfg.stages,
+                    target_norm=cfg.target_norm)
+    _guard(cfg.model, train_bytes(cfg.model, len(cfg.target_layers), cfg.stages),
+           a.force_memory)
     mx.random.seed(cfg.seed)
     state = train(_load_trunk(cfg.model), data.Dataset(Path(cfg.data)), run, cfg)
     print(f"{run}: step {state.step}, loss {state.last_loss}; snapshots "
@@ -520,6 +541,11 @@ def _train_args(t: argparse.ArgumentParser) -> None:
                    help="committed positions per stage window (sidecar `dspark_window`)")
     t.add_argument("--target-layers", default=",".join(map(str, init.DEFAULT_TARGET_LAYERS)),
                    help="trunk layers whose outputs feed main_proj (any count)")
+    t.add_argument("--stages", type=int, default=init.DEFAULT_STAGES,
+                   help="drafter stages (sidecar `dspark_num_stages`)")
+    t.add_argument("--target-norm", action="store_true",
+                   help="an RMSNorm gain on each target layer's output before main_proj "
+                        "(sidecar `dspark_target_norm`)")
     t.add_argument("--mtp-head", help="warm-start every stage's attention from this MTP head")
     t.add_argument("--models", nargs="*", help="keep rows whose model contains one of these")
     t.add_argument("--ckpt-every", type=int, default=50)
@@ -530,11 +556,14 @@ def _train_args(t: argparse.ArgumentParser) -> None:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="vqlab fit dspark", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    d = sub.add_parser("data", help="chuck export calls rows -> token rows")
-    d.add_argument("--calls", nargs="+", required=True, help="`chuck export calls --out` files")
+    d = sub.add_parser("data", help="chuck calls or generate answers -> token rows")
+    d.add_argument("--calls", nargs="+", help="`chuck export calls --out` files")
+    d.add_argument("--answers", help="a `fit distill generate --out` file (instead of --calls)")
+    d.add_argument("--prompts", help="the --prompts file --answers answered")
     d.add_argument("--tokenizer", required=True, help="the trunk dir (its chat template)")
     d.add_argument("--out", required=True)
-    d.add_argument("--models", nargs="*", help="keep calls whose meta.model contains one")
+    d.add_argument("--models", nargs="*",
+                   help="keep calls whose meta.model (answers whose writer) contains one")
     d.add_argument("--holdout-runs", help="a file of run ids always held out")
     d.add_argument("--holdout-frac", type=float, default=data.HOLDOUT_FRAC)
     d.set_defaults(fn=cmd_data)

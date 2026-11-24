@@ -9,7 +9,9 @@ fills them):
 
     main_h   the OUTPUT of each trunk layer in dspark_target_layer_ids,
              concatenated: [S, n * D] per committed position (any n)
-    main_x   main_norm(main_proj(main_h))           stage 0's, shared
+    main_x   main_norm(main_proj(main_h))           stage 0's, shared; with
+             dspark_target_norm each target's D-slice of main_h first
+             goes through its own target_norms.<i> RMSNorm
     window   per stage, k_norm(k_proj(main_x)) roped at its position and
              v_proj(main_x): the last `dspark_window` committed positions
     block    [t, noise x (K-1)] (t the token at p+1, p the last committed
@@ -74,14 +76,18 @@ class Spec:
     intermediate: int
     n_stages: int
     window: int
+    target_norm: bool = False
 
     @classmethod
     def of(cls, meta: Mapping[str, str]) -> Spec:
+        """A key added after sidecars were written reads as its default when
+        absent (`dspark_window`, `dspark_target_norm` off)."""
         return cls(int(meta["dspark_block_size"]),
                    tuple(json.loads(meta["dspark_target_layer_ids"])),
                    int(meta["dspark_markov_rank"]), int(meta["dspark_noise_token_id"]),
                    int(meta["dspark_intermediate_size"]), int(meta["dspark_num_stages"]),
-                   int(meta.get("dspark_window", mtp_dspark_init.DEFAULT_WINDOW)))
+                   int(meta.get("dspark_window", mtp_dspark_init.DEFAULT_WINDOW)),
+                   meta.get("dspark_target_norm") == "true")
 
 
 class Trunk(NamedTuple):
@@ -262,7 +268,8 @@ class BlockDrafter(Protocol):
 # ---------------------------------------------------------------- the drafter
 
 class Stage(nn.Module):
-    """One drafter stage: the trunk's attention + a dense SwiGLU."""
+    """One drafter stage: the trunk's attention + a dense SwiGLU; the first
+    also reads main_h, the last also drafts (mtp_dspark_init's layout)."""
 
     def __init__(self, args, attn_cls: type, spec: Spec, stage: int) -> None:
         super().__init__()
@@ -274,6 +281,8 @@ class Stage(nn.Module):
         if stage == 0:
             self.main_proj = nn.Linear(len(spec.target_layers) * D, D, bias=False)
             self.main_norm = nn.RMSNorm(D, eps=eps)
+            if spec.target_norm:
+                self.target_norms = [nn.RMSNorm(D, eps=eps) for _ in spec.target_layers]
         if stage == spec.n_stages - 1:
             self.norm = nn.RMSNorm(D, eps=eps)
             self.markov_head = Markov(args.vocab_size, spec.rank)
@@ -298,6 +307,10 @@ class Drafter(nn.Module):
 
     def main_x(self, main_h: mx.array) -> mx.array:
         s0 = self.mtp[0]
+        if self.spec.target_norm:
+            parts = mx.split(main_h, len(s0.target_norms), axis=-1)
+            main_h = mx.concatenate([n(x) for n, x in zip(s0.target_norms, parts, strict=True)],
+                                    axis=-1)
         return s0.main_norm(s0.main_proj(main_h))
 
     def block(self, trunk: Trunk, b: Batch) -> mx.array:
@@ -472,11 +485,13 @@ def warm_start(drafter: Drafter, mtp: Mapping[str, mx.array] | None) -> None:
 def init_sidecar(model: Path, out: Path, seed: int, block_size: int, targets: tuple[int, ...],
                  window: int, noise_id: int = mtp_dspark_init.DEFAULT_NOISE_TOKEN_ID,
                  rank: int = mtp_dspark_init.DEFAULT_MARKOV_RANK,
-                 intermediate: int = mtp_dspark_init.DEFAULT_INTERMEDIATE) -> Path:
+                 intermediate: int = mtp_dspark_init.DEFAULT_INTERMEDIATE,
+                 stages: int = mtp_dspark_init.DEFAULT_STAGES,
+                 target_norm: bool = False) -> Path:
     """The seeded untrained sidecar a run starts from, written once into the
     run dir by mtp-dspark-init's own build (the layout has one home)."""
     if not out.exists():
         mtp_dspark_init.build(model, out, seed=seed, block_size=block_size, targets=targets,
                               rank=rank, noise_id=noise_id, intermediate=intermediate,
-                              window=window)
+                              window=window, stages=stages, target_norm=target_norm)
     return out

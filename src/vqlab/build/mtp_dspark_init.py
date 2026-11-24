@@ -4,6 +4,7 @@ qwen3_5_moe trunk.
     vqlab mtp-dspark-init --model <trunk artifact> [--out <file>] [--seed 1234]
         [--block-size 8] [--target-layers 11,23,35,39] [--markov-rank 256]
         [--noise-token-id 248319] [--intermediate-size 4096] [--window 128]
+        [--stages 2] [--target-norm]
 
 Why: the serving side (knurlogic, docs/design/qwen-dspark.md section 2) has to
 prove a sidecar loads, drafts and verifies -- the emitted tokens equal plain
@@ -11,13 +12,19 @@ decoding -- before any drafter is trained. A random head drafts badly, which
 costs rejections, never a wrong token, so it is the cheapest loadable
 contract test. The trained drafter later replaces these bytes, same names.
 
-The layout is the spec's: two stages, every key under `mtp.<stage>.`, each
-stage a full-attention layer in the trunk's own attention shape (read off
-the trunk's first full-attention layer, gate half of q_proj included) with a
-dense SwiGLU; stage 0 adds main_proj [D, D * n_targets] and main_norm, the
-last stage norm, markov_head.markov_w{1,2} and confidence_head.proj (shapes
-as DeepSeek's deepseek_v4_dspark.py: w1 an Embedding [V, R], w2 a Linear
-R -> V, the confidence proj [1, D + R]).
+The layout is the spec's: `dspark_num_stages` stages (default two), every
+key under `mtp.<stage>.`, each stage a full-attention layer in the trunk's
+own attention shape (read off the trunk's first full-attention layer, gate
+half of q_proj included) with a dense SwiGLU; stage 0 adds main_proj
+[D, D * n_targets] and main_norm, the last stage norm,
+markov_head.markov_w{1,2} and confidence_head.proj (shapes as DeepSeek's
+deepseek_v4_dspark.py: w1 an Embedding [V, R], w2 a Linear R -> V, the
+confidence proj [1, D + R]); middle stages carry only the trunk-shaped
+layer. With `dspark_target_norm` (metadata "true"; absent = off), stage 0
+also holds one RMSNorm gain per target layer, `mtp.0.target_norms.<i>.weight`
+[D] (i the target's index in dspark_target_layer_ids), applied to that
+layer's captured output before the concatenation main_proj reads: the last
+target is captured pre-final-norm at a far larger scale than the others.
 
 Linears are bf16 N(0, initializer_range); RMSNorm gains are stored the way
 the trunk's post-sanitize layers store them, as GAINS (mlx-lm's qwen3_5
@@ -44,7 +51,7 @@ log = logging.getLogger(__name__)
 
 FAMILIES = ("qwen3_5_moe", "qwen3_5_moe_text")
 SIDECAR = "dspark-head.safetensors"
-N_STAGES = 2                     # the spec's stage count
+DEFAULT_STAGES = 2               # the spec's stage count (`dspark_num_stages`)
 DEFAULT_SEED = 1234              # lab rule: nothing random unless asked; -1 opts in
 # the spec's 35B values (qwen-dspark.md section 2, config-keys table)
 DEFAULT_BLOCK_SIZE = 8
@@ -100,12 +107,16 @@ def _attn_shapes(g: Geometry) -> dict[str, list[int]]:
             "v_proj": [kv, g.hidden], "o_proj": [g.hidden, g.heads * g.head_dim]}
 
 
-def sidecar_shapes(g: Geometry, n_targets: int, rank: int,
-                   intermediate: int) -> dict[str, tuple[list[int], bool]]:
-    """{key: (shape, is_norm)} of the whole sidecar."""
+def sidecar_shapes(g: Geometry, n_targets: int, rank: int, intermediate: int,
+                   stages: int = DEFAULT_STAGES,
+                   target_norm: bool = False) -> dict[str, tuple[list[int], bool]]:
+    """{key: (shape, is_norm)} of the whole sidecar: the one home of the
+    layout (module docstring)."""
+    if stages < 1:
+        raise SystemExit(f"--stages {stages}: give at least 1")
     D = g.hidden
     out: dict[str, tuple[list[int], bool]] = {}
-    for s in range(N_STAGES):
+    for s in range(stages):
         p = f"mtp.{s}."
         for n in ("input_layernorm", "post_attention_layernorm"):
             out[f"{p}{n}.weight"] = ([D], True)
@@ -119,7 +130,9 @@ def sidecar_shapes(g: Geometry, n_targets: int, rank: int,
         if s == 0:
             out[f"{p}main_proj.weight"] = ([D, D * n_targets], False)
             out[f"{p}main_norm.weight"] = ([D], True)
-        if s == N_STAGES - 1:
+            if target_norm:
+                out |= {f"{p}target_norms.{i}.weight": ([D], True) for i in range(n_targets)}
+        if s == stages - 1:
             out[f"{p}norm.weight"] = ([D], True)
             out[f"{p}markov_head.markov_w1.weight"] = ([g.vocab, rank], False)
             out[f"{p}markov_head.markov_w2.weight"] = ([g.vocab, rank], False)
@@ -151,16 +164,19 @@ def init_tensors(shapes: dict[str, tuple[list[int], bool]], std: float,
 
 def dspark_metadata(block_size: int, targets: list[int], rank: int, noise_id: int,
                     seed: int, std: float, intermediate: int,
-                    window: int = DEFAULT_WINDOW) -> dict[str, str]:
+                    window: int = DEFAULT_WINDOW, stages: int = DEFAULT_STAGES,
+                    target_norm: bool = False) -> dict[str, str]:
     """The sidecar's `__metadata__` (strings only): the four spec config keys
-    plus how the bytes were made."""
-    return {"format": "mlx", "built_by": "vqlab mtp-dspark-init", "trained": "false",
+    plus how the bytes were made. `dspark_target_norm` is written only when
+    on, so a sidecar without it is byte-for-byte the one before it existed."""
+    meta = {"format": "mlx", "built_by": "vqlab mtp-dspark-init", "trained": "false",
             "dspark_block_size": str(block_size), "dspark_target_layer_ids": json.dumps(targets),
             "dspark_markov_rank": str(rank), "dspark_noise_token_id": str(noise_id),
-            "dspark_num_stages": str(N_STAGES), "dspark_intermediate_size": str(intermediate),
+            "dspark_num_stages": str(stages), "dspark_intermediate_size": str(intermediate),
             "dspark_window": str(window),
             "seed": str(seed), "init": f"linears bf16 normal(0, {std}); norms F32 gain {NORM_GAIN}",
             "norm_convention": "gain (post-sanitize, identity at 1.0; no +1 shift)"}
+    return meta | ({"dspark_target_norm": "true"} if target_norm else {})
 
 
 def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
@@ -168,7 +184,8 @@ def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
           targets: tuple[int, ...] = DEFAULT_TARGET_LAYERS,
           rank: int = DEFAULT_MARKOV_RANK, noise_id: int = DEFAULT_NOISE_TOKEN_ID,
           intermediate: int = DEFAULT_INTERMEDIATE,
-          window: int = DEFAULT_WINDOW) -> dict[str, str]:
+          window: int = DEFAULT_WINDOW, stages: int = DEFAULT_STAGES,
+          target_norm: bool = False) -> dict[str, str]:
     """Write the sidecar to `out`; returns its metadata."""
     art = Artifact.open(model)
     g = trunk_geometry(art)
@@ -177,12 +194,12 @@ def build(model: pathlib.Path, out: pathlib.Path, *, seed: int = DEFAULT_SEED,
         raise SystemExit(f"--target-layers {list(targets)}: each must be in [0, {n_layers})")
     if not 0 <= noise_id < g.vocab:
         raise SystemExit(f"--noise-token-id {noise_id} outside the vocab ({g.vocab})")
-    shapes = sidecar_shapes(g, len(targets), rank, intermediate)
+    shapes = sidecar_shapes(g, len(targets), rank, intermediate, stages, target_norm)
     log.info("%s: %d tensors at D=%d V=%d", out, len(shapes), g.hidden, g.vocab)
     if window < block_size:
         raise SystemExit(f"--window {window} < --block-size {block_size}")
     meta = dspark_metadata(block_size, list(targets), rank, noise_id, seed, g.init_std,
-                           intermediate, window)
+                           intermediate, window, stages, target_norm)
     write_safetensors_bytes(out, init_tensors(shapes, g.init_std, seed), meta)
     return meta
 
@@ -199,6 +216,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--intermediate-size", type=int, default=DEFAULT_INTERMEDIATE)
     ap.add_argument("--window", type=int, default=DEFAULT_WINDOW,
                     help="committed positions per stage window (`dspark_window`)")
+    ap.add_argument("--stages", type=int, default=DEFAULT_STAGES,
+                    help="drafter stages (`dspark_num_stages`)")
+    ap.add_argument("--target-norm", action="store_true",
+                    help="an RMSNorm gain per target layer before main_proj "
+                         "(`dspark_target_norm`)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     model = pathlib.Path(a.model)
@@ -206,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     meta = build(model, out, seed=a.seed, block_size=a.block_size,
                  targets=tuple(int(t) for t in a.target_layers.split(",")),
                  rank=a.markov_rank, noise_id=a.noise_token_id, intermediate=a.intermediate_size,
-                 window=a.window)
+                 window=a.window, stages=a.stages, target_norm=a.target_norm)
     print(f"{out}: {out.stat().st_size / GIB:.3f} GiB")
     for k, v in meta.items():
         print(f"  {k} = {v}")

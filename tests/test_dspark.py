@@ -81,7 +81,7 @@ def setup(tmp_path, cpu):
 def _run(t, ds, run, cfg):
     run.mkdir(parents=True, exist_ok=True)
     dd.init_sidecar(t.artifact, run / dspark.INIT, cfg.seed, BLOCK, cfg.target_layers,
-                    cfg.window, NOISE, 4, 24)
+                    cfg.window, NOISE, 4, 24, cfg.stages, cfg.target_norm)
     return dspark.train(t.trunk, data.Dataset(ds), run, cfg)
 
 
@@ -222,3 +222,32 @@ def test_resume_with_accum_rows_gives_the_same_next_step(setup, tmp_path):
     a, b = _snap(whole, 2), _snap(part, 2)
     assert all(np.array_equal(a[k], b[k]) for k in a)
     assert dt.losses(whole) == dt.losses(part)
+
+
+def test_a_run_from_before_the_settings_resumes_and_refuses_a_change(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "old"
+    run.mkdir()
+    cfg = _cfg(t, ds, max_steps=1)
+    rec = {"schema": dspark.RUN_SCHEMA, **json.loads(json.dumps(dataclasses.asdict(cfg)))}
+    del rec["stages"], rec["target_norm"]                 # run.json as e74ec1e1 wrote it
+    (run / dspark.RUN_JSON).write_text(json.dumps(rec))
+    dt.State(step=1).write(run)
+    dspark.check_run(run, cfg, resume=True)
+    for changed in ({"stages": 3}, {"target_norm": True}):
+        with pytest.raises(SystemExit, match=f"different config.*{next(iter(changed))}"):
+            dspark.check_run(run, dataclasses.replace(cfg, **changed), resume=True)
+
+
+def test_train_with_three_stages_and_target_norm(setup, tmp_path):
+    t, ds = setup
+    run = tmp_path / "run"
+    _run(t, ds, run, _cfg(t, ds, max_steps=3, stages=3, target_norm=True, lr=3e-3))
+    snap = _snap(run, 3)
+    meta = read_header(dt.snapshot(run, 3), metadata=True)["__metadata__"]
+    assert (meta["dspark_num_stages"], meta["dspark_target_norm"]) == ("3", "true")
+    assert any(not np.all(snap[f"mtp.0.target_norms.{i}.weight"] == 1.0)
+               for i in range(len(TARGETS)))
+    assert "mtp.2.confidence_head.proj.weight" in snap
+    with pytest.raises(SystemExit, match="stages"):
+        dspark.new_drafter(t.trunk, run, _cfg(t, ds, max_steps=3, target_norm=True))

@@ -111,3 +111,25 @@ def test_window_is_metadata(tmp_path):
     with pytest.raises(SystemExit, match="--window"):
         M.build(trunk, tmp_path / "x.safetensors", targets=(0,), rank=R, noise_id=V - 1,
                 window=4)
+
+
+def test_stages_and_target_norm_are_settings(tmp_path):
+    trunk = _trunk(tmp_path)
+    base, meta0 = _build(trunk, "base.safetensors")
+    meta = M.build(trunk, tmp_path / "s.safetensors", targets=(0, 1, 2, 3), rank=R,
+                   noise_id=V - 1, intermediate=INTER, stages=3, target_norm=True)
+    h0, h = read_header(base), read_header(tmp_path / "s.safetensors")
+    assert (meta["dspark_num_stages"], meta["dspark_target_norm"]) == ("3", "true")
+    assert "dspark_target_norm" not in meta0
+    gains = {f"mtp.0.target_norms.{i}.weight" for i in range(4)}
+    assert all(h[k]["shape"] == [D] and h[k]["dtype"] == "F32" for k in gains)
+    moved = {k.replace("mtp.1.", "mtp.2.") for k in h0
+             if k.startswith("mtp.1.") and "self_attn" not in k and "mlp" not in k
+             and "layernorm" not in k}
+    assert moved <= set(h) and "mtp.1.norm.weight" not in h and "mtp.1.main_proj.weight" not in h
+    plain = {k.replace("mtp.0.", "mtp.1.") for k in h0
+             if k.startswith("mtp.0.") and "main_" not in k}
+    assert {k for k in h if k.startswith("mtp.1.")} == plain       # a middle stage: no extras
+    with pytest.raises(SystemExit, match="--stages"):
+        M.build(trunk, tmp_path / "z.safetensors", targets=(0,), rank=R, noise_id=V - 1,
+                stages=0)
