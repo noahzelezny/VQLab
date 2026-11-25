@@ -4,7 +4,7 @@
 re-opens a retraction, cite new evidence or drop it. EXPERIMENTS.md is the
 chronological lab notebook (E-numbers); this file is the distillation. Keep it
 under ~150 lines; when you add a law, delete anything it supersedes.
-Last updated: 2026-11-10 (through E147, plus F-entries to F223 from the
+Last updated: 2026-11-25 (through E147, plus F-entries to F251 from the
 lab's findings log; each added item cites its F-number). The F-numbered
 record behind it is kept outside this repo; this file carries its
 conclusions only.
@@ -228,6 +228,26 @@ conclusions only.
   397B 2.4 -10.8% on disk, -11.1% resident, KL SAME on all corpora; on the
   35B it is bit-identical [F175, F176, F178].
 
+### Added 2026-11-25 (findings log F229-F251)
+
+These extend laws above with new cases; none is a new law.
+
+- **Distillation: codebooks stay the weak lever.** VQCD of the 27B VQ-3.9
+  (codebooks + scales) took five chained runs, about 1,500 steps, to cut KL
+  10.9 / 5.1 / 6.1% (code / literary / prose), and the exported artifact
+  re-scores to the same numbers [F235, F244]. On Flash-Next VQ-2.1's experts
+  120 steps moved one corpus (prose -0.45%, t -2.9) and nothing else [F237].
+  It does not rescue a rung that is too small: 200 steps took 9 / 3 / 9% off
+  a 27B with every MLP at d4-K256, which sits 91 / 714 / 212 mnats above
+  the 3.9 [F234]. One seed each.
+- **Allocation does not transfer to a fine-tune either.** Ornith-1.5-397B's
+  jump-ranked layers differ from Qwen3.5-397B's promoted set in 8 of 14, on
+  the same architecture and recipe (prediction: at least a quarter) [F247].
+- **Dead rows survive a fine-tune.** Skip-zero packing removes 11.3% and
+  11.1% of text bytes from two Ornith-1.5-397B VQ-2.2 builds, against 10.8%
+  on Qwen's 2.4; the packed builds are byte-checked against the unpacked
+  ones (`sz-check`), not re-scored [F245, F248].
+
 ## II. Retracted / false leads — do NOT re-chase without new evidence
 
 - **"Cheap-shallow beats the rung above it" — FALSE.** Root cause: E71 used a
@@ -272,6 +292,20 @@ conclusions only.
 - **"ppl is junk" — overstated.** ppl ranks correctly unless the rungs
   undershoot the teacher's own perplexity, where it inverts [F125]. KL stays
   the gate (F118); ppl is printed with its sign.
+
+- **DSpark block drafting on the 35B (qwen3_5_moe) loses to its own
+  one-token MTP head, and to plain decoding when forced.** 12 held-out agent
+  requests, sampled, 3 repeats: plain 50.9 tok/s, MTP 62.3-63.2, block
+  drafting as served 50.1 (it barely drafts), forced 8-wide 13.4. A drafter
+  trained on 6.6M tokens accepts 1.07 per step live; matching MTP at this
+  trunk's step cost needs about 3. Do not re-chase without a verify forward
+  that is cheap at 5 tokens and wider (IV) AND a head near 3 accepted per
+  step
+  [F251].
+- **ARM ASTC texture compression for weights.** On one 2B MLP layer, weight
+  error 0.19 at 3.8 bpw against VQ d2-K256's 0.085 at 4.25, and 0.48 against
+  VQ d4-K256's 0.32 at 2.25; about RTN's quality. Weight error only, no KL
+  run: the gap was judged too wide to be worth one [F239].
 
 Scratch for the falsified experiments above was deleted on 2026-09-29; the
 code (`fit-additive`, `reselect`) and the F-entries are the record. Rerunning
@@ -636,6 +670,26 @@ them needs new evidence first, not disk.
   loader's own path reports the instrument (vision "defects" that were a
   skipped `sanitize()` and a naming remap) [F161, F163].
 
+### Added 2026-11-25 (findings log F229-F251)
+
+- **A speculative-decoding speedup is not banked from acceptance.** Measure
+  the verify forward at every width, the head, and what a reject costs,
+  BEFORE training a drafter: none of them depends on how good the head is.
+  Three cases: a teacher-forced agreement run of 9.9 tokens "predicted"
+  1.34x at block 8 under an assumed draft cost [F246]; the drafter then built
+  for that trunk ran at 0.26x of plain when forced, because a 9-wide verify
+  costs 3x a plain step and every reject replays [F251]; and GLM-5.3's head
+  accepts 0.85 for 1.05x end to end (the note in `mtp/registry.py`). Offline
+  greedy acceptance also overstates sampled serving (1.32 against 1.07 per
+  step) [F251].
+- **On Qwen3.6-35B-A3B, one fit's KL on the code corpus is not a result.**
+  The same re-selection recipe on three independent calibration banks gives
+  -30.9 / +14.4 / +29.1 mnats on code (t -3.1 / +1.5 / +3.1) while literary
+  and prose do not move, as predicted before the run [F233]; the model's NLL
+  on long raw text is chaotic in its own reference implementation [F232].
+  A code-corpus claim on this model needs independent fits, or the other
+  two corpora.
+
 ## IV. MLX/Metal engineering rules (each cost ≥1 run to learn)
 
 - **THE d4/d2 FUSED KERNELS CACHE THE CODEBOOK IN THREADGROUP MEMORY, SO
@@ -819,6 +873,17 @@ them needs new evidence first, not disk.
   matches the walk's accuracy on every fleet geometry [F200-F203]. Skip-zero
   row tables take ACCS too (397B 2.2 256-token prefill 2.13x) [F206].
 
+### Added 2026-11-25 (findings log F229-F251)
+
+- **A decode forward of 5 or more tokens falls off a cliff on qwen3_5_moe**
+  (16 query / 2 key-value heads, mlx 0.32.3): the 35B's trunk forward takes
+  16.3 / 18.3 / 19.8 ms at widths 1 / 2 / 3 and 45.8 / 49.6 ms at 5 / 9
+  with 22k tokens of context (19.3 / 22.7 / 24.5 and 98.4 / 108.3 at 64k).
+  Measured on the whole trunk forward, at widths 1, 2, 3, 5 and 9 only: the
+  edge lies between 3 and 5, and which kernel owns it is not on record
+  here. Anything that verifies or prefills in small wide steps should be
+  timed at its width first [F251].
+
 ## V. Open questions (the honest frontier)
 
 - E80 (tonight): does harvest cost keep falling at K2048? Bar = 2.3997.
@@ -840,6 +905,22 @@ them needs new evidence first, not disk.
   41-43% worse than the published VQ-3.5 at 0.93x its bytes; the stage
   allocation (back half only) and the weight-error objective are the
   untested suspects [F223].
+- **What promoted layers buy is corpus-specific on the Ornith-397B** — one
+  fit. Base-only (every expert module at d8-K16384, 97 GB against 100) is
+  +3.5% prose and +1.9% code against the measured 2.2, but +32.5% literary
+  (t +9.6) [F250]; moving the same promoted bytes from Qwen's layers to
+  Ornith's own is a wash on prose and code and -6.0% literary (t -2.1)
+  [F248]. Needs a second independent fit before it is a law.
+- **Does the position law hold on GLM?** Layer leverage on GLM-5.3-Flash
+  VQ-2.7 puts the largest jumps at layers 3, 18 and 21, not in the back
+  half, but it was measured at 4,096 tokens, not 12,288 [F240].
+- **Are "dead" experts dead, or unused by the text?** Two censuses of the
+  397B at 2.2 bpw find 231 and 1 of 30,720 experts never picked, but they
+  differ in the text (house corpora against self-generated), the build (the
+  distilled 2.2 at top-k 10 against the plain 2.2) and the length, so the
+  cause is not separated [F229, F233's bank]. Recount on agent traces, one
+  build, before any pruning.
+
 ## VI. Kernel ideas live in `docs/KernelProposals.md` (separate file, 2026-10-07)
 
 Round-2 prefill ideas (affine-borrowing round) were moved OUT of this file into
