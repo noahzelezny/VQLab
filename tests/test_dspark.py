@@ -184,6 +184,9 @@ def test_eval_targets_put_every_drafter_on_one_table(setup, tmp_path):
     assert [(lbl, k) for lbl, _, k in got] == [("run@1", "sidecar"), ("run@2", "sidecar"),
                                               (t.init.name, "sidecar"),
                                               ("pub", "qwen3"), ("mtp.safetensors", "mtp")]
+    a.sidecar = [str(t.init), str(tmp_path / "other" / t.init.name)]
+    with pytest.raises(SystemExit, match="share the label"):
+        dspark.eval_targets(a)
 
 
 def test_accum_rows_take_one_step_on_the_mean_anchor_gradient(setup, tmp_path):

@@ -1,0 +1,215 @@
+"""`vqlab fit mtp-tune`: tune a qwen3_5 / qwen3_5_moe MTP head's affine
+scales and biases (the parameters mlx-lm's DWQ trains; the packed weights
+never move) against its own trunk, on `fit dspark data` rows.
+
+The head drafts t_{p+2} from the trunk's hidden state at p and the token at
+p+1; the trunk's distribution at p+1 is what verifies that draft, so it is
+the teacher (its top-64, topk_kl), at every completion anchor.
+
+Per row: the frozen trunk's no-grad forward (dspark.trunk_pass), then each
+head over the row a CHUNK at a time on its own cache, as it serves
+(fit/dspark_mtp.py). A chunk holding anchors runs under value_and_grad;
+the keys and values earlier chunks cached are constants there, so no
+gradient flows through the cached context. Every --head trains in ONE run
+on the SAME rows and shares each trunk pass (the shipped 6-bit head beside
+a fresh 4-bit pack: the arms differ in the head alone). One Adam step per
+--accum-rows rows on the anchor-mean gradient, on fp32 masters; the
+module's own bf16 scales are those masters rounded without bias
+(distill_train.to_storage), so the forward is the head that ships.
+
+Each head's run dir is --out/<label>: its losses and, every
+--snapshot-every steps, a sidecar `mtp-pack` could have written (scored
+with `fit dspark eval --mtp-head`, served like any head). A run does not
+resume: a snapshot is a head, and tuning it further is a new run.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+from mlx import nn
+from mlx.utils import tree_flatten, tree_unflatten
+
+from vqlab.core.source.topk_cache import topk_kl
+from vqlab.fit import distill_train as dt
+from vqlab.fit import dspark, vq_train
+from vqlab.fit import dspark_data as data
+from vqlab.fit import dspark_drafter as dd
+from vqlab.fit.dspark_mtp import CHUNK
+
+_log = logging.getLogger(__name__)
+
+# DWQ's parameters: every affine linear's scales and biases, experts included
+GROUPS = frozenset({vq_train.Group.AFFINE, vq_train.Group.AFFINE_EXPERTS})
+# an affine scale's loss is sharp along Adam's sign-like step (distill_train.
+# TrainConfig.lr_scale: Qwen3.5-2B, 1e-6 per element cuts the batch KL, 1e-5
+# multiplies it), so the default is DWQ's decade
+DEFAULT_LR = 1e-6
+
+
+@dataclass
+class Arm:
+    """One head being tuned: its fp32 masters, their storage dtypes, its
+    optimizer and the recipe its sidecar is saved with."""
+    label: str
+    head: Any
+    new_cache: Any
+    recipe: tuple[int, int, int | None]      # bits, group size, expert bits
+    masters: dict[str, mx.array]
+    dtypes: dict[str, mx.Dtype]
+    opt: Any
+
+    @classmethod
+    def load(cls, trunk: dd.Trunk, label: str, sidecar: Path, lr: float) -> Arm:
+        from vqlab.mtp.graft import read_sidecar
+        from vqlab.mtp.loop import load_mtp_head
+        head, spec = load_mtp_head(trunk.text, sidecar)
+        _, cfg, bits, gs = read_sidecar(sidecar)
+        vq_train.unfreeze(head.block, GROUPS)
+        flat = dict(tree_flatten(head.block.trainable_parameters()))
+        masters = {k: v.astype(mx.float32) for k, v in flat.items()}
+        mx.eval(masters)
+        return cls(label, head, lambda: spec.make_draft_cache(head.arch),
+                   (bits, gs, cfg.get("expert_bits")), masters,
+                   {k: v.dtype for k, v in flat.items()}, dt.make_adam(lr, masters))
+
+    def store(self, seed: int, step: int) -> None:
+        """The masters into the module, each in its storage dtype."""
+        self.head.block.update(tree_unflatten(
+            [(k, dt.to_storage(v, self.dtypes[k], "stochastic", dt.rounding_key(seed, step, k)))
+             for k, v in self.masters.items()]))
+        mx.eval(self.head.block.trainable_parameters())
+
+    def save(self, path: Path) -> None:
+        bits, gs, expert_bits = self.recipe
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.head.save(path, bits, gs, expert_bits)
+
+
+def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
+              a: dspark.Anchors) -> tuple[float, dict[str, mx.array]]:
+    """(summed top-k KL over the row's anchors, its gradient per trainable):
+    the head over positions 0 .. the last anchor on one cache, a CHUNK at a
+    time, chunks before the completion only filling the cache."""
+    head, cache = arm.head, arm.new_cache()
+    nxt = mx.array(ids[1:], dtype=mx.int32)
+
+    def chunk_loss(h: mx.array, nx: mx.array, here: mx.array, t_idx: mx.array,
+                   t_lp: mx.array) -> mx.array:
+        z = trunk.head(head.draft_hidden(h, nx, cache)[0][here]).astype(mx.float32)
+        return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
+
+    grad = nn.value_and_grad(head.block, chunk_loss)
+    total, acc = 0.0, {}
+    end = int(a.pos[-1]) + 1
+    for s in range(0, end, CHUNK):
+        e = min(s + CHUNK, end)
+        h, nx = tp.main_h[None, s:e], nxt[None, s:e]
+        sel = (a.pos >= s) & (a.pos < e)
+        if not sel.any():
+            head.advance(h, nx, cache)
+            mx.eval(cache.state)
+            continue
+        rows = mx.array(a.tpos[sel, 0])
+        loss, g = grad(h, nx, mx.array(a.pos[sel] - s), tp.t_idx[rows], tp.t_lp[rows])
+        for k, v in tree_flatten(g):
+            acc[k] = acc[k] + v.astype(mx.float32) if k in acc else v.astype(mx.float32)
+        mx.eval(loss, acc, cache.state)
+        total += float(loss)
+    return total, acc
+
+
+def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_steps: int,
+          accum_rows: int, seed: int, snapshot_every: int, max_request: int) -> None:
+    """The loop (module docstring). Step s's rows are distill_train.batch_rows
+    of (seed, s), the rows `fit dspark train` would draw."""
+    rows = ds.split(data.TRAIN)
+    if not rows:
+        raise SystemExit(f"{ds.dir}: no train rows")
+    last_layer = (trunk.args.num_hidden_layers - 1,)
+    for step in range(1, max_steps + 1):
+        loss = {arm.label: 0.0 for arm in arms}
+        grads: dict[str, dict[str, mx.array]] = {arm.label: {} for arm in arms}
+        anchors = 0
+        for i in dt.batch_rows(len(rows), accum_rows, seed, step - 1):
+            r = rows[int(i)]
+            ids, c0 = dspark.clip_request(ds.ids(r), r.completion[0], max_request)
+            a = dspark.anchors_of(ids, c0, len(ids), 1)
+            tp = dspark.trunk_pass(trunk, ids, c0, last_layer)
+            anchors += len(a.pos)
+            for arm in arms:
+                ls, g = row_grads(arm, trunk, tp, ids, a)
+                loss[arm.label] += ls
+                acc = grads[arm.label]
+                for k, v in g.items():
+                    acc[k] = acc[k] + v if k in acc else v
+                mx.eval(acc)
+        for arm in arms:
+            mean = {k: v / anchors for k, v in grads[arm.label].items()}
+            arm.masters = dt.adam_step(arm.masters, mean, arm.opt)
+            arm.store(seed, step)
+            run = out / arm.label
+            run.mkdir(parents=True, exist_ok=True)
+            dt.append_losses(run, [(step, loss[arm.label] / anchors, None, None)],
+                             {"rows": accum_rows, "anchors": anchors})
+            if step == max_steps or step % snapshot_every == 0:
+                arm.save(dt.snapshot(run, step))
+        _log.info("step %d/%d  anchors %d  %s", step, max_steps, anchors,
+                  "  ".join(f"{k} {v / anchors:.4f}" for k, v in loss.items()))
+
+
+def labelled(specs: list[str]) -> list[tuple[str, Path]]:
+    """`LABEL=PATH` per --head -> [(label, path)], labels distinct."""
+    out = []
+    for s in specs:
+        label, sep, path = s.partition("=")
+        if not sep or not label or not path:
+            raise SystemExit(f"--head {s!r}: give LABEL=SIDECAR")
+        out.append((label, Path(path)))
+    if len({label for label, _ in out}) != len(out):
+        raise SystemExit("--head: labels must differ")
+    return out
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="vqlab fit mtp-tune", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model", required=True, help="the trunk")
+    ap.add_argument("--data", required=True, help="a `fit dspark data` dir (its train split)")
+    ap.add_argument("--head", nargs="+", required=True, metavar="LABEL=SIDECAR",
+                    help="the MTP head sidecars to tune, each to --out/LABEL")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--max-steps", type=int, required=True, help="optimizer steps")
+    ap.add_argument("--accum-rows", type=int, default=4, help="rows per optimizer step")
+    ap.add_argument("--lr", type=float, default=DEFAULT_LR)
+    ap.add_argument("--seed", type=int, default=dspark.DEFAULT_SEED)
+    ap.add_argument("--snapshot-every", type=int, default=20)
+    ap.add_argument("--max-request", type=int, default=dspark.MAX_REQUEST)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    a = parser().parse_args(argv)
+    out = Path(a.out)
+    heads = labelled(a.head)
+    taken = [label for label, _ in heads if dt.kept_steps(out / label)]
+    if taken:
+        raise SystemExit(f"{out}: {taken} already hold snapshots; give a new --out")
+    trunk = dspark.load_trunk(a.model)
+    arms = [Arm.load(trunk, label, path, a.lr) for label, path in heads]
+    for arm in arms:
+        _log.info("%s: %d trainable tensors, %.2fM values", arm.label, len(arm.masters),
+                  sum(v.size for v in arm.masters.values()) / 1e6)
+    train(trunk, data.Dataset(Path(a.data)), arms, out, max_steps=a.max_steps,
+          accum_rows=a.accum_rows, seed=a.seed, snapshot_every=a.snapshot_every,
+          max_request=a.max_request)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -401,7 +401,7 @@ def score(drafter: dd.Scored, trunk: dd.Trunk, ev: EvalSet) -> dict:
 
 # ---------------------------------------------------------------- CLI
 
-def _load_trunk(model: str):
+def load_trunk(model: str):
     from vqlab.family.model_loader import load_artifact
     # FINDINGS IV.1: read on the CPU stream, evaluated inside
     with mx.stream(mx.cpu):  # type: ignore[arg-type]
@@ -484,7 +484,7 @@ def cmd_train(a: argparse.Namespace) -> int:
     _guard(cfg.model, train_bytes(cfg.model, len(cfg.target_layers), cfg.stages),
            a.force_memory)
     mx.random.seed(cfg.seed)
-    state = train(_load_trunk(cfg.model), data.Dataset(Path(cfg.data)), run, cfg)
+    state = train(load_trunk(cfg.model), data.Dataset(Path(cfg.data)), run, cfg)
     print(f"{run}: step {state.step}, loss {state.last_loss}; snapshots "
           f"{dt.kept_steps(run)}")
     return 0
@@ -503,6 +503,11 @@ def eval_targets(a: argparse.Namespace) -> list[tuple[str, Path, str]]:
     out += [(Path(f).name, Path(f), "mtp") for f in a.mtp_head or ()]
     if not out:
         raise SystemExit("give --run, --sidecar, --qwen3-dspark or --mtp-head")
+    labels = [label for label, _, _ in out]
+    twice = sorted({label for label in labels if labels.count(label) > 1})
+    if twice:     # the report is keyed by label: a second one would replace the first
+        raise SystemExit(f"two drafters share the label {twice}: score them in separate "
+                         f"runs, or name the files apart")
     return out
 
 
@@ -522,7 +527,7 @@ def cmd_eval(a: argparse.Namespace) -> int:
     biggest = max(2 * (p if p.is_file() else p / "model.safetensors").stat().st_size
                   for _, p, _ in targets)
     _guard(a.model, biggest, a.force_memory)
-    trunk = _load_trunk(a.model)
+    trunk = load_trunk(a.model)
     ds = data.Dataset(Path(a.data))
     ev = EvalSet(ds, ds.split(data.VALID, tuple(a.models or ()))[:a.rows], a.max_request,
                  a.anchor_group, a.stride)

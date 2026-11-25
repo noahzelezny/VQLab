@@ -91,6 +91,9 @@ COMMANDS: dict[str, Command] = {c.name: c for c in (
     _C('dspark', 'vqlab.fit.dspark', 'dspark.py', 'fit', False, True,
        'DSpark block drafter for a qwen3_5_moe trunk: data (chuck export calls -> token rows) / '
        'train (online trunk targets, sidecar snapshots) / eval (held-out greedy acceptance)'),
+    _C('mtp-tune', 'vqlab.fit.mtp_tune', 'mtp_tune.py', 'fit', False, True,
+       'tune MTP heads\' affine scales and biases (DWQ\'s parameters) against their own trunk '
+       'on fit dspark data rows; several heads share one run'),
     _C('pipeline-check', 'vqlab.selftest.pipeline_check', 'selftest/pipeline_check.py',
        'fit', False, True,
        'two-stage pipeline-parallel distill step vs the same step whole, under '
@@ -335,6 +338,7 @@ NAMESPACES: dict[str, tuple[str, dict[str, str]]] = {
         'reselect': 'reselect',
         'distill': 'distill',
         'dspark': 'dspark',
+        'mtp-tune': 'mtp-tune',
         'pipeline-check': 'pipeline-check',
         'stream-check': 'stream-check',
         'harvest-parts': 'harvest-parts',
