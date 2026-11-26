@@ -32,7 +32,10 @@ def main():
                     "no trunk weights are materialized)")
     ap.add_argument("--mtp", required=True, help="bf16 mtp graft safetensors")
     ap.add_argument("--bits", type=int, default=registry.PACK_BITS,
-                    help="bit-width for the small modules (attention, "
+                    help="0 writes the head UNPACKED, in the graft's own "
+                         "precision (what `fit mtp-tune --train weights` "
+                         "trains). Else the "
+                         "bit-width for the small modules (attention, "
                          "hyper-connections, fc, shared expert) -- 3.5%% of "
                          "the head, so protecting them is nearly free")
     ap.add_argument("--expert-bits", type=int, default=None,
@@ -114,8 +117,9 @@ def main():
     del g
 
     before = mx.get_active_memory()
-    head.quantize(bits=a.bits, group_size=a.group_size,
-                  expert_bits=a.expert_bits)
+    if a.bits:
+        head.quantize(bits=a.bits, group_size=a.group_size,
+                      expert_bits=a.expert_bits)
     mx.clear_cache()
     resident = (mx.get_active_memory() - before) / GIB
 
@@ -127,7 +131,7 @@ def main():
                      expert_bits=a.expert_bits)
     size = out.stat().st_size / GIB
     print(f"wrote {out}")
-    recipe = (f"{a.bits}-bit" if eb == a.bits
+    recipe = ("unpacked" if not a.bits else f"{a.bits}-bit" if eb == a.bits
               else f"experts {eb}-bit / rest {a.bits}-bit")
     print(f"  {len(flat)} tensors, {size:.2f} GiB on disk, "
           f"{recipe} / group {a.group_size}")

@@ -26,7 +26,8 @@ def _packed_head(t, path, bits):
     head.norm_e, head.norm_h, head.norm_out = (head._norm(mx.zeros(head.D), 1.0)
                                                for _ in range(3))
     head.fc = mx.random.normal((head.D, 2 * head.D)) * 0.1
-    head.quantize(bits=bits, group_size=32)
+    if bits:                                   # 0: left unpacked, as `mtp-pack --bits 0`
+        head.quantize(bits=bits, group_size=32)
     head.save(path, bits, 32)
     return path
 
@@ -68,9 +69,15 @@ def test_the_chunked_forward_is_the_one_pass_forward(setup, monkeypatch):
     t, ds, heads = setup
     arm = mtp_tune.Arm.load(t.trunk, *heads[0], lr=1e-3)
     tp, ids, a = _row(t, ds)
-    whole, g1 = mtp_tune.row_grads(arm, t.trunk, tp, ids, a)
+    g1: dict = {}
+    g2: dict = {}
+    whole = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g1)
     monkeypatch.setattr(mtp_tune, "CHUNK", 4)
-    chunked, g2 = mtp_tune.row_grads(arm, t.trunk, tp, ids, a)
+    chunked = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2)
+    again = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2)      # adds into the same sums
+    assert abs(again - chunked) < 1e-6 * chunked
+    k = next(iter(g1))
+    assert np.allclose(np.array(g2[k]), 2 * np.array(g1[k]), rtol=2e-2, atol=1e-6)
     assert np.isfinite(whole) and whole > 0
     assert abs(whole - chunked) < 1e-3 * whole
     assert set(g1) == set(g2) == set(arm.masters)
@@ -101,6 +108,62 @@ def test_two_heads_tune_in_one_run_and_their_snapshots_are_heads(setup, tmp_path
         rows = ds.split(data.VALID) or ds.split(data.TRAIN)[:1]
         rep = dspark.score(again, t.trunk, dspark.EvalSet(ds, rows, 64, 3, 1))
         assert 0 <= rep["all"]["mean_run"] <= 1
+
+
+def test_weights_train_on_an_unpacked_head_and_its_packed_copy_is_a_head(setup, tmp_path):
+    """--train weights: every weight of the head's layer moves, a packed
+    head is refused, and each snapshot's --pack-bits copy loads as a packed
+    head close to the float one."""
+    t, ds, heads = setup
+    with pytest.raises(SystemExit, match="needs an unpacked head"):
+        mtp_tune.Arm.load(t.trunk, *heads[0], lr=1e-3, train=mtp_tune.WEIGHTS)
+    flo = _packed_head(t, tmp_path / "float.safetensors", 0)
+    arm = mtp_tune.Arm.load(t.trunk, "w", flo, lr=3e-3, train=mtp_tune.WEIGHTS, pack_bits=6)
+    assert any(k.endswith("q_proj.weight") for k in arm.masters)
+    assert any("switch_mlp" in k and k.endswith(".weight") for k in arm.masters)
+    before = {k: mx.array(v) for k, v in tree_flatten(arm.head.block.parameters())}
+    tp, ids, a = _row(t, ds)
+    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})    # one fixed row
+    out = tmp_path / "run"
+    mtp_tune.train(t.trunk, ds, [arm], out, max_steps=8, accum_rows=2, seed=1234,
+                   snapshot_every=4, max_request=64, warmup_steps=2)
+    after = dict(tree_flatten(arm.head.block.parameters()))
+    assert not bool(mx.array_equal(after["self_attn.q_proj.weight"],
+                                   before["self_attn.q_proj.weight"]))
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < loss_before
+    assert len((out / "w" / dt.LOSS_LOG).read_text().splitlines()) == 8
+    snap = dt.snapshot(out / "w", 8)
+    q6 = mtp_tune.packed(snap, 6)
+    assert q6.name == "step_000008.q6.safetensors" and q6.exists()
+    rows = ds.split(data.VALID) or ds.split(data.TRAIN)[:1]
+    ev = dspark.EvalSet(ds, rows, 64, 3, 1)
+    scores = [dspark.score(MtpDrafter.load(t.trunk, f), t.trunk, ev)["all"]["mean_run"]
+              for f in (snap, q6)]
+    assert all(0 <= x <= 1 for x in scores)
+    packed_head = MtpDrafter.load(t.trunk, q6).head
+    assert "scales" in packed_head.block.self_attn.q_proj     # packed, not float
+
+
+def test_resume_continues_from_the_newest_snapshot(setup, tmp_path):
+    t, ds, _ = setup
+    flo = [("w", _packed_head(t, tmp_path / "float.safetensors", 0))]
+    out = tmp_path / "run"
+    assert mtp_tune.resume_point(out, flo, resume=True) == (flo, 0)     # nothing yet
+    arm = mtp_tune.Arm.load(t.trunk, *flo[0], lr=1e-3, train=mtp_tune.WEIGHTS)
+    mtp_tune.train(t.trunk, ds, [arm], out, max_steps=4, accum_rows=2, seed=1234,
+                   snapshot_every=2, max_request=64)
+    with pytest.raises(SystemExit, match="--resume"):
+        mtp_tune.resume_point(out, flo, resume=False)
+    again, start = mtp_tune.resume_point(out, flo, resume=True)
+    assert start == 4 and again == [("w", dt.snapshot(out / "w", 4))]
+    arm2 = mtp_tune.Arm.load(t.trunk, *again[0], lr=1e-3, train=mtp_tune.WEIGHTS)
+    was = dict(tree_flatten(arm.head.block.parameters()))
+    now = dict(tree_flatten(arm2.head.block.parameters()))
+    assert all(bool(mx.array_equal(was[k], now[k])) for k in was)     # the step-4 head
+    mtp_tune.train(t.trunk, ds, [arm2], out, max_steps=6, accum_rows=2, seed=1234,
+                   snapshot_every=2, max_request=64, start=start)
+    steps = [json.loads(x)["step"] for x in (out / "w" / dt.LOSS_LOG).read_text().splitlines()]
+    assert steps == [1, 2, 3, 4, 5, 6] and dt.kept_steps(out / "w") == [2, 4, 6]
 
 
 def test_head_specs_are_labelled_and_distinct():

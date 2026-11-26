@@ -1,6 +1,10 @@
-"""`vqlab fit mtp-tune`: tune a qwen3_5 / qwen3_5_moe MTP head's affine
-scales and biases (the parameters mlx-lm's DWQ trains; the packed weights
-never move) against its own trunk, on `fit dspark data` rows.
+"""`vqlab fit mtp-tune`: tune a qwen3_5 / qwen3_5_moe MTP head against its
+own trunk, on `fit dspark data` rows. --train scales (default) moves a
+packed head's affine scales and biases, the parameters mlx-lm's DWQ trains
+(the packed weights never move); --train weights moves every weight of an
+UNPACKED head's layer (`mtp-pack --bits 0` writes one from the graft), and
+--pack-bits N writes each snapshot packed at N bits beside it, the head
+that would ship and the one to score.
 
 The head drafts t_{p+2} from the trunk's hidden state at p and the token at
 p+1; the trunk's distribution at p+1 is what verifies that draft, so it is
@@ -19,8 +23,11 @@ module's own bf16 scales are those masters rounded without bias
 
 Each head's run dir is --out/<label>: its losses and, every
 --snapshot-every steps, a sidecar `mtp-pack` could have written (scored
-with `fit dspark eval --mtp-head`, served like any head). A run does not
-resume: a snapshot is a head, and tuning it further is a new run.
+with `fit dspark eval --mtp-head`, served like any head), with its packed
+copy under packed/ when --pack-bits is given. --resume continues from each
+head's newest snapshot at its step, so the rows drawn carry on where they
+stopped; the optimizer's moments start again (they are not saved: at this
+head's size they would be several GB of writes per snapshot).
 """
 from __future__ import annotations
 
@@ -41,6 +48,7 @@ from vqlab.fit import dspark, vq_train
 from vqlab.fit import dspark_data as data
 from vqlab.fit import dspark_drafter as dd
 from vqlab.fit.dspark_mtp import CHUNK
+from vqlab.mtp import registry
 
 _log = logging.getLogger(__name__)
 
@@ -50,6 +58,8 @@ GROUPS = frozenset({vq_train.Group.AFFINE, vq_train.Group.AFFINE_EXPERTS})
 # TrainConfig.lr_scale: Qwen3.5-2B, 1e-6 per element cuts the batch KL, 1e-5
 # multiplies it), so the default is DWQ's decade
 DEFAULT_LR = 1e-6
+SCALES, WEIGHTS = "scales", "weights"       # --train
+PACKED_DIR = "packed"                       # a run's --pack-bits copies
 
 
 @dataclass
@@ -63,20 +73,30 @@ class Arm:
     masters: dict[str, mx.array]
     dtypes: dict[str, mx.Dtype]
     opt: Any
+    lr: float                                # the rate after warm-up
+    pack_bits: int = 0                       # 0: no packed copy of a snapshot
 
     @classmethod
-    def load(cls, trunk: dd.Trunk, label: str, sidecar: Path, lr: float) -> Arm:
+    def load(cls, trunk: dd.Trunk, label: str, sidecar: Path, lr: float,
+             train: str = SCALES, pack_bits: int = 0) -> Arm:
         from vqlab.mtp.graft import read_sidecar
         from vqlab.mtp.loop import load_mtp_head
         head, spec = load_mtp_head(trunk.text, sidecar)
         _, cfg, bits, gs = read_sidecar(sidecar)
-        vq_train.unfreeze(head.block, GROUPS)
+        if train == WEIGHTS:
+            if bits:
+                raise SystemExit(f"{sidecar}: --train weights needs an unpacked head "
+                                 f"(`mtp-pack --bits 0`); this one is packed at {bits} bits")
+            head.block.unfreeze()
+        else:
+            vq_train.unfreeze(head.block, GROUPS)
         flat = dict(tree_flatten(head.block.trainable_parameters()))
         masters = {k: v.astype(mx.float32) for k, v in flat.items()}
         mx.eval(masters)
         return cls(label, head, lambda: spec.make_draft_cache(head.arch),
                    (bits, gs, cfg.get("expert_bits")), masters,
-                   {k: v.dtype for k, v in flat.items()}, dt.make_adam(lr, masters))
+                   {k: v.dtype for k, v in flat.items()}, dt.make_adam(lr, masters),
+                   lr, pack_bits)
 
     def store(self, seed: int, step: int) -> None:
         """The masters into the module, each in its storage dtype."""
@@ -86,16 +106,30 @@ class Arm:
         mx.eval(self.head.block.trainable_parameters())
 
     def save(self, path: Path) -> None:
+        """The head as a sidecar at `path`; with pack_bits, also a fresh
+        copy of it packed at that width under the run's packed/."""
         bits, gs, expert_bits = self.recipe
         path.parent.mkdir(parents=True, exist_ok=True)
         self.head.save(path, bits, gs, expert_bits)
+        if self.pack_bits:
+            copy = type(self.head).from_sidecar(self.head.model, self.head.arch, path)
+            copy.quantize(bits=self.pack_bits, group_size=registry.PACK_GROUP)
+            out = packed(path, self.pack_bits)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            copy.save(out, self.pack_bits, registry.PACK_GROUP)
+
+
+def packed(snapshot: Path, bits: int) -> Path:
+    """Where a snapshot's --pack-bits copy is kept."""
+    return snapshot.parent.parent / PACKED_DIR / f"{snapshot.stem}.q{bits}.safetensors"
 
 
 def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
-              a: dspark.Anchors) -> tuple[float, dict[str, mx.array]]:
-    """(summed top-k KL over the row's anchors, its gradient per trainable):
-    the head over positions 0 .. the last anchor on one cache, a CHUNK at a
-    time, chunks before the completion only filling the cache."""
+              a: dspark.Anchors, acc: dict[str, mx.array]) -> float:
+    """The row's summed top-k KL over its anchors, its gradient per
+    trainable ADDED into `acc` (fp32; one running sum per step, never a
+    second copy): the head over positions 0 .. the last anchor on one cache,
+    a CHUNK at a time, chunks before the completion only filling the cache."""
     head, cache = arm.head, arm.new_cache()
     nxt = mx.array(ids[1:], dtype=mx.int32)
 
@@ -105,7 +139,7 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
         return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
 
     grad = nn.value_and_grad(head.block, chunk_loss)
-    total, acc = 0.0, {}
+    total = 0.0
     end = int(a.pos[-1]) + 1
     for s in range(0, end, CHUNK):
         e = min(s + CHUNK, end)
@@ -121,18 +155,22 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
             acc[k] = acc[k] + v.astype(mx.float32) if k in acc else v.astype(mx.float32)
         mx.eval(loss, acc, cache.state)
         total += float(loss)
-    return total, acc
+    return total
 
 
 def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_steps: int,
-          accum_rows: int, seed: int, snapshot_every: int, max_request: int) -> None:
-    """The loop (module docstring). Step s's rows are distill_train.batch_rows
-    of (seed, s), the rows `fit dspark train` would draw."""
+          accum_rows: int, seed: int, snapshot_every: int, max_request: int,
+          warmup_steps: int = 0, start: int = 0) -> None:
+    """The loop (module docstring), steps start+1 .. max_steps. Step s's
+    rows are distill_train.batch_rows of (seed, s), the rows `fit dspark
+    train` would draw; each head's lr (Arm.lr) warms up linearly over
+    warmup_steps of THIS call (a resumed run's fresh moments get the same
+    ramp)."""
     rows = ds.split(data.TRAIN)
     if not rows:
         raise SystemExit(f"{ds.dir}: no train rows")
     last_layer = (trunk.args.num_hidden_layers - 1,)
-    for step in range(1, max_steps + 1):
+    for step in range(start + 1, max_steps + 1):
         loss = {arm.label: 0.0 for arm in arms}
         grads: dict[str, dict[str, mx.array]] = {arm.label: {} for arm in arms}
         anchors = 0
@@ -143,14 +181,12 @@ def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_
             tp = dspark.trunk_pass(trunk, ids, c0, last_layer)
             anchors += len(a.pos)
             for arm in arms:
-                ls, g = row_grads(arm, trunk, tp, ids, a)
-                loss[arm.label] += ls
-                acc = grads[arm.label]
-                for k, v in g.items():
-                    acc[k] = acc[k] + v if k in acc else v
-                mx.eval(acc)
+                loss[arm.label] += row_grads(arm, trunk, tp, ids, a, grads[arm.label])
         for arm in arms:
             mean = {k: v / anchors for k, v in grads[arm.label].items()}
+            grads[arm.label] = {}
+            arm.opt.learning_rate = arm.lr * dt.lr_multiplier(
+                step - start, max_steps - start, warmup_steps)
             arm.masters = dt.adam_step(arm.masters, mean, arm.opt)
             arm.store(seed, step)
             run = out / arm.label
@@ -159,8 +195,9 @@ def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_
                              {"rows": accum_rows, "anchors": anchors})
             if step == max_steps or step % snapshot_every == 0:
                 arm.save(dt.snapshot(run, step))
-        _log.info("step %d/%d  anchors %d  %s", step, max_steps, anchors,
-                  "  ".join(f"{k} {v / anchors:.4f}" for k, v in loss.items()))
+        _log.info("step %d/%d  anchors %d  %s  peak %.1f GiB", step, max_steps, anchors,
+                  "  ".join(f"{k} {v / anchors:.4f}" for k, v in loss.items()),
+                  mx.get_peak_memory() / 2 ** 30)
 
 
 def labelled(specs: list[str]) -> list[tuple[str, Path]]:
@@ -176,6 +213,26 @@ def labelled(specs: list[str]) -> list[tuple[str, Path]]:
     return out
 
 
+def resume_point(out: Path, heads: list[tuple[str, Path]], resume: bool
+                 ) -> tuple[list[tuple[str, Path]], int]:
+    """(the sidecar each head starts from, the step already done): a fresh
+    run's own sidecars at 0 (refused when the run dir holds snapshots);
+    with `resume`, every head's newest snapshot, which must be the same
+    step for all of them."""
+    kept = {label: dt.kept_steps(out / label) for label, _ in heads}
+    if not resume:
+        if any(kept.values()):
+            raise SystemExit(f"{out}: {[k for k, v in kept.items() if v]} already hold "
+                             f"snapshots; give a new --out, or --resume")
+        return heads, 0
+    last = {steps[-1] if steps else 0 for steps in kept.values()}
+    if len(last) != 1:
+        raise SystemExit(f"{out}: the heads' newest snapshots differ ({kept}); resume them apart")
+    start = last.pop()
+    return ([(label, dt.snapshot(out / label, start)) for label, _ in heads] if start
+            else heads), start
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="vqlab fit mtp-tune", description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="the trunk")
@@ -186,6 +243,14 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-steps", type=int, required=True, help="optimizer steps")
     ap.add_argument("--accum-rows", type=int, default=4, help="rows per optimizer step")
     ap.add_argument("--lr", type=float, default=DEFAULT_LR)
+    ap.add_argument("--warmup-steps", type=int, default=0)
+    ap.add_argument("--train", choices=(SCALES, WEIGHTS), default=SCALES,
+                    help="scales: a packed head's affine scales and biases; weights: "
+                         "every weight of an unpacked head's layer")
+    ap.add_argument("--pack-bits", type=int, default=0,
+                    help="also write each snapshot packed at this many bits (packed/)")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue each head from its newest snapshot (fresh moments)")
     ap.add_argument("--seed", type=int, default=dspark.DEFAULT_SEED)
     ap.add_argument("--snapshot-every", type=int, default=20)
     ap.add_argument("--max-request", type=int, default=dspark.MAX_REQUEST)
@@ -197,17 +262,17 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     out = Path(a.out)
     heads = labelled(a.head)
-    taken = [label for label, _ in heads if dt.kept_steps(out / label)]
-    if taken:
-        raise SystemExit(f"{out}: {taken} already hold snapshots; give a new --out")
+    heads, start = resume_point(out, heads, a.resume)
     trunk = dspark.load_trunk(a.model)
-    arms = [Arm.load(trunk, label, path, a.lr) for label, path in heads]
+    arms = [Arm.load(trunk, label, path, a.lr, a.train, a.pack_bits) for label, path in heads]
+    if start:
+        _log.info("resuming at step %d from each head's snapshot; moments start again", start)
     for arm in arms:
         _log.info("%s: %d trainable tensors, %.2fM values", arm.label, len(arm.masters),
                   sum(v.size for v in arm.masters.values()) / 1e6)
     train(trunk, data.Dataset(Path(a.data)), arms, out, max_steps=a.max_steps,
           accum_rows=a.accum_rows, seed=a.seed, snapshot_every=a.snapshot_every,
-          max_request=a.max_request)
+          max_request=a.max_request, warmup_steps=a.warmup_steps, start=start)
     return 0
 
 
