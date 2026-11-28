@@ -9,7 +9,14 @@ bits beside it, the head that would ship and the one to score.
 
 The head drafts t_{p+2} from the trunk's hidden state at p and the token at
 p+1; the trunk's distribution at p+1 is what verifies that draft, so it is
-the teacher (its top-64, topk_kl), at every completion anchor.
+the teacher (its top-64), at every completion anchor. --loss kl (default)
+is the top-k KL to it (topk_kl). --loss accept trains for what serving
+pays: 1 - sum_x min(p'(x), q(x)), where p' is the trunk's distribution AS
+SERVED (--top-p, then --top-k, temperature 1: the engine's order) and q the
+head's softmax. sum min(p', q') is the exact acceptance probability of the
+engine's rejection sampling; the head's own filters are left out of the
+loss (they only move its mass onto its top tokens, and a filtered-out token
+would get no gradient), so the loss is a lower bound on what is served.
 
 Per row: the frozen trunk's no-grad forward (dspark.trunk_pass), then each
 head over the row a CHUNK at a time on its own cache, as it serves
@@ -33,6 +40,7 @@ head's size they would be several GB of writes per snapshot).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +68,32 @@ GROUPS = frozenset({vq_train.Group.AFFINE, vq_train.Group.AFFINE_EXPERTS})
 # multiplies it), so the default is DWQ's decade
 DEFAULT_LR = 1e-6
 SCALES, WEIGHTS, ALL = "scales", "weights", "all"       # --train
+KL, ACCEPT = "kl", "accept"                             # --loss
+# the sampling Chuck's jobs are served with (their calls' meta.sampling): the
+# default the acceptance loss shapes the trunk's distribution by
+SERVED_TOP_P, SERVED_TOP_K = 0.95, 20
+
+
+def served_probs(t_lp: mx.array, top_p: float, top_k: int) -> mx.array:
+    """Top-k logprobs [..., k] (any order) -> the distribution a sampler
+    with these filters draws from, on the same k slots: the smallest set
+    reaching `top_p`, cut to the `top_k` most likely, renormalised."""
+    lp = t_lp.astype(mx.float32)
+    order = mx.argsort(-lp, axis=-1)
+    p = mx.take_along_axis(mx.exp(lp), order, axis=-1)
+    before = mx.cumsum(p, axis=-1) - p
+    keep = (before < top_p) & (mx.arange(p.shape[-1]) < top_k)
+    p = mx.where(keep, p, 0.0)
+    p = p / mx.sum(p, axis=-1, keepdims=True)
+    return mx.take_along_axis(p, mx.argsort(order, axis=-1), axis=-1)
+
+
+def rejected(z: mx.array, t_idx: mx.array, t_lp: mx.array, top_p: float, top_k: int) -> mx.array:
+    """Per anchor, 1 - sum_x min(p'(x), q(x)): the chance the engine's
+    rejection sampling turns the head's draft down (module docstring).
+    z [A, V] the head's fp32 logits; the trunk's top-k as in topk_kl."""
+    q = mx.take_along_axis(mx.softmax(z, axis=-1), t_idx, axis=-1)
+    return 1.0 - mx.sum(mx.minimum(mx.stop_gradient(served_probs(t_lp, top_p, top_k)), q), axis=-1)
 PACKED_DIR = "packed"                       # a run's --pack-bits copies
 
 
@@ -90,6 +124,8 @@ class Arm:
     opt: Any
     lr: float                                # the rate after warm-up
     pack_bits: int = 0                       # 0: no packed copy of a snapshot
+    loss: str = KL
+    sampling: tuple[float, int] = (SERVED_TOP_P, SERVED_TOP_K)   # top_p, top_k of --loss accept
 
     @classmethod
     def load(cls, trunk: dd.Trunk, label: str, sidecar: Path, lr: float,
@@ -165,6 +201,8 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
                    t_lp: mx.array) -> mx.array:
         arm.sync()          # value_and_grad has just put the traced tensors in the tree
         z = trunk.head(head.draft_hidden(h, nx, cache)[0][here]).astype(mx.float32)
+        if arm.loss == ACCEPT:
+            return mx.sum(rejected(z, t_idx, t_lp, *arm.sampling))
         return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
 
     grad = nn.value_and_grad(arm.tuned, chunk_loss)
@@ -278,6 +316,13 @@ def parser() -> argparse.ArgumentParser:
                     help="scales: a packed head's affine scales and biases; weights: "
                          "every weight of an unpacked head's layer; all: those, its "
                          "input projection fc and its three norms")
+    ap.add_argument("--loss", choices=(KL, ACCEPT), default=KL,
+                    help="kl: top-k KL to the trunk; accept: the rejection probability "
+                         "against the trunk as served (--top-p, --top-k)")
+    ap.add_argument("--top-p", type=float, default=SERVED_TOP_P,
+                    help="--loss accept: the nucleus mass the trunk is served with")
+    ap.add_argument("--top-k", type=int, default=SERVED_TOP_K,
+                    help="--loss accept: the top-k the trunk is served with")
     ap.add_argument("--pack-bits", type=int, default=0,
                     help="also write each snapshot packed at this many bits (packed/)")
     ap.add_argument("--resume", action="store_true",
@@ -295,12 +340,17 @@ def main(argv: list[str] | None = None) -> int:
     heads = labelled(a.head)
     heads, start = resume_point(out, heads, a.resume)
     trunk = dspark.load_trunk(a.model)
-    arms = [Arm.load(trunk, label, path, a.lr, a.train, a.pack_bits) for label, path in heads]
+    arms = [dataclasses.replace(Arm.load(trunk, label, path, a.lr, a.train, a.pack_bits),
+                                loss=a.loss, sampling=(a.top_p, a.top_k))
+            for label, path in heads]
     if start:
         _log.info("resuming at step %d from each head's snapshot; moments start again", start)
     for arm in arms:
-        _log.info("%s: %d trainable tensors, %.2fM values", arm.label, len(arm.masters),
-                  sum(v.size for v in arm.masters.values()) / 1e6)
+        top_p, top_k = arm.sampling
+        served = f" (top_p {top_p:g}, top_k {top_k})" if arm.loss == ACCEPT else ""
+        _log.info("%s: %d trainable tensors, %.2fM values, loss %s%s", arm.label,
+                  len(arm.masters), sum(v.size for v in arm.masters.values()) / 1e6,
+                  arm.loss, served)
     train(trunk, data.Dataset(Path(a.data)), arms, out, max_steps=a.max_steps,
           accum_rows=a.accum_rows, seed=a.seed, snapshot_every=a.snapshot_every,
           max_request=a.max_request, warmup_steps=a.warmup_steps, start=start)

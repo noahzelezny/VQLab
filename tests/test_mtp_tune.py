@@ -4,6 +4,7 @@ a sidecar the head loader and `fit dspark eval --mtp-head` take, and the
 chunked, cached forward the gradient runs through is the head's own."""
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import mlx.core as mx
@@ -174,6 +175,43 @@ def test_train_all_moves_the_projection_and_norms_too(setup, tmp_path):
     mtp_tune.train(t.trunk, ds, [layer], out, max_steps=2, accum_rows=2, seed=1234,
                    snapshot_every=2, max_request=64)
     assert bool(mx.array_equal(layer.head.fc, fc0))
+
+
+def test_served_probs_are_the_samplers_distribution():
+    lp = mx.log(mx.array([[0.04, 0.9, 0.06, 1e-9], [0.25, 0.25, 0.25, 0.25]]))
+    p = np.array(mtp_tune.served_probs(lp, 0.95, 20))
+    # top_p 0.95: 0.9 then 0.06 reach it; the slots keep their places
+    assert np.allclose(p[0], [0, 0.9375, 0.0625, 0], atol=1e-6)
+    assert np.allclose(np.array(mtp_tune.served_probs(lp, 1.0, 2)).sum(-1), 1.0)
+    assert (np.array(mtp_tune.served_probs(lp, 1.0, 2)) > 0).sum(-1).tolist() == [2, 2]
+
+
+def test_rejected_is_the_rejection_probability():
+    """A head that IS the served trunk is never rejected; one putting all
+    its mass elsewhere always is; half the mass on the right token, half."""
+    t_idx = mx.array([[3, 5]])
+    t_lp = mx.log(mx.array([[1.0 - 1e-6, 1e-6]]))
+    def z(**mass):
+        v = np.full(8, 1e-9)
+        for k, m in mass.items():
+            v[int(k[1:])] = m
+        return mx.log(mx.array(v / v.sum()))[None]
+    assert float(mtp_tune.rejected(z(t3=1.0), t_idx, t_lp, 0.95, 20)[0]) < 1e-4
+    assert float(mtp_tune.rejected(z(t7=1.0), t_idx, t_lp, 0.95, 20)[0]) > 1 - 1e-4
+    assert abs(float(mtp_tune.rejected(z(t3=0.5, t7=0.5), t_idx, t_lp, 0.95, 20)[0]) - 0.5) < 1e-4
+
+
+def test_the_acceptance_loss_trains_the_head(setup, tmp_path):
+    t, ds, _ = setup
+    flo = _packed_head(t, tmp_path / "float.safetensors", 0)
+    arm = dataclasses.replace(mtp_tune.Arm.load(t.trunk, "w", flo, lr=3e-3, train=mtp_tune.ALL),
+                              loss=mtp_tune.ACCEPT)
+    tp, ids, a = _row(t, ds)
+    before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})
+    assert 0 < before / len(a.pos) < 1                       # a probability per anchor
+    mtp_tune.train(t.trunk, ds, [arm], tmp_path / "run", max_steps=8, accum_rows=2, seed=1234,
+                   snapshot_every=8, max_request=64)
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < before
 
 
 def test_resume_continues_from_the_newest_snapshot(setup, tmp_path):
