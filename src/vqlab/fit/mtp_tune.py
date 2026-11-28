@@ -2,9 +2,10 @@
 own trunk, on `fit dspark data` rows. --train scales (default) moves a
 packed head's affine scales and biases, the parameters mlx-lm's DWQ trains
 (the packed weights never move); --train weights moves every weight of an
-UNPACKED head's layer (`mtp-pack --bits 0` writes one from the graft), and
---pack-bits N writes each snapshot packed at N bits beside it, the head
-that would ship and the one to score.
+UNPACKED head's layer (`mtp-pack --bits 0` writes one from the graft);
+--train all moves those and the rest of the head too: its input projection
+`fc` and its three norms. --pack-bits N writes each snapshot packed at N
+bits beside it, the head that would ship and the one to score.
 
 The head drafts t_{p+2} from the trunk's hidden state at p and the token at
 p+1; the trunk's distribution at p+1 is what verifies that draft, so it is
@@ -58,8 +59,21 @@ GROUPS = frozenset({vq_train.Group.AFFINE, vq_train.Group.AFFINE_EXPERTS})
 # TrainConfig.lr_scale: Qwen3.5-2B, 1e-6 per element cuts the batch KL, 1e-5
 # multiplies it), so the default is DWQ's decade
 DEFAULT_LR = 1e-6
-SCALES, WEIGHTS = "scales", "weights"       # --train
+SCALES, WEIGHTS, ALL = "scales", "weights", "all"       # --train
 PACKED_DIR = "packed"                       # a run's --pack-bits copies
+
+
+class Tuned(nn.Module):
+    """A head's tensors as ONE parameter tree, so a gradient and an update
+    reach all of them: its layer (`block`), its input projection `fc` (a
+    bare array on the head) and its three norms. The modules are the head's
+    own; `fc` is copied back onto the head (Arm.sync)."""
+
+    def __init__(self, head) -> None:
+        super().__init__()
+        self.block = head.block
+        self.norm_e, self.norm_h, self.norm_out = head.norm_e, head.norm_h, head.norm_out
+        self.fc = head.fc
 
 
 @dataclass
@@ -68,6 +82,7 @@ class Arm:
     optimizer and the recipe its sidecar is saved with."""
     label: str
     head: Any
+    tuned: Tuned
     new_cache: Any
     recipe: tuple[int, int, int | None]      # bits, group size, expert bits
     masters: dict[str, mx.array]
@@ -83,27 +98,40 @@ class Arm:
         from vqlab.mtp.loop import load_mtp_head
         head, spec = load_mtp_head(trunk.text, sidecar)
         _, cfg, bits, gs = read_sidecar(sidecar)
-        if train == WEIGHTS:
-            if bits:
-                raise SystemExit(f"{sidecar}: --train weights needs an unpacked head "
-                                 f"(`mtp-pack --bits 0`); this one is packed at {bits} bits")
+        if train != SCALES and bits:
+            raise SystemExit(f"{sidecar}: --train {train} needs an unpacked head "
+                             f"(`mtp-pack --bits 0`); this one is packed at {bits} bits")
+        tuned = Tuned(head)
+        tuned.freeze()
+        if train == SCALES:
+            vq_train.unfreeze(head.block, GROUPS)
+        elif train == WEIGHTS:
             head.block.unfreeze()
         else:
-            vq_train.unfreeze(head.block, GROUPS)
-        flat = dict(tree_flatten(head.block.trainable_parameters()))
+            tuned.unfreeze()
+        flat = dict(tree_flatten(tuned.trainable_parameters()))
         masters = {k: v.astype(mx.float32) for k, v in flat.items()}
         mx.eval(masters)
-        return cls(label, head, lambda: spec.make_draft_cache(head.arch),
+        return cls(label, head, tuned, lambda: spec.make_draft_cache(head.arch),
                    (bits, gs, cfg.get("expert_bits")), masters,
                    {k: v.dtype for k, v in flat.items()}, dt.make_adam(lr, masters),
                    lr, pack_bits)
 
+    def sync(self) -> None:
+        """The head's bare `fc` is the parameter tree's (its modules are
+        shared, so they need nothing)."""
+        self.head.fc = self.tuned.fc
+
     def store(self, seed: int, step: int) -> None:
-        """The masters into the module, each in its storage dtype."""
-        self.head.block.update(tree_unflatten(
-            [(k, dt.to_storage(v, self.dtypes[k], "stochastic", dt.rounding_key(seed, step, k)))
+        """The masters into the head, each in its storage dtype."""
+        self.tuned.update(tree_unflatten(
+            [(k, dt.to_storage(v, self.dtypes[k], "stochastic",
+                               # keyed by the layer's own path, as before the tree had a
+                               # `block.` level: a layer tensor rounds the same in every mode
+                               dt.rounding_key(seed, step, k.removeprefix("block."))))
              for k, v in self.masters.items()]))
-        mx.eval(self.head.block.trainable_parameters())
+        self.sync()
+        mx.eval(self.tuned.trainable_parameters())
 
     def save(self, path: Path) -> None:
         """The head as a sidecar at `path`; with pack_bits, also a fresh
@@ -135,10 +163,11 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
 
     def chunk_loss(h: mx.array, nx: mx.array, here: mx.array, t_idx: mx.array,
                    t_lp: mx.array) -> mx.array:
+        arm.sync()          # value_and_grad has just put the traced tensors in the tree
         z = trunk.head(head.draft_hidden(h, nx, cache)[0][here]).astype(mx.float32)
         return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
 
-    grad = nn.value_and_grad(head.block, chunk_loss)
+    grad = nn.value_and_grad(arm.tuned, chunk_loss)
     total = 0.0
     end = int(a.pos[-1]) + 1
     for s in range(0, end, CHUNK):
@@ -155,6 +184,7 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
             acc[k] = acc[k] + v.astype(mx.float32) if k in acc else v.astype(mx.float32)
         mx.eval(loss, acc, cache.state)
         total += float(loss)
+    arm.sync()              # the tree holds its own tensors again
     return total
 
 
@@ -244,9 +274,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--accum-rows", type=int, default=4, help="rows per optimizer step")
     ap.add_argument("--lr", type=float, default=DEFAULT_LR)
     ap.add_argument("--warmup-steps", type=int, default=0)
-    ap.add_argument("--train", choices=(SCALES, WEIGHTS), default=SCALES,
+    ap.add_argument("--train", choices=(SCALES, WEIGHTS, ALL), default=SCALES,
                     help="scales: a packed head's affine scales and biases; weights: "
-                         "every weight of an unpacked head's layer")
+                         "every weight of an unpacked head's layer; all: those, its "
+                         "input projection fc and its three norms")
     ap.add_argument("--pack-bits", type=int, default=0,
                     help="also write each snapshot packed at this many bits (packed/)")
     ap.add_argument("--resume", action="store_true",

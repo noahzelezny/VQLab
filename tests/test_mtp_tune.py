@@ -100,7 +100,8 @@ def test_two_heads_tune_in_one_run_and_their_snapshots_are_heads(setup, tmp_path
         after = dict(tree_flatten(arm.head.block.parameters()))
         moved = {k for k in after
                  if not bool(mx.array_equal(after[k], before[arm.label][k]))}
-        assert moved and moved <= set(arm.masters)    # the packed weights never move
+        trained = {k.removeprefix("block.") for k in arm.masters}
+        assert moved and moved <= trained             # the packed weights never move
         # the snapshot is a sidecar: it loads, keeps the pack, and is the tuned head
         again = MtpDrafter.load(t.trunk, dt.snapshot(run, 6))
         saved = dict(tree_flatten(again.head.block.parameters()))
@@ -142,6 +143,37 @@ def test_weights_train_on_an_unpacked_head_and_its_packed_copy_is_a_head(setup, 
     assert all(0 <= x <= 1 for x in scores)
     packed_head = MtpDrafter.load(t.trunk, q6).head
     assert "scales" in packed_head.block.self_attn.q_proj     # packed, not float
+
+
+def test_train_all_moves_the_projection_and_norms_too(setup, tmp_path):
+    """--train all: the head's fc and its three norms train beside its
+    layer, the head that runs is the one being updated, and a snapshot
+    holds the trained fc and norms."""
+    t, ds, _ = setup
+    flo = _packed_head(t, tmp_path / "float.safetensors", 0)
+    layer = mtp_tune.Arm.load(t.trunk, "w", flo, lr=3e-3, train=mtp_tune.WEIGHTS)
+    arm = mtp_tune.Arm.load(t.trunk, "a", flo, lr=3e-3, train=mtp_tune.ALL)
+    extra = set(arm.masters) - set(layer.masters)
+    assert extra == {"fc", "norm_e.weight", "norm_h.weight", "norm_out.weight"}
+    fc0, gain0 = mx.array(arm.head.fc), mx.array(arm.head.norm_h.weight)
+    tp, ids, a = _row(t, ds)
+    g: dict = {}
+    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g)
+    assert all(float(mx.abs(g[k]).max()) > 0 for k in extra)       # a gradient for each
+    out = tmp_path / "run"
+    mtp_tune.train(t.trunk, ds, [arm], out, max_steps=8, accum_rows=2, seed=1234,
+                   snapshot_every=8, max_request=64)
+    assert not bool(mx.array_equal(arm.head.fc, fc0))
+    assert not bool(mx.array_equal(arm.head.norm_h.weight, gain0))
+    assert arm.head.fc is arm.tuned.fc                             # one tensor, not two
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < loss_before
+    saved = MtpDrafter.load(t.trunk, dt.snapshot(out / "a", 8)).head
+    assert bool(mx.array_equal(saved.fc, arm.head.fc))
+    assert bool(mx.array_equal(saved.norm_h.weight, arm.head.norm_h.weight))
+    # the layer-only arm leaves them alone
+    mtp_tune.train(t.trunk, ds, [layer], out, max_steps=2, accum_rows=2, seed=1234,
+                   snapshot_every=2, max_request=64)
+    assert bool(mx.array_equal(layer.head.fc, fc0))
 
 
 def test_resume_continues_from_the_newest_snapshot(setup, tmp_path):
