@@ -241,14 +241,27 @@ class MTPHeadQwen35:
         """
         if self.h_source == "post_norm":
             h_row = self.core.norm(h_row)
-        e = self.norm_e(self.core.embed_tokens(nxt_id))
-        h = self.norm_h(h_row)
-        cat = mx.concatenate([h, e] if self.fc_order == "he" else [e, h],
-                             axis=-1)
-        hin = cat @ self.fc.T.astype(cat.dtype)
+        hin = self._fuse(h_row, nxt_id)
         mask = (self.arch.create_attention_mask(hin, cache)
                 if hin.shape[1] > 1 else None)
         return self.norm_out(self.block(hin, mask, cache))
+
+    def _fuse(self, h, nxt_id):
+        """(a normed hidden row, the token after it) -> the layer's input."""
+        e = self.norm_e(self.core.embed_tokens(nxt_id))
+        h = self.norm_h(h)
+        cat = mx.concatenate([h, e] if self.fc_order == "he" else [e, h],
+                             axis=-1)
+        return cat @ self.fc.T.astype(cat.dtype)
+
+    def chain_hidden(self, out, nxt_id, cache, mask=None):
+        """A SECOND draft from the head's own output: (what _trunk returned
+        at t, the token drafted for t+2) -> the output activation that
+        drafts t+3. `out` is already normed for the vocabulary projection,
+        so the trunk's final norm is not applied to it (measured: feeding it
+        through that norm is accepted less often). The caller owns the
+        cache: the row this adds is a branch, not a committed position."""
+        return self.norm_out(self.block(self._fuse(out, nxt_id), mask, cache))
 
     def draft_hidden(self, h_row, nxt_id, cache=None):
         """draft_logits before the vocabulary projection, for a caller that

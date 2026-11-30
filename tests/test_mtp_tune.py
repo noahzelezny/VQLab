@@ -72,10 +72,10 @@ def test_the_chunked_forward_is_the_one_pass_forward(setup, monkeypatch):
     tp, ids, a = _row(t, ds)
     g1: dict = {}
     g2: dict = {}
-    whole = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g1)
+    whole = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g1).first
     monkeypatch.setattr(mtp_tune, "CHUNK", 4)
-    chunked = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2)
-    again = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2)      # adds into the same sums
+    chunked = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2).first
+    again = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g2).first   # adds into the sums
     assert abs(again - chunked) < 1e-6 * chunked
     k = next(iter(g1))
     assert np.allclose(np.array(g2[k]), 2 * np.array(g1[k]), rtol=2e-2, atol=1e-6)
@@ -125,14 +125,14 @@ def test_weights_train_on_an_unpacked_head_and_its_packed_copy_is_a_head(setup, 
     assert any("switch_mlp" in k and k.endswith(".weight") for k in arm.masters)
     before = {k: mx.array(v) for k, v in tree_flatten(arm.head.block.parameters())}
     tp, ids, a = _row(t, ds)
-    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})    # one fixed row
+    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}).first   # one fixed row
     out = tmp_path / "run"
     mtp_tune.train(t.trunk, ds, [arm], out, max_steps=8, accum_rows=2, seed=1234,
                    snapshot_every=4, max_request=64, warmup_steps=2)
     after = dict(tree_flatten(arm.head.block.parameters()))
     assert not bool(mx.array_equal(after["self_attn.q_proj.weight"],
                                    before["self_attn.q_proj.weight"]))
-    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < loss_before
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}).first < loss_before
     assert len((out / "w" / dt.LOSS_LOG).read_text().splitlines()) == 8
     snap = dt.snapshot(out / "w", 8)
     q6 = mtp_tune.packed(snap, 6)
@@ -159,7 +159,7 @@ def test_train_all_moves_the_projection_and_norms_too(setup, tmp_path):
     fc0, gain0 = mx.array(arm.head.fc), mx.array(arm.head.norm_h.weight)
     tp, ids, a = _row(t, ds)
     g: dict = {}
-    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g)
+    loss_before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g).first
     assert all(float(mx.abs(g[k]).max()) > 0 for k in extra)       # a gradient for each
     out = tmp_path / "run"
     mtp_tune.train(t.trunk, ds, [arm], out, max_steps=8, accum_rows=2, seed=1234,
@@ -167,7 +167,7 @@ def test_train_all_moves_the_projection_and_norms_too(setup, tmp_path):
     assert not bool(mx.array_equal(arm.head.fc, fc0))
     assert not bool(mx.array_equal(arm.head.norm_h.weight, gain0))
     assert arm.head.fc is arm.tuned.fc                             # one tensor, not two
-    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < loss_before
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}).first < loss_before
     saved = MtpDrafter.load(t.trunk, dt.snapshot(out / "a", 8)).head
     assert bool(mx.array_equal(saved.fc, arm.head.fc))
     assert bool(mx.array_equal(saved.norm_h.weight, arm.head.norm_h.weight))
@@ -207,11 +207,68 @@ def test_the_acceptance_loss_trains_the_head(setup, tmp_path):
     arm = dataclasses.replace(mtp_tune.Arm.load(t.trunk, "w", flo, lr=3e-3, train=mtp_tune.ALL),
                               loss=mtp_tune.ACCEPT)
     tp, ids, a = _row(t, ds)
-    before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})
+    before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}).first
     assert 0 < before / len(a.pos) < 1                       # a probability per anchor
     mtp_tune.train(t.trunk, ds, [arm], tmp_path / "run", max_steps=8, accum_rows=2, seed=1234,
                    snapshot_every=8, max_request=64)
-    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}) < before
+    assert mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {}).first < before
+
+
+def _chained_arm(t, sidecar, lr):
+    arm = mtp_tune.Arm.load(t.trunk, "w", sidecar, lr=lr, train=mtp_tune.ALL)
+    return dataclasses.replace(arm, chain_weight=1.0)
+
+
+def _branch_by_hand(arm, t, tp, ids, a):
+    """The chained draft's output per anchor the slow way: the committed
+    rows up to the anchor on a real cache, ONE row appended for the chained
+    draft, on a fresh cache each time."""
+    head, nxt, out = arm.head, mx.array(ids[1:], dtype=mx.int32), []
+    for p in a.pos[:-1].tolist():
+        cache = arm.new_cache()
+        first = head.draft_hidden(tp.main_h[None, :p + 1], nxt[None, :p + 1], cache)
+        tok = mx.array(ids[p + 2:p + 3])[None]
+        out.append(head.chain_hidden(first[:, -1:], tok, cache)[0, 0])
+    return mx.stack(out)
+
+
+def test_the_one_pass_chained_draft_is_the_appended_row(setup, tmp_path, monkeypatch):
+    """Branch computes, for every row of a chunk at once, what appending
+    one chained row after each anchor computes; so the chained loss is that
+    of those rows against the trunk's NEXT position, in any chunking."""
+    t, ds, _ = setup
+    flo = _packed_head(t, tmp_path / "float.safetensors", 0)
+    arm = _chained_arm(t, flo, 1e-3)
+    tp, ids, a = _row(t, ds)
+    rows = mx.array(a.tpos[:-1, 0] + 1)
+    by_hand = float(arm.anchor_loss(t.trunk, _branch_by_hand(arm, t, tp, ids, a),
+                                    tp.t_idx[rows], tp.t_lp[rows]))
+    g: dict = {}
+    whole = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, g)
+    assert by_hand > 0 and abs(whole.chained - by_hand) < 1e-3 * by_hand
+    assert set(g) == set(arm.masters)
+    monkeypatch.setattr(mtp_tune, "CHUNK", 4)
+    chunked = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})
+    assert abs(chunked.chained - by_hand) < 1e-3 * by_hand
+    assert abs(chunked.first - whole.first) < 1e-3 * whole.first
+    off = dataclasses.replace(arm, chain_weight=0.0)
+    plain = mtp_tune.row_grads(off, t.trunk, tp, ids, a, {})
+    assert plain.chained == 0 and abs(plain.first - chunked.first) < 1e-6 * plain.first
+
+
+def test_the_chain_weight_trains_the_second_draft(setup, tmp_path):
+    t, ds, _ = setup
+    flo = _packed_head(t, tmp_path / "float.safetensors", 0)
+    arm = _chained_arm(t, flo, 3e-3)
+    tp, ids, a = _row(t, ds)
+    before = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})
+    mtp_tune.train(t.trunk, ds, [arm], tmp_path / "run", max_steps=8, accum_rows=2, seed=1234,
+                   snapshot_every=8, max_request=64)
+    after = mtp_tune.row_grads(arm, t.trunk, tp, ids, a, {})
+    assert after.chained < before.chained and after.first < before.first
+    log = tmp_path / "run" / "w" / "loss.jsonl"
+    rec = json.loads(log.read_text().splitlines()[-1])
+    assert rec["chained"] > 0
 
 
 def test_resume_continues_from_the_newest_snapshot(setup, tmp_path):

@@ -18,6 +18,15 @@ engine's rejection sampling; the head's own filters are left out of the
 loss (they only move its mass onto its top tokens, and a filtered-out token
 would get no gradient), so the loss is a lower bound on what is served.
 
+--chain-weight W (default 0: off) also trains the head's SECOND draft, the
+one a block of two would verify: the head run again on its own output at p
+and the token at p+2 drafts t_{p+3}, taught by the trunk's distribution at
+p+2 with the same loss, added W times. The token fed is the true one, which
+is the first draft whenever that draft was accepted (the only case a second
+draft is verified in). The chained row is a branch on the head's cache, as
+the engine keeps it: it sees the committed rows up to p and itself, sits at
+the position after them, and is never left in the cache (Branch).
+
 Per row: the frozen trunk's no-grad forward (dspark.trunk_pass), then each
 head over the row a CHUNK at a time on its own cache, as it serves
 (fit/dspark_mtp.py). A chunk holding anchors runs under value_and_grad;
@@ -44,7 +53,7 @@ import dataclasses
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -97,6 +106,40 @@ def rejected(z: mx.array, t_idx: mx.array, t_lp: mx.array, top_p: float, top_k: 
 PACKED_DIR = "packed"                       # a run's --pack-bits copies
 
 
+class RowLoss(NamedTuple):
+    """A row's summed losses over its anchors: the first draft's, and the
+    chained second draft's (0 with no --chain-weight)."""
+    first: float
+    chained: float = 0.0
+
+    def __add__(self, other: object) -> RowLoss:
+        if not isinstance(other, RowLoss):
+            return NotImplemented
+        return RowLoss(self.first + other.first, self.chained + other.chained)
+
+
+class Branch:
+    """What the head's layer is handed as its cache for a chunk's chained
+    drafts: the committed keys and values, read and never written. Row i of
+    the chunk (position `start` + i) is rotated to the position after the
+    rows it may see, `start` + i + 1, and `mask` lets it attend the
+    committed rows 0 .. `start` + i and itself: for every row at once, what
+    one appended-then-removed row per anchor would compute."""
+
+    def __init__(self, cache: Any, start: int, rows: int, dtype: mx.Dtype) -> None:
+        self.keys, self.values = cache.keys_and_values()
+        self.offset = start + 1
+        n = self.keys.shape[2]
+        col, row = mx.arange(n + rows)[None], mx.arange(rows)[:, None]
+        seen = (col <= start + row) | (col == n + row)
+        self.mask = mx.where(seen, 0.0, -mx.inf).astype(dtype)
+
+    def update_and_fetch(self, keys: mx.array,
+                         values: mx.array) -> tuple[mx.array, mx.array]:
+        return (mx.concatenate([self.keys, keys], axis=2),
+                mx.concatenate([self.values, values], axis=2))
+
+
 class Tuned(nn.Module):
     """A head's tensors as ONE parameter tree, so a gradient and an update
     reach all of them: its layer (`block`), its input projection `fc` (a
@@ -126,6 +169,16 @@ class Arm:
     pack_bits: int = 0                       # 0: no packed copy of a snapshot
     loss: str = KL
     sampling: tuple[float, int] = (SERVED_TOP_P, SERVED_TOP_K)   # top_p, top_k of --loss accept
+    chain_weight: float = 0.0                # the second draft's loss, times this; 0: off
+
+    def anchor_loss(self, trunk: dd.Trunk, hidden: mx.array, t_idx: mx.array,
+                    t_lp: mx.array) -> mx.array:
+        """The summed --loss of the head's output rows [A, D] against the
+        trunk's top-k at the positions that verify them."""
+        z = trunk.head(hidden).astype(mx.float32)
+        if self.loss == ACCEPT:
+            return mx.sum(rejected(z, t_idx, t_lp, *self.sampling))
+        return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
 
     @classmethod
     def load(cls, trunk: dd.Trunk, label: str, sidecar: Path, lr: float,
@@ -189,24 +242,35 @@ def packed(snapshot: Path, bits: int) -> Path:
 
 
 def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
-              a: dspark.Anchors, acc: dict[str, mx.array]) -> float:
-    """The row's summed top-k KL over its anchors, its gradient per
-    trainable ADDED into `acc` (fp32; one running sum per step, never a
-    second copy): the head over positions 0 .. the last anchor on one cache,
-    a CHUNK at a time, chunks before the completion only filling the cache."""
+              a: dspark.Anchors, acc: dict[str, mx.array]) -> RowLoss:
+    """The row's summed losses over its anchors, the gradient of
+    first + chain_weight * chained per trainable ADDED into `acc` (fp32; one
+    running sum per step, never a second copy): the head over positions
+    0 .. the last anchor on one cache, a CHUNK at a time, chunks before the
+    completion only filling the cache."""
     head, cache = arm.head, arm.new_cache()
     nxt = mx.array(ids[1:], dtype=mx.int32)
+    # the token at p+2, per p
+    after = mx.array(np.append(ids[2:], [0, 0]), dtype=mx.int32)
+    n_t = tp.t_idx.shape[0]
 
-    def chunk_loss(h: mx.array, nx: mx.array, here: mx.array, t_idx: mx.array,
-                   t_lp: mx.array) -> mx.array:
+    def chunk_loss(h: mx.array, nx: mx.array, here: mx.array, rows: mx.array,
+                   chained: tuple[int, mx.array, mx.array] | None
+                   ) -> tuple[mx.array, mx.array, mx.array]:
         arm.sync()          # value_and_grad has just put the traced tensors in the tree
-        z = trunk.head(head.draft_hidden(h, nx, cache)[0][here]).astype(mx.float32)
-        if arm.loss == ACCEPT:
-            return mx.sum(rejected(z, t_idx, t_lp, *arm.sampling))
-        return mx.sum(topk_kl(z - mx.logsumexp(z, axis=-1, keepdims=True), t_idx, t_lp))
+        out = head.draft_hidden(h, nx, cache)
+        first = arm.anchor_loss(trunk, out[0][here], tp.t_idx[rows], tp.t_lp[rows])
+        if chained is None:
+            return first, first, mx.zeros(())
+        s, here2, rows2 = chained
+        branch = Branch(cache, s, out.shape[1], out.dtype)
+        tok = after[None, s:s + out.shape[1]]
+        out2 = head.chain_hidden(out, tok, branch, branch.mask)
+        second = arm.anchor_loss(trunk, out2[0][here2], tp.t_idx[rows2], tp.t_lp[rows2])
+        return first + arm.chain_weight * second, first, second
 
     grad = nn.value_and_grad(arm.tuned, chunk_loss)
-    total = 0.0
+    total = RowLoss(0.0)
     end = int(a.pos[-1]) + 1
     for s in range(0, end, CHUNK):
         e = min(s + CHUNK, end)
@@ -216,12 +280,19 @@ def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
             head.advance(h, nx, cache)
             mx.eval(cache.state)
             continue
-        rows = mx.array(a.tpos[sel, 0])
-        loss, g = grad(h, nx, mx.array(a.pos[sel] - s), tp.t_idx[rows], tp.t_lp[rows])
+        chained = None
+        if arm.chain_weight:
+            # the trunk's row that verifies the second draft is the next one;
+            # the last anchor has none
+            sel2 = sel & (a.tpos[:, 0] + 1 < n_t)
+            if sel2.any():
+                chained = (s, mx.array(a.pos[sel2] - s), mx.array(a.tpos[sel2, 0] + 1))
+        here, rows = mx.array(a.pos[sel] - s), mx.array(a.tpos[sel, 0])
+        (_, first, second), g = grad(h, nx, here, rows, chained)
         for k, v in tree_flatten(g):
             acc[k] = acc[k] + v.astype(mx.float32) if k in acc else v.astype(mx.float32)
-        mx.eval(loss, acc, cache.state)
-        total += float(loss)
+        mx.eval(first, second, acc, cache.state)
+        total += RowLoss(float(first), float(second))
     arm.sync()              # the tree holds its own tensors again
     return total
 
@@ -239,7 +310,7 @@ def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_
         raise SystemExit(f"{ds.dir}: no train rows")
     last_layer = (trunk.args.num_hidden_layers - 1,)
     for step in range(start + 1, max_steps + 1):
-        loss = {arm.label: 0.0 for arm in arms}
+        loss = {arm.label: RowLoss(0.0) for arm in arms}
         grads: dict[str, dict[str, mx.array]] = {arm.label: {} for arm in arms}
         anchors = 0
         for i in dt.batch_rows(len(rows), accum_rows, seed, step - 1):
@@ -259,12 +330,15 @@ def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_
             arm.store(seed, step)
             run = out / arm.label
             run.mkdir(parents=True, exist_ok=True)
-            dt.append_losses(run, [(step, loss[arm.label] / anchors, None, None)],
-                             {"rows": accum_rows, "anchors": anchors})
+            dt.append_losses(run, [(step, loss[arm.label].first / anchors, None, None)],
+                             {"rows": accum_rows, "anchors": anchors,
+                              "chained": loss[arm.label].chained / anchors})
             if step == max_steps or step % snapshot_every == 0:
                 arm.save(dt.snapshot(run, step))
         _log.info("step %d/%d  anchors %d  %s  peak %.1f GiB", step, max_steps, anchors,
-                  "  ".join(f"{k} {v / anchors:.4f}" for k, v in loss.items()),
+                  "  ".join(f"{k} {v.first / anchors:.4f}" + (
+                      f" chained {v.chained / anchors:.4f}" if v.chained else "")
+                      for k, v in loss.items()),
                   mx.get_peak_memory() / 2 ** 30)
 
 
@@ -323,6 +397,9 @@ def parser() -> argparse.ArgumentParser:
                     help="--loss accept: the nucleus mass the trunk is served with")
     ap.add_argument("--top-k", type=int, default=SERVED_TOP_K,
                     help="--loss accept: the top-k the trunk is served with")
+    ap.add_argument("--chain-weight", type=float, default=0.0,
+                    help="also train the second, chained draft (the head on its "
+                         "own output), its loss added this many times; 0: off")
     ap.add_argument("--pack-bits", type=int, default=0,
                     help="also write each snapshot packed at this many bits (packed/)")
     ap.add_argument("--resume", action="store_true",
@@ -341,7 +418,8 @@ def main(argv: list[str] | None = None) -> int:
     heads, start = resume_point(out, heads, a.resume)
     trunk = dspark.load_trunk(a.model)
     arms = [dataclasses.replace(Arm.load(trunk, label, path, a.lr, a.train, a.pack_bits),
-                                loss=a.loss, sampling=(a.top_p, a.top_k))
+                                loss=a.loss, sampling=(a.top_p, a.top_k),
+                                chain_weight=a.chain_weight)
             for label, path in heads]
     if start:
         _log.info("resuming at step %d from each head's snapshot; moments start again", start)
