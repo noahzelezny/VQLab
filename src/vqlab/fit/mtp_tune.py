@@ -18,14 +18,16 @@ engine's rejection sampling; the head's own filters are left out of the
 loss (they only move its mass onto its top tokens, and a filtered-out token
 would get no gradient), so the loss is a lower bound on what is served.
 
---chain-weight W (default 0: off) also trains the head's SECOND draft, the
-one a block of two would verify: the head run again on its own output at p
-and the token at p+2 drafts t_{p+3}, taught by the trunk's distribution at
-p+2 with the same loss, added W times. The token fed is the true one, which
-is the first draft whenever that draft was accepted (the only case a second
-draft is verified in). The chained row is a branch on the head's cache, as
-the engine keeps it: it sees the committed rows up to p and itself, sits at
-the position after them, and is never left in the cache (Branch).
+--chain-weight W [W3] (default: none) also trains the head's CHAINED drafts,
+the ones a block of two or three would verify: the head run again on its own
+output at p and the token at p+2 drafts t_{p+3}, taught by the trunk's
+distribution at p+2 with the same loss, added W times; a second weight
+trains the third draft the same way from the second's output. The token fed
+is the true one, which is the previous draft whenever that draft was
+accepted (the only case a later draft is verified in). A chained row is a
+branch on the head's cache, as the engine keeps it: it sees the committed
+rows up to p, the chained rows before it at its own anchor, and itself; it
+sits at the position after them and is never left in the cache (Branch).
 
 Per row: the frozen trunk's no-grad forward (dspark.trunk_pass), then each
 head over the row a CHUNK at a time on its own cache, as it serves
@@ -52,6 +54,7 @@ import argparse
 import dataclasses
 import logging
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -107,37 +110,53 @@ PACKED_DIR = "packed"                       # a run's --pack-bits copies
 
 
 class RowLoss(NamedTuple):
-    """A row's summed losses over its anchors: the first draft's, and the
-    chained second draft's (0 with no --chain-weight)."""
+    """A row's summed losses over its anchors: the first draft's, and each
+    chained draft's (none with no --chain-weight)."""
     first: float
-    chained: float = 0.0
+    chained: tuple[float, ...] = ()
 
     def __add__(self, other: object) -> RowLoss:
         if not isinstance(other, RowLoss):
             return NotImplemented
-        return RowLoss(self.first + other.first, self.chained + other.chained)
+        both = zip_longest(self.chained, other.chained, fillvalue=0.0)
+        return RowLoss(self.first + other.first, tuple(x + y for x, y in both))
 
 
 class Branch:
     """What the head's layer is handed as its cache for a chunk's chained
     drafts: the committed keys and values, read and never written. Row i of
-    the chunk (position `start` + i) is rotated to the position after the
-    rows it may see, `start` + i + 1, and `mask` lets it attend the
-    committed rows 0 .. `start` + i and itself: for every row at once, what
-    one appended-then-removed row per anchor would compute."""
+    the chunk (position `start` + i) may attend the committed rows
+    0 .. `start` + i, row i of each chained pass already made, and itself,
+    and is rotated to the position after them: for every row at once, what
+    appending one row per draft after an anchor, then removing them,
+    computes. Each pass through the layer adds its rows for the next."""
 
     def __init__(self, cache: Any, start: int, rows: int, dtype: mx.Dtype) -> None:
         self.keys, self.values = cache.keys_and_values()
-        self.offset = start + 1
-        n = self.keys.shape[2]
-        col, row = mx.arange(n + rows)[None], mx.arange(rows)[:, None]
-        seen = (col <= start + row) | (col == n + row)
-        self.mask = mx.where(seen, 0.0, -mx.inf).astype(dtype)
+        self.committed, self.start, self.rows, self.dtype = self.keys.shape[2], start, rows, dtype
+
+    @property
+    def passes(self) -> int:
+        """The chained passes already made."""
+        return (self.keys.shape[2] - self.committed) // self.rows
+
+    @property
+    def offset(self) -> int:
+        return self.start + 1 + self.passes
+
+    @property
+    def mask(self) -> mx.array:
+        """[rows, committed + (passes + 1) * rows], for the next pass."""
+        col = mx.arange(self.keys.shape[2] + self.rows)[None]
+        row = mx.arange(self.rows)[:, None]
+        own = (col >= self.committed) & ((col - self.committed) % self.rows == row)
+        return mx.where((col <= self.start + row) | own, 0.0, -mx.inf).astype(self.dtype)
 
     def update_and_fetch(self, keys: mx.array,
                          values: mx.array) -> tuple[mx.array, mx.array]:
-        return (mx.concatenate([self.keys, keys], axis=2),
-                mx.concatenate([self.values, values], axis=2))
+        self.keys = mx.concatenate([self.keys, keys], axis=2)
+        self.values = mx.concatenate([self.values, values], axis=2)
+        return self.keys, self.values
 
 
 class Tuned(nn.Module):
@@ -169,7 +188,7 @@ class Arm:
     pack_bits: int = 0                       # 0: no packed copy of a snapshot
     loss: str = KL
     sampling: tuple[float, int] = (SERVED_TOP_P, SERVED_TOP_K)   # top_p, top_k of --loss accept
-    chain_weight: float = 0.0                # the second draft's loss, times this; 0: off
+    chain: tuple[float, ...] = ()            # the loss weights of drafts 2, 3, ...; (): off
 
     def anchor_loss(self, trunk: dd.Trunk, hidden: mx.array, t_idx: mx.array,
                     t_lp: mx.array) -> mx.array:
@@ -244,55 +263,52 @@ def packed(snapshot: Path, bits: int) -> Path:
 def row_grads(arm: Arm, trunk: dd.Trunk, tp: dspark.TrunkPass, ids: np.ndarray,
               a: dspark.Anchors, acc: dict[str, mx.array]) -> RowLoss:
     """The row's summed losses over its anchors, the gradient of
-    first + chain_weight * chained per trainable ADDED into `acc` (fp32; one
-    running sum per step, never a second copy): the head over positions
+    first + sum(arm.chain * chained) per trainable ADDED into `acc` (fp32;
+    one running sum per step, never a second copy): the head over positions
     0 .. the last anchor on one cache, a CHUNK at a time, chunks before the
     completion only filling the cache."""
     head, cache = arm.head, arm.new_cache()
-    nxt = mx.array(ids[1:], dtype=mx.int32)
-    # the token at p+2, per p
-    after = mx.array(np.append(ids[2:], [0, 0]), dtype=mx.int32)
+    depth = len(arm.chain)
+    # tokens[p] is the token at p+1: what the first draft is fed; draft k+1 is fed p+1+k
+    tokens = mx.array(np.append(ids[1:], [0] * depth), dtype=mx.int32)
     n_t = tp.t_idx.shape[0]
 
-    def chunk_loss(h: mx.array, nx: mx.array, here: mx.array, rows: mx.array,
-                   chained: tuple[int, mx.array, mx.array] | None
+    def chunk_loss(h: mx.array, s: int, here: mx.array, rows: mx.array,
+                   chained: list[tuple[mx.array, mx.array]]
                    ) -> tuple[mx.array, mx.array, mx.array]:
         arm.sync()          # value_and_grad has just put the traced tensors in the tree
-        out = head.draft_hidden(h, nx, cache)
+        n = h.shape[1]
+        out = head.draft_hidden(h, tokens[None, s:s + n], cache)
         first = arm.anchor_loss(trunk, out[0][here], tp.t_idx[rows], tp.t_lp[rows])
-        if chained is None:
-            return first, first, mx.zeros(())
-        s, here2, rows2 = chained
-        branch = Branch(cache, s, out.shape[1], out.dtype)
-        tok = after[None, s:s + out.shape[1]]
-        out2 = head.chain_hidden(out, tok, branch, branch.mask)
-        second = arm.anchor_loss(trunk, out2[0][here2], tp.t_idx[rows2], tp.t_lp[rows2])
-        return first + arm.chain_weight * second, first, second
+        branch, later = Branch(cache, s, n, out.dtype), [mx.zeros(())] * depth
+        for k, (here_k, rows_k) in enumerate(chained, 1):
+            out = head.chain_hidden(out, tokens[None, s + k:s + k + n], branch, branch.mask)
+            later[k - 1] = arm.anchor_loss(trunk, out[0][here_k], tp.t_idx[rows_k],
+                                           tp.t_lp[rows_k])
+        total = first + sum(w * x for w, x in zip(arm.chain, later, strict=True))
+        return total, first, mx.stack(later) if later else mx.zeros((0,))
 
     grad = nn.value_and_grad(arm.tuned, chunk_loss)
     total = RowLoss(0.0)
     end = int(a.pos[-1]) + 1
     for s in range(0, end, CHUNK):
         e = min(s + CHUNK, end)
-        h, nx = tp.main_h[None, s:e], nxt[None, s:e]
+        h = tp.main_h[None, s:e]
         sel = (a.pos >= s) & (a.pos < e)
         if not sel.any():
-            head.advance(h, nx, cache)
+            head.advance(h, tokens[None, s:e], cache)
             mx.eval(cache.state)
             continue
-        chained = None
-        if arm.chain_weight:
-            # the trunk's row that verifies the second draft is the next one;
-            # the last anchor has none
-            sel2 = sel & (a.tpos[:, 0] + 1 < n_t)
-            if sel2.any():
-                chained = (s, mx.array(a.pos[sel2] - s), mx.array(a.tpos[sel2, 0] + 1))
+        # draft k+1 is verified by the trunk's row k further on; the last anchors have none
+        valid = [sel & (a.tpos[:, 0] + k < n_t) for k in range(1, depth + 1)]
+        chained = [(mx.array(a.pos[v] - s), mx.array(a.tpos[v, 0] + k))
+                   for k, v in enumerate(valid, 1) if v.any()]
         here, rows = mx.array(a.pos[sel] - s), mx.array(a.tpos[sel, 0])
-        (_, first, second), g = grad(h, nx, here, rows, chained)
+        (_, first, later), g = grad(h, s, here, rows, chained)
         for k, v in tree_flatten(g):
             acc[k] = acc[k] + v.astype(mx.float32) if k in acc else v.astype(mx.float32)
-        mx.eval(first, second, acc, cache.state)
-        total += RowLoss(float(first), float(second))
+        mx.eval(first, later, acc, cache.state)
+        total += RowLoss(float(first), tuple(later.tolist()))
     arm.sync()              # the tree holds its own tensors again
     return total
 
@@ -332,12 +348,12 @@ def train(trunk: dd.Trunk, ds: data.Dataset, arms: list[Arm], out: Path, *, max_
             run.mkdir(parents=True, exist_ok=True)
             dt.append_losses(run, [(step, loss[arm.label].first / anchors, None, None)],
                              {"rows": accum_rows, "anchors": anchors,
-                              "chained": loss[arm.label].chained / anchors})
+                              "chained": [x / anchors for x in loss[arm.label].chained]})
             if step == max_steps or step % snapshot_every == 0:
                 arm.save(dt.snapshot(run, step))
         _log.info("step %d/%d  anchors %d  %s  peak %.1f GiB", step, max_steps, anchors,
-                  "  ".join(f"{k} {v.first / anchors:.4f}" + (
-                      f" chained {v.chained / anchors:.4f}" if v.chained else "")
+                  "  ".join(f"{k} {v.first / anchors:.4f}" + "".join(
+                      f" +{n} {x / anchors:.4f}" for n, x in enumerate(v.chained, 1))
                       for k, v in loss.items()),
                   mx.get_peak_memory() / 2 ** 30)
 
@@ -397,9 +413,9 @@ def parser() -> argparse.ArgumentParser:
                     help="--loss accept: the nucleus mass the trunk is served with")
     ap.add_argument("--top-k", type=int, default=SERVED_TOP_K,
                     help="--loss accept: the top-k the trunk is served with")
-    ap.add_argument("--chain-weight", type=float, default=0.0,
-                    help="also train the second, chained draft (the head on its "
-                         "own output), its loss added this many times; 0: off")
+    ap.add_argument("--chain-weight", type=float, nargs="+", default=[], metavar="W",
+                    help="also train the chained drafts (the head on its own "
+                         "output): the loss weight of the second draft, then of the third")
     ap.add_argument("--pack-bits", type=int, default=0,
                     help="also write each snapshot packed at this many bits (packed/)")
     ap.add_argument("--resume", action="store_true",
@@ -419,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     trunk = dspark.load_trunk(a.model)
     arms = [dataclasses.replace(Arm.load(trunk, label, path, a.lr, a.train, a.pack_bits),
                                 loss=a.loss, sampling=(a.top_p, a.top_k),
-                                chain_weight=a.chain_weight)
+                                chain=tuple(a.chain_weight))
             for label, path in heads]
     if start:
         _log.info("resuming at step %d from each head's snapshot; moments start again", start)
