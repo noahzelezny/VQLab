@@ -4,7 +4,7 @@
 re-opens a retraction, cite new evidence or drop it. EXPERIMENTS.md is the
 chronological lab notebook (E-numbers); this file is the distillation. Keep it
 under ~150 lines; when you add a law, delete anything it supersedes.
-Last updated: 2026-11-25 (through E147, plus F-entries to F251 from the
+Last updated: 2026-12-02 (through E147, plus F-entries to F252 from the
 lab's findings log; each added item cites its F-number). The F-numbered
 record behind it is kept outside this repo; this file carries its
 conclusions only.
@@ -306,6 +306,23 @@ These extend laws above with new cases; none is a new law.
   error 0.19 at 3.8 bpw against VQ d2-K256's 0.085 at 4.25, and 0.48 against
   VQ d4-K256's 0.32 at 2.25; about RTN's quality. Weight error only, no KL
   run: the gap was judged too wide to be worth one [F239].
+- **More training of the 35B's one-layer MTP head.** About 70 GPU hours on
+  30M tokens of the model's own agent calls: first-draft acceptance 0.798 ->
+  0.82 offline (+0.010 accepted per step and +0.7% decode speed live for the
+  first +0.017). It then stops: neither 9,600 rows the head had never seen
+  nor a loss that is the engine's own acceptance probability moved it by
+  more than 0.002. A second, chained draft (the head on its own output)
+  is accepted 0.71 untrained, 0.75 after 850 steps with its loss added, and
+  0.75 after 1,550 more steps, fresh rows and three times the loss weight.
+  Each change bought a quick step up and then a flat line. Do not re-chase
+  with more steps, more data or another loss; the untested levers are the
+  head's size and what a chained draft is fed [F252].
+- **Drafting only when the head is confident.** The head's top probability
+  ranks acceptance well (lowest tenth 0.54 accepted, top group 0.99), but a
+  rejected step still commits a token: with measured step costs the best
+  threshold is +1.1% and a perfect gate +3.1%, or +0.3% and +1.9% once the
+  head's own cost on skipped steps is counted (a model on measured costs,
+  never served) [F252].
 
 Scratch for the falsified experiments above was deleted on 2026-09-29; the
 code (`fit-additive`, `reselect`) and the F-entries are the record. Rerunning
@@ -682,6 +699,23 @@ them needs new evidence first, not disk.
   accepts 0.85 for 1.05x end to end (the note in `mtp/registry.py`). Offline
   greedy acceptance also overstates sampled serving (1.32 against 1.07 per
   step) [F251].
+- **A cost model of a decode loop is a forecast, not a number.** In one
+  campaign every modelled speedup was cut by its measurement: a confidence
+  gate 5.6% -> 0.3%; speed per point of acceptance 1.2% -> 0.7%; rollback
+  without a replay 4.5% -> 3.6% live; two chained drafts +14% -> +6.4% with
+  drafting forced and nothing as served. Each model was wrong about a step
+  it had not timed: how many tokens a rejected step commits, what an
+  unprofiled 6 ms was, the cost of a second head pass inside a real step.
+  Time each kind of step in the running loop first (accepted, rejected, by
+  tokens committed), and quote a modelled figure only beside the measured
+  ones it was built from [F252].
+- **A "pinned" arm must show its pin in the data.** A two-draft measurement
+  read 0.55 second-draft acceptance for a day because the script's helper
+  unset the verify-width variable for that arm: the engine's width picker ran,
+  and a step that verifies one draft is indistinguishable, in a tokens-per-
+  step average, from a rejected second draft. Counting steps by tokens
+  committed, with the width logged, gave 0.76 on the same requests on both
+  machines [F252].
 - **On Qwen3.6-35B-A3B, one fit's KL on the code corpus is not a result.**
   The same re-selection recipe on three independent calibration banks gives
   -30.9 / +14.4 / +29.1 mnats on code (t -3.1 / +1.5 / +3.1) while literary
