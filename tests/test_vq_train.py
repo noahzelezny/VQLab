@@ -1843,10 +1843,9 @@ def test_train_graph_swaps_the_arch_mx_and_restores_it():
     assert g["mx"] is mx
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="knurlogic's qwen4_exp takes its MoE routing and QSA block "
-                   "top-k without stop_gradient; when this passes, drop IndexStoppedMx")
-def test_qwen4_exp_still_needs_the_index_stop():
+def test_qwen4_exp_takes_gradients_without_the_index_stop():
+    """knurlogic >= 0.1.8 stops the gradient through qwen4_exp's routing and QSA
+    block top-k itself; IndexStoppedMx stays as a no-op guard for other arches."""
     from tiny_models import tiny_qwen4_factory
     _, build, _ = tiny_qwen4_factory()
     model = build()
