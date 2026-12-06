@@ -12,6 +12,7 @@ import os
 import pathlib
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from types import ModuleType
@@ -64,24 +65,42 @@ BUNDLED = "ships its own runtime (model.py) and it WILL be executed"
 VENDORED = "runtime serves it instead"
 
 
-def rank_logs(job, hosts):
+def _log_globs(job: str, url: str | None) -> list[str]:
+    """The log files that record `job`, relative to ~/.cache/knurlogic, most
+    specific first: a pipeline job's rank logs, then (one machine serving on
+    its own) the server's log for the port in `url`, which carries the same
+    `artifact  <name>` / runtime header."""
+    globs = [f"jobs/{job}/rank*.log"]
+    port = urllib.parse.urlsplit(url).port if url else None
+    if port:
+        globs.append(f"serve-{port}.log")
+    return globs
+
+
+def rank_logs(job: str, hosts: dict[str, str | None], url: str | None = None) -> dict[str, str]:
     """{machine: log text} for every rank of `job`. The rank log is the only
     authoritative record of which VQ runtime loaded (Knurlogic, 2026-09-29:
     SERVED["runtime"] is not exposed over HTTP; state()'s `runtime` is the
-    server kind). `hosts` maps a machine name to "user@host" for ssh; the
+    server kind). A load served by one machine has no job folder (Knurlogic
+    0.1.11: its header is in serve-<port>.log), so `url` names that log as
+    the fallback. `hosts` maps a machine name to "user@host" for ssh; the
     rest are read locally."""
     import glob
     import subprocess
+    root = pathlib.Path.home() / ".cache/knurlogic"
     out = {}
     for machine, host in hosts.items():
-        cmd = f"cat ~/.cache/knurlogic/jobs/{job}/rank*.log 2>/dev/null"
-        if host:
-            p = subprocess.run(["ssh", host, cmd], capture_output=True, text=True, timeout=60)
-            out[machine] = p.stdout
-        else:
-            out[machine] = "".join(pathlib.Path(f).read_text() for f in
-                                   glob.glob(str(pathlib.Path.home() /
-                                                 f".cache/knurlogic/jobs/{job}/rank*.log")))
+        text = ""
+        for g in _log_globs(job, url):
+            if host:
+                p = subprocess.run(["ssh", host, f"cat ~/.cache/knurlogic/{g} 2>/dev/null"],
+                                   capture_output=True, text=True, timeout=60)
+                text = p.stdout
+            else:
+                text = "".join(pathlib.Path(f).read_text() for f in glob.glob(str(root / g)))
+            if text:
+                break
+        out[machine] = text
     return out
 
 

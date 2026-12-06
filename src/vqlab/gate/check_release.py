@@ -198,7 +198,7 @@ def _knurlogic_smoke(args, A) -> list[str]:
         elif len(set(grams)) < len(grams):
             probs.append(f"Knurlogic smoke output repeats an 8-word span (looping): {text[:200]!r}")
         hosts = dict(h.split("=", 1) for h in args.knurlogic_host)
-        logs = SPK.rank_logs(job, {m: hosts.get(m) for m in args.knurlogic_smoke})
+        logs = SPK.rank_logs(job, {m: hosts.get(m) for m in args.knurlogic_smoke}, url)
         for m, t in logs.items():
             if (A / "model.py").exists() and SPK.BUNDLED not in t:
                 probs.append(f"rank on {m}: bundled runtime did not run (log lacks the marker)")

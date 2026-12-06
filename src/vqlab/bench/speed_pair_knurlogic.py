@@ -84,7 +84,7 @@ def run_arm(K, name, a, prompt, warm):
         load_s = time.time() - t0
         served = e.get("name")
         url = out.get("url") or e.get("url") or e.get("where")
-        logs = _rank_logs(job, a.hosts)
+        logs = _rank_logs(job, a.hosts, url)
         runtime = {m: ("bundled" if BUNDLED in t else "knurlogic" if VENDORED in t else None)
                    for m, t in logs.items()}
         named = {m: (f"artifact  {name}" in t) for m, t in logs.items()}
