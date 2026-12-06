@@ -66,15 +66,22 @@ def _env_problems(tag: str, env) -> list[str]:
     return errs
 
 
-def _preflight_problem(st) -> str | None:
+def _preflight_shape(st: dict):
+    """A step's preflight block without its `env` (an env override, not a
+    shape: a block may carry both a shape key and an env); None when the step
+    has no block, the block itself when it is not a dict (validate says so)."""
     pf = st.get("preflight")
-    # `env` is a preflight env override, not a preflight shape: strip it so a
-    # block may carry both a shape key (args/append/full/skip) and an env.
-    pf = {k: v for k, v in (pf or {}).items() if k != "env"}
-    pfk = [k for k in (pf or {}) if k != "writes_gib"]
-    if pf is not None and not (isinstance(pf, dict) and len(pfk) == 1
-                               and pfk[0] in ("args", "append", "skip", "full")
-                               and ("writes_gib" not in pf or "skip" not in pf)):
+    return {k: v for k, v in pf.items() if k != "env"} if isinstance(pf, dict) else pf
+
+
+def _preflight_problem(st) -> str | None:
+    pf = _preflight_shape(st)
+    if pf is None:
+        return None             # no block: valid here; `--preflight` refuses it (preflight_args)
+    pfk = [k for k in pf if k != "writes_gib"] if isinstance(pf, dict) else []
+    if not (isinstance(pf, dict) and len(pfk) == 1
+            and pfk[0] in ("args", "append", "skip", "full")
+            and ("writes_gib" not in pf or "skip" not in pf)):
         return ("preflight must be one of {args}, {append}, {skip}, {full}; "
                 "writes_gib may be added to any of them but skip")
     if pf and (pf.get("append") == [] or pf.get("args") == st.get("args")):
@@ -346,8 +353,7 @@ def redirect_outs(args, pfdir: pathlib.Path, outmap: dict, cmd: str | None = Non
 def preflight_args(st, args, state, outmap) -> tuple[list[str] | None, dict | None]:
     """(args, None) to run the step's preflight version, or (None, verdict)
     when it must not run: no preflight block, skipped, or too little scratch."""
-    pf = st.get("preflight")
-    pf = {k: v for k, v in (pf or {}).items() if k != "env"}
+    pf = _preflight_shape(st)
     if pf is None:
         return None, {"verdict": "fail", "reasons": [
             "no preflight defined: add preflight.args / preflight.append (a small REAL "

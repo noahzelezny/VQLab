@@ -82,6 +82,14 @@ def test_preflight_problem_writes_gib_rule():
     assert "identical" in steps._preflight_problem(_st({"args": ["--out", "x"]}))
 
 
+def test_preflight_problem_shape_rules():
+    no_block = {"name": "s", "cmd": "fit-moe", "args": ["--out", "x"]}
+    assert steps._preflight_problem(no_block) is None    # `--preflight` refuses it instead
+    assert "one of" in steps._preflight_problem(_st("--small"))
+    assert steps._preflight_problem(_st({"skip": "why", "env": {"A": "1"}})) is None
+    assert "one of" in steps._preflight_problem(_st({"env": {"A": "1"}}))
+
+
 def test_preflight_writes(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
@@ -163,3 +171,10 @@ def test_parse_ranges():
     assert parse_ranges("0-3,7,2") == [0, 1, 2, 3, 7] and parse_ranges("") == []
     with pytest.raises(ValueError):
         parse_ranges("a-b")
+
+
+def test_preflight_run_refuses_a_step_with_no_block():
+    args, verdict = steps.preflight_args({"name": "s", "cmd": "runs", "args": ["-n", "1"]},
+                                         ["-n", "1"], {}, None)
+    assert args is None and verdict["verdict"] == "fail"
+    assert "no preflight defined" in verdict["reasons"][0]
