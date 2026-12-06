@@ -2,6 +2,8 @@
 cycles, never-started and dead-runner upstreams, another box's runner."""
 import json
 import os
+import time
+import types
 
 import pytest
 
@@ -119,6 +121,6 @@ def test_a_stop_ends_the_poll_sleep_at_once(qroot, monkeypatch):
     def stop():
         calls.append(1)
         return len(calls) > 1          # true once the first poll has napped one slice
-    monkeypatch.setattr(after.time, "sleep", naps.append)
+    monkeypatch.setattr(after, "time", types.SimpleNamespace(time=time.time, sleep=naps.append))
     assert after.wait(qroot / "2-b", [up], stop) is None
     assert naps == [after.STOP_SLICE_S]

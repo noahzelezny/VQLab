@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import sys
+import time
+import types
 
 import pytest
 
@@ -248,6 +250,14 @@ def chain(tmp_path, monkeypatch):
     return argparse.Namespace(up=up, me=me, make=make, events=events)
 
 
+def _sleep_in_after(monkeypatch, fn):
+    """Run `fn` where the after-wait sleeps, and nowhere else: patching
+    time.sleep itself also fires on any other thread's sleep in the test
+    process, which once deleted an upstream's state.json before the queue
+    had resolved it (a different alert, only in the full suite)."""
+    monkeypatch.setattr(runner.after, "time", types.SimpleNamespace(time=time.time, sleep=fn))
+
+
 def _state(d):
     return json.loads((d / "state.json").read_text())
 
@@ -264,7 +274,7 @@ def test_the_lease_is_taken_only_after_the_wait(chain, monkeypatch):
         chain.events.append(("waited",))
         (chain.up / "state.json").write_text(json.dumps({"name": "a", "status": "passed",
                                                          "steps": []}))
-    monkeypatch.setattr(runner.after.time, "sleep", upstream_passes)
+    _sleep_in_after(monkeypatch, upstream_passes)
     assert runner.run(me) == 0
     assert chain.events == [("waited",), ("lease",), ("drain",)]
     assert "waiting_on" not in _state(me)
@@ -278,7 +288,7 @@ def test_a_stop_while_waiting_resumes_into_the_wait_again(chain, monkeypatch):
     s = _state(me)
     assert s["status"] == "stopped" and "waiting_on" not in s and "pid" not in s
     monkeypatch.setitem(runner._stop, "flag", False)
-    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+    _sleep_in_after(monkeypatch, lambda _s: (chain.up / "state.json").write_text(
         json.dumps({"name": "a", "status": "passed", "steps": []})))
     assert runner.run(me) == 0            # resolved once, waited again
     assert _state(me)["status"] == "passed" and "note" not in _state(me)
@@ -304,7 +314,7 @@ def test_a_reservation_made_during_the_wait_defers_before_the_lease(chain, monke
 def test_a_died_upstream_fails_the_queue_loudly(chain, monkeypatch):
     # alive at launch (one dead already is refused there), its runner dies mid-wait
     me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
-    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").write_text(
+    _sleep_in_after(monkeypatch, lambda _s: (chain.up / "state.json").write_text(
         json.dumps({"name": "a", "status": "running", "pid": 2**22 + 12345, "steps": []})))
     assert runner.run(me) == 4
     assert _state(me)["note"] == "after: 1-a ended died"
@@ -340,7 +350,7 @@ def test_a_refused_queue_refuses_again_on_resume(chain):
 
 def test_an_upstream_removed_mid_wait_fails_with_an_alert(chain, monkeypatch):
     me = chain.make({"status": "running", "pid": os.getpid()}, after_=[str(chain.up)])
-    monkeypatch.setattr(runner.after.time, "sleep", lambda _s: (chain.up / "state.json").unlink())
+    _sleep_in_after(monkeypatch, lambda _s: (chain.up / "state.json").unlink())
     assert runner.run(me) == 4
     assert chain.events == [("alert", "after: 1-a's state.json is gone")]
 
