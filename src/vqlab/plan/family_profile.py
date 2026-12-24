@@ -48,6 +48,7 @@ from vqlab import config
 from vqlab import config as _config
 from vqlab.core.artifacts.artifact import read_header, tensor_class, text_config
 from vqlab.core.source import fit_store as fitstore
+from vqlab.core.source.expert_src import src_layer
 from vqlab.family.registry import DENSE_FAMILIES, FAMILY, embed_regex
 from vqlab.util import hashing
 from vqlab.util.fs import GIB
@@ -157,7 +158,8 @@ def expert_regex(spec, dense_tmpl=None):
     pat = re.escape(spec["src_key"])
     for tok in ("\\{li\\}", "\\{e\\}"):
         pat = pat.replace(tok, r"\d+")
-    pat = pat.replace("\\{key\\}", r"[a-z_]+")
+    names = "|".join(sorted({re.escape(src) for src, _ in spec["proj"].values()}))
+    pat = pat.replace("\\{key\\}", f"(?:{names})")
     return re.compile("^" + pat + r"(\.weight)?$")
 
 
@@ -165,14 +167,15 @@ def module_rows(spec, idx_shapes, n_layers):
     """(layer, proj) -> (E, OUT, IN) for every expert projection present."""
     rows = []
     for li in range(n_layers):
+        slot = src_layer(spec, idx_shapes, li)
         for proj, (src, half) in spec["proj"].items():
-            base = spec["src_key"].format(li=li, key=src, e=0)
+            base = spec["src_key"].format(li=slot, key=src, e=0)
             shape = idx_shapes.get(base) or idx_shapes.get(base + ".weight")
             if shape is None:
                 continue
             if "{e}" in spec["src_key"]:              # unfused per-expert 2D
                 rx = re.compile(re.escape(spec["src_key"].format(
-                    li=li, key=src, e="@")).replace("@", r"\d+") + r"(\.weight)?$")
+                    li=slot, key=src, e="@")).replace("@", r"\d+") + r"(\.weight)?$")
                 E = sum(1 for k in idx_shapes if rx.match(k))
                 OUT, IN = shape
             else:

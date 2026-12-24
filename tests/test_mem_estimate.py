@@ -107,3 +107,14 @@ def test_a_27b_row_of_32768_fits_a_96_gib_box_only_when_chunked():
     whole = mem_estimate.topk_forward_bytes(weights, 1, 32768, vocab, HYBRID_27B)
     chunked = mem_estimate.topk_forward_bytes(weights, 1, 32768, vocab, HYBRID_27B, 2048)
     assert whole > 72 * GIB and chunked < 58 * GIB
+
+
+def test_mistral5_prices_its_streams_indexer_and_state():
+    from tiny_models import MISTRAL5
+    cfg = {"text_config": MISTRAL5}
+    assert mem_estimate.hidden_bytes_per_token(cfg) == 64 * 3 * 2
+    assert mem_estimate.kv_bytes_per_token(cfg) == (32 + 32 + 32) * 2      # K, V, index key
+    # 4 linear blocks: 3 cached positions of q (2x32), k (3x2x32), v (3x2x16)
+    # in bf16, and the fp32 [2, 16, 32] state
+    conv, state = 3 * (64 + 192 + 96) * 2, 2 * 16 * 32 * 4
+    assert mem_estimate.recurrent_bytes_per_sequence(cfg) == 4 * (conv + state)

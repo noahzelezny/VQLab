@@ -461,7 +461,7 @@ MTP_SEGMENTS = ("mtp", "nextn")
 # (provenance --amend tokenizer.json, 2026-10-10).
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
                    "added_tokens.json", "vocab.json", "merges.txt", "tokenizer.model",
-                   "chat_template.jinja", "chat_template.json")
+                   "chat_template.jinja", "chat_template.json", "tekken.json")
 
 
 def copy_tokenizer_files(src, dst) -> list[str]:

@@ -11,7 +11,13 @@ from tiny_models import tiny_build
 from vqlab.family import plugins
 from vqlab.plan import layer_leverage
 
-FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4", "glm5_next", "qwen4_exp"]
+FAMILIES = ["qwen3_5", "qwen3_5_moe", "deepseek_v4", "mistral5", "glm5_next", "qwen4_exp"]
+# A tiny random mistral5 grows a disturbance as it goes: blocks 1 or 2 scaled
+# by 1.1 drift 0.06-0.07 there and 0.22-0.29 at block 3 (0.14-0.15 with every
+# expert used, 0.20-0.23 with none), so the largest jump need not be at the
+# disturbed block. What is exact still holds: only that block's own damage is
+# nonzero, and nothing drifts before it.
+AMPLIFIES = {"mistral5"}
 IDS = list(range(3, 24))          # 20 positions: five chunks of 4
 
 
@@ -59,7 +65,8 @@ def test_a_perturbed_layer_shows_its_jump_there(mt):
         assert [i for i, v in enumerate(local) if v > 0] == [k]
         assert all(v == 0.0 for v in traj[:k])
         assert traj[k] > 1e-3
-        assert layer_leverage.top_jump(rows)[0] == k
+        if mt not in AMPLIFIES:
+            assert layer_leverage.top_jump(rows)[0] == k
 
 
 def test_a_start_layer_past_the_last_layer_is_refused_before_any_setup():

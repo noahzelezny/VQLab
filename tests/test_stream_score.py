@@ -743,8 +743,8 @@ def test_stream_ple_binding_nothing_refuses_a_price_that_left_shards_out(tmp_pat
         _load_binding_nothing(monkeypatch, d)
 
 
-# ------------------------------------- glm5_next and deepseek_v4, several rows
-VENDORED = ["glm5_next", "deepseek_v4"]
+# --------------------------- glm5_next, deepseek_v4 and mistral5, several rows
+VENDORED = ["glm5_next", "deepseek_v4", "mistral5"]
 # knurlogic's glm5_next takes a chunk of at most SMALL_L = 4 positions
 # through the decode-style branch (absorbed MLA, incremental indexer pool)
 # and a wider one through the prefill branch real scoring at chunk 512

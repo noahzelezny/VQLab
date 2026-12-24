@@ -149,9 +149,26 @@ DS4 = {
 }
 
 
+# A tiny random mistral5: linear and sparse attention, dense and MoE blocks
+# and one block with no FFN, the sparse attention's budget (3) below the
+# row lengths; wide residual of 3. As its own config.json spells it.
+MISTRAL5 = {
+    "hidden_size": 64, "intermediate_size": 128, "vocab_size": 96, "num_attention_heads": 2,
+    "head_dim": 32, "hybrid_layer_pattern": "M-MM*EME", "num_residuals": 3, "max_forget": 0.1,
+    "num_hidden_layers": 5, "layer_types": ["linear_attention"] * 3 + [
+        "full_attention", "linear_attention"], "num_key_value_heads": 1,
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 16,
+            "conv_kernel_size": 4, "num_householder": 3,
+            "decay": {"activation": "softplus", "lower_bound": -20.0}},
+    "dsa": {"topk": 3, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+    "moe": {"num_experts": 4, "num_experts_per_tok": 2, "expert_latent_dim": 64,
+            "expert_hidden_dim": 128, "routed_scale": 3.16, "router_bias_space": "score"},
+}
+
+
 def tiny_vendored_factory(model_type: str):
     """tiny_factory for a family whose architecture is knurlogic's (the
-    copy stream-score loads): glm5_next's text model, or deepseek_v4."""
+    copy stream-score loads): glm5_next's text model, deepseek_v4 or mistral5."""
     import importlib
 
     import mlx.utils
@@ -163,6 +180,11 @@ def tiny_vendored_factory(model_type: str):
         lang = importlib.import_module("mlx_lm.models.glm5_next.language")
         args = lang.TextConfig.from_dict({"model_type": "glm5_next_text", **GLM5})
         cls, cfg = lang.LanguageModel, {"model_type": "glm5_next", "text_config": GLM5}
+    elif model_type == "mistral5":
+        mod = pytest.importorskip("mlx_lm.models.mistral5",
+                                  reason="this knurlogic has no mistral5 architecture")
+        cfg = {"model_type": "mistral5", "text_config": MISTRAL5}
+        cls, args = mod.Model, mod.ModelArgs.from_dict(cfg)
     else:
         mod = importlib.import_module("mlx_lm.models.deepseek_v4")
         args = mod.ModelArgs.from_dict(DS4)

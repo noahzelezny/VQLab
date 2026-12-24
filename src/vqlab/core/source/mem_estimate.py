@@ -163,10 +163,10 @@ def mlp_width(cfg: dict) -> int:
 def hidden_bytes_per_token(cfg: dict) -> int:
     """Bytes one position of the residual stream holds between layers: the
     hidden size times the hyper-connection streams (qwen4_exp `hc_count`
-    tiles it, glm5_next / deepseek_v4 `hc_mult` broadcast it; 1 without),
-    in the activations' dtype."""
+    tiles it, glm5_next / deepseek_v4 `hc_mult` broadcast it, mistral5's
+    wide residual has `num_residuals`; 1 without), in the activations' dtype."""
     t = text_config(cfg)
-    streams = t.get("hc_count") or t.get("hc_mult") or 1
+    streams = t.get("hc_count") or t.get("hc_mult") or t.get("num_residuals") or 1
     return t["hidden_size"] * streams * KV_DTYPE_BYTES
 
 
@@ -199,26 +199,37 @@ def full_attention_layers(cfg: dict) -> int:
 
 def kv_bytes_per_token(cfg: dict) -> int:
     """KV-cache bytes one token of one sequence adds: keys and values over
-    the full-attention layers, in the activations' dtype."""
+    the full-attention layers, in the activations' dtype. mistral5 caches its
+    indexer's key (`dsa`, one head) beside each attention key."""
     t = text_config(cfg)
     heads = t["num_attention_heads"]
     head_dim = t.get("head_dim") or t["hidden_size"] // heads
     kv_heads = t.get("num_key_value_heads") or heads
-    return 2 * full_attention_layers(t) * kv_heads * head_dim * KV_DTYPE_BYTES
+    width = 2 * kv_heads * head_dim + (t.get("dsa") or {}).get("head_dim", 0)
+    return full_attention_layers(t) * width * KV_DTYPE_BYTES
 
 
 def recurrent_bytes_per_sequence(cfg: dict) -> int:
     """A hybrid's fixed per-sequence state over its linear-attention layers:
     the conv window (activations' dtype) and the gated-delta state, fp32
-    [value heads, key dim, value dim] (mlx-lm's ArraysCache). 0 otherwise."""
+    [value heads, key dim, value dim] (mlx-lm's ArraysCache; mistral5 keeps
+    the same pair, sized by its `gdp`, a key per Householder factor). 0
+    otherwise."""
     t = text_config(cfg)
     linear = t["num_hidden_layers"] - full_attention_layers(t)
-    if not linear or "linear_num_value_heads" not in t:
+    gdp = t.get("gdp")
+    if not linear or not (gdp or "linear_num_value_heads" in t):
         return 0
-    kd, vd = t["linear_key_head_dim"], t["linear_value_head_dim"]
-    vh = t["linear_num_value_heads"]
-    conv_dim = 2 * t["linear_num_key_heads"] * kd + vh * vd
-    conv = (t.get("linear_conv_kernel_dim", 4) - 1) * conv_dim * KV_DTYPE_BYTES
+    if gdp:
+        kd, vd, vh = gdp["qk_head_dim"], gdp["v_head_dim"], gdp["n_v_heads"]
+        conv_dim = vh * (kd + gdp["num_householder"] * (kd + vd))
+        window = gdp["conv_kernel_size"]
+    else:
+        kd, vd = t["linear_key_head_dim"], t["linear_value_head_dim"]
+        vh = t["linear_num_value_heads"]
+        conv_dim = 2 * t["linear_num_key_heads"] * kd + vh * vd
+        window = t.get("linear_conv_kernel_dim", 4)
+    conv = (window - 1) * conv_dim * KV_DTYPE_BYTES
     return linear * (conv + vh * kd * vd * RECURRENT_STATE_BYTES)
 
 

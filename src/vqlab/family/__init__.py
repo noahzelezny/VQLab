@@ -15,6 +15,8 @@ fitter guard. A plugin module here declares a family's pieces in one place:
         parity=(Parity(...), ...),          # reference behaviours + their tests
         fused=((a, b, fused), ...),         # projections the runtime fuses
         act_stats=fn,                       # how often PARITY's clamps fire
+        carry=("vision_encoder.",),         # source tensors the sanitize drops
+        stored=fn,                          # undo a load-time layout before saving
     )
 
 and the shared tables read it: family.registry.FAMILY, stream_score.SCORERS,
@@ -71,6 +73,13 @@ class FamilyPlugin:
     # module-name suffixes the body keeps full precision: a router error
     # changes which experts run, not just how precisely they run
     keep_fp: tuple = ("mlp.gate",)
+    # source-key prefixes the runtime's sanitize drops and an artifact still
+    # needs (a tower loaded apart from the trunk): stream-convert copies them
+    # under their own names
+    carry: tuple = ()
+    # stored(name, array, config) -> the array as an artifact stores it, for a
+    # runtime whose sanitize lays a tensor out for its kernel on every load
+    stored: Callable | None = None
     # stage_forward(model, lo, hi, head, x, tokens) -> layers [lo, hi) of the
     # decoder (embedding first when lo == 0, final norm and head after when
     # `head`) on tokens / hidden `x`: for an arch the trainer's generic

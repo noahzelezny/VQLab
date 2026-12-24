@@ -53,6 +53,13 @@ def _fixture(tmp: pathlib.Path):
     return teacher, base
 
 
+def _env(tmp: pathlib.Path) -> dict:
+    return {**os.environ, "PYTHONPATH": str(SRC),
+            "VQLAB_CONFIG": str(tmp / "no-config.toml"),
+            "VQLAB_FIT_STORE": str(tmp / "fits"),
+            "VQLAB_SCRATCH": str(tmp), "VQLAB_SKIP_DISK_CHECK": "1"}
+
+
 def _run(script, *args, env):
     p = subprocess.run([sys.executable, "-c", CPU_RUN, str(script), *map(str, args)],
                        capture_output=True, text=True, env=env)
@@ -66,10 +73,7 @@ def test_fit_pack_is_fit_then_pack(tmp_path):
     sys.path.insert(0, str(SRC))
     from vqlab._layout import find
     teacher, base = _fixture(tmp_path)
-    env = {**os.environ, "PYTHONPATH": str(SRC),
-           "VQLAB_CONFIG": str(tmp_path / "no-config.toml"),
-           "VQLAB_FIT_STORE": str(tmp_path / "fits"),
-           "VQLAB_SCRATCH": str(tmp_path), "VQLAB_SKIP_DISK_CHECK": "1"}
+    env = _env(tmp_path)
     fit = [find("fit_moe.py"), "--base", base, "--src", teacher,
            "--vq-layers", "0", "--geom", "gate_proj=d4k512,up_proj=d4k256",
            "--iters", "2", "--sample", "1000", "--family", "qwen3_5",
@@ -96,3 +100,48 @@ def test_fit_pack_is_fit_then_pack(tmp_path):
     cfg = json.loads((packed_inflight / "config.json").read_text())
     assert cfg["vq_modules"][gate]["pack_bits"] == 9
     assert "pack_bits" not in cfg["vq_modules"][up]
+
+
+def test_mistral5_two_matrix_expert_fits_by_block(tmp_path):
+    """An ungated expert (fc1, fc2) from a Mistral 5 release: FP4 pairs under
+    the maker's names, block 1's experts on checkpoint number 2 (pattern
+    M-*E). Each matrix takes its own --geom and the codes land on the runtime
+    module names, block-numbered."""
+    pytest.importorskip("mlx.core")
+    pytest.importorskip("safetensors")
+    from safetensors.numpy import save_file
+
+    from vqlab._layout import find
+    teacher, base = tmp_path / "teacher", tmp_path / "base"
+    teacher.mkdir()
+    base.mkdir()
+    rng = np.random.default_rng(1234)
+    shapes = {"fc1": ("w1", 256, 128), "fc2": ("w2", 128, 256)}
+    src = {f"layers.{i}.attention.wo.weight": np.zeros((4, 4), np.float16) for i in (0, 2)}
+    src["layers.1.ffn.w1.weight"] = np.zeros((4, 4), np.float16)
+    want, w, q = {}, {}, {"group_size": G, "bits": 4}
+    for p, (name, out, in_) in shapes.items():
+        for e in range(E):
+            k = f"layers.2.experts.{e}.{name}.weight"
+            src[k] = rng.integers(0, 256, (out, in_ // 2), np.uint8)
+            src[k + "_scale"] = np.full((out, in_ // 32), 120, np.uint8)
+        m = f"language_model.model.layers.1.ffn.experts.{p}"
+        want[m] = {"experts": E, "out": out, "in": in_}
+        w[m + ".weight"] = np.zeros((E, out, in_ // 8), np.uint32)
+        w[m + ".scales"] = np.zeros((E, out, in_ // 32), np.uint8)
+        q[m] = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    save_file(src, str(teacher / "model-00001-of-00001.safetensors"))
+    (teacher / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": dict.fromkeys(src, "model-00001-of-00001.safetensors")}))
+    save_file(w, str(base / "model-00001-of-00001.safetensors"))
+    (base / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": dict.fromkeys(w, "model-00001-of-00001.safetensors")}))
+    (base / "config.json").write_text(json.dumps({"model_type": "mistral5", "quantization": q}))
+    _run(find("fit_moe.py"), "--base", base, "--src", teacher, "--vq-layers", "1",
+         "--geom", "fc1=d4k512,fc2=d8k256", "--iters", "2", "--sample", "1000",
+         "--family", "mistral5", "--relerr-abort", "1.0", "--out", tmp_path / "fit",
+         env=_env(tmp_path))
+    got = json.loads((tmp_path / "fit" / "config.json").read_text())["vq_modules"]
+    assert {m: {f: v[f] for f in want[m]} for m, v in got.items()} == want
+    assert {m.rsplit(".", 1)[1]: (v["dim"], v["k"]) for m, v in got.items()} == {
+        "fc1": (4, 512), "fc2": (8, 256)}

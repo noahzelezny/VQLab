@@ -1568,7 +1568,8 @@ def teacher_experts(module: str, index: dict) -> tuple[int, str, dict]:
         if fam.get("target_substr", "\0") not in module or proj not in fam.get("proj", {}):
             continue
         key, half = fam["proj"][proj]
-        if (src := fam["src_key"].format(li=li, key=key, e=0)) in index:
+        slot = expert_src.src_layer(fam, index, li)
+        if (src := fam["src_key"].format(li=slot, key=key, e=0)) in index:
             layouts.setdefault((src, half), fam)
     if len(layouts) != 1:
         raise DistillError(f"{module}: the teacher matches {len(layouts) or 'no'} expert "

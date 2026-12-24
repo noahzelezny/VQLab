@@ -17,7 +17,10 @@ Modes:
                  2-bit-experts / 8-bit-rest community build)
   --struct       STRUCT BASE for the MoE fitter: expert modules (matched by
                  the family's target_substr) marked 2-bit placeholders,
-                 everything else at --protect-bits
+                 everything else at --protect-bits. Experts that ARRIVE
+                 quantized (mxfp4) are written as their scales alone, the shape
+                 the fitter reads: the fit replaces them, and Flash's weights
+                 are 203 GB. Such a base does not load by itself
 
 Recipe (measured on qwen4_exp; review per family): the family's keep_fp modules
 (family.keep_fp; the router everywhere) bf16;
@@ -38,6 +41,7 @@ import time
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_unflatten
+
 # load_model is NOT imported here — every model load routes through
 # runtime_load.load_for_family. quantize_model/save_config/load_tokenizer
 # are runtime-agnostic (generic nn-tree walk / json / transformers) and are
@@ -51,10 +55,11 @@ from vqlab.core.artifacts.artifact import (
     copy_tokenizer_files,
     write_index,
 )
-from vqlab.family.registry import FAMILY
+from vqlab.family import FamilyPlugin, alias_fused, fused_projections, get, keep_fp
 from vqlab.family import model_loader as runtime_load
-from vqlab.family import FamilyPlugin, alias_fused, fused_projections, keep_fp
+from vqlab.family.registry import FAMILY
 from vqlab.util.fs import GIB, read_json
+
 
 def body_spec(path, *, target, bits, group=64, protect_bits=None, struct=False,
               keep=FamilyPlugin.keep_fp):
@@ -134,6 +139,16 @@ def _eval_slabs(src, parts):
     mx.eval(src)                  # the read alone (CPU stream with --cpu-load)
     for part in parts:
         mx.eval(part)             # one slab of experts per eval
+
+
+def carried(src: pathlib.Path, prefixes: tuple) -> dict:
+    """The source's tensors under `prefixes` (family `carry`), by their own
+    names, lazily, read on the CPU stream."""
+    index = Artifact(src).index
+    keys = [k for k in index if k.startswith(prefixes)] if prefixes else []
+    with mx.stream(mx.cpu):
+        shards = {f: mx.load(str(src / f)) for f in sorted({index[k] for k in keys})}
+        return {k: shards[index[k]][k] for k in keys}
 
 
 def main(argv=None) -> int:
@@ -240,8 +255,9 @@ def main(argv=None) -> int:
     # Experts that ARRIVE quantized (deepseek_v4's teacher keeps the release's
     # mxfp4 experts) are never offered to the predicate by mlx's quantizer, so
     # they cannot count as hits; they ride through unchanged.
-    PREQ = sum(1 for n, m in model.named_modules()
-               if target in n and "Quantized" in type(m).__name__)
+    PREQ = {n: {"group_size": m.group_size, "bits": m.bits, "mode": m.mode}
+            for n, m in model.named_modules()
+            if target in n and "bits" in vars(m)}
     gbits = a.protect_bits if a.struct else a.bits
     slabs = _SlabQuantizer()
     whole, mx.quantize = mx.quantize, slabs.wrap(mx.quantize)
@@ -252,7 +268,7 @@ def main(argv=None) -> int:
         mx.quantize = whole
     if SKEL is not None:
         print(f"skeleton-from {a.skeleton_from}: {SKEL_HITS}"
-              + (f"; {PREQ} expert modules arrived already quantized and are kept as-is" if PREQ else ""),
+              + (f"; {len(PREQ)} expert modules arrived already quantized and are kept as-is" if PREQ else ""),
               flush=True)
         if (SKEL_HITS["expert"] == 0 and not PREQ) or SKEL_HITS["skeleton"] == 0:
             sys.exit("FAIL: --skeleton-from matched no expert or no skeleton "
@@ -260,7 +276,15 @@ def main(argv=None) -> int:
                      "loaded model")
 
     DST.mkdir(parents=True, exist_ok=True)
+    plugin = get(a.family)
     leaves = tree_flatten(model.parameters())
+    if a.struct and PREQ:
+        config["quantization"].update(PREQ)      # the fitter's marker for them
+        leaves = [(k, v) for k, v in leaves
+                  if k.removesuffix(".weight") not in PREQ]
+    params = {k for k, _ in leaves}
+    extras = carried(SRC, plugin.carry if plugin else ())
+    leaves += extras.items()
     total = len(leaves)
     index, shard, size, si, t0 = {}, {}, 0, 1, time.time()
     prev_mod = None
@@ -270,7 +294,9 @@ def main(argv=None) -> int:
         mx.save_safetensors(str(DST / fn), shard, metadata={"format": "mlx"})
         for k in shard:
             index[k] = fn
-        model.update(tree_unflatten([(k, mx.zeros((0,))) for k in shard]))
+        for k in shard:
+            extras.pop(k, None)
+        model.update(tree_unflatten([(k, mx.zeros((0,))) for k in shard if k in params]))
         shard.clear()
         gc.collect(); mx.clear_cache()
 
@@ -289,6 +315,8 @@ def main(argv=None) -> int:
             _eval_slabs(*slab)
             del slab
             mx.clear_cache()              # a freed 4 GiB stack must not sit in MLX's cache
+        if plugin and plugin.stored:
+            arr = plugin.stored(name, arr, config)
         mx.eval(arr)
         shard[name] = arr
         size += arr.nbytes

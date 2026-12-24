@@ -16,7 +16,8 @@ module is the one implementation of all source layouts:
   dense 2D      one [out, in] tensor, returned as [1, out, in]
                 (gemma4_e4b, qwen3_8_dense)
   unfused       src_key contains "{e}": one 2D tensor PER EXPERT, gathered
-                and stacked along a new E axis (glm5_next)
+                and stacked along a new E axis (glm5_next;
+                deepseek_v4 and mistral5 as FP4 pairs, src_quant "mxfp4")
 
 All reads are created AND eval'd under mx.stream(mx.cpu) — the IV.1 rule:
 a lazy read paid inside a GPU command buffer is a watchdog kill, and the
@@ -42,18 +43,30 @@ def is_unfused(fam: dict) -> bool:
 
 
 def _probe_proj(fam: dict) -> str:
-    """The projection key a layout's existence checks probe: down_proj, or
-    the only projection of a one-projection layout (a fused stack read by
-    module name, vq_train.teacher_experts)."""
+    """The projection key a layout's existence checks probe: down_proj, else
+    the layout's first (Mistral 5's fc1; the one projection of a fused stack
+    read by module name, vq_train.teacher_experts)."""
     proj = fam["proj"]
     key_t, _ = proj["down_proj"] if "down_proj" in proj else next(iter(proj.values()))
     return key_t
 
 
-def probe_key(fam: dict, li: int) -> str:
+def src_layer(fam: dict, src_idx: dict, li: int) -> int:
+    """The checkpoint's layer number for runtime layer `li`: the same number,
+    unless the family has a "block_key". Such a checkpoint numbers mixers and
+    FFNs separately (Mistral 5: 92 numbers, 52 runtime blocks) and keeps an
+    MoE block's experts on its mixer's number, so runtime block li is the
+    li-th number with a key starting `block_key`. -1 (in no key) past the end."""
+    if "block_key" not in fam:
+        return li
+    pat = re.compile(re.escape(fam["block_key"]).replace(r"\{li\}", r"(\d+)"))
+    slots = sorted({int(m.group(1)) for k in src_idx if (m := pat.match(k))})
+    return slots[li] if 0 <= li < len(slots) else -1
+
+
+def probe_key(fam: dict, src_idx: dict, li: int) -> str:
     """A representative source key for existence checks (expert 0)."""
-    key_t = _probe_proj(fam)
-    return fam["src_key"].format(li=li, key=key_t, e=0)
+    return src_template(fam, src_idx, li).format(key=_probe_proj(fam), e=0)
 
 
 # Some checkpoints spell the text-model prefix differently from the family's
@@ -62,16 +75,17 @@ _PREFIX_ALIASES = (("model.language_model.", "model.model."),)
 
 
 def src_template(fam: dict, src_idx: dict, li: int) -> str:
-    """The family's src_key as this checkpoint spells it: the registry form
-    when the index holds it for layer `li`, else the first prefix alias the
-    index does hold (the one home for that fallback)."""
-    tmpl = fam["src_key"]
+    """The family's src_key for runtime layer `li` as this checkpoint spells
+    it, with only {key} and {e} left to fill: the registry form when the index
+    holds it, else the first prefix alias the index does hold (the one home
+    for that fallback)."""
+    tmpl = fam["src_key"].replace("{li}", str(src_layer(fam, src_idx, li)))
     key_t = _probe_proj(fam)
-    if tmpl.format(li=li, key=key_t, e=0) in src_idx:
+    if tmpl.format(key=key_t, e=0) in src_idx:
         return tmpl
     for old, new in _PREFIX_ALIASES:
         alt = tmpl.replace(old, new)
-        if alt != tmpl and alt.format(li=li, key=key_t, e=0) in src_idx:
+        if alt != tmpl and alt.format(key=key_t, e=0) in src_idx:
             return alt
     return tmpl
 
@@ -82,7 +96,7 @@ def count_experts(fam: dict, src_idx: dict, li: int) -> int:
     index describes the bytes we will actually read)."""
     key_t = _probe_proj(fam)
     sentinel = "EXPERTIDX"                      # survives re.escape verbatim
-    pat = re.escape(src_template(fam, src_idx, li).format(li=li, key=key_t, e=sentinel)
+    pat = re.escape(src_template(fam, src_idx, li).format(key=key_t, e=sentinel)
                     ).replace(sentinel, r"(\d+)")
     es = {int(m.group(1)) for k in src_idx if (m := re.fullmatch(pat, k))}
     if not es:
@@ -158,7 +172,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
             E = count_experts(fam, src_idx, li)
             if experts is not None:
                 E = min(E, experts)
-            keys = [tmpl.format(li=li, key=key_t, e=e)
+            keys = [tmpl.format(key=key_t, e=e)
                     for e in range(E)]
             # group by shard so each shard is opened once, but PRESERVE
             # expert order in the stack — order is the routing contract.
@@ -169,7 +183,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
             if fam.get("src_quant") == "mxfp4":
                 hdr: dict = {}
                 for e, k in enumerate(keys):
-                    sk = k[: -len(".weight")] + ".scale"
+                    sk = k.removesuffix(".weight") + fam.get("src_scale", ".scale")
                     per_expert[e] = _dequant_mxfp4(
                         _raw_tensor(_resolve(src_idx[k]), k, hdr),
                         _raw_tensor(_resolve(src_idx[sk]), sk, hdr), k)
@@ -180,7 +194,7 @@ def load_expert_stack(src_dir, src_idx: dict, fam: dict, li: int, proj: str,
                         per_expert[e] = data[keys[e]]
             T = mx.stack(per_expert)
         else:
-            sk = tmpl.format(li=li, key=key_t)
+            sk = tmpl.format(key=key_t)
             T = _shard(src_idx[sk])[sk]
             if T.ndim == 2:                     # dense family: E=1
                 T = T[None]

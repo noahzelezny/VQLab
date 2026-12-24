@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New family: `mistral5` (Mistral 5 Nano and Flash). `teacher-prep` links a
+  release that ships `params.json` and `consolidated-*` shards into a teacher
+  every tool reads; the fitter handles its ungated two-matrix experts, FP4
+  sources and separately numbered layers; `stream-convert --struct` writes
+  experts that arrive quantized as their scales alone and carries the vision
+  tower. Streamed scorer and layer-leverage probe included, the scorer
+  unvalidated until rule 5 passes. Needs a knurlogic with the architecture.
+- `family-profile` counts DeepSeek-V4's experts as VQ targets: its key pattern
+  refused the digit in `w1` / `w2` / `w3`.
 - MTP: the Qwen3.5-397B VQ-2.2 prefill no longer times out at the first chunk.
   The drafting head is now seeded one committed token at a time (previously a
   single full-attention forward over the whole 2048-token chunk built a graph

@@ -52,3 +52,40 @@ def test_key_filter():
     assert not SS._wanted("layers.0.ffn.gate.e_score_correction_bias_vl", keys, mods)
     assert not SS._wanted("image_pad", keys, mods)
     assert not SS._wanted("vision.blocks.0.attn.wo.weight", keys, mods)
+
+
+def test_a_consolidated_release_becomes_a_linked_teacher(tmp_path, monkeypatch):
+    """Mistral 5 ships params.json and consolidated-* shards: teacher-prep
+    links the shards under the names loaders glob and writes the config and
+    tokenizer Knurlogic reads; nothing is copied or changed in the release."""
+    pytest.importorskip("knurlogic.machine.consolidated",
+                        reason="this knurlogic does not read consolidated releases")
+    from knurlogic.engine.families.mistral5 import tokenizer
+    from knurlogic.machine import consolidated
+
+    from vqlab.core.artifacts.artifact import Artifact
+    src, out = tmp_path / "release", tmp_path / "teacher"
+    src.mkdir()
+    f = "consolidated-00001-of-00001.safetensors"
+    _st(src / f, {"layers.0.attention.wo.weight": ("U8", np.arange(4, dtype=np.uint8))})
+    (src / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layers.0.attention.wo.weight": f}}))
+    (src / "params.json").write_text("{}")
+    (src / "tekken.json").write_text("tekken")
+    before = sorted(p.name for p in src.iterdir())
+    with pytest.raises(SystemExit, match="not a model Knurlogic reads"):
+        TP.main(["--src", str(src), "--out", str(out)])
+
+    class Tok:
+        def save_pretrained(self, d):
+            (d / "tokenizer.json").write_text("{}")
+    monkeypatch.setattr(consolidated, "to_config",
+                        lambda p: {"model_type": "mistral5", "eos_token_id": 2})
+    monkeypatch.setattr(tokenizer, "load", lambda path, eos_token_ids: Tok())
+    assert TP.main(["--src", str(src), "--out", str(out)]) == 0
+    link = out / "model-00001-of-00001.safetensors"
+    assert link.is_symlink() and not link.readlink().is_absolute()
+    assert link.read_bytes() == (src / f).read_bytes()
+    assert Artifact(out).index == {"layers.0.attention.wo.weight": link.name}
+    assert {p.name for p in out.iterdir()} >= {"config.json", "tekken.json", "tokenizer.json"}
+    assert sorted(p.name for p in src.iterdir()) == before

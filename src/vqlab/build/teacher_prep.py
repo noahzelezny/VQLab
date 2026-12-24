@@ -13,18 +13,26 @@ Steps (each refuses loudly rather than guessing):
 3. Disk preflight: the output volume must hold about the source size again.
 4. sanitize-stream (one layer at a time through the runtime's Model.sanitize;
    tensors the runtime model has no parameter for are dropped AND listed).
+
+A CONSOLIDATED release (Mistral 5: params.json, consolidated-*.safetensors,
+tekken.json; no config.json) is LINKED instead, in seconds and no disk: --out
+gets the config.json and Hugging Face tokenizer files Knurlogic reads out of
+the release, and relative links to its shards under the names every loader
+globs. The tensors keep the maker's names and the runtime's sanitize maps them
+on load, so the release folder must stay where it is.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import shutil
 import sys
 
 from vqlab.build import sanitize_stream
-from vqlab.core.artifacts.artifact import read_header
-from vqlab.util.fs import GIB
+from vqlab.core.artifacts.artifact import CONFIG, read_header, write_index
+from vqlab.util.fs import GIB, read_json, write_json
 
 
 def relabel_e8m0(src: pathlib.Path) -> int:
@@ -57,6 +65,36 @@ def guard_source(src: pathlib.Path) -> None:
                          "and point --src there; cache blobs are never rewritten.")
 
 
+PARAMS = "params.json"
+
+
+def link_consolidated(src: pathlib.Path, out: pathlib.Path) -> None:
+    """Make `out` a teacher that is links into the consolidated release `src`."""
+    try:
+        from knurlogic.engine.families.mistral5 import tokenizer
+        from knurlogic.machine import consolidated
+    except ImportError as e:
+        raise SystemExit(f"{src}: a consolidated release needs a knurlogic that reads "
+                         f"Mistral 5 ({e})") from e
+    config = consolidated.to_config(read_json(src / PARAMS))
+    if config is None:
+        raise SystemExit(f"{src}: {PARAMS} is not a model Knurlogic reads (Mistral 5 only)")
+    names = {}
+    for f in sorted(src.glob(consolidated.WEIGHTS_GLOB)):
+        names[f.name] = f.name.replace("consolidated", "model", 1)
+        link = out / names[f.name]
+        link.unlink(missing_ok=True)
+        link.symlink_to(os.path.relpath(f.resolve(), out.resolve()))
+    weight_map = read_json(src / consolidated.INDEX)["weight_map"]
+    if missing := set(weight_map.values()) - set(names):
+        raise SystemExit(f"{src}: the index names shards that are not there: {sorted(missing)}")
+    write_index(out, {k: names[f] for k, f in weight_map.items()})
+    write_json(out / CONFIG, config, indent=2)
+    tokenizer.load(src, eos_token_ids=config["eos_token_id"]).save_pretrained(out)
+    shutil.copyfile(src / tokenizer.TEKKEN, out / tokenizer.TEKKEN)
+    print(f"linked {len(names)} shards of {src.name}, {len(weight_map)} tensors", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vqlab teacher-prep")
     ap.add_argument("--src", required=True)
@@ -65,6 +103,12 @@ def main(argv=None):
     ap.add_argument("--no-relabel", action="store_true")
     a, rest = ap.parse_known_args(argv)
     src, out = pathlib.Path(a.src), pathlib.Path(a.out)
+    if (src / PARAMS).exists() and not (src / CONFIG).exists():
+        if a.layers:
+            raise SystemExit("--layers: a consolidated release is linked whole")
+        out.mkdir(parents=True, exist_ok=True)
+        link_consolidated(src, out)
+        return 0
     guard_source(src)
     need = sum(p.stat().st_size for p in src.glob("*.safetensors"))
     if a.layers:

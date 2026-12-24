@@ -96,3 +96,20 @@ def test_a_one_table_family_profiles_the_table_as_its_vq_target(tmp_path):
 def test_an_audio_tower_is_its_own_class():
     assert fp.classify("audio_tower.layers.0.w", None) == "audio"
     assert fp.classify("embed_audio.embedding_projection.weight", None) == "audio"
+
+
+def test_expert_keys_match_the_familys_own_projection_names():
+    """An expert's source names are the family's (DeepSeek's w1/w2/w3, with a
+    digit), and rows are counted per runtime block, not checkpoint number."""
+    from vqlab.family.registry import FAMILY
+    assert fp.expert_regex(FAMILY["deepseek_v4"]).match("layers.3.ffn.experts.7.w1.weight")
+    spec = FAMILY["mistral5"]
+    rx = fp.expert_regex(spec)
+    assert rx.match("layers.5.experts.7.w2.weight")
+    assert not rx.match("layers.5.shared_experts.w2.weight")
+    shapes = {f"layers.{i}.attention.wo.weight": [16, 16] for i in (0, 2)}
+    shapes |= {f"layers.2.experts.{e}.{k}.weight": s for e in range(3)
+               for k, s in (("w1", [32, 8]), ("w2", [8, 32]))}
+    rows = fp.module_rows(spec, shapes, 4)
+    assert [(r["layer"], r["proj"], r["E"], r["OUT"], r["IN"]) for r in rows] == [
+        (1, "fc1", 3, 32, 8), (1, "fc2", 3, 8, 32)]

@@ -38,5 +38,5 @@ A new artifact directory with shards, `config.json` (`vq_modules` + `pack_bits`)
 - `slice_teacher.py`: `build slice`: a small real slice of any teacher, for preflighting a writer
 - `splice_ple.py`: `build splice-ple`: splice VQ PLE codes into the packed artifact
 - `stream_convert.py`: `build stream-convert`: streaming affine convert for models bigger than RAM
-- `teacher_prep.py`: `build teacher-prep`: an official release -> an exact MLX-layout teacher
+- `teacher_prep.py`: `build teacher-prep`: an official release -> an exact MLX-layout teacher; a consolidated release (Mistral 5: params.json, no config.json) is linked, not converted
 - `unpack_dense.py`: `build unpack-dense`: rewrite a packed dense VQ artifact with plain codes (diagnostic)

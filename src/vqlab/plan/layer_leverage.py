@@ -52,6 +52,7 @@ import mlx.core as mx
 from vqlab.core.box import memory
 from vqlab.core.source.mem_budget import eval_params_budgeted, qwen3_5_chunks
 from vqlab.family import deepseek_v4 as ds4
+from vqlab.family import mistral5
 from vqlab.family import model_loader as runtime_load
 from vqlab.plan import leverage_rank
 from vqlab.util.fs import GIB, read_json
@@ -181,6 +182,17 @@ def setup_deepseek_v4(model, ids, args, passes: int) -> Arm:
         lm, passes, lambda blk, c, h: ds4.block_chunks(blk, c, h, ids, args.chunk)))
 
 
+def setup_mistral5(model, ids, args, passes: int) -> Arm:
+    """mistral5 (Mistral 5 Nano / Flash): the layer walk of
+    family.mistral5.score_mistral5 -- the embedding in every stream of the
+    wide residual, each block chunked over its own cache. A tiny random model
+    of this family grows an early block's drift at later ones, so a jump here
+    can belong to an earlier block: confirm a pick with kl-ladder."""
+    lm, core, h = _embedded(model, ids, mistral5.embed)
+    return Arm(core, h, _cached(
+        lm, passes, lambda blk, c, h: mistral5.block_chunks(blk, c, h, args.chunk)))
+
+
 def _depth(teacher, student, start_layer: int) -> int:
     """The layer count both models share, refused when they differ or when
     --start-layer leaves no layer to rank: read before any setup, so a
@@ -305,7 +317,7 @@ def top_jump(rows: list[dict], start_rel: float = 0.0, n: int = 8) -> list[int]:
 # stamped into the record (deepseek_v4: trunk_variant, never "+f32-head": the
 # probe compares hidden states and never reaches the head). glm5_next:
 # loop validated on a tiny resident pair (see docstring). qwen3_5,
-# qwen3_5_moe, deepseek_v4: on tiny random models an identical student reads
+# qwen3_5_moe, deepseek_v4, mistral5: on tiny random models an identical student reads
 # zero at every layer and a perturbed layer shows its jump there
 # (tests/test_layer_leverage.py).
 PROBES = {
@@ -315,6 +327,7 @@ PROBES = {
     "qwen3_5_moe": {"setup": setup_qwen3_5, "family": "qwen3_5", "chunked": True},
     "deepseek_v4": {"setup": setup_deepseek_v4, "family": "deepseek_v4",
                     "chunked": True, "variant": ds4.trunk_variant},
+    "mistral5": {"setup": setup_mistral5, "family": "mistral5", "chunked": True},
 }
 
 
@@ -349,7 +362,7 @@ def main():
     ap.add_argument("--chunk", type=_positive, default=512,
                     help="positions per forward piece on the families whose "
                          "layers keep a cache (qwen3_5, qwen3_5_moe, "
-                         "deepseek_v4): their forward is chunk-dependent, so "
+                         "deepseek_v4, mistral5): their forward is chunk-dependent, so "
                          "it runs as the KL scorer does (stream-score --chunk). "
                          "qwen4_exp and glm5_next run each layer whole and "
                          "ignore it; their record stamps chunk null")

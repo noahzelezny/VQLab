@@ -387,8 +387,16 @@ def main(argv=None) -> int:
         LAYER_SET = frozenset(range(LO, HI + 1))
     G = args.group
 
+    # FAMILY TABLE. Default is qwen3_5 and is BIT-IDENTICAL to the behaviour that
+    # produced the shipped 397B artifacts — the constants below are exactly what
+    # was hardcoded before. gemma4 differs only in the module substring and the
+    # source-key template; its fused gate_up stack and split axis are the same
+    # (mlx_lm gemma4_text.py:627 splits axis=-2 of a rank-3 [E,2I,H], which IS
+    # axis 1, the same OUT-dim half-slice used here).
+    FAM = FAMILY[args.family]
+
     # per-projection (D, K); default = the uniform --dim/--k
-    GEOM = {p: (args.dim, args.k) for p in ("gate_proj", "up_proj", "down_proj")}
+    GEOM = {p: (args.dim, args.k) for p in FAM["proj"]}
     if args.geom:
         for part in args.geom.split(","):
             proj, dk = part.split("=")
@@ -408,15 +416,7 @@ def main(argv=None) -> int:
     src_idx = Artifact(SRC).index
     base_cfg = read_json(BASE / "config.json")
 
-    # FAMILY TABLE. Default is qwen3_5 and is BIT-IDENTICAL to the behaviour that
-    # produced the shipped 397B artifacts — the constants below are exactly what
-    # was hardcoded before. gemma4 differs only in the module substring and the
-    # source-key template; its fused gate_up stack and split axis are the same
-    # (mlx_lm gemma4_text.py:627 splits axis=-2 of a rank-3 [E,2I,H], which IS
-    # axis 1, the same OUT-dim half-slice used here).
-    FAM = FAMILY[args.family]
-
-    _fam_probe = expert_src.probe_key(FAM, LO)
+    _fam_probe = expert_src.probe_key(FAM, src_idx, LO)
     if not any(k.startswith(_fam_probe.rsplit(".", 1)[0]) or k == _fam_probe
                for k in src_idx):
         _near = [k for k in list(src_idx) if "mlp" in k or "expert" in k][:3]
