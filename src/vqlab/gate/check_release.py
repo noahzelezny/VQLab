@@ -497,7 +497,8 @@ def main(argv=None) -> int:
         # (d) a .safetensors the index does not reference is a SIDECAR (MTP
         #     head, vision graft). Its tensors must match the dtype the trunk
         #     uses for the same role -- this is what catches the published MTP
-        #     heads' fp32 norms.
+        #     heads' fp32 norms. A 16-bit weight where the trunk's is
+        #     quantized (U32) is the head keeping it exact, not a promotion.
         _tail = {}
         for _k, _d in _dt.items():
             _tail.setdefault(".".join(_k.split(".")[-2:]), set()).add(_d)
@@ -506,6 +507,8 @@ def main(argv=None) -> int:
                 continue
             for _k, _v in read_header(_f).items():
                 _ref = _tail.get(".".join(_k.split(".")[-2:]))
+                if _ref == {"U32"} and _v["dtype"] in ("BF16", "F16"):
+                    continue
                 if _ref and len(_ref) == 1 and _v["dtype"] not in _ref:
                     fails.append(f"sidecar {_f.name}: {_k} is {_v['dtype']} but "
                                  f"the trunk stores "

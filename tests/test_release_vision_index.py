@@ -30,14 +30,14 @@ def _vs():
     return mod
 
 
-def _shard(path, tensors):
-    """A safetensors file of zero-filled F16 tensors; returns its tensor bytes."""
+def _shard(path, tensors, dtype="F16"):
+    """A safetensors file of zero-filled tensors; returns its tensor bytes."""
     hdr, off = {}, 0
     for k, shape in tensors.items():
-        n = 2
+        n = 2 if dtype.endswith("16") else 4
         for d in shape:
             n *= d
-        hdr[k] = {"dtype": "F16", "shape": list(shape), "data_offsets": [off, off + n]}
+        hdr[k] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + n]}
         off += n
     h = json.dumps(hdr).encode()
     path.write_bytes(struct.pack("<Q", len(h)) + h + b"\0" * off)
@@ -80,6 +80,17 @@ def test_check_release_fails_a_stale_total_size(tmp_path):
 def test_check_release_quiet_on_a_right_total_size(tmp_path):
     r = _check_release(_artifact(tmp_path, "right"), "--no-smoke")
     assert "index metadata.total_size" not in r.stdout
+
+
+@pytest.mark.parametrize("dtype,refused", [("BF16", False), ("F32", True)])
+def test_a_sidecar_may_keep_exact_what_the_trunk_quantizes(tmp_path, dtype, refused):
+    art = _artifact(tmp_path)
+    n = _shard(art / "model-00001.safetensors", {"layers.0.attn.wo.weight": (8, 4)}, "U32")
+    (art / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {"total_size": n},
+         "weight_map": {"layers.0.attn.wo.weight": "model-00001.safetensors"}}))
+    _shard(art / "mtp-head-q6.safetensors", {"mtp.0.attn.wo.weight": (8, 32)}, dtype)
+    assert ("sidecar mtp-head-q6" in _check_release(art, "--no-smoke").stdout) == refused
 
 
 def test_check_release_notes_unverified_tower_under_no_smoke(tmp_path):
