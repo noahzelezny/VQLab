@@ -70,7 +70,7 @@ def main() -> int:
         IN = m.get("in")
         if None in (D, K, IN):
             continue
-        path, why = (("by input", "one kernel, decode and prefill; zero inputs skipped")
+        path, why = (("by input", "zero inputs skipped; tiled GEMM on long prompts")
                      if m.get("by_input") else classify(D, K, G, bits, IN, vq))
         key = (f"d{D} K{K} G{G} " + (f"bits{bits}" if bits else "unpacked"),
                path, why)

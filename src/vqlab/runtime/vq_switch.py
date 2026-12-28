@@ -2758,6 +2758,8 @@ def _kernel_sig(name):
         # fallthrough or it binds the expert signature — arc-5 class.
         return (["codes", "codebook", "scales", "xsrc", "srcrows",
                  "tmeta", "dims"] + _sz, ["y"])
+    if name.startswith("vq_by_input_gemm"):
+        return ["x", "tmeta", "codes", "codebook", "scales", "dims"] + _sz, ["y"]
     if name.startswith("vq_wdec"):
         # Weight-decode kernel: no x, no eidx. MUST precede the fallthrough
         # or it binds the expert signature's eidx — the arc-5 defect class.
@@ -4738,22 +4740,10 @@ def _idx_np(indices, idx_flat):
     return arr
 
 
-def _gemmseg_prefill(xsrc, src_rows, idx_sorted_np, codes, codebook, scales,
-                     pack_bits, IN, rowtbl=None):
-    """One fused dispatch per linear: y[sorted_row, OUT] with dequant
-    inside the tile loop. Rows must be count-sorted by expert (they are:
-    __call__ sorts, _prefill's contract). `rowtbl` = SKIPZERO row table."""
-    E, OUT = (codes.shape[0], codes.shape[1]) if rowtbl is None \
-        else (rowtbl.shape[0], rowtbl.shape[1])
-    K = codebook.shape[0]
-    # Tile granularity MUST equal the kernel's RTILE: tmeta rows are
-    # (expert, row_start, nrows) and the kernel guards on nrow, so a
-    # mismatch would silently drop rows past 32 of every 64-row tile.
-    # cb_dev is recomputed here (cheaply) because the tiling is decided
-    # before the kernel branch below.
-    _rt = 64 if (_GEMMSEG_RTILE == 64 and _FUSED_GEMM_V2
-                 and codebook.shape[0] * 2 * int(codebook.shape[1])
-                 + _TILES_R32 + _XT_PAD_BYTES_R32 > _TG_CAP_BYTES) else 32
+def _expert_tiles(idx_sorted_np, E, _rt):
+    """(tmeta, tile count) for pairs sorted by expert: int32 rows (expert, first
+    pair, pairs) of at most `_rt` pairs of ONE expert each. Memoized by the
+    routing: an MoE layer's projections ask with the same one."""
     _mk = ("tiles", idx_sorted_np.tobytes(), E, _rt)
     _hit = _memo_get(_mk)
     if _hit is not None:
@@ -4780,6 +4770,26 @@ def _gemmseg_prefill(xsrc, src_rows, idx_sorted_np, codes, codebook, scales,
         tmeta = mx.array(metas_np.reshape(-1))
         ntiles = int(metas_np.shape[0])
         _memo_put(_mk, (tmeta, ntiles))
+    return tmeta, ntiles
+
+
+def _gemmseg_prefill(xsrc, src_rows, idx_sorted_np, codes, codebook, scales,
+                     pack_bits, IN, rowtbl=None):
+    """One fused dispatch per linear: y[sorted_row, OUT] with dequant
+    inside the tile loop. Rows must be count-sorted by expert (they are:
+    __call__ sorts, _prefill's contract). `rowtbl` = SKIPZERO row table."""
+    E, OUT = (codes.shape[0], codes.shape[1]) if rowtbl is None \
+        else (rowtbl.shape[0], rowtbl.shape[1])
+    K = codebook.shape[0]
+    # Tile granularity MUST equal the kernel's RTILE: tmeta rows are
+    # (expert, row_start, nrows) and the kernel guards on nrow, so a
+    # mismatch would silently drop rows past 32 of every 64-row tile.
+    # cb_dev is recomputed here (cheaply) because the tiling is decided
+    # before the kernel branch below.
+    _rt = 64 if (_GEMMSEG_RTILE == 64 and _FUSED_GEMM_V2
+                 and codebook.shape[0] * 2 * int(codebook.shape[1])
+                 + _TILES_R32 + _XT_PAD_BYTES_R32 > _TG_CAP_BYTES) else 32
+    tmeta, ntiles = _expert_tiles(idx_sorted_np, E, _rt)
     cbk = codebook.astype(mx.float16) if codebook.dtype != mx.float16 \
         else codebook
     dims = _dims_array(OUT, IN, IN // 64, K, ntiles)
@@ -5677,12 +5687,111 @@ _SRC_TRELLIS_BY_INPUT = r"""
 """
 _BY_INPUT_GROUPS, _BY_INPUT_BLOCKS = 16, 4
 
+# The same product for a long prompt, as a tiled GEMM: Y[32 pairs x 64 outputs]
+# += X[32 x 64 inputs] @ W[64 inputs x 64 outputs], each W tile decoded once for
+# up to 32 pairs of one expert, zeros and all. An input's scale is one number
+# for the whole tile (groups are 64 outputs or more), so it goes on X and W
+# keeps the table's bytes, exact in half.
+_SRC_TRELLIS_BY_INPUT_GEMM = r"""
+    const int IN = dims[0], OUT = dims[1], G = dims[2], K = dims[3];
+    const int NS = OUT / G;
+    const int WPR = (OUT / 2 + 31) / 32 * BITS;
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint sg = thread_position_in_threadgroup.y;
+    const int tid = sg * 32 + lane;
+    const int b = thread_position_in_grid.x / 32;              // block of 64 outputs
+    const int tile = thread_position_in_grid.y / 4;
+    const size_t e0 = (size_t)tmeta[tile * 3] * IN;
+    const int r0 = tmeta[tile * 3 + 1], nrow = tmeta[tile * 3 + 2];
+    const device char2* cb = (const device char2*)codebook;
+    const float unit = *(const device float*)(cb + K);
+#if SZ
+    #define ROW(j) rowtbl[e0 + (j)]
+#else
+    #define ROW(j) ((int)(e0 + (j)))
+#endif
+    threadgroup half wt[64][64];                               // inputs x outputs
+    threadgroup half xt[32][64];                               // pairs x inputs, scaled
+    simdgroup_float8x8 C[4][2];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) C[i][j] = simdgroup_float8x8(0);
+    // a thread decodes 16 windows of input row tid/2 and stages 16 inputs of
+    // pair tid/4
+    const int wrow = tid / 2, w0 = (tid % 2) * 16;
+    const int xrow = tid / 4, x0 = (tid % 4) * 4;
+    const int at = w0 * BITS - (WBITS - BITS);
+    const int word = b * BITS + (at >> 5);
+    const int sh = at & 31;
+    const int nw = (sh + 15 * BITS + WBITS + 31) >> 5;
+    for (int u = 0; u < IN; u += 64) {
+        threadgroup half2* w = (threadgroup half2*)wt[wrow] + w0;
+        const int row = ROW(u + wrow);
+        if (row >= 0) {
+            const device uint* cp = codes + (size_t)row * WPR;
+            uint c[6];
+            // words before the row's first are 0 (the start state)
+            for (int i = 0; i < 6; ++i)
+                c[i] = (i < nw && word + i >= 0) ? cp[word + i] : 0u;
+            for (int q = 0; q < 16; ++q) {
+                const int o = sh + q * BITS, s = o & 31;
+                const uint v = ((c[o >> 5] >> s)
+                                | ((s + WBITS > 32) ? (c[(o >> 5) + 1] << (32 - s)) : 0u))
+                               & ((1u << WBITS) - 1u);
+                w[q] = half2(cb[ushort(ushort(v) * ushort(HASH)) >> (16 - KBITS)]);
+            }
+        } else {
+            for (int q = 0; q < 16; ++q) w[q] = half2(0.0h);
+        }
+        threadgroup half4* xs = (threadgroup half4*)xt[xrow];
+        for (int q = x0; q < x0 + 4; ++q) {
+            float4 v = float4(0.0f);
+            if (xrow < nrow) {
+                v = float4(half4(((const device vec<T, 4>*)(x + (size_t)(r0 + xrow) * IN + u))[q]));
+                for (int z = 0; z < 4; ++z) {
+                    const int live = (v[z] != 0.0f) ? ROW(u + q * 4 + z) : -1;
+                    v[z] = (live >= 0) ? v[z] * (float)scales[(size_t)live * NS + b * 64 / G] : 0.0f;
+                }
+            }
+            xs[q] = half4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 0; k < 64; k += 8) {
+            simdgroup_half8x8 A, B0, B1;
+            simdgroup_load(B0, &wt[k][sg * 16], 64);
+            simdgroup_load(B1, &wt[k][sg * 16 + 8], 64);
+            for (int i = 0; i < 4; ++i) {
+                simdgroup_load(A, &xt[i * 8][k], 64);
+                simdgroup_multiply_accumulate(C[i][0], A, B0, C[i][0]);
+                simdgroup_multiply_accumulate(C[i][1], A, B1, C[i][1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // a lane holds row fm, columns fn and fn + 1 of each 8x8 (steel's layout)
+    const int fm = ((lane / 4) & 4) + ((lane / 2) % 4);
+    const int fn = (((lane / 4) & 2) * 2) + ((lane % 2) * 2);
+    for (int i = 0; i < 4; ++i) {
+        if (i * 8 + fm >= nrow) continue;
+        for (int j = 0; j < 2; ++j) {
+            thread auto el = C[i][j].thread_elements();
+            device T* yp = y + (size_t)(r0 + i * 8 + fm) * OUT + b * 64 + sg * 16 + j * 8 + fn;
+            yp[0] = static_cast<T>(unit * el[0]);
+            yp[1] = static_cast<T>(unit * el[1]);
+        }
+    }
+"""
+# (pair, expert) pairs a call from which the GEMM is used. M4 Max, 512 experts,
+# Flash's fc2, ms at 640 / 2,560 / 10,240 / 20,480 pairs: GEMM 22 / 35 / 45 / 67
+# whatever the zeros; _SRC_TRELLIS_BY_INPUT 4.5 / 17 / 65 / 128 at 13% nonzero.
+_BY_INPUT_GEMM_MIN_N = 6144
+
 
 class VQSwitchByInput(VQSwitchLinear):
     """VQSwitchLinear for the matrix after a ReLU: trellis codes stored one row
     an INPUT (config `by_input`), so codes / vq_scales are [E, IN, words(OUT)] /
     [E, IN, OUT/group], or [NLIVE, ..] with a row_table [E, IN] (SKIPZERO).
-    One kernel serves decode and prefill (_SRC_TRELLIS_BY_INPUT)."""
+    _SRC_TRELLIS_BY_INPUT skips zero inputs; a long prompt's pairs, many an
+    expert, go through _SRC_TRELLIS_BY_INPUT_GEMM."""
 
     def __init__(self, codes, codebook, vq_scales, group_size=64, pack_bits=0,
                  in_features=None, row_table=None):
@@ -5710,22 +5819,41 @@ class VQSwitchByInput(VQSwitchLinear):
         width, out = self.input_dims, self.output_dims
         n, k = indices.size, self.codebook.shape[0]
         rows = mx.broadcast_to(x, (*indices.shape, 1, width)).reshape(n, width)
-        window = trellis_window(k, self.pack_bits)
-        table = [self["row_table"]] if self.skipzero else []
-        name = (f"vq_fused_trellis_by_input_packed{self.pack_bits}_k{k}"
-                + ("_sz" if table else ""))
-        template = [("T", rows.dtype), ("BITS", self.pack_bits), ("P", _BY_INPUT_GROUPS),
-                    ("BL", _BY_INPUT_BLOCKS), *_trellis_template(k, window)]
-        if table:
+        template = [("T", rows.dtype), ("BITS", self.pack_bits),
+                    *_trellis_template(k, trellis_window(k, self.pack_bits))]
+        weights = [self["codes"], _byte_table(self["codebook"]), self["vq_scales"],
+                   _dims_array(width, out, self.group_size, k)]
+        name = f"packed{self.pack_bits}_k{k}"
+        if self.skipzero:
+            weights.append(self["row_table"])
             template.append(("SZ", 1))
-        (y,) = _get_kernel_spec(name, _SRC_TRELLIS_BY_INPUT, template)(
-            inputs=[rows, indices.flatten().astype(mx.uint32), self["codes"],
-                    _byte_table(self["codebook"]), self["vq_scales"],
-                    _dims_array(width, out, self.group_size, k)] + table,
-            grid=(32, _BY_INPUT_GROUPS, n * out // (64 * _BY_INPUT_BLOCKS)),
-            threadgroup=(32, _BY_INPUT_GROUPS, 1),
-            output_shapes=[(n, out)], output_dtypes=[rows.dtype])
+            name += "_sz"
+        if n >= _BY_INPUT_GEMM_MIN_N:
+            y = self._gemm(rows, indices, sorted_indices, name, template, weights)
+        else:
+            (y,) = _get_kernel_spec(
+                "vq_fused_trellis_by_input_" + name, _SRC_TRELLIS_BY_INPUT,
+                [*template, ("P", _BY_INPUT_GROUPS), ("BL", _BY_INPUT_BLOCKS)])(
+                inputs=[rows, indices.flatten().astype(mx.uint32), *weights],
+                grid=(32, _BY_INPUT_GROUPS, n * out // (64 * _BY_INPUT_BLOCKS)),
+                threadgroup=(32, _BY_INPUT_GROUPS, 1),
+                output_shapes=[(n, out)], output_dtypes=[rows.dtype])
         return y.reshape(*indices.shape, 1, out)
+
+    def _gemm(self, rows, indices, sorted_indices, name, template, weights):
+        """The product of [N, IN] `rows`, by tiles of pairs sorted by expert."""
+        expert, back, out = _idx_np(indices, indices.flatten()), None, self.output_dims
+        if not sorted_indices:
+            order = np.argsort(expert, kind="stable")
+            expert, back = expert[order], np.argsort(order, kind="stable")
+            rows = rows[mx.array(order.astype(np.uint32))]
+        tmeta, ntiles = _expert_tiles(expert, self.num_experts, 32)
+        (y,) = _get_kernel_spec("vq_by_input_gemm_" + name, _SRC_TRELLIS_BY_INPUT_GEMM,
+                                template)(
+            inputs=[rows, tmeta, *weights],
+            grid=(32 * (out // 64), 4 * ntiles, 1), threadgroup=(32, 4, 1),
+            output_shapes=[(len(expert), out)], output_dtypes=[rows.dtype])
+        return y if back is None else y[mx.array(back.astype(np.uint32))]
 
 
 class VQPLEEmbedding(nn.Module):

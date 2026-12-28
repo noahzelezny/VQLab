@@ -10,7 +10,11 @@ same bits, within 3-8% of the Gaussian rate-distortion limit (F254).
 """
 from __future__ import annotations
 
+import math
+from typing import NamedTuple
+
 import mlx.core as mx
+import numpy as np
 
 from vqlab.runtime.vq_switch import (
     TRELLIS_HASH,
@@ -194,3 +198,41 @@ def fit_table(rows: mx.array, k: int, step: int, group: int, iters: int) -> mx.a
         table = on_byte_grid(_centroids(rows, s, at, table.astype(mx.float32)))
         mx.eval(table)
     return table
+
+
+class Fit(NamedTuple):
+    """A coded matrix: what each row stores, its table and scales, the relerr."""
+    steps: np.ndarray       # [R, W/2] uint8
+    table: mx.array         # [K, 2] fp16
+    scales: np.ndarray      # [R, W/group] fp16
+    relerr: float
+
+
+# Weights a table learns from, and its rounds. At K1024, 24 rounds over 3M
+# weights left 0.1-1% less held-out error than 12 (Flash blocks 16, 36, F254).
+SAMPLE, ITERS = 6_000_000, 24
+_WEIGHTS_AT_ONCE = 45_000_000       # read and encoded in one go
+
+
+def fit_matrix(rows: mx.array, k: int, step: int, group: int,
+               dead: np.ndarray | None = None) -> Fit:
+    """Learn a table on a sample of `rows` [R, W] and encode them all. A row
+    that `dead` [R] marks is stored as code 0 at scale 0 and teaches nothing."""
+    r, width = rows.shape
+    alive = np.arange(r) if dead is None else np.flatnonzero(~dead)
+    pick = mx.random.randint(0, len(alive), (max(1, SAMPLE // width),))
+    sample = rows[mx.sort(mx.array(alive)[pick])].astype(mx.float32)
+    table = fit_table(sample, k, step, group, ITERS)
+    steps = np.zeros((r, width // 2), np.uint8)
+    scales = np.zeros((r, width // group), np.float16)
+    num, den, some = 0.0, 0.0, max(1, _WEIGHTS_AT_ONCE // width)
+    for at in np.split(alive, range(some, len(alive), some)):
+        w = rows[mx.array(at)].astype(mx.float32)
+        s = max_abs_scales(w, group)
+        windows = encode(w, s, table, step)
+        off, size = ((decode(windows, s, table, step) - w) ** 2).sum(), (w ** 2).sum()
+        mx.eval(off, size)
+        steps[at], scales[at] = np.array(newest_bits(windows, step)), np.array(s)
+        num, den = num + off.item(), den + size.item()
+    mx.clear_cache()
+    return Fit(steps, table, scales, math.sqrt(num / den))

@@ -128,8 +128,11 @@ def _modules(step, n_exp, units, out, group, dead):
 
 @pytest.mark.parametrize("step", [6, 5, 4])
 @pytest.mark.parametrize("units,out,group", [(1024, 768, 256), (7168, 1536, 512)])
-@pytest.mark.parametrize("tokens", [1, 4, 300])
-def test_by_input_multiplies_the_nonzero_inputs_only(step, units, out, group, tokens):
+@pytest.mark.parametrize("tokens,gemm_from", [(1, 6144), (4, 6144), (300, 6144), (150, 1)])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_by_input_multiplies_the_nonzero_inputs_only(step, units, out, group, tokens,
+                                                     gemm_from, ordered, monkeypatch):
+    monkeypatch.setattr(vq_switch, "_BY_INPUT_GEMM_MIN_N", gemm_from)
     n_exp, rng = 2, np.random.default_rng(2)
     dead = rng.random((n_exp, units)) < 0.3
     weights, whole, compact = _modules(step, n_exp, units, out, group, dead)
@@ -138,11 +141,14 @@ def test_by_input_multiplies_the_nonzero_inputs_only(step, units, out, group, to
     x = rng.standard_normal(shape) * (rng.random(shape) < .2)
     x[:, :, 0][dead[picks]] = 0             # a dead unit's row in fc1 is dead too
     x = x.astype(np.float16)
+    if ordered:                             # as a caller that sorted its pairs by expert
+        x, picks = x[:, :1], np.sort(picks[:, :1], axis=0)
+        x[:, 0, 0][dead[picks[:, 0]]] = 0
     want = np.einsum("tki,tkio->tko", x[:, :, 0].astype(np.float64), weights[picks])
     for module in (whole, compact):
         assert (module.input_dims, module.output_dims, module.num_experts) == (units, out, n_exp)
-        got = np.array(module(mx.array(x), mx.array(picks)))
-        assert got.shape == (tokens, n_exp, 1, out)
+        got = np.array(module(mx.array(x), mx.array(picks), sorted_indices=ordered))
+        assert got.shape == (*picks.shape, 1, out)
         assert np.abs(got[:, :, 0] - want).max() < 2e-3 * np.abs(want).max()
 
 

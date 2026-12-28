@@ -183,11 +183,6 @@ def load_src_expert(run, li, proj):
                                         shard_path=lambda f: _shard_path(run, f))
 
 
-# Weights a trellis table learns from, and its rounds. At K1024, 24 rounds over
-# 3M weights left 0.1-1% less held-out error than 12 (Flash blocks 16, 36, F254).
-_TRELLIS_SAMPLE, _TRELLIS_ITERS = 6_000_000, 24
-
-
 def dead_units(run, li):
     """[experts, units] mask of the hidden units a layer's experts never use: the
     second matrix's column is exactly zero, so the unit's row in the first may be
@@ -212,29 +207,12 @@ def trellis_tensor_codes(run, li, proj, want_shape):
     unit_rows = proj == run.FAM.get("hidden", (None,))[0]
     if proj in run.by_input:
         stack, unit_rows = stack.transpose(0, 2, 1), True
-    n_exp, n_rows, width = stack.shape
+    shape = stack.shape[:2]
     dead = dead_units(run, li) if unit_rows else None
-    alive = np.ones(n_exp * n_rows, bool) if dead is None else ~np.array(dead).reshape(-1)
-    stack, alive = stack.reshape(-1, width), np.flatnonzero(alive)
-    pick = mx.random.randint(0, len(alive), (max(1, _TRELLIS_SAMPLE // width),))
-    pick = mx.sort(mx.array(alive)[pick])
-    table = trellis.fit_table(stack[pick].astype(mx.float32), k, step, run.G, _TRELLIS_ITERS)
-    codes = np.zeros((n_exp * n_rows, width // 2), np.uint8)
-    scales = np.zeros((n_exp * n_rows, width // run.G), np.float16)
-    num, den, some = 0.0, 0.0, max(1, 45_000_000 // width)
-    for at in np.split(alive, range(some, len(alive), some)):
-        rows = stack[mx.array(at)].astype(mx.float32)
-        s = trellis.max_abs_scales(rows, run.G)
-        w = trellis.encode(rows, s, table, step)
-        off = ((trellis.decode(w, s, table, step) - rows) ** 2).sum()
-        size = (rows ** 2).sum()
-        mx.eval(w, s, off, size)
-        codes[at], scales[at] = np.array(trellis.newest_bits(w, step)), np.array(s)
-        num, den = num + off.item(), den + size.item()
-    mx.clear_cache()
-    shape = (n_exp, n_rows)
-    return (mx.array(codes.reshape(*shape, -1)), table, mx.array(scales.reshape(*shape, -1)),
-            math.sqrt(num / den))
+    fit = trellis.fit_matrix(stack.reshape(-1, stack.shape[2]), k, step, run.G,
+                             None if dead is None else np.array(dead).reshape(-1))
+    return (mx.array(fit.steps.reshape(*shape, -1)), fit.table,
+            mx.array(fit.scales.reshape(*shape, -1)), fit.relerr)
 
 
 def vq_tensor_codes(run, li, proj, want_shape):
@@ -732,8 +710,8 @@ def main(argv=None) -> int:
             fitstore.put(dst, _m, args.family, TEACHER,
                          recipe={**RECIPE, "fitter": {**RECIPE["fitter"], "dim": _pd, "k": _pk,
                                                                  **({"trellis_step": _step,
-                                                                     "sample_rows": _TRELLIS_SAMPLE,
-                                                                     "lloyd_iters": _TRELLIS_ITERS}
+                                                                     "sample_rows": trellis.SAMPLE,
+                                                                     "lloyd_iters": trellis.ITERS}
                                                                     if _step else {})}})
         shard_sizes[sh] = dst.stat().st_size
         for k in new:

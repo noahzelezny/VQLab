@@ -18,6 +18,9 @@
   its zero inputs cost nothing at run time, and `--drop-dead-units` zeroes
   hidden units whose second-matrix column is exactly zero (`sz-pack` then drops
   their rows). Both need a trellis geometry.
+- `mtp-head-mistral5`: Mistral 5's draft head with its experts trellis-coded.
+  Flash's goes from 6.5 to 4.1 GB with the same number of drafts accepted (756
+  over 453 steps against 757 over 452, four prompts).
 - `fit-moe --layer-geom` sets the geometry of named layers.
 - Prefill of modules with one scale per 128 or more inputs uses the fused
   kernel: about 3x faster for those modules.

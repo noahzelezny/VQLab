@@ -28,6 +28,7 @@ A new artifact directory with shards, `config.json` (`vq_modules` + `pack_bits`)
 - `mtp_extract.py`: `build mtp-extract`: a model's MTP head from its source checkpoint into one graft file
 - `mtp_graft.py`: `build mtp-graft`: an MTP head in the layout a native qwen4_exp runtime expects
 - `mtp_head_ds4.py`: `build mtp-head-ds4`: DeepSeek-V4-Flash's draft head for a VQ trunk
+- `mtp_head_mistral5.py`: `build mtp-head-mistral5`: Mistral 5's draft head, experts trellis-coded like the trunk's
 - `mtp_pack.py`: `build mtp-pack`: a bf16 MTP graft -> a quantized drafting sidecar
 - `pack.py`: `build pack`: pack an unpacked VQ codes artifact to sub-byte codes
 - `pack_dense.py`: `build pack-dense`: pack a dense VQ artifact's codes (new output dir)
