@@ -141,14 +141,15 @@ def _eval_slabs(src, parts):
         mx.eval(part)             # one slab of experts per eval
 
 
-def carried(src: pathlib.Path, prefixes: tuple) -> dict:
-    """The source's tensors under `prefixes` (family `carry`), by their own
-    names, lazily, read on the CPU stream."""
+def carried(src: pathlib.Path, prefixes: tuple, carried_as=None, config: dict | None = None) -> dict:
+    """The source's tensors under `prefixes` (family `carry`), lazily, read on
+    the CPU stream: by their own names, or as the family's `carried_as` gives them."""
     index = Artifact(src).index
     keys = [k for k in index if k.startswith(prefixes)] if prefixes else []
     with mx.stream(mx.cpu):
         shards = {f: mx.load(str(src / f)) for f in sorted({index[k] for k in keys})}
-        return {k: shards[index[k]][k] for k in keys}
+        out = {k: shards[index[k]][k] for k in keys}
+        return dict(carried_as(k, v, config) for k, v in out.items()) if carried_as else out
 
 
 def main(argv=None) -> int:
@@ -283,7 +284,7 @@ def main(argv=None) -> int:
         leaves = [(k, v) for k, v in leaves
                   if k.removesuffix(".weight") not in PREQ]
     params = {k for k, _ in leaves}
-    extras = carried(SRC, plugin.carry if plugin else ())
+    extras = carried(SRC, plugin.carry, plugin.carried_as, config) if plugin else {}
     leaves += extras.items()
     total = len(leaves)
     index, shard, size, si, t0 = {}, {}, 0, 1, time.time()

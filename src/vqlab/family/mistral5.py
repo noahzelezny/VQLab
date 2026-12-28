@@ -7,6 +7,7 @@ the release as `vqlab teacher-prep` links it.
 """
 from __future__ import annotations
 
+import importlib
 from collections.abc import Iterator
 
 import mlx.core as mx
@@ -42,6 +43,15 @@ def whole_fc2(name: str, w: mx.array, config: dict) -> mx.array:
     parts, out, width = w.shape[0] // count, *w.shape[1:]
     return w.reshape(parts, count, out, width).transpose(1, 2, 0, 3).reshape(
         count, out, parts * width)
+
+
+def tower_tensor(name: str, w: mx.array, config: dict) -> tuple[str, mx.array]:
+    """A tensor of the release's vision tower under the module's name and in
+    its layout, by the architecture's own mapping; any other as it is."""
+    if not name.startswith("vision_encoder."):
+        return name, w
+    weights = importlib.import_module("mlx_lm.models.mistral5.weights")
+    return weights.vision_weight(name, w, config["vision_config"]["num_attention_heads"])
 
 
 def embed(core, ids: mx.array) -> mx.array:
@@ -105,5 +115,6 @@ SPEC = FamilyPlugin(
     keep_fp=("ffn.gate", "w_decay", "w_beta", "indexer.weights_proj"),
     carry=("vision_encoder.", "pre_mm_projector_norm.", "patch_merger.",
            "vision_language_adapter."),
+    carried_as=tower_tensor,
     stored=whole_fc2,
 )

@@ -83,7 +83,7 @@ def test_gemma4_keeps_its_router_projection_full_precision():
 
 def test_mistral5_keeps_its_gates_and_carries_its_tower(tmp_path):
     """The router and the small state gates stay bf16; the tower, which the
-    runtime's sanitize drops, is copied from the release by its own names."""
+    runtime's sanitize drops, is copied from the release."""
     import json
 
     import mlx.core as mx
@@ -107,6 +107,36 @@ def test_mistral5_keeps_its_gates_and_carries_its_tower(tmp_path):
         json.dumps({"weight_map": dict.fromkeys(t, f)}))
     assert set(carried(tmp_path, p.carry)) == set(t) - {"layers.0.attention.wo.weight"}
     assert carried(tmp_path, ()) == {}
+
+
+def test_mistral5_tower_is_stored_as_the_module_names_it(tmp_path):
+    # mlx-vlm skips its renaming for files marked format=mlx, so the maker's
+    # names would reach its strict load ("272 parameters not in model")
+    import json
+
+    import mlx.core as mx
+    from tiny_models import tiny_vendored_factory
+
+    from vqlab.build.stream_convert import carried
+    from vqlab.family import get
+    tiny_vendored_factory("mistral5")               # the architecture, or a skip
+    p, old = get("mistral5"), "vision_encoder.transformer.layers.0."
+    wq = mx.arange(8 * 3).reshape(8, 3)             # 2 heads x 4 rows, each rotated in pairs
+    f = "model-00001-of-00001.safetensors"
+    t = {old + "attention.wq.weight": wq, old + "feed_forward.w3.weight": mx.ones((2, 2)),
+         "vision_encoder.patch_conv.weight": mx.zeros((5, 3, 4, 4)),
+         "patch_merger.merging_layer.weight": mx.zeros((2, 2))}
+    mx.save_safetensors(str(tmp_path / f), t)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(t, f)}))
+    got = carried(tmp_path, p.carry, p.carried_as, {"vision_config": {"num_attention_heads": 2}})
+    new = "vision_tower.vision_model."
+    assert set(got) == {new + "transformer.layers.0.attention.q_proj.weight",
+                        new + "transformer.layers.0.feed_forward.up_proj.weight",
+                        new + "patch_conv.weight", "patch_merger.merging_layer.weight"}
+    assert got[new + "patch_conv.weight"].shape == (5, 4, 4, 3)
+    q = got[new + "transformer.layers.0.attention.q_proj.weight"]
+    assert q[:, 0].tolist() == [wq[i, 0].item() for i in (0, 2, 1, 3, 4, 6, 5, 7)]
 
 
 def test_mistral5_fc2_is_stored_whole():

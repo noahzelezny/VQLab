@@ -75,8 +75,11 @@ class FamilyPlugin:
     keep_fp: tuple = ("mlp.gate",)
     # source-key prefixes the runtime's sanitize drops and an artifact still
     # needs (a tower loaded apart from the trunk): stream-convert copies them
-    # under their own names
     carry: tuple = ()
+    # carried_as(name, array, config) -> (name, array): a carried tensor as the
+    # runtime's module names and lays it out. A loader skips its own renaming
+    # for files marked format=mlx, so an artifact holds the module's names
+    carried_as: Callable | None = None
     # stored(name, array, config) -> the array as an artifact stores it, for a
     # runtime whose sanitize lays a tensor out for its kernel on every load
     stored: Callable | None = None

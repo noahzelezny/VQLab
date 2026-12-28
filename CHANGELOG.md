@@ -7,7 +7,7 @@
   every tool reads; the fitter handles its ungated two-matrix experts, FP4
   sources and separately numbered layers; `stream-convert --struct` writes
   experts that arrive quantized as their scales alone and carries the vision
-  tower. Streamed scorer and layer-leverage probe included; the
+  tower, named as mlx-vlm's module names it. Streamed scorer and layer-leverage probe included; the
   scorer passed rule 5 on Nano. Needs a knurlogic with the architecture.
 - Trellis codes (`fit-moe --layer-geom 'd2k1024s5=...'`, or any geometry
   `d2k<K>s<bits>`): `bits / 2` stored bits a weight, read through a 16-bit
