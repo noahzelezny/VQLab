@@ -31,33 +31,45 @@ Designed to run on a second box while the first grinds its own queue:
 """
 import argparse
 import gc
-import json
 import glob
-import os
+import json
 import math
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
-import re
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import mlx.core as mx
-
+import numpy as np
 
 from vqlab import _layout
-from vqlab.family.registry import FAMILY  # shared registry (family/registry.py)
-from vqlab.fit.recipe import fitter_recipe
-from vqlab.core.source import expert_src  # shared source-layout loader (incl. unfused)
-from vqlab.core.artifacts import codepack  # --pack: the same packing rule as `vqlab pack`
-from vqlab.core.artifacts.artifact import Artifact, read_header
-from vqlab.core.box import memory
 from vqlab import config as _cfg
+from vqlab.core.artifacts import (
+    codepack,  # --pack: the same packing rule as `vqlab pack`
+)
+from vqlab.core.artifacts.artifact import Artifact, read_header, write_index
+from vqlab.core.box import memory
+from vqlab.core.source import expert_src  # shared source-layout loader (incl. unfused)
 from vqlab.core.source import fit_store as fitstore
+from vqlab.family.registry import FAMILY  # shared registry (family/registry.py)
+from vqlab.fit import trellis
+from vqlab.fit.recipe import fitter_recipe
 from vqlab.records import provenance
-from vqlab.core.artifacts.artifact import write_index
+from vqlab.runtime.vq_switch import trellis_window
 from vqlab.util.fs import GIB, read_json, write_json
+
+
+class Geom(NamedTuple):
+    """One module's geometry. `step` > 0 is a trellis code (fit/trellis.py):
+    that many stored bits a subvector, reading a table of K."""
+    d: int
+    k: int
+    step: int = 0
 
 
 @dataclass
@@ -69,21 +81,51 @@ class FitRun:
     SRC: pathlib.Path           # bf16 source dir
     OUT: pathlib.Path
     SHIP: pathlib.Path | None   # --ship-to
-    GEOM: dict                  # proj -> (D, K)
-    TAIL_GEOM: tuple | None
+    GEOM: dict[str, Geom]       # by projection
+    TAIL_GEOM: Geom | None
     TAIL_FROM: int | None
     FAM: dict                   # family registry row
     LAYER_SET: frozenset
     base_cfg: dict
     src_idx: dict
     staged: dict = field(default_factory=dict)   # the one staged source shard
+    layer_geom: dict[int, Geom] = field(default_factory=dict)  # --layer-geom
+    by_input: frozenset = frozenset()                          # --by-input
+    dead: dict = field(default_factory=dict)                   # dead_units, one layer
 
 
 def geom_for(run, li, proj):
-    """(D, K) for this layer+projection — the tail may differ from the body."""
+    """The Geom for this layer+projection: its --layer-geom, else the tail's,
+    else the body's."""
+    if li in run.layer_geom:
+        return run.layer_geom[li]
     if run.TAIL_GEOM is not None and li >= run.TAIL_FROM:
         return run.TAIL_GEOM
     return run.GEOM[proj]
+
+
+def parse_dk(text: str) -> Geom:
+    """'d4k256' -> Geom(4, 256); 'd2k1024s5' -> a trellis, 5 bits a pair."""
+    m = re.fullmatch(r"d(\d+)k(\d+)(?:s(\d+))?", text.strip())
+    if m is None:
+        raise SystemExit(f"geometry {text!r}: want d<dim>k<K>, or d2k<K>s<bits> for a trellis")
+    g = Geom(int(m[1]), int(m[2]), int(m[3] or 0))
+    if g.step and (g.d != 2 or not trellis_window(g.k, g.step)):
+        raise SystemExit(f"geometry {text!r}: a trellis is d2 with a step under log2(K) bits")
+    return g
+
+
+def parse_layer_geom(text: str) -> dict[int, Geom]:
+    """'d4k1024=4,5,8;d4k256=3,7' -> {4: Geom(4, 1024), ..., 7: Geom(4, 256)}. A layer
+    named twice is refused: which geometry it meant is not ours to pick."""
+    out: dict[int, Geom] = {}
+    for part in filter(None, text.split(";")):
+        dk, _, layers = part.partition("=")
+        for li in map(int, layers.split(",")):
+            if li in out:
+                raise SystemExit(f"--layer-geom names layer {li} twice")
+            out[li] = parse_dk(dk)
+    return out
 
 
 def code_dtype(k):
@@ -141,10 +183,66 @@ def load_src_expert(run, li, proj):
                                         shard_path=lambda f: _shard_path(run, f))
 
 
+# Weights a trellis table learns from, and its rounds. At K1024, 24 rounds over
+# 3M weights left 0.1-1% less held-out error than 12 (Flash blocks 16, 36, F254).
+_TRELLIS_SAMPLE, _TRELLIS_ITERS = 6_000_000, 24
+
+
+def dead_units(run, li):
+    """[experts, units] mask of the hidden units a layer's experts never use: the
+    second matrix's column is exactly zero, so the unit's row in the first may be
+    anything. None unless --drop-dead-units."""
+    if not run.args.drop_dead_units:
+        return None
+    if li not in run.dead:
+        run.dead.clear()                     # one layer's mask at a time
+        out = load_src_expert(run, li, run.FAM["hidden"][1])
+        run.dead[li] = mx.abs(out).max(axis=1) == 0
+        mx.eval(run.dead[li])
+    return run.dead[li]
+
+
+def trellis_tensor_codes(run, li, proj, want_shape):
+    """vq_tensor_codes for a trellis geometry: -> (steps uint8, table fp16,
+    scales fp16, relerr). A --by-input projection is coded one row an input, and
+    a dead unit's row gets scale 0 and code 0 (sz-pack drops it)."""
+    _, k, step = geom_for(run, li, proj)
+    stack = load_src_expert(run, li, proj)
+    assert tuple(stack.shape) == tuple(want_shape), (li, proj, stack.shape, want_shape)
+    unit_rows = proj == run.FAM.get("hidden", (None,))[0]
+    if proj in run.by_input:
+        stack, unit_rows = stack.transpose(0, 2, 1), True
+    n_exp, n_rows, width = stack.shape
+    dead = dead_units(run, li) if unit_rows else None
+    alive = np.ones(n_exp * n_rows, bool) if dead is None else ~np.array(dead).reshape(-1)
+    stack, alive = stack.reshape(-1, width), np.flatnonzero(alive)
+    pick = mx.random.randint(0, len(alive), (max(1, _TRELLIS_SAMPLE // width),))
+    pick = mx.sort(mx.array(alive)[pick])
+    table = trellis.fit_table(stack[pick].astype(mx.float32), k, step, run.G, _TRELLIS_ITERS)
+    codes = np.zeros((n_exp * n_rows, width // 2), np.uint8)
+    scales = np.zeros((n_exp * n_rows, width // run.G), np.float16)
+    num, den, some = 0.0, 0.0, max(1, 45_000_000 // width)
+    for at in np.split(alive, range(some, len(alive), some)):
+        rows = stack[mx.array(at)].astype(mx.float32)
+        s = trellis.max_abs_scales(rows, run.G)
+        w = trellis.encode(rows, s, table, step)
+        off = ((trellis.decode(w, s, table, step) - rows) ** 2).sum()
+        size = (rows ** 2).sum()
+        mx.eval(w, s, off, size)
+        codes[at], scales[at] = np.array(trellis.newest_bits(w, step)), np.array(s)
+        num, den = num + off.item(), den + size.item()
+    mx.clear_cache()
+    shape = (n_exp, n_rows)
+    return (mx.array(codes.reshape(*shape, -1)), table, mx.array(scales.reshape(*shape, -1)),
+            math.sqrt(num / den))
+
+
 def vq_tensor_codes(run, li, proj, want_shape):
     """Fit one expert tensor -> (codes, codebook fp16, scales fp16, relerr)."""
     args, G = run.args, run.G
-    D, K = geom_for(run, li, proj)
+    D, K, step = geom_for(run, li, proj)
+    if step:
+        return trellis_tensor_codes(run, li, proj, want_shape)
     T = load_src_expert(run, li, proj)
     assert tuple(T.shape) == tuple(want_shape), (li, proj, T.shape, want_shape)
     n_exp, out_d, in_d = T.shape
@@ -259,6 +357,11 @@ def main(argv=None) -> int:
     ap.add_argument("--stage-dir", default=None)
     ap.add_argument("--ship-to", default=None,
                     help="rsync each finished shard here, then delete local")
+    ap.add_argument("--layer-geom", default="",
+                    help="geometry of named layers, all projections, over --geom and "
+                         "the tail: 'd4k1024=4,5,8;d4k256=3,7' (layer-leverage says "
+                         "which layers earn the bits). 'd2k1024s5' is a trellis: "
+                         "5 stored bits a pair, a table of 1024 (fit/trellis.py)")
     ap.add_argument("--geom", default=None,
                     help="per-projection geometry override, e.g. "
                          "'gate_proj=d4k256,up_proj=d4k256,down_proj=d8k4096' "
@@ -325,6 +428,15 @@ def main(argv=None) -> int:
     ap.add_argument("--pack-unaligned", action="store_true",
                     help="with --pack: also pack NSUB %% 32 != 0 tensors (same "
                          "GPU-pending gate as `vqlab pack --pack-unaligned`)")
+    ap.add_argument("--by-input", default="",
+                    help="projections stored one row an INPUT (trellis geometries only): "
+                         "'fc2'. For the matrix after a ReLU, whose zero inputs then cost "
+                         "nothing (vq_switch.VQSwitchByInput)")
+    ap.add_argument("--drop-dead-units", action="store_true",
+                    help="hidden units whose column in the second matrix is exactly zero "
+                         "get scale 0 in both matrices (lossless; needs the family's "
+                         "'hidden' pair and the second one --by-input). Run `vqlab "
+                         "sz-pack` after the fit to drop their rows")
     args = ap.parse_args(argv)
     if args.pack_unaligned and not args.pack:
         raise SystemExit("--pack-unaligned needs --pack")
@@ -371,6 +483,7 @@ def main(argv=None) -> int:
                               tail_weight_from=args.tail_weight_from),
               "tail_from": args.tail_from, "tail_geom": args.tail_geom,
               "geom": args.geom, "dim": args.dim, "k": args.k,
+              "by_input": args.by_input, "drop_dead_units": args.drop_dead_units,
               "relerr_abort": args.relerr_abort, "max_refit": args.max_refit}
     RECIPE = {"origin": "fit", "tool": "fit-moe", "run_id": os.environ.get("VQLAB_RUN_ID"),
               "commit": provenance.code_state()["commit"], "fitter": METHOD}
@@ -396,20 +509,21 @@ def main(argv=None) -> int:
     FAM = FAMILY[args.family]
 
     # per-projection (D, K); default = the uniform --dim/--k
-    GEOM = {p: (args.dim, args.k) for p in FAM["proj"]}
+    GEOM = {p: Geom(args.dim, args.k) for p in FAM["proj"]}
     if args.geom:
         for part in args.geom.split(","):
             proj, dk = part.split("=")
-            d_s, k_s = dk.lstrip("d").split("k")
             assert proj in GEOM, proj
-            GEOM[proj] = (int(d_s), int(k_s))
+            GEOM[proj] = parse_dk(dk)
 
     # tail override: layers >= TAIL_FROM use TAIL_GEOM for every projection
     TAIL_GEOM, TAIL_FROM = None, args.tail_from
     if args.tail_geom:
         assert TAIL_FROM is not None, "--tail-geom requires --tail-from"
-        _d, _k = args.tail_geom.lstrip("d").split("k")
-        TAIL_GEOM = (int(_d), int(_k))
+        TAIL_GEOM = parse_dk(args.tail_geom)
+    LAYER_GEOM = parse_layer_geom(args.layer_geom)
+    if unfitted := sorted(set(LAYER_GEOM) - LAYER_SET):
+        raise SystemExit(f"--layer-geom names layers outside --vq-layers: {unfitted}")
 
 
     base_idx = Artifact(BASE).index
@@ -428,21 +542,40 @@ def main(argv=None) -> int:
             "(src/vqlab/family/registry.py) AND run docs/ONBOARDING.md's "
             "characterisation pass first. If the family is right, check the "
             "source dir (HF vs mlx layout differ; see family/registry.py comments).")
+    BY_INPUT = frozenset(filter(None, args.by_input.split(",")))
+    if BY_INPUT - set(FAM["proj"]):
+        raise SystemExit(f"--by-input: not a projection of {args.family}: "
+                         f"{sorted(BY_INPUT - set(FAM['proj']))}")
+    if args.drop_dead_units and FAM.get("hidden", (None, None))[1] not in BY_INPUT:
+        raise SystemExit("--drop-dead-units needs a family with a 'hidden' projection pair "
+                         "and its second projection in --by-input")
     run = FitRun(args=args, G=G, SRC=SRC, OUT=OUT, SHIP=SHIP, GEOM=GEOM,
                  TAIL_GEOM=TAIL_GEOM, TAIL_FROM=TAIL_FROM, FAM=FAM,
-                 LAYER_SET=LAYER_SET, base_cfg=base_cfg, src_idx=src_idx)
+                 LAYER_SET=LAYER_SET, base_cfg=base_cfg, src_idx=src_idx,
+                 layer_geom=LAYER_GEOM, by_input=BY_INPUT)
 
 
     # ---- plan -----------------------------------------------------------------
     targets = sorted({n.rsplit(".", 1)[0] for n in base_idx if is_vq_target(run, n)})
+    plain = [m for m in targets if m.rsplit(".", 1)[1] in BY_INPUT
+             and not geom_for(run, layer_of(m), m.rsplit(".", 1)[1]).step]
+    if plain:
+        raise SystemExit(f"--by-input needs a trellis geometry; modules without one: {plain}")
 
 
-    geom_str = ", ".join(f"{p}=d{d}k{k} ({codepack.stored_bpw(d, k, G):.2f} bpw stored)"
-                         for p, (d, k) in GEOM.items())
+    if any(g.step for g in (*GEOM.values(), *LAYER_GEOM.values(), *filter(None, [TAIL_GEOM]))) \
+            and not args.pack:
+        raise SystemExit("a trellis geometry needs --pack (the runtime reads it packed only)")
+
+    def priced(g):
+        return (f"d{g.d}k{g.k}{f's{g.step}' if g.step else ''} "
+                f"({codepack.stored_bpw(g.d, g.k, G, g.step):.2f} bpw stored)")
+
+    geom_str = ", ".join(f"{p}={priced(g)}" for p, g in GEOM.items())
     if TAIL_GEOM is not None:
-        _d, _k = TAIL_GEOM
-        geom_str += (f"  ||  TAIL layers {TAIL_FROM}-{HI}: d{_d}k{_k} "
-                     f"({codepack.stored_bpw(_d, _k, G):.2f} bpw stored)")
+        geom_str += f"  ||  TAIL layers {TAIL_FROM}-{HI}: {priced(TAIL_GEOM)}"
+    if LAYER_GEOM:
+        geom_str += f"  ||  per layer: {args.layer_geom}"
     print(f"base {BASE.name}: {len(targets)} expert tensors -> CODES "
           f"(layers {LO}-{HI})  {geom_str}", flush=True)
     if not targets:
@@ -557,12 +690,14 @@ def main(argv=None) -> int:
                              f"{args.relerr_abort} after {args.max_refit} refits. "
                              f"The fit is unstable for this tensor — do not ship "
                              f"this artifact.")
-                pd, pk = geom_for(run, li, proj)
+                pd, pk, step = geom_for(run, li, proj)
                 pbits = 0
                 if args.pack:
                     # pack HERE, before the shard is written: the uint16 codes
                     # never reach the disk (devlist #13)
-                    codes, pbits = codepack.pack_codes(mod, codes, pk, args.pack_unaligned)
+                    codes, pbits = codepack.pack_codes(
+                        mod, codes, 1 << step if step else pk, args.pack_unaligned,
+                        always=bool(step))
                 new[mod + ".codes"] = codes
                 new[mod + ".codebook"] = cb
                 new[mod + ".vq_scales"] = vsc
@@ -570,6 +705,8 @@ def main(argv=None) -> int:
                                   "in": want[2], "k": pk, "dim": pd, "group": G}
                 if pbits:
                     vq_modules[mod]["pack_bits"] = pbits
+                if proj in run.by_input:
+                    vq_modules[mod]["by_input"] = True
                 errs.append(err)
                 done.add(mod)
                 print(f"    L{li:02d} {proj:10s} relerr {err:.4f}", flush=True)
@@ -591,9 +728,13 @@ def main(argv=None) -> int:
         # File this shard's fits in the fit store BEFORE ship() can move the
         # shard: the fits are the expensive part and must outlive the candidate.
         for _m in sorted(done):
-            _pd, _pk = geom_for(run, layer_of(_m), _m.rsplit(".", 1)[1])
+            _pd, _pk, _step = geom_for(run, layer_of(_m), _m.rsplit(".", 1)[1])
             fitstore.put(dst, _m, args.family, TEACHER,
-                         recipe={**RECIPE, "fitter": {**RECIPE["fitter"], "dim": _pd, "k": _pk}})
+                         recipe={**RECIPE, "fitter": {**RECIPE["fitter"], "dim": _pd, "k": _pk,
+                                                                 **({"trellis_step": _step,
+                                                                     "sample_rows": _TRELLIS_SAMPLE,
+                                                                     "lloyd_iters": _TRELLIS_ITERS}
+                                                                    if _step else {})}})
         shard_sizes[sh] = dst.stat().st_size
         for k in new:
             out_map[k] = sh
@@ -615,14 +756,17 @@ def main(argv=None) -> int:
             # wrong codebook size, silently. (Latent until a tail run resumes;
             # audited tonight's rung's config — it did not fire.)
             li = int(re.search(r"layers\.(\d+)\.", m).group(1))
-            pd, pk = geom_for(run, li, m.rsplit(".", 1)[1])
+            pd, pk, step = geom_for(run, li, m.rsplit(".", 1)[1])
             # the BASE's group (32 for an mxfp4 base), not the VQ group
             vq_modules[m] = {"experts": sc.shape[0], "out": sc.shape[1],
                              "in": sc.shape[2] * q.get("group_size", G),
                              "k": pk, "dim": pd, "group": G}
+            if m.rsplit(".", 1)[1] in run.by_input:
+                vq_modules[m]["by_input"] = True
             if args.pack:
                 # a resumed shard was packed by the same rule when it was written
-                _pb = codepack.pack_bits_for(pk, vq_modules[m]["in"] // pd, args.pack_unaligned)
+                _pb = step or codepack.pack_bits_for(pk, vq_modules[m]["in"] // pd,
+                                                     args.pack_unaligned)
                 if _pb:
                     vq_modules[m]["pack_bits"] = _pb
 

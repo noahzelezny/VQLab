@@ -2789,6 +2789,137 @@ _D8_TG_MAX_K = 1024
 _TG_CAP_BYTES = 32768
 
 
+TRELLIS_HISTORY = 11       # bits a trellis window holds beyond its own step,
+TRELLIS_WINDOW = 16        # while the two fit the 16 bits the hash takes
+TRELLIS_HASH = 40503       # odd 16-bit multiplier, 2^16 / golden ratio
+
+
+def trellis_window(K, pack_bits, D=2):
+    """Window bits of a trellis code, or 0 for a plain code.
+
+    A plain packed code stores log2(K) bits a subvector. A bitshift-trellis
+    code (QTIP, arXiv 2406.11235) stores fewer, `pack_bits`. Field j is read as
+    the window of the row's stream that ends where the field ends and reaches
+    up to TRELLIS_HISTORY bits back (zeros before the row's first); its codebook row
+    is the top log2(K) bits of the 16-bit product window * TRELLIS_HASH. So
+    pack_bits alone is the rate, the history is what makes the code good, and
+    the table stays small enough to read fast. The stored words have the plain
+    packed layout (vq_pack). d2 only: a d8 refinement stage also carries fields
+    under log2(K) bits, over a padded codebook (vq_stage.served_codebook)."""
+    if D != 2 or not 0 < pack_bits < int(K - 1).bit_length():
+        return 0
+    return min(pack_bits + TRELLIS_HISTORY, TRELLIS_WINDOW)
+
+
+# d2 trellis decode: one thread a row, x and the table in DEVICE memory. What
+# limits it is the table lookup, so the table is small (2 KB at K1024) and read
+# as 8-bit entries (_byte_table). A block is 32 windows = BITS words, whose
+# shifts are compile-time constants once unrolled.
+# Pairs that picked the same expert share its lookups two at a time: the first
+# decodes the rows and serves both, the second returns. Four neighbouring tokens
+# pick 0.59-0.62 different experts a pick (Flash, prose and code); at those picks
+# a layer takes 0.89 ms on an M4 Max, 1.16 unshared. Serving up to four at once
+# was no faster (F254).
+_SRC_TRELLIS_BY_OUTPUT = r"""
+    const int OUT = dims[0], IN = dims[1], G = dims[3], N = dims[4], K = dims[5];
+    const int NGRP = IN / G;
+    const int WPR = (IN / 2 + 31) / 32 * BITS;
+    const uint r = thread_position_in_grid.x;
+    const int t = (int)thread_position_in_grid.y;
+    if (r >= (uint)OUT) return;
+    const uint expert = eidx[t];
+    int before = 0;
+    for (int i = 0; i < t; ++i) before += (eidx[i] == expert);
+    if (before % 2) return;
+    int pairs[2] = {t, -1};
+    for (int i = t + 1; i < N && pairs[1] < 0; ++i)
+        if (eidx[i] == expert) pairs[1] = i;
+    const device char2* cb = (const device char2*)codebook;
+    const float unit = *(const device float*)(cb + K);
+#if SZ
+    // SKIPZERO: compact row of this output row, -1 = dead
+    const int live = rowtbl[(size_t)expert * OUT + r];
+    if (live < 0) {
+        y[(size_t)t * OUT + r] = static_cast<T>(0.0f);
+        if (pairs[1] >= 0) y[(size_t)pairs[1] * OUT + r] = static_cast<T>(0.0f);
+        return;
+    }
+    const size_t row = (size_t)live;
+#else
+    const size_t row = (size_t)expert * OUT + r;
+#endif
+    const device half* srow = scales + row * NGRP;
+    // window w of a block starts at bit AT(w) of c[], whose c[0] is the word
+    // before the block (0 for a row's first: the start state)
+    #define AT(w) ((w) * BITS - (WBITS - BITS) + 32)
+    #define WINDOW(w) (((AT(w) & 31) + WBITS > 32 \
+        ? (c[AT(w) >> 5] >> (AT(w) & 31)) | (c[(AT(w) >> 5) + 1] << (32 - (AT(w) & 31))) \
+        : c[AT(w) >> 5] >> (AT(w) & 31)) & ((1u << WBITS) - 1u))
+    #define ENTRY(w) float2(cb[ushort(ushort(WINDOW(w)) * ushort(HASH)) >> (16 - KBITS)])
+    // M pairs at once, M a compile-time constant so every per-pair loop unrolls
+    #define SERVE(M) { \
+        const device vec<T, 4>* x4[M]; \
+        float4 acc[M]; \
+        for (int k = 0; k < M; ++k) { \
+            x4[k] = (const device vec<T, 4>*)(x + (size_t)(pairs[k] / XKREP) * IN); \
+            acc[k] = float4(0.0f); \
+        } \
+        const device uint* cp = codes + row * WPR; \
+        uint c[BITS + 1]; \
+        c[0] = 0; \
+        int j = 0; \
+        for (int g = 0; g < NGRP; ++g) { \
+            float4 ga[M]; \
+            for (int k = 0; k < M; ++k) ga[k] = float4(0.0f); \
+            for (int b = 0; b < G / 64; ++b) { \
+                for (int i = 0; i < BITS; ++i) c[i + 1] = cp[i]; \
+                for (int q = 0; q < 16; ++q) { \
+                    const float4 v = float4(ENTRY(2 * q), ENTRY(2 * q + 1)); \
+                    for (int k = 0; k < M; ++k) \
+                        ga[k] = fma(v, float4(half4(x4[k][j + q])), ga[k]); \
+                } \
+                c[0] = c[BITS]; \
+                cp += BITS; \
+                j += 16; \
+            } \
+            for (int k = 0; k < M; ++k) \
+                acc[k] = fma(float4((float)srow[g]), ga[k], acc[k]); \
+        } \
+        for (int k = 0; k < M; ++k) \
+            y[(size_t)pairs[k] * OUT + r] = static_cast<T>( \
+                unit * (acc[k].x + acc[k].y + acc[k].z + acc[k].w)); \
+    }
+    if (pairs[1] < 0) SERVE(1)
+    else SERVE(2)
+"""
+_TRELLIS_ROWS_TG = 32    # threads (rows) a threadgroup: beats 64 and 128 on wide rows
+
+
+
+def _trellis_template(K, window):
+    return [("WBITS", window), ("KBITS", int(K - 1).bit_length()), ("HASH", TRELLIS_HASH)]
+
+
+_BYTE_TABLES: "dict[int, tuple]" = {}
+
+
+def _byte_table(codebook):
+    """A trellis table as signed bytes with its unit (fp32) in the last four:
+    entry = byte * unit. Rounding adds under 0.1% to the relerr. Kept per
+    codebook array; the entry holds the array, so its id stays valid."""
+    hit = _BYTE_TABLES.get(id(codebook))
+    if hit is None:
+        cb = codebook.astype(mx.float32)
+        unit = mx.maximum(mx.abs(cb).max(), 1e-20) / 127
+        table = mx.concatenate([mx.round(cb / unit).astype(mx.int8).reshape(-1),
+                                mx.view(unit.reshape(1), mx.int8)])
+        mx.eval(table)
+        if len(_BYTE_TABLES) >= 1024:      # tables that were replaced, not a model's
+            _BYTE_TABLES.clear()
+        hit = _BYTE_TABLES[id(codebook)] = (codebook, table)
+    return hit[1]
+
+
 def _d4_tg_fits(K, NSUB):
     """True if the d4 threadgroup codebook+x cache fits Metal's cap."""
     return (K + NSUB) * 8 <= _TG_CAP_BYTES
@@ -2921,8 +3052,9 @@ def _fused(x, eidx, codes, codebook, scales, pack_bits=0, simd=None,
     # xkrep (VQ_DECODE_XKREP arm): x is the [T, IN] TOKEN matrix, not the
     # [N, IN] pair matrix, and pair row t reads token row t // xkrep. See
     # _xkrep_src. None = historical contract (x already has N rows).
-    if xkrep is not None and codebook.shape[1] == 2 and not _d2_tg_fits(
-            codebook.shape[0], x.shape[1] // 2):
+    trellis = trellis_window(codebook.shape[0], pack_bits, codebook.shape[1])
+    if xkrep is not None and codebook.shape[1] == 2 and not trellis \
+            and not _d2_tg_fits(codebook.shape[0], x.shape[1] // 2):
         x = mx.repeat(x, xkrep, axis=0)
         xkrep = None
     # d2 threadgroup-capacity fallback. Mirrors the d4 _d4_tg_fits routing,
@@ -2932,8 +3064,8 @@ def _fused(x, eidx, codes, codebook, scales, pack_bits=0, simd=None,
     # capacity-independent at any K. Without this an oversized d2 artifact
     # fails at kernel LOAD (E134), which no try/except downstream can catch
     # into a useful answer. Latent today: max shipped d2 K is 2048.
-    if codebook.shape[1] == 2 and not _d2_tg_fits(codebook.shape[0],
-                                                  x.shape[1] // 2):
+    if codebook.shape[1] == 2 and not trellis \
+            and not _d2_tg_fits(codebook.shape[0], x.shape[1] // 2):
         if rowtbl is not None:
             raise NotImplementedError("SKIPZERO: d2 has no fused kernel")
         return _fused_decode_fallback(x, eidx, codes, codebook, scales,
@@ -2944,6 +3076,7 @@ def _fused(x, eidx, codes, codebook, scales, pack_bits=0, simd=None,
            _D4_WALK, _D4_DEVCB_WALK, _D2_WALK, _D8_WALK, _FUSED_WIDE,
            _DIAG_WALK,
            None if rowtbl is None else rowtbl.shape, xkrep)
+    table = _byte_table(codebook) if trellis else codebook
     plan = _KERNELS.get(key)
     if plan is not None:
         view_u32, kern, name, src, template, grid, threadgroup, dims, N, OUT \
@@ -2952,21 +3085,22 @@ def _fused(x, eidx, codes, codebook, scales, pack_bits=0, simd=None,
             codes = mx.view(codes, dtype=mx.uint32)
         _sz = [] if rowtbl is None else [rowtbl]
         if kern is not None:
-            (y,) = kern(inputs=[x, eidx, codes, codebook, scales, dims] + _sz,
+            (y,) = kern(inputs=[x, eidx, codes, table, scales, dims] + _sz,
                         grid=grid, threadgroup=threadgroup,
                         output_shapes=[(N, OUT)], output_dtypes=[x.dtype])
         else:
             (y,) = _get_kernel(name, src)(
-                inputs=[x, eidx, codes, codebook, scales, dims] + _sz,
+                inputs=[x, eidx, codes, table, scales, dims] + _sz,
                 template=list(template), grid=grid, threadgroup=threadgroup,
                 output_shapes=[(N, OUT)], output_dtypes=[x.dtype])
         return y
     return _fused_resolve(key, x, eidx, codes, codebook, scales, pack_bits,
-                          simd, d2_u32, xkrep, rowtbl)
+                          simd, d2_u32, xkrep, rowtbl, table)
 
 
 def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
-                   simd=None, d2_u32=None, xkrep=None, rowtbl=None):
+                   simd=None, d2_u32=None, xkrep=None, rowtbl=None, table=None):
+    # table: what the kernel binds as its codebook when that is not `codebook`
     _view_u32 = False
     # U8-VIEW DISPATCH (E77/E90, 2026-08-20). Unpacked uint8 d4 rows are
     # byte-for-byte the pack_bits=8 word layout (little-endian; verified
@@ -2994,6 +3128,8 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
     if _d2_view:
         codes = mx.view(codes, dtype=mx.uint32)
         _view_u32 = True
+    if table is None:
+        table = codebook
     N, IN = x.shape
     if xkrep is not None:
         N = N * xkrep
@@ -3021,7 +3157,16 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
         # Explicit per-D dispatch, same rule as unpacked: a packed kernel for
         # one D reads wrong memory at another D (the d4 kernel at d=2 returns
         # NaN), so anything unimplemented must raise, never fall through.
-        if D == 4:
+        window = trellis_window(K, pack_bits, D)
+        if window:
+            if G % 64 or (rowtbl is not None and not _SPEC_KERNELS):
+                raise NotImplementedError(
+                    f"trellis decode: groups of 64, SKIPZERO with VQ_SPEC_KERNELS=1; "
+                    f"got step={pack_bits} G={G}")
+            tgx = _TRELLIS_ROWS_TG
+            name = f"vq_fused_trellis_packed{pack_bits}_d2_k{K}_xk{xkrep or 1}"
+            src = _SRC_TRELLIS_BY_OUTPUT
+        elif D == 4:
             # E134: fall back to the device-memory codebook when the
             # threadgroup cache would exceed the cap. Bit-identical, and the
             # only thing that changes is where cb is read from.
@@ -3113,7 +3258,7 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
             # device-codebook WALK and SIMD_DEVX_SS. Everything else REFUSES
             # -- a kernel that ignored the row table would read compact rows
             # at full offsets.
-            if not (_SPEC_KERNELS and name.endswith(
+            if not window and not (_SPEC_KERNELS and name.endswith(
                     ("_d4_walk", "_d2_walk", "_d8_walk", "_d8_simd_devx_ss"))):
                 raise NotImplementedError(
                     f"SKIPZERO decode: only the d4 WALK (threadgroup codebook), "
@@ -3126,7 +3271,10 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
                 f"packed codes are {codes.shape[-1]} words/row, expected "
                 f"{(NSUB + 31) // 32 * pack_bits} for IN={IN}, d={D}, "
                 f"bits={pack_bits}")
-        if simd_rows is not None:
+        if window:
+            template = [("T", x.dtype), ("BITS", pack_bits), ("XKREP", int(xkrep or 1)),
+                        *_trellis_template(K, window)]
+        elif simd_rows is not None:
             tile = 32 * (G // 8) * 2 if D == 8 else 32 * (G // 4)
             template = [("T", x.dtype), ("MAX_TILE", tile),
                         ("BITS", pack_bits)]
@@ -3212,7 +3360,7 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
         name = f"{name}_w{wide}x{xs_rows}k{xk}"
         template = list(template) + [("WIDE", wide), ("XS_ROWS", xs_rows),
                                      ("XKREP", xk)]
-    elif xkrep is not None:
+    elif xkrep is not None and src is not _SRC_TRELLIS_BY_OUTPUT:   # it reads XKREP itself
         src = _xkrep_src(src)
         name = name + "_xk"
         template = list(template) + [("XKREP", int(xkrep))]
@@ -3231,7 +3379,7 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
     _sz = [] if rowtbl is None else [rowtbl]
     if kern is not None:
         (y,) = kern(
-            inputs=[x, eidx, codes, codebook, scales, dims] + _sz,
+            inputs=[x, eidx, codes, table, scales, dims] + _sz,
             grid=grid,
             threadgroup=threadgroup,
             output_shapes=[(N, OUT)],
@@ -3239,7 +3387,7 @@ def _fused_resolve(_plan_key, x, eidx, codes, codebook, scales, pack_bits=0,
         )
         return y
     (y,) = _get_kernel(name, src)(
-        inputs=[x, eidx, codes, codebook, scales, dims] + _sz,
+        inputs=[x, eidx, codes, table, scales, dims] + _sz,
         template=template,
         grid=grid,
         threadgroup=threadgroup,
@@ -3700,6 +3848,19 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
     const int G     = GROUP;
     const int SPG   = G / D_BAKE;
     const int NSUB  = IN / D_BAKE;
+    // One stored scale covers SDIV 64-input tiles (vq_modules group = 64 *
+    // SDIV): NS is a row's scale count, tile g reads scale g / SDIV. At 1 it
+    // is the original one scale per tile.
+#ifndef SDIV
+  #define SDIV 1
+#endif
+    const int NS    = NGRP / SDIV;
+    // Code width READ (WBITS) vs code step STORED (BITS). Equal for a plain
+    // packed code. A trellis code (see trellis_window) reads a WBITS window
+    // that ENDS where field j ends, so it overlaps the fields before it.
+#ifndef WBITS
+  #define WBITS BITS
+#endif
 #if BITS == 0
     // UNPACKED codes (uint8/uint16): one CT element per code. The packed
     // row stride ((NSUB+31)/32*BITS) DEGENERATES TO 0 at BITS==0, so every
@@ -3821,7 +3982,7 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
     #define VQ_FETCH(j) VQ_CODE(wrow_codes, j)
 #endif
     const device half* srow_base = scales
-        + (size_t)e * OUT * NGRP + (size_t)(o0 + wr) * NGRP;
+        + (size_t)e * OUT * NS + (size_t)(o0 + wr) * NS;
 #endif
     const int xr = (int)tid / 4;
 
@@ -3866,7 +4027,7 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
   #else
         const device uint* wrow_codes = codes + (size_t)max(sz_l, 0) * WPR;
   #endif
-        const device half* srow_w = scales + (size_t)max(sz_l, 0) * NGRP;
+        const device half* srow_w = scales + (size_t)max(sz_l, 0) * NS;
         #define SZ_LIVE (sz_l >= 0)
 #else
 #if BITS == 0
@@ -3874,7 +4035,7 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
 #else
         const device uint* wrow_codes = wrow_base + (size_t)ob * 32 * WPR;
 #endif
-        const device half* srow_w = srow_base + (size_t)ob * 32 * NGRP;
+        const device half* srow_w = srow_base + (size_t)ob * 32 * NS;
         #define SZ_LIVE (oo + wr < OUT)
 #endif
         if (SZ_LIVE) {
@@ -3897,7 +4058,7 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
             // in fp32 to the group's fp32 mma result in phase 3.
             const float s = 1.0f;
 #else
-            const float s = (float)srow_w[g];
+            const float s = (float)srow_w[g / SDIV];
 #endif
 #if CVEC && BITS > 0 && !PIPE
             // R2-6 (2026-10-07): this thread's SPG/4 codes are CONTIGUOUS
@@ -3907,21 +4068,28 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
             // code. Same integer per code -- bit-exact by construction.
             uint cv[SPG / 4];
             {
-                const int jj   = j0 + q0;
-                const int boff = (jj & 31) * BITS;
-                const int w0   = (jj >> 5) * BITS + (boff >> 5);
-                const int sh   = boff & 31;
-                const int nw   = (sh + (SPG / 4) * BITS + 31) >> 5;
+                const int b0   = (j0 + q0) * BITS - (WBITS - BITS);
+                const int w0   = b0 >> 5;
+                const int sh   = b0 & 31;
+                const int nw   = (sh + (SPG / 4 - 1) * BITS + WBITS + 31) >> 5;
                 uint wv[6];
                 for (int i = 0; i < 6; ++i)
+  #if WBITS > BITS
+                    // bits before the row's first are 0 (the start state)
+                    wv[i] = (i < nw && w0 + i >= 0) ? wrow_codes[w0 + i] : 0u;
+  #else
                     wv[i] = (i < nw) ? wrow_codes[w0 + i] : 0u;
+  #endif
                 for (int i = 0; i < SPG / 4; ++i) {
                     const int o  = sh + i * BITS;
                     const int wi = o >> 5;
                     const int sb = o & 31;
                     cv[i] = ((wv[wi] >> sb)
-                             | ((sb + BITS > 32) ? (wv[wi + 1] << (32 - sb)) : 0u))
-                            & VQ_MASK;
+                             | ((sb + WBITS > 32) ? (wv[wi + 1] << (32 - sb)) : 0u))
+                            & ((1u << WBITS) - 1u);
+  #if WBITS > BITS
+                    cv[i] = uint(ushort(ushort(cv[i]) * ushort(HASH)) >> (16 - KBITS));
+  #endif
                 }
             }
 #endif
@@ -4021,7 +4189,7 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
 #if PIPE
         // issue g+1's independent loads NOW -- they overlap the mma below
         if (g + 1 < NGRP && SZ_LIVE) {
-            pfs[ob] = (float)srow_w[g + 1];
+            pfs[ob] = (float)srow_w[(g + 1) / SDIV];
             const int j1 = (g + 1) * SPG;
             for (int q = q0; q < q0 + SPG / 4; ++q)
                 pfc[ob][q - q0] = VQ_FETCH(j1 + q);
@@ -4179,12 +4347,12 @@ _SRC_GEMMSEG2 = _PACK_FETCH + r"""
             // compact row; a dead row's scale is the expanded form's +0.
             const int lr0 = (oc < OUT) ? rowtbl[(size_t)e * OUT + oc] : -1;
             const int lr1 = (oc + 1 < OUT) ? rowtbl[(size_t)e * OUT + oc + 1] : -1;
-            const float s0 = (lr0 >= 0) ? (float)scales[(size_t)lr0 * NGRP + g] : 0.0f;
-            const float s1 = (lr1 >= 0) ? (float)scales[(size_t)lr1 * NGRP + g] : 0.0f;
+            const float s0 = (lr0 >= 0) ? (float)scales[(size_t)lr0 * NS + g / SDIV] : 0.0f;
+            const float s1 = (lr1 >= 0) ? (float)scales[(size_t)lr1 * NS + g / SDIV] : 0.0f;
   #else
-            const device half* sp = scales + ((size_t)e * OUT + oc) * NGRP + g;
+            const device half* sp = scales + ((size_t)e * OUT + oc) * NS + g / SDIV;
             const float s0 = (oc < OUT) ? (float)sp[0] : 0.0f;
-            const float s1 = (oc + 1 < OUT) ? (float)sp[NGRP] : 0.0f;
+            const float s1 = (oc + 1 < OUT) ? (float)sp[NS] : 0.0f;
   #endif
   #define VQ_ACC(CK, TK) { thread auto& ce = (CK).thread_elements(); \
             thread auto te = (TK).thread_elements(); \
@@ -4495,8 +4663,12 @@ def gemmseg_fits(D, K, G, pack_bits, IN):
     # geometry. What still MUST divide is SPG/4 (below) — that one is a real
     # thread-assignment constraint, not conservatism.
     if not (_FUSED_GEMM and D in (2, 4, 8) and 0 <= pack_bits <= 16
-            and G == 64 and IN % G == 0
-            and (G // D) % 4 == 0):   # SPG/4 codes per thread must divide
+            and G % 64 == 0 and IN % G == 0):
+        return False
+    # The kernel's tile is 64 inputs whatever G is (so SPG/4 codes a thread
+    # always divide). A wider group is several tiles reading one scale (SDIV),
+    # a #define only the v2 source takes, and only specialized.
+    if G != 64 and not (_FUSED_GEMM_V2 and _SPEC_KERNELS):
         return False
     # E134 budget, exact: cb K*2*D B + wtT 4096 + xt 4096 + ybuf 4096.
     # Over the cap the codebook moves to DEVICE memory (CB_DEV arm) —
@@ -4677,6 +4849,15 @@ def _gemmseg_prefill(xsrc, src_rows, idx_sorted_np, codes, codebook, scales,
                 raise NotImplementedError(
                     "SKIPZERO prefill: gemmseg2 d2/d4/d8 with VQ_SPEC_KERNELS=1 only")
             name += "_sz"
+        sdiv = IN // 64 // int(scales.shape[-1])    # tiles reading one stored scale
+        if sdiv != 1:
+            name += f"_sd{sdiv}"
+        window = trellis_window(K, pack_bits, D)
+        if window:
+            if not cvec or not _SPEC_KERNELS:
+                raise NotImplementedError(
+                    "trellis prefill: VQ_GEMMSEG_CVEC=1, VQ_SPEC_KERNELS=1")
+            name += f"_tr{window}k{K}"
         template = [("BITS", pack_bits), ("GROUP", 64),
                     ("MAX_K", 1 if cb_dev else K), ("D_BAKE", D),
                     ("CB_DEV", 1 if cb_dev else 0), ("RTILE", rtile),
@@ -4691,6 +4872,10 @@ def _gemmseg_prefill(xsrc, src_rows, idx_sorted_np, codes, codebook, scales,
             template.append(("CT", codes.dtype))
         if rowtbl is not None:
             template.append(("SZ", 1))
+        if sdiv != 1:
+            template.append(("SDIV", sdiv))
+        if window:
+            template += _trellis_template(K, window)
     else:
         if rowtbl is not None:
             raise NotImplementedError("SKIPZERO prefill: gemmseg v1 has no switch")
@@ -4754,6 +4939,9 @@ def _decode_chunk(codes, codebook, scales, eidx_chunk, pack_bits=0,
     # template-free kernel. Measured 7.9 -> 2.4 us/call host issue (3.29x),
     # bit-identical output (asserted on real tensors); ~0.8 ms/token at the
     # 144-dispatch rate. VQ_SPEC_KERNELS=0 restores the template path.
+    if trellis_window(codebook.shape[0], pack_bits, D):
+        raise NotImplementedError("trellis codes have no weight-decode kernel: "
+                                  "prefill needs the fused gemmseg2 path")
     dims = _dims_array(OUT, IN, D, G, NE)
     vec = _DECODE_VEC and D % 2 == 0 and G % 2 == 0
     if pack_bits:
@@ -5237,10 +5425,10 @@ class VQSwitchLinear(nn.Module):
     def from_weights(cls, codes, codebook, vq_scales):
         if codes.dtype == mx.uint32:
             # packed codes (vq_pack.py). Geometry is fully derivable from the
-            # tensors: the packer stores ceil(log2(K))-bit fields (K is a
-            # power of two by construction), and rows are NSUB/32*BITS words.
-            k, d = codebook.shape
-            bits = int(k - 1).bit_length()
+            # tensors: a row is ceil(NSUB/32)*BITS words. BITS is log2(K), or
+            # less for a trellis code (trellis_window).
+            nsub = vq_scales.shape[-1] * 64 // codebook.shape[1]
+            bits = codes.shape[-1] // ((nsub + 31) // 32)
             # WPR -> NSUB is lossy for padded-tail packs; the scales axis
             # (IN/group, default group 64) carries the true input width.
             return cls(codes, codebook, vq_scales,
@@ -5421,6 +5609,123 @@ class VQSwitchLinear(nn.Module):
                              self["codes"], self["codebook"], self["vq_scales"],
                              pack_bits=pb, in_features=IN)
         return y.astype(in_dtype).reshape(*indices.shape, 1, OUT)
+
+
+# y = sum over the NONZERO inputs j of x_j * W[j, :], W a trellis code with one
+# row an INPUT. After a ReLU most inputs are zero (Mistral 5 Flash fc2: 86-88%
+# on prose and code) and a zero input costs no table lookup and no code read,
+# which a by-output row cannot offer: its 64-weight blocks are all touched.
+# A threadgroup serves one pair and BL blocks of 64 outputs; its P simdgroups
+# split the inputs, 32 at a time, and their partial sums are added at the end.
+# P=16, BL=4: M3 Ultra, ms a layer at real activations and picks (F254), late
+# layers 0.061 / 0.135 for 1 / 4 tokens against 0.122 / 0.313 by output.
+_SRC_TRELLIS_BY_INPUT = r"""
+    const int IN = dims[0], OUT = dims[1], G = dims[2], K = dims[3];
+    const int NS = OUT / G, NTG = OUT / (64 * BL);
+    const int WPR = (OUT / 2 + 31) / 32 * BITS;
+    const uint lane = thread_index_in_simdgroup;
+    const int p = thread_position_in_threadgroup.y;
+    const int t = thread_position_in_grid.z / NTG;
+    const int b = (thread_position_in_grid.z % NTG) * BL;      // first block
+    const size_t e0 = (size_t)eidx[t] * IN;
+    const device T* xrow = x + (size_t)t * IN;
+    const device char2* cb = (const device char2*)codebook;
+    const float unit = *(const device float*)(cb + K);
+    // this lane's window of every block: a fixed word offset and shift
+    const int at = (int)lane * BITS - (WBITS - BITS);
+    const int word = b * BITS + (at >> 5);
+    const uint sh = at & 31;
+    const int next = (sh + WBITS > 32) ? 1 : 0;
+    threadgroup float2 part[P][BL][32];
+    float2 acc[BL];
+    for (int l = 0; l < BL; ++l) acc[l] = float2(0.0f);
+    for (int i = p * 32; i < IN; i += P * 32) {
+        const float xv = (float)(half)xrow[i + lane];
+        uint live = simd_or(xv != 0.0f ? (1u << lane) : 0u);
+        while (live) {
+            const uint k = ctz(live);
+            live &= live - 1;
+            const float xj = simd_shuffle(xv, (ushort)k);
+#if SZ
+            const int row = rowtbl[e0 + i + k];
+            if (row < 0) continue;                             // a dead input
+#else
+            const size_t row = e0 + i + k;
+#endif
+            const device uint* cp = codes + (size_t)row * WPR + word;
+            const device half* srow = scales + (size_t)row * NS;
+            float2 v[BL];
+            for (int l = 0; l < BL; ++l) {
+                // words before the row's first are 0 (the start state)
+                const uint lo = (word + l * BITS < 0) ? 0u : cp[l * BITS];
+                const uint hi = cp[l * BITS + next];
+                const uint w = ((lo >> sh) | ((hi << 1) << (31u - sh))) & ((1u << WBITS) - 1u);
+                v[l] = float2(cb[ushort(ushort(w) * ushort(HASH)) >> (16 - KBITS)]);
+            }
+            for (int l = 0; l < BL; ++l)
+                acc[l] = fma(v[l], float2(xj * (float)srow[(b + l) * 64 / G]), acc[l]);
+        }
+    }
+    for (int l = 0; l < BL; ++l) part[p][l][lane] = acc[l];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p >= BL) return;                                       // simdgroup p sums block p
+    float2 sum = float2(0.0f);
+    for (int q = 0; q < P; ++q) sum += part[q][p][lane];
+    const size_t o = (size_t)t * OUT + (b + p) * 64 + lane * 2;
+    y[o] = static_cast<T>(unit * sum.x);
+    y[o + 1] = static_cast<T>(unit * sum.y);
+"""
+_BY_INPUT_GROUPS, _BY_INPUT_BLOCKS = 16, 4
+
+
+class VQSwitchByInput(VQSwitchLinear):
+    """VQSwitchLinear for the matrix after a ReLU: trellis codes stored one row
+    an INPUT (config `by_input`), so codes / vq_scales are [E, IN, words(OUT)] /
+    [E, IN, OUT/group], or [NLIVE, ..] with a row_table [E, IN] (SKIPZERO).
+    One kernel serves decode and prefill (_SRC_TRELLIS_BY_INPUT)."""
+
+    def __init__(self, codes, codebook, vq_scales, group_size=64, pack_bits=0,
+                 in_features=None, row_table=None):
+        super().__init__(codes, codebook, vq_scales, group_size=group_size,
+                         pack_bits=pack_bits, in_features=in_features,
+                         row_table=row_table)
+        k, d = codebook.shape
+        out = vq_scales.shape[-1] * group_size
+        if (not trellis_window(k, pack_bits, d) or group_size % 64
+                or out % (64 * _BY_INPUT_BLOCKS) or not _SPEC_KERNELS):
+            raise NotImplementedError(
+                f"by-input codes: a d2 trellis, groups of 64, outputs a multiple of "
+                f"{64 * _BY_INPUT_BLOCKS}, VQ_SPEC_KERNELS=1; got d={d} K={k} "
+                f"step={pack_bits} group={group_size} out={out}")
+
+    @property
+    def input_dims(self):
+        return (self.row_table if self.skipzero else self.codes).shape[1]
+
+    @property
+    def output_dims(self):
+        return self.vq_scales.shape[-1] * self.group_size
+
+    def __call__(self, x, indices, sorted_indices=False):
+        width, out = self.input_dims, self.output_dims
+        n, k = indices.size, self.codebook.shape[0]
+        rows = mx.broadcast_to(x, (*indices.shape, 1, width)).reshape(n, width)
+        window = trellis_window(k, self.pack_bits)
+        table = [self["row_table"]] if self.skipzero else []
+        name = (f"vq_fused_trellis_by_input_packed{self.pack_bits}_k{k}"
+                + ("_sz" if table else ""))
+        template = [("T", rows.dtype), ("BITS", self.pack_bits), ("P", _BY_INPUT_GROUPS),
+                    ("BL", _BY_INPUT_BLOCKS), *_trellis_template(k, window)]
+        if table:
+            template.append(("SZ", 1))
+        (y,) = _get_kernel_spec(name, _SRC_TRELLIS_BY_INPUT, template)(
+            inputs=[rows, indices.flatten().astype(mx.uint32), self["codes"],
+                    _byte_table(self["codebook"]), self["vq_scales"],
+                    _dims_array(width, out, self.group_size, k)] + table,
+            grid=(32, _BY_INPUT_GROUPS, n * out // (64 * _BY_INPUT_BLOCKS)),
+            threadgroup=(32, _BY_INPUT_GROUPS, 1),
+            output_shapes=[(n, out)], output_dtypes=[rows.dtype])
+        return y.reshape(*indices.shape, 1, out)
 
 
 class VQPLEEmbedding(nn.Module):

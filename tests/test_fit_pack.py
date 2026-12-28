@@ -141,7 +141,23 @@ def test_mistral5_two_matrix_expert_fits_by_block(tmp_path):
          "--geom", "fc1=d4k512,fc2=d8k256", "--iters", "2", "--sample", "1000",
          "--family", "mistral5", "--relerr-abort", "1.0", "--out", tmp_path / "fit",
          env=_env(tmp_path))
+    # --layer-geom outranks --geom for the layers it names
+    _run(find("fit_moe.py"), "--base", base, "--src", teacher, "--vq-layers", "1",
+         "--geom", "fc1=d4k512,fc2=d8k256", "--layer-geom", "d8k16=1", "--iters", "2",
+         "--sample", "1000", "--family", "mistral5", "--relerr-abort", "1.0",
+         "--out", tmp_path / "by-layer", env=_env(tmp_path))
+    named = json.loads((tmp_path / "by-layer" / "config.json").read_text())["vq_modules"]
+    assert {(v["dim"], v["k"]) for v in named.values()} == {(8, 16)}
     got = json.loads((tmp_path / "fit" / "config.json").read_text())["vq_modules"]
     assert {m: {f: v[f] for f in want[m]} for m, v in got.items()} == want
     assert {m.rsplit(".", 1)[1]: (v["dim"], v["k"]) for m, v in got.items()} == {
         "fc1": (4, 512), "fc2": (8, 256)}
+
+
+def test_layer_geom_refuses_a_layer_named_twice():
+    from vqlab.fit.fit_moe import parse_layer_geom
+    assert parse_layer_geom("d4k1024=4,5;d2k1024s5=3") == {
+        4: (4, 1024, 0), 5: (4, 1024, 0), 3: (2, 1024, 5)}
+    assert parse_layer_geom("") == {}
+    with pytest.raises(SystemExit, match="layer 4 twice"):
+        parse_layer_geom("d4k1024=4;d4k256=4")

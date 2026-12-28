@@ -267,7 +267,7 @@ def code_usage(rec, max_experts=None):
             blk = np.frombuffer(f.read(per), dtype=dt).reshape(1, OUT, W)
             if rec.get("pack_bits"):
                 from vqlab.runtime import vq_pack
-                blk = vq_pack.unpack(blk, rec["IN"] // rec["d"], rec["pack_bits"])
+                blk = vq_pack.table_indices(blk, rec["IN"] // rec["d"], rec["pack_bits"], K)
             counts += np.bincount(blk.ravel(), minlength=K)[:K]
     n = int(counts.sum())
     pr = counts[counts > 0] / n

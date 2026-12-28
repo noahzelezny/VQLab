@@ -80,7 +80,7 @@ from vqlab.core.artifacts.artifact import (
     write_index,
     write_rewritten,
 )
-from vqlab.core.artifacts.codepack import pack_codes
+from vqlab.core.artifacts.codepack import pack_codes, refuse_trellis
 from vqlab.core.source.topk_cache import save_safetensors_atomic
 from vqlab.fit import refine, reselect
 from vqlab.records import provenance
@@ -180,6 +180,7 @@ class ModuleData:
 
     def __init__(self, aix: reselect.TensorIndex, tix: reselect.TensorIndex, tcfg: dict,
                  name: str, geo: dict) -> None:
+        refuse_trellis(name, geo, "fit refine")
         self.name, self.group = name, int(geo.get("group", 64))
         E, OUT, IN = int(geo.get("experts") or 1), int(geo["out"]), int(geo["in"])
         self.inp = IN

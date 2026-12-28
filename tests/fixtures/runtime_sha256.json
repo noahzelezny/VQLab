@@ -1,7 +1,7 @@
 {
  "_doc": "sha256 of every shipped runtime file (tests/test_runtime_frozen.py).",
  "sha256": {
-  "CONTEXT.md": "196a92c326ebb63ada6ee8e440e99aa0ca36c883895e9cdc7e9a231d404afc43",
+  "CONTEXT.md": "d4091b62d361afe00129451a424f9419f412fee7f85bc823fb1947f501251861",
   "__init__.py": "e16b31132d06284b02c5ea38c856a9440c29e7fa2a504b710078212f83024890",
   "arch_resolve.py": "1eadf85416c3c03727318780e13852b8220c4bdad0e85f0b613b473478224e1f",
   "dense_shim.py": "1d4d348933931e47d89ecdac99d5fc961600a6f760b2f0df6c54b16ea2a83aa8",
@@ -12,14 +12,15 @@
   "equivalent/vq_switch.6254c4531ed5.py.txt": "6254c4531ed5711b0ffa1cfe04d3f513cba400d76996e022775e98d958105579",
   "equivalent/vq_switch.6d8ab6873adf.py.txt": "6d8ab6873adf0ca69b7c6db5439c3f6a3d72167fa930d469a16adadf1c15540e",
   "equivalent/vq_switch.b41c1064c82b.py.txt": "b41c1064c82b5d65809f0d62304aaa7b59f3a5fc4457d14f118e62123614554d",
+  "equivalent/vq_switch.defdec40bcfe.py.txt": "defdec40bcfe6d71b1648eb6de078c4610b86fea5e741ca36f15b7f7c926632d",
   "equivalent/vq_switch.e6fecc09a842.py.txt": "e6fecc09a842194ba629b576a2ef38201c0dd0f4a5d6ef2980df8403d3738034",
-  "equivalent_revisions.json": "acb75d807bf598d51b7ca84187a6bb7e12c0ee618c538536008a1dd111ac6b5f",
+  "equivalent_revisions.json": "bfc40c294157bab92fc34b16e2fc9d0476f6a07895edb98926c3c4aca6ba5806",
   "gated_delta_chunked.py": "0faa62768de46624dbce04b1ecd1601000465efd6d9d5fd8ff004cc9caff43a7",
   "glm5_shim.py": "e54d44bbbd120b3720fbc9f6ac35ef213672cbe1c694f8b7ebd01fc5334d1450",
   "runtime_profile.py": "1a2fe9db680e2d97ae7b3fae7553762cffb9bb32c9d5e512dbda4593083b62fe",
   "vq_dense.py": "49b9c4cf3593c7ad506b94f1c832d4a10734c5792e7ed24818b84d0c7f976240",
-  "vq_pack.py": "a6b75db8d1969b3d5995d53ec075d0c267f469324f9e93d0de0a5d4dbd274d29",
+  "vq_pack.py": "8ce749114032c76401c4265b365f166c48eb8a23093d7402bc8d853610a626d3",
   "vq_stage.py": "79950b0b500bf5d9797caf26c6a50588456d570b41cd8b0e29730dd151104f02",
-  "vq_switch.py": "defdec40bcfe6d71b1648eb6de078c4610b86fea5e741ca36f15b7f7c926632d"
+  "vq_switch.py": "06e6484621137bb4122363ceefb336748f1f26debc3d3245b746bf6f36fd2e92"
  }
 }

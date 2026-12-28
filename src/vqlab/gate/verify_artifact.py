@@ -107,11 +107,12 @@ def main(argv=None) -> int:
         cb = data[mod + ".codebook"].astype(mx.float32)
         scales = data[mod + ".vq_scales"].astype(mx.float32)
         d = meta["dim"]
-        in_d = meta["in"]
+        by_input = bool(meta.get("by_input"))        # one stored row an INPUT
+        in_d = meta["out"] if by_input else meta["in"]
         nsub = in_d // d
         if codes.dtype == mx.uint32:                 # packed — unpack first
-            codes = mx.array(vq_pack.unpack(np.array(codes), nsub,
-                                            meta["pack_bits"]).astype(np.uint32))
+            codes = mx.array(vq_pack.table_indices(
+                np.array(codes), nsub, meta["pack_bits"], cb.shape[0]).astype(np.uint32))
         if codes.ndim == 2:
             # DENSE artifacts store codes/scales as 2D [OUT, NSUB]; the expert
             # format this loop speaks is 3D [E, OUT, NSUB]. build_dense.py
@@ -139,6 +140,8 @@ def main(argv=None) -> int:
         # watchdog-free.
         with mx.stream(mx.cpu):
             T = src_tensor(SRC, src_map, FAM, li, proj, _src_cache)
+            if by_input:
+                T = T.transpose(0, 2, 1)
             mx.eval(T)
             # The ARTIFACT side is lazy too. The staged-local workflow hid it;
             # verifying with the artifact itself on a network share (cross-box, 2026-08-28)

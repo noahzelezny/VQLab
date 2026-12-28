@@ -97,6 +97,23 @@ def unpack(packed: np.ndarray, nsub: int, bits: int) -> np.ndarray:
         np.uint16 if bits > 8 else np.uint8)
 
 
+def table_indices(packed: np.ndarray, nsub: int, pack_bits: int, k: int) -> np.ndarray:
+    """The codebook row of every subvector of a packed tensor: its fields, or
+    for a trellis code (fields narrower than log2(K)) what the runtime's window
+    and hash make of them (`vq_switch.trellis_window`)."""
+    from vqlab.runtime.vq_switch import TRELLIS_HASH, trellis_window
+    fields = unpack(packed, nsub, pack_bits)
+    bits = trellis_window(k, pack_bits)
+    if not bits:
+        return fields
+    window = np.zeros(fields.shape, dtype=np.uint32)
+    for back in range((bits + pack_bits - 1) // pack_bits):
+        at = bits - pack_bits * (back + 1)       # newest field on top
+        new = fields[..., :fields.shape[-1] - back].astype(np.uint32)
+        window[..., back:] |= new << at if at >= 0 else new >> -at
+    return ((window * TRELLIS_HASH & 0xFFFF) >> (16 - bits_for_k(k))).astype(np.uint16)
+
+
 def packed_bytes(e: int, out: int, nsub: int, bits: int) -> int:
     return e * out * words_per_row(nsub, bits) * 4
 

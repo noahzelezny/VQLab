@@ -42,7 +42,7 @@ def _weights(mod, experts):
     for e in experts:
         c = codes[e:e + 1]
         if mod.pack_bits:
-            c = vq_pack.unpack(c, IN // D, mod.pack_bits)
+            c = vq_pack.table_indices(c, IN // D, mod.pack_bits, cb.shape[0])
         c = c[0].astype(np.int64)                       # [OUT, NSUB]
         W = cb[c].reshape(c.shape[0], -1)               # [OUT, IN]
         out[e] = W * np.repeat(sc[e], IN // sc.shape[-1], axis=1)

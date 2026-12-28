@@ -56,6 +56,17 @@
    "gains_only_for": [
     "vq_skipzero"
    ]
+  },
+  {
+   "sha256": "defdec40bcfe6d71b1648eb6de078c4610b86fea5e741ca36f15b7f7c926632d",
+   "path": "src/vqlab/runtime/vq_switch.py",
+   "file": "equivalent/vq_switch.defdec40bcfe.py.txt",
+   "gains": "prefill of modules whose vq_modules group is 128 or more: the fused gemmseg2 kernel takes them (SDIV), about 3x the decode + GEMM path they fell to; no change at group 64; also reads trellis and by-input modules, which no earlier bundle carries",
+   "flags": {
+    "VQ_FUSED_MAX_N": 512,
+    "VQ_GEMMSEG_ACCS": true,
+    "VQ_GEMMSEG_CVEC": true
+   }
   }
  ]
 }

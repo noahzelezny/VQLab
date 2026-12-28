@@ -18,6 +18,7 @@ from __future__ import annotations
 import numpy as np
 
 from vqlab.runtime import vq_pack
+from vqlab.runtime.vq_switch import trellis_window
 
 
 def pack_bits_for(k: int, nsub: int, pack_unaligned: bool = False) -> int:
@@ -29,6 +30,16 @@ def pack_bits_for(k: int, nsub: int, pack_unaligned: bool = False) -> int:
     if bits % 8 == 0:
         return 0
     return bits
+
+
+def refuse_trellis(name: str, entry: dict, tool: str) -> None:
+    """Exit if the vq_modules / vq_linear `entry` is a trellis code: its stored
+    fields are not codebook rows (vq_switch.trellis_window), so a tool that
+    re-picks or trains codes one by one would write garbage."""
+    bits = entry.get("pack_bits") or 0
+    if bits and trellis_window(int(entry["k"]), bits, int(entry["dim"])):
+        raise SystemExit(f"{tool}: {name} is a trellis code (fit-moe d2k<K>s<bits>), "
+                         "which it cannot read; refit it instead")
 
 
 SCALE_BITS = 16    # one 16-bit scale per group; codebook entries are 16-bit too

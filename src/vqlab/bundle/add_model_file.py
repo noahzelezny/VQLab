@@ -90,18 +90,22 @@ class Model(_arch.Model):
             _obj, _leaf = _reach_vq(self, _path)
             _parts = [_leaf]
             _pb = _m.get("pack_bits", 0)
+            # by_input: rows are the module's inputs, so a row spans `out`
+            _cls = VQSwitchByInput if _m.get("by_input") else VQSwitchLinear
+            _rows, _width = ((_m["in"], _m["out"]) if _m.get("by_input")
+                             else (_m["out"], _m["in"]))
             _sz = _sz_mods.get(_path)
             if _sz is not None:
                 # SKIPZERO: compact live rows + [E, OUT] row table resident.
-                _nsub = _m["in"] // _m["dim"]
+                _nsub = _width // _m["dim"]
                 if _pb:
                     _w, _ct = (_nsub + 31) // 32 * _pb, mx.uint32
                 else:
                     _w, _ct = _nsub, (mx.uint8 if _m["k"] <= 256 else mx.uint16)
-                _lin = VQSwitchLinear(
+                _lin = _cls(
                     mx.zeros((_sz["live_rows"], _w), dtype=_ct),
                     mx.zeros((_m["k"], _m["dim"]), dtype=mx.float16),
-                    mx.zeros((_sz["live_rows"], _m["in"] // _m["group"]),
+                    mx.zeros((_sz["live_rows"], _width // _m["group"]),
                              dtype=mx.float16),
                     group_size=_m["group"], pack_bits=_pb,
                     in_features=_m["in"] if _pb else None,
@@ -116,16 +120,16 @@ class Model(_arch.Model):
                 continue
             if _pb:
                 # packed: uint32 words, 32 codes per BITS words, row-local
-                _nsub = _m["in"] // _m["dim"]
+                _nsub = _width // _m["dim"]
                 _ncol = (_nsub + 31) // 32 * _pb
                 _ct = mx.uint32
             else:
-                _ncol = _m["in"] // _m["dim"]
+                _ncol = _width // _m["dim"]
                 _ct = mx.uint8 if _m["k"] <= 256 else mx.uint16
-            _attach_vq(_obj, _parts[-1], VQSwitchLinear(
-                mx.zeros((_m["experts"], _m["out"], _ncol), dtype=_ct),
+            _attach_vq(_obj, _parts[-1], _cls(
+                mx.zeros((_m["experts"], _rows, _ncol), dtype=_ct),
                 mx.zeros((_m["k"], _m["dim"]), dtype=mx.float16),
-                mx.zeros((_m["experts"], _m["out"], _m["in"] // _m["group"]),
+                mx.zeros((_m["experts"], _rows, _width // _m["group"]),
                          dtype=mx.float16),
                 group_size=_m["group"],
                 pack_bits=_pb,
@@ -278,9 +282,12 @@ def main(argv=None) -> int:
                         "both — do not retrofit a packed artifact by hand.")
             else:
                 bits, in_d = 0, ncol * cb_shape[1]
-            vq_modules[m] = {"experts": E, "out": out_d,
+            by_input = bool(prev.get(m, {}).get("by_input"))
+            vq_modules[m] = {"experts": E, "out": prev[m]["out"] if by_input else out_d,
                              "in": in_d, "k": cb_shape[0],
                              "dim": cb_shape[1], "group": args.group}
+            if by_input:
+                vq_modules[m]["by_input"] = True
             if bits:
                 vq_modules[m]["pack_bits"] = bits
         del data

@@ -19,6 +19,9 @@ FIT = {
     "target_substr": "ffn.experts.",
     "src_key": "layers.{li}.experts.{e}.{key}.weight",
     "proj": {"fc1": ("w1", None), "fc2": ("w2", None)},
+    # fc1's outputs are fc2's inputs (through the ReLU): one hidden unit is a
+    # row of the first and a column of the second
+    "hidden": ("fc1", "fc2"),
     # only mixer numbers hold .attention. tensors (40 of Nano's 72 layer
     # numbers, 52 of Flash's 92): the runtime's blocks, in order
     "block_key": "layers.{li}.attention.",

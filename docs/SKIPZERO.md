@@ -22,6 +22,7 @@ It is a property of that teacher, not of our quantizer:
 |---|---|---|
 | Qwen3.5-397B-A17B | 2.2 / 2.4 / 2.6 / 3.1 | **12.43%** on every rung (10.2-15.4 GiB) |
 | Qwen3.6-35B-A3B | 3.4 / 3.8 / 4.6 / 5.4 | 0.75% (0.08-0.14 GiB, ~all L0) |
+| Mistral 5 Flash | teacher weights, 32 experts a layer | hidden units with an all-zero fc2 column: 64% / 75% / 76% / 63% in blocks 3 / 7 / 9 / 12, 17-51% in the rest of 4-17, under 8% from 19 on (`fit-moe --drop-dead-units`) |
 | Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.8-27B, gemma-4 | all | 0.00% |
 
 ## Two stages

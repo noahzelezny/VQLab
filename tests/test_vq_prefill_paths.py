@@ -495,3 +495,39 @@ def test_gemmseg_default_promoted_v2():
     env = _os.environ.get("VQ_MOE_FUSED_GEMM")
     if env is None:
         assert VS._FUSED_GEMM and VS._FUSED_GEMM_V2
+
+
+@pytest.mark.parametrize("group", [128, 256, 512])
+@pytest.mark.parametrize("D,K,bits", [(4, 256, 0), (4, 512, 9), (4, 1024, 10), (8, 16384, 14)])
+@pytest.mark.gpu
+def test_gemmseg_wide_group_is_bit_equal_to_its_scales_written_out(D, K, bits, group):
+    """A stored scale per 128 to 512 inputs reads the same as that scale
+    repeated for each of its 64-input tiles, through the same fused kernel."""
+    from vqlab.runtime import vq_pack
+    r = np.random.default_rng(29)
+    E, OUT, IN = 5, 80, 1536                    # OUT ragged against the 64-column span
+    raw = r.integers(0, K, (E, OUT, IN // D)).astype(np.uint32)
+    codes = mx.array(vq_pack.pack(raw, bits) if bits else raw.astype(np.uint8))
+    cbk = mx.array(r.standard_normal((K, D)).astype(np.float16))
+    sc = mx.array((r.random((E, OUT, IN // group)) * 0.05 + 0.01).astype(np.float16))
+
+    def run(scales, g):
+        return VS.VQSwitchLinear(codes, cbk, scales, group_size=g, pack_bits=bits,
+                                 in_features=IN if bits else None)(x, idx)
+    x = mx.array(r.standard_normal((900, 1, 1, IN)).astype(np.float32)).astype(mx.bfloat16)
+    idx = mx.array(r.integers(0, E, (900, 3)).astype(np.uint32))
+    assert VS.gemmseg_fits(D, K, group, bits, IN)
+    VS._KERNELS.clear()
+    got = run(sc, group)
+    mx.eval(got)
+    assert any(n.split("|")[0].endswith(f"_sd{group // 64}") for n in VS._KERNELS)
+    assert mx.array_equal(got, run(mx.repeat(sc, group // 64, axis=-1), 64)).item()
+
+
+def test_a_wide_group_needs_the_specialized_v2_kernel(monkeypatch):
+    """The scale span is a #define of the v2 source: without it, or for a
+    group that is not whole 64-input tiles, prefill keeps the slow path."""
+    assert not VS.gemmseg_fits(4, 512, 96, 9, 1536)
+    monkeypatch.setattr(VS, "_SPEC_KERNELS", False)
+    assert not VS.gemmseg_fits(4, 512, 512, 9, 1536)
+    assert VS.gemmseg_fits(4, 512, 64, 9, 1536)

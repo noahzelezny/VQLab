@@ -178,6 +178,7 @@ from mlx import nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from vqlab.core.artifacts.artifact import Artifact
+from vqlab.core.artifacts.codepack import refuse_trellis
 from vqlab.core.source import expert_src, topk_cache
 from vqlab.core.source.topk_cache import topk_kl
 from vqlab.family.registry import FAMILY, dense_fitter_names
@@ -987,6 +988,7 @@ class VQSpec(NamedTuple):
     @classmethod
     def from_entry(cls, entry: dict) -> VQSpec:
         """A `vq_linear` / `vq_modules` config entry's spec."""
+        refuse_trellis("this module", entry, "the differentiable VQ decode")
         return cls(int(entry["in"]), int(entry["out"]), int(entry["dim"]),
                    int(entry["group"]), int(entry.get("pack_bits") or 0))
 

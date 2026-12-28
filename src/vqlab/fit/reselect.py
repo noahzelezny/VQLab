@@ -169,6 +169,7 @@ import numpy as np
 
 from vqlab import config
 from vqlab.core.artifacts.artifact import INDEX, Artifact, write_with_tensors
+from vqlab.core.artifacts.codepack import refuse_trellis
 from vqlab.family.version_stamp import model_type_of
 from vqlab.fit import selfgen, vq_train
 from vqlab.records import provenance
@@ -717,6 +718,7 @@ def _target_weight(tix, tcfg, n, entry: dict):
     """Module n's teacher weight as fp32 numpy [E, OUT, IN] (target_tensor,
     whole); exits when its shape is not the config `entry`'s."""
     import mlx.core as mx
+    refuse_trellis(n, entry, "reselect")
     want = (int(entry.get("experts") or 1), int(entry["out"]), int(entry["in"]))
     w = target_tensor(tix, tcfg, n, switch=want[0] > 1)
     with mx.stream(mx.cpu):

@@ -9,6 +9,18 @@
   experts that arrive quantized as their scales alone and carries the vision
   tower. Streamed scorer and layer-leverage probe included, the scorer
   unvalidated until rule 5 passes. Needs a knurlogic with the architecture.
+- Trellis codes (`fit-moe --layer-geom 'd2k1024s5=...'`, or any geometry
+  `d2k<K>s<bits>`): `bits / 2` stored bits a weight, read through a 16-bit
+  window of the row and hashed into a 1,024-entry table, encoded by an exact
+  GPU Viterbi search. On Mistral 5 Flash experts, 15-17% less weight error than
+  a d4 codebook at the same bits; whole model 34-40% less KL at the same size.
+- `fit-moe --by-input fc2` stores the matrix after a ReLU one row an input, so
+  its zero inputs cost nothing at run time, and `--drop-dead-units` zeroes
+  hidden units whose second-matrix column is exactly zero (`sz-pack` then drops
+  their rows). Both need a trellis geometry.
+- `fit-moe --layer-geom` sets the geometry of named layers.
+- Prefill of modules with one scale per 128 or more inputs uses the fused
+  kernel: about 3x faster for those modules.
 - `family-profile` counts DeepSeek-V4's experts as VQ targets: its key pattern
   refused the digit in `w1` / `w2` / `w3`.
 - MTP: the Qwen3.5-397B VQ-2.2 prefill no longer times out at the first chunk.

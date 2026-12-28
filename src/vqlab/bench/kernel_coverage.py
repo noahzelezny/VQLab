@@ -24,8 +24,8 @@ def classify(D, K, G, bits, IN, vq):
             return "legacy", "d8 arm written but unarmed (VQ_MOE_FUSED_GEMM_D8=1)"
         if not vq._FUSED_GEMM:
             return "legacy", "fused GEMM disabled (VQ_MOE_FUSED_GEMM=0)"
-        if G != 64:
-            return "legacy", f"group={G}, kernel requires 64"
+        if G % 64:
+            return "legacy", f"group={G}, not a multiple of the kernel's 64-input tile"
         if (IN // D) % 32 != 0:
             return "legacy", f"NSUB={IN // D} not a multiple of 32"
         over = K * 2 * D + 3 * 4096 > 32768
@@ -70,7 +70,8 @@ def main() -> int:
         IN = m.get("in")
         if None in (D, K, IN):
             continue
-        path, why = classify(D, K, G, bits, IN, vq)
+        path, why = (("by input", "one kernel, decode and prefill; zero inputs skipped")
+                     if m.get("by_input") else classify(D, K, G, bits, IN, vq))
         key = (f"d{D} K{K} G{G} " + (f"bits{bits}" if bits else "unpacked"),
                path, why)
         buckets[key] += 1

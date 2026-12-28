@@ -6,6 +6,8 @@ A bf16 teacher (under the teachers root or the models root, whichever the config
 ## Process
 `vqlab fit-moe` (`--pack` packs codes to true bit width as each shard is written, so unpacked K>256 codes never land on disk), `fit-dense`, `fit-ple`, `geo-build` (refit only the named modules; every other module keeps its shipped bytes; MoE and dense families alike: a dense module is E=1, written [OUT, *] into `vq_linear` with codes in `core/artifacts/codepack.py`'s layout (packed unless byte-aligned), and its fits are filed and pooled under the dense fitter's source spelling, `registry.dense_fitter_names`), `harvest-parts`, `fits` (the fit store: index / list / file).
 
+`trellis.py` fits trellis codes for fit-moe (geometry `d2k1024s5`: 5 stored bits a pair, a 1,024-entry table; exact GPU Viterbi encoder). `--by-input fc2` stores the matrix after a ReLU one row an input; `--drop-dead-units` zeroes hidden units its columns never use, for `sz-pack` to drop.
+
 Library: `kmeans.py` holds every fitter's k-means (seeding, assignment, Lloyd, e-means), one function per variant, named for how it works: numpy in-RAM (`kmeanspp_init`, `assign`, `lloyd`; additive VQ, `additive_codebooks.py`), streamed MLX distances (`kmeanspp_init_pooled`, `assign_chunked`, `lloyd_weighted`; geo-build, fit-additive), resident MLX (`kmeanspp_init_mx`, `kmeans`, `assign_mx`; fit-moe, fit-dense, fit-ple). Packing is the runtime's `runtime/vq_pack.py`; geo-build imports it.
  `fit dspark data|train|eval` trains a DSpark block drafter for a qwen3_5_moe trunk (fit/dspark.py). `fit mtp-tune` tunes an MTP head's affine scales, or trains its weights, against its trunk (fit/mtp_tune.py).
 ## Outputs
