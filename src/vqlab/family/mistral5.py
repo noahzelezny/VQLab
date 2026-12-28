@@ -93,8 +93,10 @@ SPEC = FamilyPlugin(
     name="mistral5",
     model_types=("mistral5",),
     fit=FIT,
-    # validated: False until `vqlab score validate-scorer` passes on a real build
-    scorer={"fn": score_mistral5, "family": "mistral5", "validated": False,
+    # validated 2026-12-28 by the maintainer on `vqlab score validate-scorer`'s
+    # rule-5 PASS of 2026-12-24: bit-exact at 2048 and 12288 tokens on Mistral 5
+    # Nano, resident (Flash is too large to hold resident and shares this scorer).
+    scorer={"fn": score_mistral5, "family": "mistral5", "validated": True,
             "cpu_stream_load": True, "multi_row": True},
     notes="Mistral 5 Nano 95B-A7B / Flash 422B-A24B: GDP linear attention + sparse attention, "
           "512-expert latent MoE",

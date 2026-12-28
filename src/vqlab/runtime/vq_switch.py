@@ -5840,6 +5840,12 @@ class VQSwitchByInput(VQSwitchLinear):
                 output_shapes=[(n, out)], output_dtypes=[rows.dtype])
         return y.reshape(*indices.shape, 1, out)
 
+    def partials(self, x, indices, sorted_indices=False):
+        """The product as one partition. mlx-vlm's mistral5 cuts Flash's fc2
+        along its inputs and sums the parts' products, [parts, ..]; this is
+        what it calls instead of the module."""
+        return self(x, indices, sorted_indices)[None]
+
     def _gemm(self, rows, indices, sorted_indices, name, template, weights):
         """The product of [N, IN] `rows`, by tiles of pairs sorted by expert."""
         expert, back, out = _idx_np(indices, indices.flatten()), None, self.output_dims

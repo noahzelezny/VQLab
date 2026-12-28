@@ -90,7 +90,8 @@ def text_bpw(path) -> TextBpw:
         lin = art.linear(m) if keys else None
         if lin is not None and lin.kind != "plain":
             if lin.kind == "vq":
-                _check_rows(art, m, *lin.shape[:2])
+                by_input = art.vq_entries[m].get("by_input")     # one stored row an input
+                _check_rows(art, m, lin.shape[0], lin.shape[2 if by_input else 1])
             experts, out, in_d = lin.shape
             # a non-text sibling (Vision-Exp's gate.bias_vl) is the tower's
             n, stored = max(experts, 1) * out * in_d, [k for k in lin.stored if k in head]

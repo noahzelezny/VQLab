@@ -101,6 +101,17 @@ def test_skipzero_is_not_credited_with_fewer_weights(tmp_path):
     assert sz.text_bytes < full.text_bytes and sz.bpw < full.bpw
 
 
+def test_by_input_rows_are_the_inputs(tmp_path):
+    # 2 experts x 8 out x 16 in stored one row an INPUT: 16 rows of 4 pairs
+    tensors, cfg = _vq()
+    tensors[f"{M}.codes"], tensors[f"{M}.vq_scales"] = ("U8", (2, 16, 4)), ("BF16", (2, 16, 1))
+    cfg["vq_modules"][M]["group"] = 8
+    with pytest.raises(ValueError, match="config entry says"):
+        text_bpw(fake(tmp_path / "unmarked", tensors, cfg))
+    cfg["vq_modules"][M]["by_input"] = True
+    assert text_bpw(fake(tmp_path / "marked", tensors, cfg)).text_params == 2 * 8 * 16
+
+
 def test_a_vq_entry_its_tensors_contradict_is_refused(tmp_path):
     t, cfg = _vq()
     t[f"{M}.vq_scales"] = ("BF16", (2, 6, 1))

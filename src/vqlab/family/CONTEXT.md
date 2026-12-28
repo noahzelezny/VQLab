@@ -26,6 +26,6 @@ A family name or a checkpoint's `model_type`; the checked-in `families/<family>/
 - `deepseek_v4.py`: DeepSeek-V4-Flash as one plugin (fit layout, streamed scorer, tokenizer hook); `embed` / `block_chunks` / `apply_variant` are the scorer's stack input, chunked block call and numerics variant, shared with `layer-leverage`
 - `gemma4.py`: gemma4: the reference behaviours VQLab checks
 - `glm5_next.py`: glm5_next (GLM-5.3-Flash): the reference behaviours VQLab checks
-- `mistral5.py`: mistral5 (Mistral 5 Nano and Flash): the fit layout and the streamed scorer (rule 5 owed)
+- `mistral5.py`: mistral5 (Mistral 5 Nano and Flash): the fit layout and the streamed scorer (rule 5 passed on Nano, 2026-12-24)
 - `qwen3_5.py`: qwen3_5 / qwen3_5_moe: the reference behaviours VQLab checks
 - `qwen4_exp.py`: qwen4_exp (Flash-Next): the reference behaviours VQLab checks

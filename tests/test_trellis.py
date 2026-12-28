@@ -150,6 +150,8 @@ def test_by_input_multiplies_the_nonzero_inputs_only(step, units, out, group, to
         got = np.array(module(mx.array(x), mx.array(picks), sorted_indices=ordered))
         assert got.shape == (*picks.shape, 1, out)
         assert np.abs(got[:, :, 0] - want).max() < 2e-3 * np.abs(want).max()
+        parts = module.partials(mx.array(x), mx.array(picks), sorted_indices=ordered)
+        np.testing.assert_array_equal(np.array(parts), got[None])
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 700])
